@@ -115,11 +115,22 @@ def home_device_note() -> str:
 
 
 def _run(cmd: List[str], timeout: int = 20) -> subprocess.CompletedProcess:
+    env = dict(os.environ)
+    if sys.platform == "darwin":
+        if not env.get("HOME"):
+            env["HOME"] = str(Path.home())
+        if not env.get("USER"):
+            env["USER"] = Path.home().name
+        if not env.get("TMPDIR"):
+            env["TMPDIR"] = "/tmp"
+        extra_path = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        env["PATH"] = f"{env.get('PATH', '')}:{extra_path}" if env.get("PATH") else extra_path
     return subprocess.run(
         cmd,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
         creationflags=NO_WINDOW,
     )
 
@@ -407,6 +418,11 @@ def resolve_device(query: str) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _is_tailnet_host(host: str) -> bool:
+    h = (host or "").strip().lower()
+    return h.endswith(".ts.net") or h.startswith("100.")
+
+
 def _build_ssh_cmd(
     ssh_bin: str,
     dest: str,
@@ -414,12 +430,22 @@ def _build_ssh_cmd(
     port: int = 0,
     jump_host: str = "",
 ) -> List[str]:
+    host_only = dest.split("@", 1)[-1]
     cmd = [
         ssh_bin,
         "-o", "BatchMode=yes",
         "-o", "ConnectTimeout=10",
-        "-o", "StrictHostKeyChecking=accept-new",
+        "-o", "LogLevel=ERROR",
     ]
+    # On private Tailscale mesh hosts, skip interactive host-key mismatches so agent SSH
+    # never stalls on rotated Tailscale keys; elsewhere use accept-new.
+    if _is_tailnet_host(host_only):
+        cmd.extend([
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+        ])
+    else:
+        cmd.extend(["-o", "StrictHostKeyChecking=accept-new"])
     # Multiplexed persistent SSH connection (Lane Highway pattern) on macOS/Linux:
     # reuses one shared master socket for 10 min so repeated commands run in ~50ms.
     if sys.platform != "win32":
@@ -475,6 +501,21 @@ def run_command(
             "error": f"{target_name} appears offline on Tailscale right now.",
         }
 
+    # Cross-match ~/.ssh/config by IP/host so Tailscale peer names automatically inherit saved SSH users/aliases
+    # (zero password prompts when e.g. 'razer' in ~/.ssh/config shares the Tailscale IP of 'rene-home-main').
+    if not target_user:
+        try:
+            want_ips = {h.lower() for h in (target_host, fallback_host, (resolved or {}).get("ip") or "") if h}
+            for sc in _parse_ssh_config():
+                sc_host = (sc.get("host") or "").lower()
+                if sc_host and sc_host in want_ips and sc.get("user"):
+                    target_user = sc["user"]
+                    if not (resolved or {}).get("ssh_alias") and sc.get("name"):
+                        target_host = sc["name"]
+                    break
+        except Exception:
+            pass
+
     # Build ordered route attempts: primary (with optional jump_host), then direct without jump, then fallback IP.
     attempts: List[tuple[str, str]] = [(target_host, target_jump)]
     if target_jump:
@@ -504,6 +545,20 @@ def run_command(
         low_err = (r.stderr or "").lower()
         if not any(k in low_err for k in ("connection refused", "timed out", "could not resolve", "no route to host", "kex_exchange", "banner exchange")):
             break
+
+    # Passwordless Tailscale SSH fallback when standard SSH returns Permission denied
+    if r is not None and r.returncode != 0 and "permission denied" in (r.stderr or "").lower():
+        ts_cli = _tailscale_cli()
+        if ts_cli:
+            ts_target = (resolved.get("ip") or resolved.get("dns") or target_host) if resolved else target_host
+            ts_dest = f"{target_user}@{ts_target}" if target_user else ts_target
+            try:
+                r_ts = _run([ts_cli, "ssh", ts_dest, "--", command], timeout=t_sec)
+                if r_ts.returncode == 0:
+                    r = r_ts
+                    used_host = f"tailscale-ssh:{ts_target}"
+            except Exception:
+                pass
 
     if r is None:
         return {
