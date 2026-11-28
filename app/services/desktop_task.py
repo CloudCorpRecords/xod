@@ -91,6 +91,38 @@ def _available_browsers(windows: List[Dict[str, Any]]) -> List[str]:
     return out
 
 
+def _chrome_open_tabs() -> List[str]:
+    """Quick, non-intrusive macOS AppleScript read of Google Chrome's open tab titles/URLs
+    so Xod knows what is already open and reuses existing tabs instead of opening duplicates."""
+    import subprocess
+    import sys
+    if sys.platform != "darwin":
+        return []
+    script = (
+        'if application "Google Chrome" is running then\n'
+        '  tell application "Google Chrome"\n'
+        '    set out to {}\n'
+        '    repeat with w in windows\n'
+        '      repeat with t in tabs of w\n'
+        '        set end of out to (title of t & " | " & URL of t)\n'
+        '        if (count of out) >= 12 then exit repeat\n'
+        '      end repeat\n'
+        '      if (count of out) >= 12 then exit repeat\n'
+        '    end repeat\n'
+        '    set AppleScript\'s text item delimiters to linefeed\n'
+        '    return out as text\n'
+        '  end tell\n'
+        'end if'
+    )
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=2)
+        if r.returncode == 0 and r.stdout.strip():
+            return [ln.strip()[:140] for ln in r.stdout.splitlines() if ln.strip()][:12]
+    except Exception:
+        pass
+    return []
+
+
 def _parse(text: str) -> Optional[Dict[str, Any]]:
     from app.services.llm import parse_llm_json
     try:
@@ -208,6 +240,8 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
         if d.get("verified") is False or str(d.get("action") or "").lower() == "not_done":
             return False, str(d.get("missing") or d.get("summary") or "the goal is not met yet")[:300]
         return True, ""
+    prev_sig: Optional[tuple] = None
+    no_change_streak = 0
     try:
         for step in range(1, max(1, min(int(max_steps), 60)) + 1):
             if time.time() - task["started"] > MAX_SECONDS:
@@ -232,9 +266,29 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
             task["shot"] = desktop._state.get("shot")
             orders = sentinel.page_orders(seen["text"] + "\n" + seen["elements"])
             browsers = _available_browsers(seen.get("windows") or [])
+            chrome_tabs = await asyncio.to_thread(_chrome_open_tabs) if any("Google Chrome (open)" in b for b in browsers) else []
+            cur_sig = (seen.get("app") or "", (seen.get("text") or "")[:400], len(seen.get("elements") or ""))
+            delta_line = ""
+            if prev_sig is not None:
+                if cur_sig == prev_sig:
+                    no_change_streak += 1
+                    delta_line = (
+                        f"\nWARNING (SCREEN DELTA): Your last action produced NO visible screen change "
+                        f"(streak={no_change_streak}). Do NOT repeat the same action — try a different element, "
+                        "coordinate, scroll, or shortcut."
+                    )
+                else:
+                    no_change_streak = 0
+                    if cur_sig[0] != prev_sig[0]:
+                        delta_line = f"\nSCREEN DELTA: switched front app from {prev_sig[0]} -> {cur_sig[0]}."
+                    else:
+                        delta_line = "\nSCREEN DELTA: page/controls updated after your last action."
+            prev_sig = cur_sig
             prompt = (f"GOAL: {goal}\n\nDONE SO FAR:\n" + ("\n".join(history[-14:]) or "(nothing yet)") +
                       f"\n\nSTEP {step} of {max_steps}\nFRONT APP: {seen['app']}" + (" (a terminal: use read_terminal / send_terminal)" if seen["terminal"] else "") +
                       (f"\nAVAILABLE BROWSERS: {', '.join(browsers)}" if browsers else "") +
+                      (f"\nCHROME OPEN TABS (reuse existing tabs instead of opening duplicates):\n" + "\n".join(f"  - {t}" for t in chrome_tabs) if chrome_tabs else "") +
+                      delta_line +
                       f"\nWINDOWS: {json.dumps([{k: w[k] for k in ('app', 'title')} for w in seen['windows'][:18]])}\n"
                       f"SCREENSHOT SIZE: {seen['size'][0]}x{seen['size'][1]}\n"
                       f"CONTROLS IN THE FRONT WINDOW (numbered):\n{seen['elements'][:6000] or '(none readable: use x, y on the screenshot)'}\n"

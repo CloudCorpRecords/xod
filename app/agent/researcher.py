@@ -2582,6 +2582,16 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             return {"goal": query, "start_url": None, "allow_submit": False, "max_steps": 25, "resuming": False}
         return None
 
+    @staticmethod
+    def _guess_site_for_goal(goal: str) -> str:
+        low = (goal or "").lower()
+        for site in ("facebook", "instagram", "linkedin", "twitter", "threads", "reddit", "gmail", "youtube", "github"):
+            if re.search(rf"\b{site}\b", low):
+                return site
+        if "x.com" in low:
+            return "x"
+        return ""
+
     async def _stream_browser_mission(
         self, goal: str, start_url: Optional[str], allow_submit: bool, max_steps: int, resuming: bool
     ) -> AsyncGenerator[Dict[str, Any], None]:
@@ -2604,17 +2614,34 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             re.IGNORECASE,
         ))
         if prefer_chrome and signed_in_target and not resuming:
+            # SOTA Tier 1: Try direct CDP adoption on the user's real signed-in Chrome first.
+            # Direct CDP gives exact DOM/ARIA/Shadow-DOM + before->after DOM diffs + instant tab reuse
+            # without fighting other agents for screen focus or guessing pixel coordinates.
+            adopted_cdp = False
             try:
-                from app.services import desktop
-                if desktop.status().get("ready") or explicit_chrome:
-                    chrome_goal = f"Use Google Chrome (where the user is already signed in — do not ask for passwords unless Chrome itself shows a login screen). {goal}"
-                    if start_url:
-                        chrome_goal += f" Start at {start_url}."
-                    async for ev in self._stream_named_surface(chrome_goal, "Google Chrome"):
-                        yield ev
-                    return
+                adopt = await sandbox.adopt_user_chrome()
+                if adopt.get("success"):
+                    adopted_cdp = True
+                    target_hint = start_url or self._guess_site_for_goal(goal)
+                    if target_hint:
+                        await sandbox.find_or_open_site_tab(target_hint, adopt_first=False)
+                        start_url = "current"
             except Exception:
-                pass
+                adopted_cdp = False
+
+            # SOTA Tier 2: If Chrome has no CDP port, drive the real signed-in Chrome via screen control.
+            if not adopted_cdp:
+                try:
+                    from app.services import desktop
+                    if desktop.status().get("ready") or explicit_chrome:
+                        chrome_goal = f"Use Google Chrome (where the user is already signed in — do not ask for passwords unless Chrome itself shows a login screen). {goal}"
+                        if start_url:
+                            chrome_goal += f" Start at {start_url}."
+                        async for ev in self._stream_named_surface(chrome_goal, "Google Chrome"):
+                            yield ev
+                        return
+                except Exception:
+                    pass
 
         if not resuming or allow_submit:
             sandbox.pending_submit = None

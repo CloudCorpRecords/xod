@@ -1091,9 +1091,19 @@ class BrowserSandboxService:
             env_port = os.environ.get("XOD_USER_CHROME_PORT")
             if env_port and env_port.isdigit():
                 candidates.append(int(env_port))
-            for p in (9222, 9223, 9224):
+            for p in (9222, 9223, 9224, 9225, 9226):
                 if p not in candidates and p != DEBUG_PORT:
                     candidates.append(p)
+            # Also auto-discover any listening Chrome CDP port on localhost (excluding Xod's own sandbox)
+            try:
+                import psutil
+                for c in psutil.net_connections(kind="tcp"):
+                    if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.ip in ("127.0.0.1", "::1", "0.0.0.0"):
+                        lp = int(c.laddr.port)
+                        if 9220 <= lp <= 9299 and lp != DEBUG_PORT and lp not in candidates:
+                            candidates.append(lp)
+            except Exception:
+                pass
 
         inspected: List[Dict[str, Any]] = []
         for p in candidates:
