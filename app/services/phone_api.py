@@ -618,6 +618,16 @@ def _control_center_status(args: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _home_device_get(_args: Dict[str, Any]) -> Dict[str, Any]:
+    from app.services import remote_devices
+    return remote_devices.get_home_device()
+
+
+def _home_device_set(args: Dict[str, Any]) -> Dict[str, Any]:
+    from app.services import remote_devices
+    return remote_devices.set_home_device(str(args.get("device") or "").strip())
+
+
 def _autonomy_get(args: Dict[str, Any]) -> Dict[str, Any]:
     from app.services import autonomy_modes
     return autonomy_modes.status()
@@ -641,6 +651,8 @@ OPS: Dict[str, Callable[[Dict[str, Any]], Any]] = {
     "summary": _summary, "link.routes": _routes,
     "looks.get": _looks_get,
     "control_center.status": _control_center_status,
+    "home_device.get": _home_device_get,
+    "home_device.set": _home_device_set,
     "autonomy.get": _autonomy_get,
     "autonomy.set": _autonomy_set,
     "fleet.blackboard": _fleet_blackboard,

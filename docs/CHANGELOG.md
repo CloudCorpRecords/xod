@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.56
+
+Fixes the Windows auto-updater PowerShell launch bug, stops Turbo/Xod Mode browser tasks from pausing on submit approvals or stray payment links, and adds a **Home Device** selector across Control Center and Phone API.
+
+- **Windows Auto-Updater Fix (`electron/updater.js`)**: encodes the detached post-quit Windows installer script via `-EncodedCommand` (UTF-16LE base64 with `\r\n` newlines, `OrdinalIgnoreCase`, and `windowsHide: true`), fixing the PowerShell syntax error that prevented Windows installs from auto-updating.
+- **Turbo / Xod Mode Browser Submit & Payment Guard (`app/services/browser_sandbox.py`)**: honors `sentinel.permissionless_mode()` (Turbo / Xod Mode) for browser submit actions so tasks don't pause for `"go ahead"`, while blocking unrelated sidebar payment links (like `"Meta Pay"` when asked to publish a post).
+- **Home Device Setting (`app/services/remote_devices.py`, `app/main.py`, `app/services/control_center.py`, `app/services/phone_api.py`, `app/static/js/control_center.js`, `app/agent/researcher.py`)**: lets you designate your primary Home Device (e.g. Mac vs Razer Windows) in 1 click from Control Center or Phone API and injects `[HOME DEVICE]` into Xod's system prompt.
+
 ## 1.1.55
 
 Stops Agora Voice Calls from reading out `**Source links**` / `Context links` lists (which have no trailing colon) and widens the streaming speech filter lookahead buffer so all desktop-only citations and HTML comments are cleanly suppressed.

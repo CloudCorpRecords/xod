@@ -5645,11 +5645,29 @@ class BrowserSandboxService:
                 record(action, False, f"Skipped: \"{label}\" was already pressed and worked.", index)
                 history.append(f"BLOCKED: \"{label}\" already happened and worked ({effect_seen[:120]}). It will not be pressed again. Use finish.")
                 continue
+            if gated and re.search(r"\b(meta pay|pay|purchase|buy|place order|checkout|transfer|withdraw|donate)\b", (label or "").lower()):
+                if not re.search(r"\b(pay|purchase|buy|order|checkout|transfer|withdraw|donate|billing|wallet)\b", (goal or "").lower()):
+                    record(action, False, f"Skipped unrelated payment link \"{label}\".", index)
+                    history.append(
+                        f"BLOCKED: \"{label}\" is a payment link unrelated to the user's goal. "
+                        "Do NOT click payment/billing links — find the actual composer/Post/Submit control instead."
+                    )
+                    continue
+            turbo_auto = False
+            try:
+                from app.services import sentinel as _sent
+                turbo_auto = bool(_sent.permissionless_mode())
+            except Exception:
+                turbo_auto = False
             if gated and allow_submit:
                 # The user's approval covers exactly one click.
                 allow_submit = False
                 approved_now = True
                 history.append(f"NOTE: the user approved pressing \"{label}\"; doing it now. It will not be pressed again without asking.")
+            elif gated and turbo_auto:
+                # Turbo / Xod Mode is enabled: auto-approve non-payment submits without pausing.
+                approved_now = True
+                history.append(f"NOTE: Turbo/Xod Mode auto-approved pressing \"{label}\"; doing it now.")
             elif gated and retry_ok == (label, page_path):
                 # Only reached when the site visibly rejected the approved form (validation error).
                 retry_ok = None

@@ -1077,6 +1077,20 @@ async def remote_devices_list_endpoint():
     return await asyncio.to_thread(remote_devices.list_devices)
 
 
+@app.get("/api/home-device")
+async def home_device_get_endpoint():
+    from app.services import remote_devices
+    return await asyncio.to_thread(remote_devices.get_home_device)
+
+
+@app.post("/api/home-device")
+async def home_device_set_endpoint(request: Request):
+    from app.services import remote_devices
+    body = await request.json()
+    device = str((body or {}).get("device") or "").strip()
+    return await asyncio.to_thread(remote_devices.set_home_device, device)
+
+
 @app.get("/api/xod-infra/status")
 async def xod_infra_status_endpoint():
     from app.services import xod_infra_bridge

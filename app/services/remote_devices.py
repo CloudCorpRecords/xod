@@ -25,6 +25,93 @@ logger = logging.getLogger("xod.remote_devices")
 PROFILES_PATH = Path(DATA_DIR) / "remote_devices.json"
 SSH_MUX_DIR = Path(DATA_DIR) / "ssh_mux"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+HOME_DEVICE_SETTING = "home_device"
+
+
+def _local_device_name() -> str:
+    import socket
+    try:
+        cli = _tailscale_cli()
+        if cli:
+            r = _run([cli, "status", "--json"], timeout=4)
+            if r.returncode == 0 and r.stdout.strip():
+                self_node = (json.loads(r.stdout) or {}).get("Self") or {}
+                h = (self_node.get("HostName") or "").strip()
+                if h:
+                    return h
+    except Exception:
+        pass
+    return (socket.gethostname() or "this-computer").split(".")[0]
+
+
+def get_home_device() -> Dict[str, Any]:
+    """Return the user's chosen primary Home Device plus all candidate computers."""
+    from app.services.storage import get_setting
+    local_name = _local_device_name()
+    chosen = (get_setting(HOME_DEVICE_SETTING, "") or "").strip() or local_name
+    inv = list_devices()
+    candidates: List[Dict[str, Any]] = [
+        {
+            "name": local_name,
+            "os": "macOS" if sys.platform == "darwin" else ("Windows" if sys.platform == "win32" else sys.platform),
+            "online": True,
+            "is_local": True,
+            "is_home": chosen.lower() == local_name.lower(),
+        }
+    ]
+    seen = {local_name.lower()}
+    for d in inv.get("devices") or []:
+        n = str(d.get("name") or "").strip()
+        if not n or n.lower() in seen:
+            continue
+        os_low = str(d.get("os") or "").lower()
+        # Focus Home Device choices on desktop/server computers (skip phones if OS is iOS/Android)
+        if os_low in ("ios", "android"):
+            continue
+        seen.add(n.lower())
+        candidates.append({
+            "name": n,
+            "os": d.get("os") or "",
+            "ip": d.get("ip") or "",
+            "online": bool(d.get("online")),
+            "is_local": False,
+            "is_home": chosen.lower() == n.lower(),
+        })
+    return {
+        "home_device": chosen,
+        "local_device": local_name,
+        "is_this_machine": chosen.lower() == local_name.lower(),
+        "candidates": candidates,
+    }
+
+
+def set_home_device(device_name: str) -> Dict[str, Any]:
+    from app.services.storage import set_setting
+    clean = (device_name or "").strip()
+    set_setting(HOME_DEVICE_SETTING, clean)
+    return get_home_device()
+
+
+def home_device_note() -> str:
+    """Compact system-prompt hint so Xod always knows which machine is the user's primary Home Device."""
+    try:
+        info = get_home_device()
+        hd = info.get("home_device") or ""
+        if not hd:
+            return ""
+        if info.get("is_this_machine"):
+            return (
+                f"\n\n[HOME DEVICE]\n"
+                f"Primary home device: {hd} (THIS machine). Run local desktop, Chrome/browser, file, and terminal "
+                f"tasks directly on this machine unless the user specifically asks for another device."
+            )
+        return (
+            f"\n\n[HOME DEVICE]\n"
+            f"Primary home device: {hd} (remote computer — NOT this machine). When the user asks to work on their "
+            f"home computer, prefer the `remote_device` tool targeting `{hd}`."
+        )
+    except Exception:
+        return ""
 
 
 def _run(cmd: List[str], timeout: int = 20) -> subprocess.CompletedProcess:

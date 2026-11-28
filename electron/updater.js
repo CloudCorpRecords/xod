@@ -217,16 +217,21 @@ function swap(relaunch) {
     // process is running out of the install folder anymore (or after 120 s, whichever is first).
     const installDir = path.dirname(app.getPath("exe")).replace(/'/g, "''");
     const args = relaunch ? "/S --force-run" : "/S";
-    const ps = [
+    const psScript = [
       "$deadline = (Get-Date).AddSeconds(120)",
       "while ((Get-Date) -lt $deadline) {",
-      `  $busy = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${installDir}') }`,
+      `  $busy = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${installDir}', [System.StringComparison]::OrdinalIgnoreCase) }`,
       "  if (!$busy) { break }",
       "  Start-Sleep -Milliseconds 500",
       "}",
       `Start-Process -FilePath '${ready.appPath.replace(/'/g, "''")}' -ArgumentList '${args}'`,
-    ].join(" ");
-    const child = spawn("powershell", ["-NoProfile", "-WindowStyle", "Hidden", "-Command", ps], { detached: true, stdio: "ignore" });
+    ].join("\r\n");
+    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    const child = spawn(
+      "powershell",
+      ["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+      { detached: true, stdio: "ignore", windowsHide: true }
+    );
     child.unref();
     log("installing", ready.version, relaunch ? "(then reopening)" : "(on quit)", "once Xod has exited");
     return true;

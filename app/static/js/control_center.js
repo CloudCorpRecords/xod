@@ -113,6 +113,7 @@
     const tc = data.terminal_toolchain || { installed: {}, missing: [], installed_count: 0, total_catalog: 0, shell: "" };
     const sp = data.superpowers || { items: [], installed_count: 0, total_count: 0, memory_facts_count: 0 };
     const rd = data.remote_devices || { devices: [], online_count: 0, total_count: 0, tailscale_running: false };
+    const hd = data.home_device || { home_device: "", candidates: [] };
     const xi = data.xod_infra || { available: false };
     const xiHw = xi.hardware || {};
     const route = mcp.last_route || {};
@@ -158,6 +159,24 @@
               ${pill(!!rd.tailscale_running, rd.tailscale_running ? `${rd.online_count || 0} remote devices online` : "Tailscale not connected")}
             </div>
           </div>
+          ${(hd.candidates || []).length ? `
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="text-[11px] text-zinc-400 mr-1">Home Device:</span>
+              ${(hd.candidates || []).map((c) => `
+                <button type="button" data-cc-home-device="${esc(c.name)}"
+                  class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition ${
+                    c.is_home
+                      ? "bg-brand-500/20 text-brand-200 border-brand-400/50"
+                      : "bg-surface-900/80 text-zinc-300 border-white/[0.08] hover:border-brand-400/40"
+                  }"
+                  title="Click to make ${esc(c.name)} your primary Home Device">
+                  <span class="size-1.5 rounded-full ${c.online ? "bg-emerald-400" : "bg-zinc-500"}"></span>
+                  <span>${c.is_home ? "🏠 " : ""}${esc(c.name)}</span>
+                  ${c.is_local ? `<span class="text-[10px] opacity-70">(This)</span>` : (c.os ? `<span class="text-[10px] opacity-60">${esc(c.os)}</span>` : "")}
+                </button>
+              `).join("")}
+            </div>
+          ` : ""}
           ${(rd.devices || []).length ? `
             <div class="flex flex-wrap items-center gap-1.5">
               <span class="text-[11px] text-zinc-400 mr-1">Devices:</span>
@@ -710,6 +729,23 @@
           btn.disabled = false;
           if (st) st.textContent = String(e.message || e);
         }
+      });
+    });
+
+    body.querySelectorAll("[data-cc-home-device]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const dev = btn.getAttribute("data-cc-home-device");
+        if (!dev) return;
+        btn.disabled = true;
+        try {
+          const res = await fetch("/api/home-device", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device: dev }),
+          });
+          if (res.ok) refreshControlCenter();
+        } catch (_) {}
+        btn.disabled = false;
       });
     });
   }

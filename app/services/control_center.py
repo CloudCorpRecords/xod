@@ -184,6 +184,7 @@ def snapshot() -> Dict[str, Any]:
     toolchain_block = _safe(terminal_pro.toolchain_status, {}) or {}
     superpowers_block = _safe(superpowers.status, {}) or {}
     remote_block = _safe(remote_devices.list_devices, {}) or {}
+    home_device_block = _safe(remote_devices.get_home_device, {}) or {}
     xod_infra_block = _safe(xod_infra_bridge.status, {}) or {}
 
     return {
@@ -201,5 +202,6 @@ def snapshot() -> Dict[str, Any]:
         "terminal_toolchain": toolchain_block,
         "superpowers": superpowers_block,
         "remote_devices": remote_block,
+        "home_device": home_device_block,
         "xod_infra": xod_infra_block,
     }

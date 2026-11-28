@@ -283,6 +283,10 @@ class AgenticResearcher:
             recent_ctx = user_memory.recent_chats_note(exclude_session_id=session_id or "")
             if recent_ctx:
                 system_prompt += recent_ctx
+            from app.services import remote_devices
+            hd_note = remote_devices.home_device_note()
+            if hd_note:
+                system_prompt += hd_note
         except Exception:
             pass
         try:
