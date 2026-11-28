@@ -1401,8 +1401,12 @@ CRITICAL INSTRUCTIONS:
         if GAME_TALK_RE.search(user_query):
             system_instruction_text += " " + GAME_NOTE
         if spoken:
-            system_instruction_text += (" This reply will also be read aloud: begin with one or two plain, spoken sentences "
-                                        "that answer directly, then put any lists, tables or details after a blank line.")
+            system_instruction_text += (
+                " VOICE CALL MODE (spoken out loud — critical): Reply in 1 to 2 short, friendly, conversational sentences "
+                "(under 35 words total). Talk like a person chatting on a watch or phone call, leaving natural room for the user "
+                "to interject. NEVER read lists, bullet points, headings, markdown, URLs, or full feature rundowns; summarize the "
+                "gist warmly and ask if they want to dive into something specific."
+            )
         synthesis_messages = self._format_conversation_history_for_synthesis(
             messages=messages,
             current_user_content=synthesis_user_content,
@@ -1416,10 +1420,11 @@ CRITICAL INSTRUCTIONS:
         try:
             # The research is done by now: writing it up needs no thinking phase, which on a local
             # model was ~80% of the wait. Depth on request (or for attached documents).
-            deep = bool(has_document or self._DEPTH_RE.search(user_query or ""))
+            deep = bool(has_document or self._DEPTH_RE.search(user_query or "")) and not spoken
             async for chunk in llm_service.stream_chat_completion(
                 messages=synthesis_messages,
                 temperature=0.3,
+                max_tokens=120 if spoken else None,
                 think=None if deep else False,
             ):
                 if chunk.get("type") == "content":
@@ -1825,7 +1830,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         think_first = not spoken and self._router_thinks()
         stream = llm_service.stream_chat_completion(
             messages=router_msgs,
-            temperature=0.2, max_tokens=300 if spoken else (2400 if think_first else 900),
+            temperature=0.2, max_tokens=110 if spoken else (2400 if think_first else 900),
             think=None if think_first else False, task="router")
         try:
             async for ch in stream:
@@ -1963,10 +1968,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         spoken = getattr(self, "spoken", False)
         if spoken:
             system = (
-                "You are Xod, talking with the user out loud. Answer their question from the search results in one to "
-                "three short spoken sentences: lead with the answer, in plain conversational words. No lists, headings, "
-                "markdown, links or citation numbers. If the results don't "
-                "answer it, say so in a few words.\n"
+                "You are Xod on a live voice call. Answer in 1 to 2 short, friendly, conversational sentences (under 35 words). "
+                "Lead with the answer in plain spoken words and leave room for the user to chime in. No lists, headings, "
+                "markdown, links, or citation numbers. If the results don't answer it, say so briefly.\n"
                 f"Today is {self._today()}.")
         else:
             system = (
@@ -2112,7 +2116,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             meta.append((str(h.get("title") or url).strip()[:90], url))
 
         # ---- answer
-        max_out = 300 if spoken else (1800 if deep else 600)
+        max_out = 110 if spoken else (1800 if deep else 600)
         msgs = prompt(blocks)
         yield {"type": "status", "content": "Writing the answer…"}
         await warmer.settle()
@@ -2589,15 +2593,20 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         # directly to the user's real signed-in Google Chrome instead of a blank Playwright profile
         # that would needlessly ask for passwords.
         prefer_chrome = get_setting("prefer_live_chrome", "1") != "0"
-        signed_in_target = bool(re.search(
-            r"\b(facebook|instagram|linkedin|twitter|x\.com|gmail|threads|tiktok|google chrome|already logged in|logged in)\b",
+        explicit_chrome = bool(re.search(
+            r"\b(google chrome|my chrome|in chrome|open chrome|already logged in|already signed in)\b",
+            f"{goal} {start_url or ''}",
+            re.IGNORECASE,
+        ))
+        signed_in_target = explicit_chrome or bool(re.search(
+            r"\b(facebook|instagram|linkedin|twitter|x\.com|gmail|threads|tiktok|logged in)\b",
             f"{goal} {start_url or ''}",
             re.IGNORECASE,
         ))
         if prefer_chrome and signed_in_target and not resuming:
             try:
                 from app.services import desktop
-                if desktop.status().get("ready"):
+                if desktop.status().get("ready") or explicit_chrome:
                     chrome_goal = f"Use Google Chrome (where the user is already signed in — do not ask for passwords unless Chrome itself shows a login screen). {goal}"
                     if start_url:
                         chrome_goal += f" Start at {start_url}."
@@ -3443,8 +3452,9 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
 
 AgenticResearcher.ROUTER_PROMPT_SPOKEN = AgenticResearcher.ROUTER_PROMPT.replace(
     "3. Otherwise answer it yourself right away: directly and briefly (a few sentences), in Markdown.",
-    "3. Otherwise answer it yourself right away, out loud: one to three short, natural spoken sentences, "
-    "with no lists, headings or markdown.")
+    "3. Otherwise answer it yourself right away as a live voice call: 1 to 2 short, warm, conversational sentences "
+    "(under 35 words total) so the user can easily interject. Never list all your features or give a monologue, "
+    "and use no lists, headings, or markdown.")
 assert AgenticResearcher.ROUTER_PROMPT_SPOKEN != AgenticResearcher.ROUTER_PROMPT
 # On Windows: "the user's PC", File Explorer, PowerShell (app/platform_info.py). Unchanged on a Mac.
 from app import platform_info as _plat  # noqa: E402
