@@ -28,7 +28,11 @@ VISION_CATALOG: List[Dict[str, Any]] = [
 ]
 CLOUD_DEFAULTS = {"anthropic": "claude-opus-5-5", "openai": "gpt-6.1-terra", "gemini": "gemini-2.5-flash", "groq": "llama-3.3-70b-versatile",
                   "openrouter": "meta-llama/llama-3.3-70b-instruct", "fireworks": "accounts/fireworks/models/glm-5p3-flash"}
-CLOUD_SEES = {"anthropic", "openai", "gemini", "openrouter"}
+CLOUD_SEES = {"anthropic", "openai", "gemini", "openrouter", "fireworks"}
+FIREWORKS_FEATURED = (
+    "accounts/fireworks/models/minimax-m3p1-flash",
+    "accounts/fireworks/models/glm-5p3-flash",
+)
 CLOUD_ENDPOINTS = {
     "openai": "https://api.openai.com/v1",
     "anthropic": "https://api.anthropic.com/v1",
@@ -100,14 +104,18 @@ async def all_models() -> Dict[str, Any]:
     for prov, field in (("anthropic", "anthropic_api_key"), ("openai", "openai_api_key"), ("gemini", "gemini_api_key"),
                         ("groq", "groq_api_key"), ("openrouter", "openrouter_api_key"), ("fireworks", "fireworks_api_key")):
         if getattr(settings, field, ""):
-            mid = CLOUD_DEFAULTS[prov]
-            row = {"provider": prov, "server": prov.title(), "base_url": "", "model": mid, "where": "online", "size_gb": None,
-                   "tools": True, "vision": prov in CLOUD_SEES, "thinking": None, "context": None, "online": True}
-            out.append(row)
-            if prov == settings.llm_provider and settings.llm_model and not _same(settings.llm_model, mid):
-                # The active model is not the provider default: list it too,
+            mids = list(FIREWORKS_FEATURED) if prov == "fireworks" else [CLOUD_DEFAULTS[prov]]
+            for mid in mids:
+                sees_model = prov in CLOUD_SEES and "minimax" not in mid.lower()
+                row = {"provider": prov, "server": prov.title(), "base_url": "", "model": mid, "where": "online", "size_gb": None,
+                       "tools": True, "vision": sees_model, "thinking": None, "context": 1_000_000 if prov == "fireworks" else None, "online": True}
+                out.append(row)
+            if prov == settings.llm_provider and settings.llm_model and not any(_same(settings.llm_model, m) for m in mids):
+                # The active model is not in the default list: list it too,
                 # or it vanishes from /api/models and nothing is in use.
-                out.append({**row, "model": settings.llm_model})
+                out.append({"provider": prov, "server": prov.title(), "base_url": "", "model": settings.llm_model,
+                            "where": "online", "size_gb": None, "tools": True, "vision": prov in CLOUD_SEES,
+                            "thinking": None, "context": None, "online": True})
     seeing = await vision.model()
     for r in out:
         size = r.get("size_gb")

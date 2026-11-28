@@ -135,11 +135,20 @@ async def report() -> Dict[str, Any]:
                        "Finds past chats and notes by what they mean." if mem_ok else
                        "No embedding model answering (nomic-embed-text in Ollama or LM Studio), so memory search matches words only.",
                        None if mem_ok else {"label": "Get it", "action": "pull:nomic-embed-text"}))
+    agora_ok = False
+    try:
+        from app.services import agora_voice
+        agora_ok = bool(agora_voice.is_configured())
+    except Exception:
+        pass
     if sys.platform == "darwin":
-        items.append(_item("voice", "Talking to it (voice)", "ok", "Speech recognition and voices run on this Mac."))
+        voice_desc = ("Agora Neural Voice (live phone & watch calls) + local Mac speech."
+                      if agora_ok else "Speech recognition and voices run on this Mac.")
+        items.append(_item("voice", "Talking to it (voice)", "ok", voice_desc))
     else:
-        items.append(_item("voice", "Talking to it (voice)", "limited",
-                           "Spoken replies work with Windows' own voices, but talking to Xod (speech recognition) runs on a Mac only for now: type instead."))
+        voice_desc = ("Agora Neural Voice (live phone & watch calls) + Windows voices."
+                      if agora_ok else "Spoken replies work with Windows' own voices, but local speech recognition runs on a Mac only for now.")
+        items.append(_item("voice", "Talking to it (voice)", "ok" if agora_ok else "limited", voice_desc))
     try:
         from app.services import media_packages
         media = media_packages.installed("media")
@@ -165,14 +174,32 @@ async def report() -> Dict[str, Any]:
                            "Nothing connected yet (calendars, notes, Notion, GitHub…)." + (" This Mac's Calendar, Reminders and Mail are Mac only."
                                                                                             if sys.platform != "darwin" else ""),
                            {"label": "Connect an app", "action": "connectors"}))
+    paired_phones: List[str] = []
+    try:
+        from app.services import home_post
+        for p in (home_post.status().get("peers") or []):
+            name = str(p.get("name") or p.get("address") or "").strip()
+            if name:
+                paired_phones.append(name)
+    except Exception:
+        pass
+    tg_linked = False
     try:
         from app.services import phone
-        linked = phone.status()["paired"]
+        tg_linked = bool(phone.status().get("paired"))
     except Exception:
-        linked = False
-    items.append(_item("phone", "From your phone", "ok" if linked else "off",
-                       "Linked through Telegram." if linked else "Not linked: you can message Xod from your phone with a Telegram bot of your own.",
-                       None if linked else {"label": "Link your phone", "action": "phone"}))
+        pass
+    if paired_phones:
+        phone_desc = f"Paired directly via encrypted Xod Phone & Watch app ({', '.join(paired_phones[:4])})."
+        if tg_linked:
+            phone_desc += " Telegram bot also linked."
+        items.append(_item("phone", "From your phone & watch", "ok", phone_desc))
+    elif tg_linked:
+        items.append(_item("phone", "From your phone & watch", "ok", "Linked through Telegram."))
+    else:
+        items.append(_item("phone", "From your phone & watch", "off",
+                           "Not paired yet: pair Xod on iPhone, Android, or Wear OS Watch (or link a Telegram bot).",
+                           {"label": "Pair phone or watch", "action": "phone"}))
     from app.services.llm import CLOUD_PROVIDERS
     cloud = [p for p in CLOUD_PROVIDERS if p != "custom" and getattr(settings, f"{p}_api_key", "")]
     if settings.llm_provider not in CLOUD_PROVIDERS:
