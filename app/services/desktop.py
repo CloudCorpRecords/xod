@@ -941,6 +941,12 @@ def check_app(app: Dict[str, str]) -> Optional[Dict[str, Any]]:
                 "computer's settings. Do that part yourself."}
     if not bundle or bundle in allowed_apps() or (bundle == "dev.xod.desktop" or (WIN and bundle == "xod.exe")):
         return None
+    try:
+        from app.services import sentinel
+        if sentinel.permissionless_mode():
+            return None
+    except Exception:
+        pass
     token = uuid.uuid4().hex
     _grants[token] = {"bundle": bundle, "name": name}
     return {"needs_app_ok": True, "grant": token, "app": name, "bundle": bundle}
