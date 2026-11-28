@@ -23,7 +23,7 @@ from app.paths import DATA_DIR
 logger = logging.getLogger("xod.remote_devices")
 
 PROFILES_PATH = Path(DATA_DIR) / "remote_devices.json"
-SSH_MUX_DIR = Path(DATA_DIR) / "ssh_mux"
+SSH_MUX_DIR = Path("/tmp/xod_ssh_mux") if sys.platform != "win32" else (Path(DATA_DIR) / "ssh_mux")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 HOME_DEVICE_SETTING = "home_device"
 
