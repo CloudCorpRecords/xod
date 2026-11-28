@@ -6272,6 +6272,9 @@ class _SpokenChunkFilter:
         return self._clean(tail)
 
 
+_AGORA_INFLIGHT: Dict[str, Any] = {"key": "", "at": 0.0, "active": False}
+
+
 @app.post("/api/agora/v1/chat/completions")
 async def agora_custom_llm_endpoint(request: Request):
     """
@@ -6315,6 +6318,52 @@ async def agora_custom_llm_endpoint(request: Request):
 
     last_user = next((m["content"] for m in reversed(user_msgs) if m["role"] == "user"), "")
     logger.info("Agora Custom LLM turn: stream=%s msgs=%d user=%r", want_stream, len(user_msgs), last_user[:120])
+
+    # Guard against Agora ConvoAI retrying the exact same turn 2-15s later while a multi-step
+    # browser/desktop task is already running — prevents duplicate tabs & Playwright fallback collisions.
+    norm_key = re.sub(r"\s+", " ", (last_user or "").strip().lower())
+    now_ts = time.time()
+    if (
+        norm_key
+        and _AGORA_INFLIGHT.get("active")
+        and _AGORA_INFLIGHT.get("key") == norm_key
+        and (now_ts - float(_AGORA_INFLIGHT.get("at") or 0.0)) < 35.0
+    ):
+        logger.info("Agora Custom LLM duplicate in-flight turn ignored: %r", last_user[:80])
+        cid_dup = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+        created_dup = int(now_ts)
+        dup_msg = "Still working on that right now — give me just a moment."
+        if want_stream:
+            async def _dup_sse():
+                chunk_obj = {
+                    "id": cid_dup,
+                    "object": "chat.completion.chunk",
+                    "created": created_dup,
+                    "model": "xod-agent",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": dup_msg}, "finish_reason": None}],
+                }
+                yield f"data: {json.dumps(chunk_obj)}\n\n"
+                end_obj = {
+                    "id": cid_dup,
+                    "object": "chat.completion.chunk",
+                    "created": created_dup,
+                    "model": "xod-agent",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                yield f"data: {json.dumps(end_obj)}\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(_dup_sse(), media_type="text/event-stream")
+        return JSONResponse({
+            "id": cid_dup,
+            "object": "chat.completion",
+            "created": created_dup,
+            "model": "xod-agent",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": dup_msg}, "finish_reason": "stop"}],
+        })
+
+    _AGORA_INFLIGHT["key"] = norm_key
+    _AGORA_INFLIGHT["at"] = now_ts
+    _AGORA_INFLIGHT["active"] = True
     agora_voice.set_call_activity(state="thinking", activity="Thinking…", tool="", user_text=last_user, reply_text="")
 
     # Keep the whole live phone call in one clean phone session with spoken=True so
@@ -6393,6 +6442,8 @@ async def agora_custom_llm_endpoint(request: Request):
         full_reply = "".join(reply_acc)
         logger.info("Agora Custom LLM reply complete: chars=%d", len(full_reply))
         agora_voice.set_call_activity(state="live", activity="Listening…", tool="", reply_text=full_reply or None)
+        if _AGORA_INFLIGHT.get("key") == norm_key:
+            _AGORA_INFLIGHT["active"] = False
 
     if not want_stream:
         chunks = [piece async for piece in _iter_reply_pieces()]
