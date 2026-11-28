@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.57
+
+Automatically routes logged-in social/account tasks (Facebook, Instagram, X, LinkedIn, Gmail, etc.) and login-wall retries to your **real signed-in Google Chrome** when `Prefer my signed-in Chrome tabs` is enabled, instead of opening a blank Playwright browser and asking for passwords.
+
+- **Signed-In Chrome Auto-Routing & Login-Wall Handoff (`app/agent/researcher.py`)**: honors `prefer_live_chrome` inside `_stream_browser_mission` so tasks targeting signed-in accounts or hitting a Playwright login wall automatically hand off to real Google Chrome via desktop control.
+
 ## 1.1.56
 
 Fixes the Windows auto-updater PowerShell launch bug, stops Turbo/Xod Mode browser tasks from pausing on submit approvals or stray payment links, and adds a **Home Device** selector across Control Center and Phone API.

@@ -2582,6 +2582,30 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         self, goal: str, start_url: Optional[str], allow_submit: bool, max_steps: int, resuming: bool
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
+        from app.services.storage import get_setting
+
+        # When "Prefer my signed-in Chrome tabs" is enabled and desktop control is ready,
+        # route logged-in personal/social sites (Facebook, Instagram, X, LinkedIn, Gmail, etc.)
+        # directly to the user's real signed-in Google Chrome instead of a blank Playwright profile
+        # that would needlessly ask for passwords.
+        prefer_chrome = get_setting("prefer_live_chrome", "1") != "0"
+        signed_in_target = bool(re.search(
+            r"\b(facebook|instagram|linkedin|twitter|x\.com|gmail|threads|tiktok|google chrome|already logged in|logged in)\b",
+            f"{goal} {start_url or ''}",
+            re.IGNORECASE,
+        ))
+        if prefer_chrome and signed_in_target and not resuming:
+            try:
+                from app.services import desktop
+                if desktop.status().get("ready"):
+                    chrome_goal = f"Use Google Chrome (where the user is already signed in — do not ask for passwords unless Chrome itself shows a login screen). {goal}"
+                    if start_url:
+                        chrome_goal += f" Start at {start_url}."
+                    async for ev in self._stream_named_surface(chrome_goal, "Google Chrome"):
+                        yield ev
+                    return
+            except Exception:
+                pass
 
         if not resuming or allow_submit:
             sandbox.pending_submit = None
@@ -2647,6 +2671,26 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         except Exception as e:
             logger.error(f"Browser mission crashed: {e}")
             result = {"status": "failed", "final_answer": f"The browser ran into an error: {e}. Nothing was submitted.", "steps": []}
+
+        # If the blank Playwright sandbox hit a login wall and the user prefers signed-in Chrome,
+        # hand off to real Google Chrome instead of asking the user for passwords.
+        if (
+            prefer_chrome
+            and result.get("status") == "needs_input"
+            and re.search(r"log\s*in|sign\s*in|password|credential", str(result.get("final_answer") or ""), re.IGNORECASE)
+        ):
+            try:
+                from app.services import desktop
+                if desktop.status().get("ready"):
+                    yield {"type": "status", "content": "Switching to your signed-in Google Chrome…"}
+                    chrome_goal = f"Use Google Chrome (where the user is already signed in — only ask for login if Chrome itself isn't signed in). {goal}"
+                    if start_url:
+                        chrome_goal += f" Start at {start_url}."
+                    async for ev in self._stream_named_surface(chrome_goal, "Google Chrome"):
+                        yield ev
+                    return
+            except Exception:
+                pass
 
         yield {"type": "tool_result", "name": "browser_run_mission",
                "summary": f"{result.get('status', 'done')} after {len(result.get('steps', []))} steps",
