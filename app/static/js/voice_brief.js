@@ -210,14 +210,19 @@
     }
   }
 
-  async function startVoiceBrief() {
+  let activeCallPreset = "call";
+  let connectedMuseName = "Muse";
+
+  async function startVoiceBrief(presetOverride) {
     if (isLive) return;
+    if (presetOverride) activeCallPreset = presetOverride;
     // Prevent double-voices: stop local TTS / local conversation immediately when Agora starts
     window.__xodAgoraActive = true;
     try { if (window.XodSpeech) XodSpeech.stop(); } catch (_) {}
     try { if (window.XodConversation && XodConversation.active()) XodConversation.end("user"); } catch (_) {}
     setError("");
-    updateUiState("connecting", "Connecting to Agora…");
+    const targetLabel = activeCallPreset === "muse" ? connectedMuseName : "Xod";
+    updateUiState("connecting", `Calling ${targetLabel}…`);
     try {
       const AgoraRTC = await loadAgoraSdk();
       AgoraRTC.setLogLevel(3);
@@ -253,7 +258,7 @@
           channel_name: cfg.channel_name,
           agent_uid: Number(cfg.agent_uid),
           user_uid: Number(cfg.uid),
-          preset: "call",
+          preset: activeCallPreset || "call",
         }),
       });
       const startJson = await startRes.json();
@@ -262,7 +267,7 @@
       activeAgentId = startJson.data.agent_id;
       isLive = true;
       startTimer();
-      updateUiState("live", "Live — speak your brief to Xod");
+      updateUiState("live", `Live — talking with ${targetLabel}`);
       if (window.lucide) lucide.createIcons();
     } catch (err) {
       await cleanupRtc();
@@ -271,6 +276,61 @@
       setError(err.message || String(err));
     }
   }
+
+  async function refreshCallMuseMenu() {
+    try {
+      const st = await (await fetch("/api/voice-brief/status")).json();
+      const muse = st && st.muse ? st.muse : null;
+      const name = (muse && muse.name ? String(muse.name).trim() : "") || "Muse";
+      connectedMuseName = name;
+      const lbl = document.getElementById("callMuseLabel");
+      const dot = document.getElementById("callMuseDot");
+      const sub = document.getElementById("callMuseSub");
+      if (lbl) lbl.textContent = `Call ${name}`;
+      if (dot) dot.classList.toggle("hidden", !(muse && muse.connected));
+      if (sub) sub.textContent = muse && muse.connected ? "Connected Muse · Home PC" : "Connect Muse in Family";
+    } catch (_) {}
+  }
+
+  window.toggleCallTargetMenu = function (ev) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    const menu = document.getElementById("callTargetMenu");
+    if (!menu) return;
+    const willOpen = menu.classList.contains("hidden");
+    menu.classList.toggle("hidden");
+    if (willOpen) {
+      refreshCallMuseMenu();
+      if (window.lucide) lucide.createIcons();
+    }
+  };
+
+  window.pickCallTarget = async function (target) {
+    const menu = document.getElementById("callTargetMenu");
+    if (menu) menu.classList.add("hidden");
+    activeCallPreset = target === "muse" ? "muse" : "call";
+    if (target === "muse") {
+      if (typeof window.openVoiceBriefModal === "function") {
+        window.openVoiceBriefModal();
+        setTimeout(() => startVoiceBrief("muse"), 220);
+      }
+      return;
+    }
+    if (typeof window.toggleJarvisVoice === "function") {
+      window.toggleJarvisVoice();
+    } else if (typeof window.openVoiceBriefModal === "function") {
+      window.openVoiceBriefModal();
+      setTimeout(() => startVoiceBrief("call"), 220);
+    }
+  };
+
+  document.addEventListener("click", (ev) => {
+    const wrap = document.getElementById("callTargetWrap");
+    const menu = document.getElementById("callTargetMenu");
+    if (menu && !menu.classList.contains("hidden") && wrap && !wrap.contains(ev.target)) {
+      menu.classList.add("hidden");
+    }
+  });
+  setTimeout(refreshCallMuseMenu, 1200);
 
   async function toggleVoiceBriefMute() {
     if (!localAudioTrack) return;

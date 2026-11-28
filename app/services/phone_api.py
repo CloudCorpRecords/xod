@@ -311,11 +311,18 @@ async def _routes(args: Dict[str, Any]) -> Dict[str, Any]:
 
 def _muse(args: Dict[str, Any]) -> Dict[str, Any]:
     """The Muse approvals switch (muse_app): status, and set {mode: off|always|away|pause|resume, minutes, away_minutes}."""
-    from app.services import muse_app
+    from app.services import muse_app, agora_voice
     st = muse_app.status()
-    return {"summary": muse_app.describe(st), **{k: st.get(k) for k in
-            ("mode", "paused_until", "away_minutes", "pressing_now", "approved", "accessibility_error",
-             "backend", "watcher_running", "watcher_notice", "approval_notice")}}
+    mi = agora_voice.get_connected_muse_info()
+    return {
+        "summary": muse_app.describe(st),
+        "connected_muse_name": mi.get("name") or "Muse",
+        "connected_muse_live": bool(mi.get("connected")),
+        "muse_inbox_configured": bool(mi.get("inbox_configured")),
+        **{k: st.get(k) for k in
+           ("mode", "paused_until", "away_minutes", "pressing_now", "approved", "accessibility_error",
+            "backend", "watcher_running", "watcher_notice", "approval_notice")},
+    }
 
 
 def _muse_set(args: Dict[str, Any]) -> Dict[str, Any]:
@@ -484,7 +491,11 @@ async def _voice_brief_stop(args: Dict[str, Any]) -> Dict[str, Any]:
 
 def _voice_brief_status(_args: Dict[str, Any]) -> Dict[str, Any]:
     from app.services import agora_voice
-    return agora_voice.get_call_activity()
+    out = agora_voice.get_call_activity()
+    mi = agora_voice.get_connected_muse_info()
+    out["connected_muse_name"] = mi.get("name") or "Muse"
+    out["connected_muse_live"] = bool(mi.get("connected"))
+    return out
 
 
 def _voice_brief_launch(args: Dict[str, Any]) -> Dict[str, Any]:

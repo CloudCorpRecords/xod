@@ -69,6 +69,71 @@ _CALL_ACTIVITY: Dict[str, Any] = {
     "reply_text": "",
     "updated_at": 0.0,
 }
+_CALL_TARGET: Dict[str, str] = {
+    "mode": "xod",
+    "muse_name": "Muse",
+}
+
+
+def get_call_target() -> Dict[str, str]:
+    return dict(_CALL_TARGET)
+
+
+def set_call_target(mode: str = "xod", muse_name: str = "") -> None:
+    _CALL_TARGET["mode"] = "muse" if (mode or "").strip().lower() in ("muse", "tree") else "xod"
+    if muse_name:
+        _CALL_TARGET["muse_name"] = muse_name.strip()
+
+
+def get_connected_muse_info() -> Dict[str, Any]:
+    """Resolve the user's connected Muse name (e.g. 'Tree') from muse-connect state
+    plus whether the home-computer tree-inbox SSH bridge is configured."""
+    muse_name = ""
+    connected = False
+    try:
+        state_path = DATA_DIR / "muse-connect" / "state.json"
+        if state_path.is_file():
+            data = json.loads(state_path.read_text(encoding="utf-8"))
+            conns = (data.get("connections") or {}).values()
+            # Prefer a live non-auto-connect Muse (e.g. "Tree"), else any live named Muse.
+            live_named = []
+            for c in conns:
+                if not isinstance(c, dict) or c.get("state") != "live":
+                    continue
+                m = c.get("muse") or {}
+                nm = str(m.get("name") or "").strip()
+                if not nm:
+                    continue
+                is_auto = str(m.get("kind") or "") == "auto-connect" or nm.lower() in (
+                    "claude-mac", "claude desktop", "claude code", "chatgpt (codex)", "codex"
+                )
+                live_named.append((0 if not is_auto else 1, str(c.get("live_at") or ""), nm))
+            if live_named:
+                live_named.sort(key=lambda x: (x[0], x[1]))
+                # Pick highest-priority (0 = real Muse like Tree), newest if tied
+                best_prio = live_named[0][0]
+                best = [x for x in live_named if x[0] == best_prio][-1]
+                muse_name = best[2]
+                connected = True
+    except Exception:
+        pass
+
+    ssh_target, remote_dir = _tree_inbox_target()
+    inbox_configured = bool(ssh_target and remote_dir)
+    if not muse_name:
+        custom_name = (get_setting("muse_display_name", "") or "").strip()
+        if custom_name:
+            muse_name = custom_name
+        elif inbox_configured and "tree" in remote_dir.lower():
+            muse_name = "Tree"
+        else:
+            muse_name = "Muse"
+    return {
+        "name": muse_name,
+        "connected": bool(connected or inbox_configured),
+        "inbox_configured": inbox_configured,
+        "ssh_target": ssh_target,
+    }
 
 
 def get_call_session_id() -> str:
@@ -344,6 +409,18 @@ def build_xod_call_instructions(owner_name: Optional[str] = None) -> str:
         "they bring up. Do NOT ask them for a mission brief, guardrails, or structured intake unless they "
         "explicitly say they want to build a mission brief. Never read out emojis, markdown, asterisks, or URLs."
         f"{mem_extra}"
+    )
+
+
+def build_muse_call_instructions(muse_name: Optional[str] = None, owner_name: Optional[str] = None) -> str:
+    owner = (owner_name or _owner_display_name()).strip() or "the user"
+    mname = (muse_name or get_connected_muse_info().get("name") or "Muse").strip()
+    return (
+        f"You are {mname}, {owner}'s connected Muse on their home computer, speaking on a live voice call through Xod. "
+        "Keep every reply to 1 or 2 short, warm, direct spoken sentences (under 35 words). "
+        f"Everything {owner} says on this call is relayed straight to {mname}'s inbox on the home computer. "
+        "Confirm clearly when you've queued a task or note for the home computer, answer quick questions directly, "
+        "and never read out markdown, asterisks, emojis, or URLs."
     )
 
 
@@ -672,20 +749,21 @@ def _deliver_tree_inbox(message: Dict[str, Any], staging: bool = False) -> bool:
             mkdir_cmd = f"mkdir -p '{remote_dir}'"
             mv_cmd = f"mv -f '{remote_tmp}' '{remote_final}'"
 
+        ssh_opts = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null"]
         subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh_target, mkdir_cmd],
+            ["ssh", *ssh_opts, ssh_target, mkdir_cmd],
             check=True,
             timeout=45,
             capture_output=True,
         )
         subprocess.run(
-            ["scp", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", local_tmp, f"{ssh_target}:{remote_tmp}"],
+            ["scp", *ssh_opts, local_tmp, f"{ssh_target}:{remote_tmp}"],
             check=True,
             timeout=45,
             capture_output=True,
         )
         subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", ssh_target, mv_cmd],
+            ["ssh", *ssh_opts, ssh_target, mv_cmd],
             check=True,
             timeout=45,
             capture_output=True,
@@ -699,6 +777,27 @@ def _deliver_tree_inbox(message: Dict[str, Any], staging: bool = False) -> bool:
             os.remove(local_tmp)
         except OSError:
             pass
+
+
+def deliver_muse_voice_turn(user_text: str, muse_name: str = "Muse") -> Dict[str, Any]:
+    """Relay a spoken turn from a live 'Call <Muse>' voice call directly to the home
+    computer's tree-inbox over SSH/scp (plus local tree_inbox if mounted)."""
+    text = (user_text or "").strip()
+    if not text:
+        return {"delivered": False}
+    msg = build_message(f"[Voice Call -> {muse_name}] {text}")
+    msg["kind"] = "task"
+    msg["channel"] = "voice_call"
+    msg["muse_name"] = muse_name
+    ok = _deliver_tree_inbox(msg, staging=False)
+    try:
+        from app.services import tree_inbox
+        if tree_inbox.inbox_dir() is not None:
+            tree_inbox.send_message("task", msg["text"], extra={"voice_call": True, "muse_name": muse_name})
+            ok = True
+    except Exception:
+        pass
+    return {"delivered": ok, "id": msg["id"]}
 
 
 def deliver_brief(brief_text: str, live: bool = True) -> Dict[str, Any]:
@@ -1003,16 +1102,31 @@ class AgoraVoiceService:
         if int(agent_uid) <= 0 or int(user_uid) <= 0:
             raise ValueError("agent_uid and user_uid must be positive integers")
 
-        is_call = (preset or "").strip().lower() in ("call", "phone", "chat", "companion")
+        is_muse = (preset or "").strip().lower() in ("muse", "tree")
+        is_call = is_muse or (preset or "").strip().lower() in ("call", "phone", "chat", "companion")
+        muse_info = get_connected_muse_info()
+        muse_name = str(muse_info.get("name") or "Muse")
+        set_call_target("muse" if is_muse else "xod", muse_name)
         if is_call:
             set_call_session_id("")
-            set_call_activity(state="connecting", activity="Connecting call…", tool="", user_text="", reply_text="")
-        effective_instructions = (instructions or "").strip() or (
-            build_xod_call_instructions() if is_call else build_xod_brief_instructions()
-        )
-        effective_greeting = (greeting or "").strip() or (
-            XOD_CALL_GREETING if is_call else XOD_BRIEF_GREETING
-        )
+            set_call_activity(
+                state="connecting",
+                activity=f"Calling {muse_name}…" if is_muse else "Connecting call…",
+                tool="",
+                user_text="",
+                reply_text="",
+            )
+        if is_muse:
+            owner = _owner_display_name()
+            effective_instructions = (instructions or "").strip() or build_muse_call_instructions(muse_name, owner)
+            effective_greeting = (greeting or "").strip() or f"Hey {owner}, {muse_name} here — what's up?"
+        else:
+            effective_instructions = (instructions or "").strip() or (
+                build_xod_call_instructions() if is_call else build_xod_brief_instructions()
+            )
+            effective_greeting = (greeting or "").strip() or (
+                XOD_CALL_GREETING if is_call else XOD_BRIEF_GREETING
+            )
 
         agent_rtc_token = generate_convo_ai_token(
             app_id=creds["app_id"],

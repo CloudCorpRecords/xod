@@ -830,6 +830,7 @@ async def voice_brief_status():
         "configured": agora_voice.is_configured(),
         "active": agora_voice.agora_voice_service.active_sessions(),
         "briefs": agora_voice.list_briefs(limit=20),
+        "muse": agora_voice.get_connected_muse_info(),
     }
 
 
@@ -6364,14 +6365,39 @@ async def agora_custom_llm_endpoint(request: Request):
     _AGORA_INFLIGHT["key"] = norm_key
     _AGORA_INFLIGHT["at"] = now_ts
     _AGORA_INFLIGHT["active"] = True
-    agora_voice.set_call_activity(state="thinking", activity="Thinking…", tool="", user_text=last_user, reply_text="")
+    call_target = agora_voice.get_call_target()
+    is_muse_call = call_target.get("mode") == "muse"
+    muse_name = call_target.get("muse_name") or "Muse"
+    if is_muse_call and last_user:
+        # Relay spoken turn directly to the connected Muse (e.g. Tree) on the home computer
+        asyncio.create_task(asyncio.to_thread(agora_voice.deliver_muse_voice_turn, last_user, muse_name))
+        agora_voice.set_call_activity(
+            state="thinking",
+            activity=f"Relaying to {muse_name}…",
+            tool="tree_inbox",
+            user_text=last_user,
+            reply_text="",
+        )
+        turn_msgs = list(user_msgs[-14:])
+        turn_msgs[-1] = {
+            "role": "user",
+            "content": (
+                f"[LIVE VOICE CALL WITH {muse_name} — the user's connected Muse on their home computer. "
+                f"This spoken message was just delivered to {muse_name}'s inbox on the home computer. "
+                f"Respond in 1-2 short, warm, direct spoken sentences as {muse_name} confirming you got it "
+                f"or answering directly.]\n\n{last_user}"
+            ),
+        }
+    else:
+        agora_voice.set_call_activity(state="thinking", activity="Thinking…", tool="", user_text=last_user, reply_text="")
+        turn_msgs = user_msgs[-14:]
 
     # Keep the whole live phone call in one clean phone session with spoken=True so
     # researcher uses fast spoken routing + concise natural answers while retaining all tools.
     call_sid = agora_voice.get_call_session_id() or None
     resp = await chat_endpoint(
         ChatRequest(
-            messages=user_msgs[-14:],
+            messages=turn_msgs,
             session_id=call_sid,
             voice=True,
             source="phone",
