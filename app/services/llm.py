@@ -1082,13 +1082,20 @@ class LLMService:
                             data = res.json()
                             models = data.get("data", [])
                             if models:
-                                return [{"id": m.get("id"), "name": m.get("id"), "is_loaded": True} for m in models]
+                                pinned = [
+                                    {"id": "accounts/fireworks/models/minimax-m3p1-flash", "name": "MiniMax M3.1 Flash (1M Ctx, $0.15/1M, Fast Agent) - Recommended", "is_loaded": True},
+                                    {"id": "accounts/fireworks/models/glm-5p3-flash", "name": "GLM 5.3 Flash (1M Ctx, $0.15/1M, Vision & Code) - Recommended", "is_loaded": True},
+                                ]
+                                pinned_ids = {p["id"] for p in pinned}
+                                rest = [{"id": m.get("id"), "name": m.get("id"), "is_loaded": True} for m in models if m.get("id") not in pinned_ids]
+                                return pinned + rest
                 except Exception as e:
                     logger.warning(f"Could not fetch Fireworks models: {e}")
 
             # Return curated serverless catalog if offline or pre-key
             return [
-                {"id": "accounts/fireworks/models/glm-5p3-flash", "name": "GLM 5.3 Flash (320B, 1M Context, Vision, Fast) - Recommended", "is_loaded": True},
+                {"id": "accounts/fireworks/models/minimax-m3p1-flash", "name": "MiniMax M3.1 Flash (1M Ctx, $0.15/1M, Fast Agent) - Recommended", "is_loaded": True},
+                {"id": "accounts/fireworks/models/glm-5p3-flash", "name": "GLM 5.3 Flash (1M Ctx, $0.15/1M, Vision & Code) - Recommended", "is_loaded": True},
                 {"id": "accounts/fireworks/models/llama-v3p3-70b-instruct", "name": "Llama 3.3 70B Instruct", "is_loaded": True},
                 {"id": "accounts/fireworks/models/deepseek-v3", "name": "DeepSeek V3 (671B MoE)", "is_loaded": True},
                 {"id": "accounts/fireworks/models/deepseek-r1", "name": "DeepSeek R1 (Reasoning)", "is_loaded": True},
