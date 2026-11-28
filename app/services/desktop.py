@@ -739,20 +739,18 @@ def permissions() -> Dict[str, Any]:
     except Exception:
         _gui_access = _gui_screen = _gui_mic = None
 
-    if _gui_screen is not None and _gui_access is not None:
-        screen = _gui_screen
-        access = _gui_access
+    if _gui_screen is True and _gui_access is True:
+        screen = True
+        access = True
     else:
         import Quartz
         import ApplicationServices as AS
-        screen = bool(Quartz.CGPreflightScreenCaptureAccess()) if _gui_screen is None else _gui_screen
-        access = bool(AS.AXIsProcessTrusted()) if _gui_access is None else _gui_access
+        screen = bool(_gui_screen) or bool(Quartz.CGPreflightScreenCaptureAccess())
+        access = bool(_gui_access) or bool(AS.AXIsProcessTrusted())
         if not (screen and access):
             fs, fa = _fresh_check()
-            if _gui_screen is None:
-                screen = screen or fs
-            if _gui_access is None:
-                access = access or fa
+            screen = screen or fs
+            access = access or fa
     # Whether capture can actually run right now: the GUI capture bridge is
     # up (AGE-98). Capture moved into the GUI process, so this, not the child
     # readings, is the operational answer for screenshots.
