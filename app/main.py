@@ -6275,6 +6275,89 @@ class _SpokenChunkFilter:
 
 _AGORA_INFLIGHT: Dict[str, Any] = {"key": "", "at": 0.0, "active": False}
 
+_VOICE_SCREENER_NOISE_RE = re.compile(
+    r"(?:```|^\s*[-*•]\s+|^\s*\d+\.\s+|/[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+|"
+    r"https?://|\*\*|let me know if (?:you(?:'d| would)? like|there(?:'s| is) anything)|"
+    r"here(?:'s| is) (?:what i found|a summary|the breakdown))",
+    re.I | re.M,
+)
+
+_VOICE_SCREENER_SYSTEM = (
+    "You are a voice-call speech editor. Rewrite the assistant's draft so it sounds like a sharp, "
+    "natural human talking out loud on a phone call.\n"
+    "- Match length naturally to what the user asked: a simple confirmation or yes/no can be 1 word "
+    "or a quick phrase; a normal answer can be a few sentences; a detailed question can be a crisp "
+    "spoken paragraph.\n"
+    "- Cut everything a human would never read aloud: filler preambles ('Sure!', 'Great question!', "
+    "'Here's what I found:'), file paths, code/JSON, markdown/bullets, tool/step recaps, repetitive "
+    "caveats, and sign-offs ('Let me know if you need anything else').\n"
+    "- Keep all real facts, never invent anything, and output ONLY the final spoken words."
+)
+
+
+def _needs_voice_screening(text: str) -> bool:
+    t = (text or "").strip()
+    if not t:
+        return False
+    if len(t) > 180:
+        return True
+    return bool(_VOICE_SCREENER_NOISE_RE.search(t))
+
+
+async def _screen_spoken_reply(user_text: str, raw_reply: str) -> str:
+    """Use a fast, cheap Fireworks Flash model to trim verbose/noisy agent drafts into
+    natural human speech before Agora TTS reads them aloud. Falls back cleanly on timeout."""
+    import time
+    cleaned = (raw_reply or "").strip()
+    if not cleaned or not _needs_voice_screening(cleaned):
+        return cleaned
+    t0 = time.time()
+    try:
+        from app.services.llm import llm_service
+        info = llm_service._build_endpoint("fireworks")
+        api_key = (info.get("api_key") or "").strip()
+        base_url = (info.get("base_url") or "https://api.fireworks.ai/inference/v1").rstrip("/")
+        if not api_key:
+            return cleaned
+        model = "accounts/fireworks/models/minimax-m3p1-flash"
+        payload = {
+            "model": model,
+            "temperature": 0.2,
+            "max_tokens": 220,
+            "messages": [
+                {"role": "system", "content": _VOICE_SCREENER_SYSTEM},
+                {
+                    "role": "user",
+                    "content": f"User asked: {(user_text or '')[:300]}\n\nDraft reply:\n{cleaned[:3000]}",
+                },
+            ],
+        }
+        async with httpx.AsyncClient(timeout=3.0) as client:
+            r = await client.post(
+                f"{base_url}/chat/completions",
+                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                json=payload,
+            )
+            if r.status_code != 200:
+                logger.warning("Agora Voice Screener HTTP %s; using raw reply", r.status_code)
+                return cleaned
+            data = r.json()
+            out = (
+                (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+            ).strip()
+            # Strip any accidental <think>...</think> blocks from reasoning models
+            out = re.sub(r"<think>.*?</think>", "", out, flags=re.S | re.I).strip()
+            if out:
+                ms = (time.time() - t0) * 1000.0
+                logger.info(
+                    "Agora Voice Screener (%s): %d -> %d chars in %.0fms",
+                    model.rsplit("/", 1)[-1], len(cleaned), len(out), ms,
+                )
+                return out
+    except Exception as e:
+        logger.warning("Agora Voice Screener skipped (%s); using raw reply", e)
+    return cleaned
+
 
 @app.post("/api/agora/v1/chat/completions")
 async def agora_custom_llm_endpoint(request: Request):
@@ -6408,9 +6491,8 @@ async def agora_custom_llm_endpoint(request: Request):
     created = int(time.time())
 
     async def _iter_reply_pieces():
-        sent_any = False
         err_text = ""
-        reply_acc: List[str] = []
+        raw_acc: List[str] = []
         spoken_filter = _SpokenChunkFilter()
         async for chunk in resp.body_iterator:
             text_chunk = chunk.decode("utf-8", errors="ignore") if isinstance(chunk, (bytes, bytearray)) else str(chunk)
@@ -6437,37 +6519,26 @@ async def agora_custom_llm_endpoint(request: Request):
                 elif ev_type in ("content", "token", "answer") and ev.get("content"):
                     piece = spoken_filter.feed(str(ev["content"]))
                     if piece:
-                        sent_any = True
-                        reply_acc.append(piece)
-                        agora_voice.set_call_activity(
-                            state="speaking",
-                            activity="Answering…",
-                            tool="",
-                            reply_text="".join(reply_acc),
-                        )
-                        yield piece
+                        raw_acc.append(piece)
         tail = spoken_filter.flush()
         if tail:
-            sent_any = True
-            reply_acc.append(tail)
-            agora_voice.set_call_activity(
-                state="speaking",
-                activity="Answering…",
-                tool="",
-                reply_text="".join(reply_acc),
-            )
-            yield tail
-        if not sent_any:
-            fallback_msg = (
+            raw_acc.append(tail)
+
+        raw_reply = "".join(raw_acc).strip()
+        if not raw_reply:
+            final_reply = (
                 "My language model hit a snag on the Mac right now — check the model setting in Xod."
                 if err_text
-                else "Done — let me know what you want to do next."
+                else "Done."
             )
-            reply_acc.append(fallback_msg)
-            yield fallback_msg
-        full_reply = "".join(reply_acc)
-        logger.info("Agora Custom LLM reply complete: chars=%d", len(full_reply))
-        agora_voice.set_call_activity(state="live", activity="Listening…", tool="", reply_text=full_reply or None)
+        else:
+            agora_voice.set_call_activity(state="thinking", activity="Trimming reply…", tool="", reply_text=raw_reply)
+            final_reply = await _screen_spoken_reply(last_user, raw_reply)
+
+        agora_voice.set_call_activity(state="speaking", activity="Answering…", tool="", reply_text=final_reply)
+        yield final_reply
+        logger.info("Agora Custom LLM reply complete: raw=%d spoken=%d", len(raw_reply), len(final_reply))
+        agora_voice.set_call_activity(state="live", activity="Listening…", tool="", reply_text=final_reply or None)
         if _AGORA_INFLIGHT.get("key") == norm_key:
             _AGORA_INFLIGHT["active"] = False
 
