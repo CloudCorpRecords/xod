@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.61
+
+Fixes macOS GUI app `PATH` detection so Control Center and all tools immediately detect Homebrew, `~/.local/bin`, `~/.cargo/bin`, and Tailscale when `Xod.app` is opened from Applications, Spotlight, or the Dock.
+
+- **macOS GUI Launch `PATH` Enrichment (`electron/main.js`, `app/main.py`)**: prepends `/opt/homebrew/bin`, `/opt/homebrew/sbin`, `/usr/local/bin`, `~/.local/bin`, `~/.cargo/bin`, and `/Applications/Tailscale.app/Contents/MacOS` to `PATH` on macOS so `tailscale`, `gh`, `ffmpeg`, `yt-dlp`, `rg`, `cloudflared`, and `op` are always detected regardless of how Xod is launched.
+
 ## 1.1.60
 
 Adds a fast, human-paced **Fireworks Flash Voice Screener** (`minimax-m3p1-flash`, 10s timeout) in front of Agora TTS so live voice calls cut filler, preambles, file paths, bullet lists, and sign-offs while keeping full detailed answers in Desktop chat history.
