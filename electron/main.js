@@ -210,6 +210,20 @@ async function ensurePythonEnv() {
 function serverEnv() {
   // PYTHONUTF8: on Windows Python would otherwise read and write text as cp1252 and fail on emoji, accents, etc.
   const env = { ...process.env, PYTHONUNBUFFERED: "1", PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1", XOD_DATA_DIR: DATA_DIR };
+  if (process.platform === "darwin") {
+    const home = app.getPath("home") || process.env.HOME || "";
+    const extraPaths = [
+      "/opt/homebrew/bin",
+      "/opt/homebrew/sbin",
+      "/usr/local/bin",
+      home ? path.join(home, ".local", "bin") : "",
+      home ? path.join(home, ".cargo", "bin") : "",
+      "/Applications/Tailscale.app/Contents/MacOS",
+    ].filter(Boolean);
+    const cur = (env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin").split(":");
+    env.PATH = [...new Set([...extraPaths, ...cur])].join(":");
+    if (home && !env.HOME) env.HOME = home;
+  }
   if (PACKAGED) Object.assign(env, { XOD_PACKAGED: "1", PYTHONDONTWRITEBYTECODE: "1", PYTHONNOUSERSITE: "1" });
   return env;
 }

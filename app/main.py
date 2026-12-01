@@ -1,6 +1,18 @@
 import asyncio
 import sys
 import os
+if sys.platform == "darwin":
+    _home = os.path.expanduser("~")
+    _extra = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        os.path.join(_home, ".local", "bin"),
+        os.path.join(_home, ".cargo", "bin"),
+        "/Applications/Tailscale.app/Contents/MacOS",
+    ]
+    _cur = [p for p in os.environ.get("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").split(":") if p]
+    os.environ["PATH"] = ":".join(dict.fromkeys(_extra + _cur))
 import json
 import logging
 import re
