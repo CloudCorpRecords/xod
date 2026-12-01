@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.59
+
+Hardens Xod Partner watchdog with a strict forward-only version floor, publishes `latest.yml` and `latest-mac.yml` self-update feeds on every release, caps and rotates Xod's logs so they can never grow unbounded, and ships the **Call Xod / Call `<Muse>`** double popup with home-PC Tree routing plus Fireworks Flash presets and SOTA browser/SSH upgrades.
+
+- **Forward-Only Watchdog Version Floor (`partner/partner_updates.py`, `electron/updater.js`, `tests/partner/run_partner_forward_only_test.py`)**: enforces a hard semver version floor before staging, swapping, or rolling back so neither Xod Partner nor the self-updater can ever install, restore, or revert to a build older than the currently installed version.
+- **Self-Update Feeds (`scripts/generate_update_feeds.py`, `.github/workflows/release.yml`, `electron/updater.js`, `electron/updater_feed.test.js`)**: generates and publishes `latest-mac.yml` (macOS) and `latest.yml` (Windows) alongside installers on every GitHub release, and updates `electron/updater.js` to read those feeds directly (avoiding GitHub API rate limits) with API fallback.
+- **Bounded Log Rotation (`electron/log_rotate.js`, `electron/main.js`, `partner/xod_partner.py`, `electron/log_rotate.test.js`)**: caps `desktop-server.log`, `liveness.log`, and `partner.log` at 10 MiB with 3-backup retention (startup rotation + 60-second live copy-truncate rotation for detached backend fds).
+- **Voice Call Double Popup & Muse Routing (`app/services/agora_voice.py`, `app/main.py`, `app/services/phone_api.py`, `app/static/index.html`, `app/static/js/voice_brief.js`)**: adds **Call Xod / Call `<Muse>`** (e.g. **Call Tree**) popup across Desktop, Android Phone, Wear OS Watch, and iOS, routing live Muse calls directly to the connected home-PC `tree-inbox`.
+- **Browser, SSH & AI Models Upgrades**: Tier-1 CDP Chrome adoption, in-flight Agora retry deduplication, passwordless Tailscale SSH ControlPath fix (`/tmp/xod_ssh_mux`), and MiniMax M3.1 Flash / GLM 5.3 Flash presets.
+
 ## 1.1.57
 
 Automatically routes logged-in social/account tasks (Facebook, Instagram, X, LinkedIn, Gmail, etc.) and login-wall retries to your **real signed-in Google Chrome** when `Prefer my signed-in Chrome tabs` is enabled, instead of opening a blank Playwright browser and asking for passwords.

@@ -104,14 +104,39 @@ def load_config(state_dir):
 
 
 class Log:
-    """Append-only partner.log plus stdout (launchd captures both)."""
+    """Size-capped rotating partner.log (10 MiB x 3 backups) plus stdout."""
 
-    def __init__(self, path):
+    MAX_BYTES = 10 * 1024 * 1024
+    MAX_BACKUPS = 3
+
+    def __init__(self, path, max_bytes=MAX_BYTES, max_backups=MAX_BACKUPS):
         self.path = Path(path)
+        self.max_bytes = max_bytes
+        self.max_backups = max_backups
+
+    def _rotate_if_needed(self):
+        try:
+            if not self.path.exists() or self.path.stat().st_size < self.max_bytes:
+                return
+            for i in range(self.max_backups, 0, -1):
+                dst = Path("%s.%d" % (self.path, i))
+                if i == self.max_backups and dst.exists():
+                    dst.unlink()
+                if i > 1:
+                    src = Path("%s.%d" % (self.path, i - 1))
+                    if src.exists():
+                        src.replace(dst)
+            if self.max_backups >= 1:
+                self.path.replace(Path("%s.1" % self.path))
+            else:
+                self.path.unlink()
+        except Exception:
+            pass
 
     def __call__(self, msg):
         line = "%s %s" % (iso(), msg)
         try:
+            self._rotate_if_needed()
             with open(self.path, "a") as fh:
                 fh.write(line + "\n")
         except Exception:

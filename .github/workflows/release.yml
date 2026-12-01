@@ -55,18 +55,21 @@ jobs:
         run: |
           node --test bootstrap-electron-layout.test.js
           node --test bootstrap-electron.test.js
-      - name: Checksum
+      - name: Checksum and update feed (latest-mac.yml)
         working-directory: electron/dist
         run: |
           cp Xod-*-arm64.dmg Xod-Mac.dmg
           shasum -a 256 Xod-*-arm64.dmg Xod-Mac.dmg > sums-mac.txt && cat sums-mac.txt
+          DMG="$(ls Xod-*-arm64.dmg | head -n 1)"
+          python3 ../../scripts/generate_update_feeds.py --version "${GITHUB_REF_NAME#v}" --mac "$DMG" --out-dir .
+          cat latest-mac.yml
       - name: Attach to a draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${GITHUB_REF_NAME}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Xod ${TAG#v}" --notes "Building…"
-          gh release upload "$TAG" electron/dist/Xod-*-arm64.dmg electron/dist/Xod-Mac.dmg --clobber
+          gh release upload "$TAG" electron/dist/Xod-*-arm64.dmg electron/dist/Xod-Mac.dmg electron/dist/latest-mac.yml --clobber
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sums-mac
@@ -90,12 +93,15 @@ jobs:
         run: |
           npm ci
           npm run dist:win
-      - name: Checksum
+      - name: Checksum and update feed (latest.yml)
         shell: bash
         working-directory: electron/dist
         run: |
           cp Xod-*-x64-setup.exe Xod-Windows-Setup.exe
           sha256sum Xod-*-x64-setup.exe Xod-Windows-Setup.exe | sed 's/ \*/  /' > sums-win.txt && cat sums-win.txt
+          EXE="$(ls Xod-*-x64-setup.exe | head -n 1)"
+          python ../../scripts/generate_update_feeds.py --version "${GITHUB_REF_NAME#v}" --win "$EXE" --out-dir .
+          cat latest.yml
       - name: Attach to the draft release
         shell: bash
         env:
@@ -104,7 +110,7 @@ jobs:
           TAG="${GITHUB_REF_NAME}"
           for i in 1 2 3 4 5 6 7 8 9; do gh release view "$TAG" >/dev/null 2>&1 && break; sleep 20; done
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --title "Xod ${TAG#v}" --notes "Building…"
-          gh release upload "$TAG" electron/dist/Xod-*-x64-setup.exe electron/dist/Xod-Windows-Setup.exe --clobber
+          gh release upload "$TAG" electron/dist/Xod-*-x64-setup.exe electron/dist/Xod-Windows-Setup.exe electron/dist/latest.yml --clobber
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sums-win

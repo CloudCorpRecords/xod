@@ -131,7 +131,7 @@ DEFAULT_APP_PATH = Path("/Applications/Xod.app")
 # Partner actually executes can differ after a deploy; the stamp is
 # exposed in status and written into every block record so a field
 # incident names the code that acted, not just the code on disk.
-GUARDIAN_BUILD = "2026-11-22-probe-fix-1"
+GUARDIAN_BUILD = "2026-12-01-forward-only-floor"
 
 DEFAULTS = {
     "update_updates_dir": str(DEFAULT_UPDATES_DIR),
@@ -164,6 +164,40 @@ def _norm_version(v):
         return None
     core = str(v).strip().lstrip("vV").split("+")[0].split("-")[0]
     return core or None
+
+
+def _version_tuple(v):
+    """Parse a semver-ish string (e.g. '1.1.58', 'v1.2.0') into an integer
+    tuple for strict forward-only version-floor comparisons. Returns None
+    when unparseable."""
+    core = _norm_version(v)
+    if not core:
+        return None
+    parts = []
+    for seg in core.split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if not digits:
+            return None
+        parts.append(int(digits))
+    while len(parts) < 3:
+        parts.append(0)
+    return tuple(parts[:4])
+
+
+def _is_older_version(candidate, current):
+    """True when candidate is strictly older than current."""
+    c_t, cur_t = _version_tuple(candidate), _version_tuple(current)
+    if c_t is None or cur_t is None:
+        return False
+    return c_t < cur_t
+
+
+def _is_newer_version(candidate, current):
+    """True when candidate is strictly newer than current."""
+    c_t, cur_t = _version_tuple(candidate), _version_tuple(current)
+    if c_t is None or cur_t is None:
+        return False
+    return c_t > cur_t
 
 
 def read_version(app_path):
@@ -711,6 +745,21 @@ class UpdateGuardian:
         itself fails, the pre-rollback build moved back — never a
         half-copied husk. The snapshot itself is only ever read."""
         want = pending.get("snapshot_version")
+        installed_now = read_version(self.app_path)
+        snap_disk_ver = read_version(snapshot)
+        # Hard forward-only version floor (2026-12-01): NEVER restore or
+        # revert to a build older than the one currently installed.
+        if installed_now and (
+            _is_older_version(want, installed_now)
+            or _is_older_version(snap_disk_ver, installed_now)
+        ):
+            self.log(
+                "updates guardian: RESTORE REFUSED (forward-only version floor): "
+                "snapshot %s (on disk %s) is older than installed %s; "
+                "the app path was not touched"
+                % (want, snap_disk_ver, installed_now)
+            )
+            return False
         staging = self._snap_dir() / ".restore-staging"
         shutil.rmtree(staging, ignore_errors=True)
         try:
@@ -892,6 +941,37 @@ class UpdateGuardian:
         # payload, write one clear report.
         snapshot = self._snapshot_path()
         snap_version = pending.get("snapshot_version")
+        snap_disk_version = read_version(snapshot) if snapshot.exists() else None
+        # Hard forward-only version floor (2026-12-01): updates move forward
+        # only. The watchdog may NEVER revert or restore a build older than
+        # what is currently installed.
+        if installed_now and (
+            _is_older_version(snap_version, installed_now)
+            or _is_older_version(snap_disk_version, installed_now)
+        ):
+            self.log(
+                "updates guardian: ROLLBACK REFUSED (forward-only version floor): "
+                "snapshot %s (on disk %s) is older than installed %s; "
+                "updates move forward only, so %s stays installed"
+                % (snap_version, snap_disk_version, installed_now, installed_now)
+            )
+            self._record_block(bad_version, failure, None, batteries)
+            self._write_guardian_report(
+                "forward-only-downgrade-refused", bad_version,
+                "battery failure: %s. Snapshot %s is older than installed %s, "
+                "and forward-only version floor prohibits reverting to an older "
+                "build. %s stays installed."
+                % (failure, snap_version or snap_disk_version, installed_now, installed_now))
+            self.state["last_downgrade_refused"] = {
+                "at": _iso(self.now_fn()),
+                "target_version": snap_version or snap_disk_version,
+                "installed_version": installed_now,
+                "reason": "forward-only version floor",
+            }
+            self.state["last_action"] = (
+                "rollback refused (forward-only floor): %s left installed" % installed_now
+            )
+            return False
         if not snapshot.exists() or snap_version != pending.get("pre_version"):
             self.log("updates guardian: ROLLBACK REFUSED for %s: the retained snapshot is "
                      "%s, not the %s this payload replaced; restoring it would move the "
@@ -1017,6 +1097,35 @@ class UpdateGuardian:
 
     def _on_new_payload(self, version, identity, now):
         installed = read_version(self.app_path)
+        # Hard forward-only version floor (2026-12-01): never allow a staged
+        # payload that is older than or equal to the currently installed build
+        # (e.g. from a stale release feed or leftover cache). Quarantine it
+        # immediately so neither the updater nor the watchdog can go backwards.
+        if installed and _version_tuple(version) is not None and not _is_newer_version(version, installed):
+            self.log(
+                "updates guardian: STALE/DOWNGRADE PAYLOAD REFUSED (forward-only floor): "
+                "staged Xod %s is not newer than installed %s; removing stale staged payload"
+                % (version, installed)
+            )
+            try:
+                staged_app = self.updates_dir / "Xod.app"
+                if staged_app.exists():
+                    shutil.rmtree(staged_app, ignore_errors=True)
+                install_sh = self.updates_dir / "install.sh"
+                if install_sh.exists():
+                    install_sh.unlink()
+            except Exception as exc:
+                self.log("updates guardian: cleanup of stale staged payload raised: %s" % exc)
+            self.state["seen_identity"] = identity
+            self.state["last_downgrade_refused"] = {
+                "at": _iso(now),
+                "staged_version": version,
+                "installed_version": installed,
+                "reason": "forward-only version floor",
+            }
+            self.state["last_action"] = "downgrade refused: %s <= %s" % (version, installed)
+            self._save_state()
+            return
         self.log("updates guardian: new staged payload seen: Xod %s (installed is %s); "
                  "snapshotting before any swap" % (version, installed))
         blocked = (self.state.get("blocked") or {}).get(version)

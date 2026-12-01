@@ -1,0 +1,64 @@
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const Module = require("node:module");
+
+// Stub electron so updater.js loads cleanly in plain Node test runs
+const origLoad = Module._load;
+let fakeVersion = "1.1.12";
+Module._load = function (req, parent, isMain) {
+  if (req === "electron") {
+    return {
+      app: { getVersion: () => fakeVersion, isPackaged: true, getPath: () => "/Applications/Xod.app/Contents/MacOS/Xod" },
+      dialog: { showMessageBox: async () => ({ response: 1 }) },
+      shell: { openExternal: () => {} },
+    };
+  }
+  return origLoad.apply(this, arguments);
+};
+
+const updater = require("./updater")._test;
+const GEN_SCRIPT = path.resolve(__dirname, "..", "scripts", "generate_update_feeds.py");
+
+test("generate_update_feeds.py emits valid latest-mac.yml and latest.yml and updater detects 1.1.59 from 1.1.12", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xod-feed-"));
+  const macDmg = path.join(dir, "Xod-1.1.59-arm64.dmg");
+  const winExe = path.join(dir, "Xod-1.1.59-x64-setup.exe");
+  fs.writeFileSync(macDmg, "fake-mac-dmg-bytes-1.1.59");
+  fs.writeFileSync(winExe, "fake-win-exe-bytes-1.1.59");
+
+  execFileSync("python3", [GEN_SCRIPT, "--version", "1.1.59", "--mac", macDmg, "--win", winExe, "--out-dir", dir]);
+
+  const macYaml = fs.readFileSync(path.join(dir, "latest-mac.yml"), "utf8");
+  const winYaml = fs.readFileSync(path.join(dir, "latest.yml"), "utf8");
+
+  const macRel = updater.releaseFromFeedYaml(macYaml, "CloudCorpRecords/xod");
+  const winRel = updater.releaseFromFeedYaml(winYaml, "CloudCorpRecords/xod");
+
+  assert.equal(macRel.version, "1.1.59");
+  assert.equal(macRel.dmg.name, "Xod-1.1.59-arm64.dmg");
+  assert.match(macRel.dmg.browser_download_url, /releases\/download\/v1\.1\.59\/Xod-1\.1\.59-arm64\.dmg$/);
+  assert.ok(macRel.dmg.sha512.length > 40);
+
+  assert.equal(winRel.version, "1.1.59");
+  assert.equal(winRel.dmg.name, "Xod-1.1.59-x64-setup.exe");
+  assert.match(winRel.dmg.browser_download_url, /releases\/download\/v1\.1\.59\/Xod-1\.1\.59-x64-setup\.exe$/);
+
+  // Older Razer build (1.1.12) and Mac build (1.1.58) detect 1.1.59 as newer
+  assert.equal(updater.newer(winRel.version, "1.1.12"), true);
+  assert.equal(updater.newer(macRel.version, "1.1.58"), true);
+
+  // Stale feed (1.1.31) is NEVER newer than 1.1.58, and stage() refuses it
+  assert.equal(updater.newer("1.1.31", "1.1.58"), false);
+  fakeVersion = "1.1.58";
+  assert.rejects(() => updater.stage({ version: "1.1.31", dmg: macRel.dmg, sums: macRel.sums }), /forward-only floor/);
+
+  // swap() refuses a stale ready payload
+  updater.setReady({ version: "1.1.31", appPath: "/tmp/fake" });
+  assert.equal(updater.swap(false), false);
+
+  fs.rmSync(dir, { recursive: true, force: true });
+});

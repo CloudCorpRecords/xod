@@ -105,7 +105,53 @@ async function enabled(appUrl) {
   }
 }
 
+function parseFeedYaml(yamlText) {
+  const out = { version: "", path: "", sha512: "", size: 0 };
+  for (const rawLine of String(yamlText || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const mVer = line.match(/^version:\s*['"]?([^'"]+)['"]?$/);
+    if (mVer && !out.version) out.version = mVer[1].trim().replace(/^v/i, "");
+    const mPath = line.match(/^(?:path|-\s*url|url):\s*['"]?([^'"]+)['"]?$/);
+    if (mPath && !out.path) out.path = mPath[1].trim();
+    const mSha = line.match(/^sha512:\s*['"]?([^'"]+)['"]?$/);
+    if (mSha && !out.sha512) out.sha512 = mSha[1].trim();
+    const mSize = line.match(/^size:\s*(\d+)$/);
+    if (mSize && !out.size) out.size = Number(mSize[1]) || 0;
+  }
+  return out;
+}
+
+function releaseFromFeedYaml(yamlText, repo = REPO) {
+  const parsed = parseFeedYaml(yamlText);
+  if (!parsed.version || !parsed.path) return null;
+  const tag = `v${parsed.version}`;
+  const base = `https://github.com/${repo}/releases/download/${tag}`;
+  return {
+    version: parsed.version,
+    name: `Xod ${parsed.version}`,
+    page: `https://github.com/${repo}/releases/tag/${tag}`,
+    dmg: { name: parsed.path, browser_download_url: `${base}/${parsed.path}`, sha512: parsed.sha512 },
+    sums: { name: "SHA256SUMS.txt", browser_download_url: `${base}/SHA256SUMS.txt` },
+    source: "feed",
+  };
+}
+
 async function latest() {
+  // 1. Prefer the static latest.yml / latest-mac.yml feed published with every release
+  //    (no GitHub REST API 60/hr rate limit and works identically on Windows & macOS).
+  const feedFile = WIN ? "latest.yml" : "latest-mac.yml";
+  try {
+    const rf = await fetch(`https://github.com/${REPO}/releases/latest/download/${feedFile}`, {
+      headers: { "User-Agent": "Xod-updater" }, redirect: "follow", signal: AbortSignal.timeout(12000),
+    });
+    if (rf.ok) {
+      const feedRel = releaseFromFeedYaml(await rf.text(), REPO);
+      if (feedRel) return feedRel;
+    }
+  } catch (_) { /* fall back to GitHub Releases API */ }
+
+  // 2. Fallback to GitHub Releases API
   const r = await fetch(`https://api.github.com/repos/${REPO}/releases/latest`, {
     headers: { Accept: "application/vnd.github+json", "User-Agent": "Xod-updater" }, signal: AbortSignal.timeout(15000),
   });
@@ -116,7 +162,7 @@ async function latest() {
   // "dmg" is the download for this computer: the .dmg on a Mac, the setup .exe on Windows.
   const dmg = (d.assets || []).find((a) => (WIN ? a.name.endsWith(`-${arch}-setup.exe`) : a.name.endsWith(`-${arch}.dmg`)));
   const sums = (d.assets || []).find((a) => a.name === "SHA256SUMS.txt");
-  return { version, name: d.name, page: d.html_url, dmg, sums };
+  return { version, name: d.name, page: d.html_url, dmg, sums, source: "api" };
 }
 
 async function download(url, dest, onBytes, tries = 3) {
@@ -155,6 +201,9 @@ function plist(appPath, key) {
 
 // Download, verify and unpack; returns the staged Xod.app.
 async function stage(release, onProgress) {
+  if (!newer(release.version, app.getVersion())) {
+    throw new Error(`forward-only floor: refusing to stage ${release.version} over installed ${app.getVersion()}`);
+  }
   fs.rmSync(WORK, { recursive: true, force: true });
   fs.mkdirSync(WORK, { recursive: true });
   if (!release.sums) throw new Error("the release has no SHA256SUMS.txt to check the download against");
@@ -198,6 +247,11 @@ async function stage(release, onProgress) {
 // A detached script swaps the bundles after this process exits, then (optionally) opens Xod again.
 function swap(relaunch) {
   if (!ready || installing) return false;
+  if (!newer(ready.version, app.getVersion())) {
+    log("swap refused (forward-only floor): staged", ready.version, "is not newer than installed", app.getVersion());
+    ready = null;
+    return false;
+  }
   if (guardianBatteryActive()) {
     // AGE-72: never swap into the middle of the guardian's verdict on the
     // current install. The staged update stays ready and installs on a
@@ -378,4 +432,4 @@ function start(getWin, getAppUrl) {
   };
 }
 
-module.exports = { start, _test: { newer, canReplace, stage, swap, check, install, guardianBatteryActive, guardianStateDir, status: () => S, onState: (fn) => listeners.push(fn), setReady: (r) => { ready = r; } } };
+module.exports = { start, _test: { newer, parseFeedYaml, releaseFromFeedYaml, canReplace, stage, swap, check, install, guardianBatteryActive, guardianStateDir, status: () => S, onState: (fn) => listeners.push(fn), setReady: (r) => { ready = r; } } };

@@ -502,7 +502,7 @@ def run_command(
         }
 
     # Cross-match ~/.ssh/config by IP/host so Tailscale peer names automatically inherit saved SSH users/aliases
-    # (zero password prompts when e.g. 'razer' in ~/.ssh/config shares the Tailscale IP of 'rene-home-main').
+    # (zero password prompts when e.g. an alias in ~/.ssh/config shares the Tailscale IP of 'home-pc').
     if not target_user:
         try:
             want_ips = {h.lower() for h in (target_host, fallback_host, (resolved or {}).get("ip") or "") if h}

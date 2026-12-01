@@ -13,6 +13,7 @@ const path = require("path");
 const updater = require("./updater");
 const { resolveMode, shouldShedOnClose } = require("./mode");
 const { startCaptureBridge } = require("./capture_bridge");
+const { rotateLogIfNeeded, rotateLogInPlace } = require("./log_rotate");
 
 // Electron's own cache goes in a subfolder; Xod's data (xod.db, projects, models…) is next to it.
 // A run from source with its own data folder (XOD_DATA_DIR) keeps its cache there too, so a dev
@@ -233,8 +234,15 @@ async function startServer() {
   const logDir = path.join(DATA_DIR, "logs");
   try { fs.mkdirSync(logDir, { recursive: true }); } catch (e) { /* the spawn below surfaces it */ }
   const logFile = path.join(logDir, "desktop-server.log");
-  const logTail = () => { try { return fs.readFileSync(logFile, "utf8").slice(-1500); } catch (e) { return ""; } };
+  rotateLogIfNeeded(logFile);
+  const logTail = () => { try { return tailFile(logFile, 1500); } catch (e) { return ""; } };
   const logFd = fs.openSync(logFile, "a");
+  if (!global.__xodLogRotateTimer) {
+    global.__xodLogRotateTimer = setInterval(() => {
+      rotateLogInPlace(logFile);
+    }, 60 * 1000);
+    if (global.__xodLogRotateTimer.unref) global.__xodLogRotateTimer.unref();
+  }
   server = spawn(PY, ["-B", "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", String(port)], {
     cwd: ROOT,
     env: serverEnv(),
@@ -300,8 +308,10 @@ let livenessBusy = false;
 
 function livenessLog(msg) {
   try {
+    const livenessPath = path.join(DATA_DIR, "logs", "liveness.log");
+    rotateLogIfNeeded(livenessPath);
     const line = `${new Date().toISOString()} ${msg}\n`;
-    fs.appendFileSync(path.join(DATA_DIR, "logs", "liveness.log"), line);
+    fs.appendFileSync(livenessPath, line);
   } catch (e) { /* the incident records carry the same facts; logging never blocks supervision */ }
   console.log(msg);
 }
