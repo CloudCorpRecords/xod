@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.60
+
+Adds a fast, human-paced **Fireworks Flash Voice Screener** (`minimax-m3p1-flash`, 10s timeout) in front of Agora TTS so live voice calls cut filler, preambles, file paths, bullet lists, and sign-offs while keeping full detailed answers in Desktop chat history.
+
+- **Fireworks Flash Voice Screener (`app/main.py`, `tests/smoke/run_agora_voice_screener_test.py`)**: screens verbose or noisy agent replies before Agora TTS speaks them, matching length naturally to the question (1 word for simple confirmations, a few sentences for normal answers, or a crisp spoken paragraph when detail makes sense), with a 0 ms fast-path for already-clean short replies and a 10 s timeout fallback.
+
 ## 1.1.59
 
 Hardens Xod Partner watchdog with a strict forward-only version floor, publishes `latest.yml` and `latest-mac.yml` self-update feeds on every release, caps and rotates Xod's logs so they can never grow unbounded, and ships the **Call Xod / Call `<Muse>`** double popup with home-PC Tree routing plus Fireworks Flash presets and SOTA browser/SSH upgrades.
