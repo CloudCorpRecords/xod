@@ -6332,7 +6332,7 @@ async def _screen_spoken_reply(user_text: str, raw_reply: str) -> str:
                 },
             ],
         }
-        async with httpx.AsyncClient(timeout=3.0) as client:
+        async with httpx.AsyncClient(timeout=10.0) as client:
             r = await client.post(
                 f"{base_url}/chat/completions",
                 headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
