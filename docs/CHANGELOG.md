@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.62
+
+Xod now presses Bible's approval cards in the **Grok Bot** app, the same way it presses Muse's cards: it watches the Grok Bot window, reads each card, runs the gates, and presses Post, Reply, or Send itself through the Xod Partner. Discard is never an approve.
+
+- **Grok Bot Presser Surface (`app/services/grokbot_app.py`, `partner/grokbot_ax.py`)**: a sibling surface of the Muse approval watcher on the same `muse_auto_approve` switch. Cards are identified by their Discard + Post/Reply/Send button pair, the deny and carousel buttons (Discard, Next, Open on X, Copy draft) are stripped before the shared Muse picker runs, and a press counts only when the window re-read shows the card flipped to Posted / Replied to @handle or gone. The Partner serves the surface when its build advertises `grokbot_surface`; Xod's own walk serves the window otherwise.
+- **Gates Before Every Press (`app/services/grokbot_approvals.py`)**: the exact card text runs the social-post privacy gate, the 2-per-thread reply cap counts verified read-backs, and the daily counter is read off the batch itself. A blocked card is left standing and logged, never pressed.
+- **Turbo Mode**: cards behind the front card of a Grok Bot carousel are slider cards; slider reply cards are pressed as Reply automatically, with no slide or tap needed, and logged `turbo_auto_reply`.
+
 ## 1.1.61
 
 Fixes macOS GUI app `PATH` detection so Control Center and all tools immediately detect Homebrew, `~/.local/bin`, `~/.cargo/bin`, and Tailscale when `Xod.app` is opened from Applications, Spotlight, or the Dock.

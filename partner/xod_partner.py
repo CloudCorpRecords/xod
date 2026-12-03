@@ -634,11 +634,16 @@ def make_restarter(cfg, probe, log):
 # content, or task text; the inbox and this API are the only inputs.
 
 
-def api_status(core):
+def api_status(core, grokwalk=None):
     st = core.status(time.time())
     from partner_ax import APPROVAL_POLICY
     st["approval_policy"] = APPROVAL_POLICY
     st["bundle_id"] = BUNDLE_ID
+    # The Grok Bot surface (grokbot_ax.py, 2026-12-02): advertised
+    # only when this build carries the walk, so Xod knows whether to
+    # delegate Bible's Grok Bot cards here or serve that window with
+    # its own walk (app/services/grokbot_app.py).
+    st["grokbot_surface"] = grokwalk is not None
     st["uptime_s"] = int(time.time() - core.started_at)
     if getattr(core, "updates_guardian", None) is not None:
         try:
@@ -648,7 +653,7 @@ def api_status(core):
     return st
 
 
-def make_server(cfg, core, walk, log):
+def make_server(cfg, core, walk, log, grokwalk=None):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -686,11 +691,11 @@ def make_server(cfg, core, walk, log):
                 return self._send(404, {"error": "not found"})
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
-            self._send(200, api_status(core))
+            self._send(200, api_status(core, grokwalk))
 
         def do_POST(self):
             path = self.path.split("?")[0]
-            if path not in ("/ax/scan", "/ax/press", "/ax/press-once", "/ax/press-policy", "/ax/request-access", "/brain/key"):
+            if path not in ("/ax/scan", "/ax/press", "/ax/press-once", "/ax/press-policy", "/ax/request-access", "/brain/key", "/ax/grokbot/scan", "/ax/grokbot/press"):
                 return self._send(404, {"error": "not found"})
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
@@ -735,7 +740,29 @@ def make_server(cfg, core, walk, log):
             if not self._trusted_or_refuse():
                 return
             try:
-                if path == "/ax/scan":
+                if path in ("/ax/grokbot/scan", "/ax/grokbot/press"):
+                    # The Grok Bot surface: reads and presses only;
+                    # every decision lives in Xod's grokbot_app. A
+                    # build without the walk answers 503 and Xod
+                    # serves the window itself.
+                    if grokwalk is None:
+                        return self._send(503, {"error": "this Partner build "
+                                                "has no Grok Bot surface"})
+                    if path == "/ax/grokbot/scan":
+                        out = grokwalk.scan(front=bool(body.get("front")))
+                    else:
+                        want = str(body.get("card_id") or "")
+                        if not want:
+                            return self._send(400, {"error": "card_id is required"})
+                        expected = body.get("expected_button")
+                        out = grokwalk.press_by_id(
+                            want, front=bool(body.get("front")),
+                            away=bool(body.get("away")),
+                            expected_button=expected if isinstance(expected, str)
+                            and expected else None)
+                    out["trusted"] = True
+                    self._send(200, out)
+                elif path == "/ax/scan":
                     out = walk.scan(front=bool(body.get("front")))
                     out["trusted"] = True
                     self._send(200, out)
@@ -774,11 +801,18 @@ def main(argv):
     log = Log(state_dir / "partner.log")
     probe = lambda: http_probe(cfg["probe_url"], cfg["probe_timeout_s"])
     trust, walk = None, None
+    grokwalk = None
     try:
         import partner_ax
         ax = partner_ax.CtypesAx()
         trust = ax.trusted
         walk = partner_ax.Walk(ax, log)
+        try:
+            import grokbot_ax
+            grokwalk = grokbot_ax.GrokWalk(ax, log)
+            log("grok bot surface present (Bible's cards in com.anysphere.sand)")
+        except Exception as exc:  # no Grok Bot walk: Xod serves that window itself
+            log("grok bot surface unavailable at startup: %s" % exc)
     except Exception as exc:  # no AX on this machine: the watchdog still watches
         log("ax service unavailable at startup: %s" % exc)
     brain = None
@@ -817,7 +851,7 @@ def main(argv):
                 if stopping["flag"]:
                     return
                 try:
-                    server = make_server(cfg, core, walk, log)
+                    server = make_server(cfg, core, walk, log, grokwalk)
                     break
                 except OSError as exc:
                     last = exc

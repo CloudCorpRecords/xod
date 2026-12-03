@@ -221,6 +221,11 @@ def _apply() -> Dict[str, Any]:
             muse_options.start()  # chat option widgets: pick the most expansive, same switch
         except Exception:
             pass
+        try:
+            from app.services import grokbot_app
+            grokbot_app.start()  # Grok Bot's cards (Bible's Post / Reply / Send): Xod presses, same switch
+        except Exception:
+            pass
     else:
         try:
             from app.services import power
@@ -262,6 +267,11 @@ def status() -> Dict[str, Any]:
         out["chat_options"] = muse_options.status()
     except Exception:
         out["chat_options"] = None
+    try:
+        from app.services import grokbot_app
+        out["grokbot_app"] = grokbot_app.status()
+    except Exception:
+        out["grokbot_app"] = None
     try:
         from app.services import muse_review
         out["review"] = muse_review.status()

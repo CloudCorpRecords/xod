@@ -285,6 +285,34 @@ def press(card_id: str, front: bool = False, away: bool = False,
                    "approval_policy": APPROVAL_POLICY, "expected_button": button}, timeout=25.0)
 
 
+# -- the Grok Bot surface (2026-12-02) ----------------------------------------
+# A Partner build carrying partner/grokbot_ax.py advertises
+# grokbot_surface: true in its /status (see api_status in xod_partner.py).
+# Its routes read and press Bible's cards in the Grok Bot app
+# (com.anysphere.sand) under the frozen Grok Bot rules there; every
+# decision (gates, stamp, claim, record) stays in Xod's
+# services/grokbot_app.py, exactly as with the Muse routes above.
+# Older Partners simply never advertise the surface, and Xod's own
+# walk serves the Grok Bot window instead. Same answer discipline:
+# None on any transport failure, a refusal dict carries its _status.
+
+def grokbot_scan(front: bool = False) -> Optional[Dict[str, Any]]:
+    """A read-only look at Grok Bot's cards through the Partner."""
+    return _call("POST", "/ax/grokbot/scan", {"front": bool(front)}, timeout=20.0)
+
+
+def grokbot_press(card_id: str, front: bool = False, away: bool = False,
+                  button: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Ask the Partner to press the named approving button (Post /
+    Reply / Send) on one named Grok Bot card. The Partner re-picks
+    under its frozen rules and refuses when the pick no longer
+    matches expected_button, so a stale scan can never press the
+    wrong thing."""
+    return _call("POST", "/ax/grokbot/press",
+                 {"card_id": card_id, "front": bool(front), "away": bool(away),
+                  "expected_button": button}, timeout=25.0)
+
+
 # -- the Partner brain (v1.2): key provisioning and usage metering -----------
 # The Partner carries a judgment layer over its watchdog floor. It thinks
 # with its OWN key, so it can think while Xod is down: the user picks one
