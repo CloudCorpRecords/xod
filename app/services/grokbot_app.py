@@ -285,7 +285,7 @@ def _subtree(ax, el, depth: int = 0, out: Optional[List] = None) -> List:
     """Every element in el's subtree, in document order (el first)."""
     out = [] if out is None else out
     out.append(el)
-    if depth > 14:
+    if depth > 48:
         return out
     for c in _children(ax, el):
         _subtree(ax, c, depth + 1, out)
@@ -315,19 +315,49 @@ def _is_card_buttons(buttons: Dict[str, Any]) -> bool:
 
 def _find_card_nodes(ax, root) -> List:
     """The smallest containers in the tree that carry the card
-    signature, in document order. An ancestor of a card also holds
-    its buttons, so any candidate containing another candidate is
-    dropped — the window is never a card."""
-    cands = []
+    signature, in document order. Found from the buttons up: for
+    each Discard button, climb to the first ancestor that also
+    holds an approve button — that ancestor is the card. (The real
+    Grok Bot tree buries cards ~20 levels deep inside one big
+    transcript container, so a top-down container search either
+    misses the tight card group entirely or lands on the whole
+    transcript; the climb lands on the card itself.)"""
+    nodes: List = []
     for el in _subtree(ax, root):
-        if str(ax.attr(el, "AXRole") or "") in ("AXWindow", "AXApplication"):
+        if str(ax.attr(el, "AXRole") or "") != "AXButton":
             continue
-        _, buttons = _card_parts(ax, el)
-        if buttons and _is_card_buttons(buttons):
-            cands.append(el)
-    return [el for el in cands
-            if not any(other is not el and other in _subtree(ax, el)
-                       for other in cands)]
+        if _label(ax, el).strip().casefold() != "discard":
+            continue
+        node = el
+        for _ in range(8):
+            parent = ax.attr(node, "AXParent")
+            if parent is None:
+                break
+            _, buttons = _card_parts(ax, parent)
+            if buttons and _is_card_buttons(buttons):
+                if parent not in nodes:
+                    nodes.append(parent)
+                break
+            node = parent
+    return nodes
+
+
+def _card_fields_ax(ax, node) -> Dict[str, str]:
+    """Named input fields inside a card, name -> value: an
+    AXTextField / AXTextArea's name is its AXDescription or
+    AXTitle (Subject, To, Message...), its value the AXValue.
+    Bible's cards keep the draft in fields, not static text —
+    the static texts around them are just the labels."""
+    fields: Dict[str, str] = {}
+    for el in _subtree(ax, node):
+        role = str(ax.attr(el, "AXRole") or "")
+        if role not in ("AXTextField", "AXTextArea"):
+            continue
+        name = str(ax.attr(el, "AXDescription") or ax.attr(el, "AXTitle") or "").strip().casefold()
+        value = ax.attr(el, "AXValue")
+        if name and value:
+            fields[name] = str(value)
+    return fields
 
 
 def _carousel_sliders(ax, root, nodes: List) -> set:
@@ -367,7 +397,8 @@ def _batch_total(ax, root) -> Optional[int]:
 
 
 # ------------------------------------------------------------------ extraction
-def _extract(texts: List[str], buttons: Dict[str, Any]) -> Dict[str, Any]:
+def _extract(texts: List[str], buttons: Dict[str, Any],
+             fields: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """One card's context from its texts, in screenshot order:
     context label, source author / handle / age, the source post,
     the "Replying to @handle" marker, then the proposed text. The
@@ -416,15 +447,28 @@ def _extract(texts: List[str], buttons: Dict[str, Any]) -> Dict[str, Any]:
 
     if kind == "email":
         from app.services import muse_app
-        fields = muse_app._card_fields(" ".join(texts), texts)
+        parsed = muse_app._card_fields(" ".join(texts), texts)
+        ax_fields = {str(k).strip().casefold(): str(v)
+                     for k, v in (fields or {}).items()}
+
+        def _pair_after(label: str) -> str:
+            for i, t in enumerate(texts):
+                if t.casefold() == label and i + 1 < len(texts) \
+                        and texts[i + 1].casefold() not in _HEADER_LABELS:
+                    return texts[i + 1]
+            return ""
+
         body_pool = [t for t in texts if not droppable(t)
                      and not t.casefold().startswith(("from", "to", "cc", "bcc"))]
-        body = max(body_pool, key=len) if body_pool else ""
-        subject = fields.get("subject") or next(
+        body = (ax_fields.get("message") or ax_fields.get("body")
+                or (max(body_pool, key=len) if body_pool else ""))
+        subject = ax_fields.get("subject") or parsed.get("subject") or next(
             (t for t in body_pool if t != body), "")
         return {"kind": kind, "context_label": context, "pick": pick,
-                "email": {"from": fields.get("from") or "",
-                          "to": fields.get("to") or "",
+                "email": {"from": ax_fields.get("from") or parsed.get("from")
+                          or _pair_after("from"),
+                          "to": ax_fields.get("to") or parsed.get("to")
+                          or _pair_after("to"),
                           "subject": subject, "body": body},
                 "text": body, "source": None}
     if replying_at is not None:
@@ -434,6 +478,12 @@ def _extract(texts: List[str], buttons: Dict[str, Any]) -> Dict[str, Any]:
         pool = [t for t in texts if not droppable(t)]
         proposed = max(pool, key=len) if pool else ""
         source_pool = []
+    ax_fields = {str(k).strip().casefold(): str(v)
+                 for k, v in (fields or {}).items()}
+    for fname in ("message", "body", "text", "reply", "post"):
+        if ax_fields.get(fname):
+            proposed = ax_fields[fname]   # the composer's own field is the draft, word for word
+            break
     source_text = max(source_pool, key=len) if source_pool else ""
     source = None
     if handle or source_text or link:
@@ -585,7 +635,7 @@ def _readback(ax, root, entry: Dict[str, Any]) -> (bool, str):
     nodes = _find_card_nodes(ax, root)
     for node in nodes:
         texts, buttons = _card_parts(ax, node)
-        raw = _extract(texts, buttons)
+        raw = _extract(texts, buttons, _card_fields_ax(ax, node))
         if _card_id(raw["kind"], raw.get("context_label") or "",
                     raw["text"], (raw.get("source") or {}).get("url") or "") == cid:
             return False, "card still showing unchanged after the press"
@@ -688,7 +738,7 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     present = set()
     for node in nodes:
         texts, buttons = _card_parts(ax, node)
-        raw = _extract(texts, buttons)
+        raw = _extract(texts, buttons, _card_fields_ax(ax, node))
         raw["slider"] = node in sliders
         raw["card_id"] = _card_id(raw["kind"], raw.get("context_label") or "",
                                   raw["text"],

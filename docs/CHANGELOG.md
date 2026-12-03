@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.63
+
+Fixes the Grok Bot presser against the real Grok Bot app, and fixes macOS release signing in CI so Mac builds publish again.
+
+- **Grok Bot Cards at Real Depth (`app/services/grokbot_app.py`)**: the real app buries each card ~20 levels deep inside one transcript container, and keeps the draft in input fields (Subject / To / Message), not static text. Card finding now climbs from each card's Discard button to its own tight group, and extraction reads the field values, so a Mail card's From, To, subject, and body are read exactly as Bible wrote them. Verified live against the running app: the test Mail card classifies actionable, would press Send.
+- **Release Signing Trust (`.github/workflows/release.yml`)**: the workflow now imports the self-signed release certificate into a dedicated keychain and trusts it for code signing before the Mac build. Before this, the imported certificate was untrusted on the fresh runner, signing was skipped, and the designated-requirement gate failed every Mac build from 1.1.58 through 1.1.62.
+
 ## 1.1.62
 
 Xod now presses Bible's approval cards in the **Grok Bot** app, the same way it presses Muse's cards: it watches the Grok Bot window, reads each card, runs the gates, and presses Post, Reply, or Send itself through the Xod Partner. Discard is never an approve.

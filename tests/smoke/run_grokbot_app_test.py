@@ -46,6 +46,8 @@ class El:
 
     def __init__(self, role, label=None, children=()):
         self.role, self.label = role, label
+        self.desc = None    # AXDescription when it differs from the label
+        self.value = None   # AXValue when it differs from the label
         self.kids = list(children)
         for c in self.kids:
             c.parent = self
@@ -83,6 +85,10 @@ class FakeAX:
     def attr(self, el, name):
         if name == "AXRole":
             return el.role
+        if name == "AXDescription" and el.desc is not None:
+            return el.desc
+        if name == "AXValue" and el.value is not None:
+            return el.value
         if name in ("AXTitle", "AXDescription", "AXValue"):
             return el.label
         if name == "AXChildren":
@@ -401,6 +407,54 @@ check(partner_state["press_calls"] == [(cid, "Reply")],
 check(e["pressed"] and e["verified"], "partner press verified on the re-scan flip")
 check(any(r["decision"] == "verified" for r in gate.read_decisions()),
       "the partner-hand press lands in the same decision log")
+
+print("== the real app's shape: a field-built Mail card buried deep in a transcript ==")
+reset()
+
+
+def F(role, name, value):
+    el = El(role)
+    el.desc = name
+    el.value = value
+    return el
+
+
+real_mail_card = G(
+    T("Mail"),
+    F("AXTextField", "Subject", "Test from Bible"),
+    T("From"), T("cloudtheboy@gmail.com"),
+    T("To"), F("AXTextField", "To", "cloudtheboy@gmail.com"),
+    T("Cc"), F("AXTextField", "Cc", ""),
+    F("AXTextArea", "Message", MAIL_BODY),
+    B("Discard"), B("Send"))
+buried = real_mail_card
+for _ in range(20):
+    buried = G(buried)
+transcript = G(
+    G(T("Bible"), T("All 6 cards went out, so you're at 16 posts today, "
+                    "which is the plan's daily cap. Posting more tonight "
+                    "is where accounts start getting muted.")),
+    G(T("You"), T("Well can u make a test just so we can test ur approval?")),
+    buried)
+ax = FakeAX(window(transcript))
+ax.on_press = flip_to("Sent")
+nodes = grokbot_app._find_card_nodes(ax, ax.root)
+check(len(nodes) == 1 and nodes[0] is real_mail_card,
+      "the tight card group is found at depth, not the transcript container")
+entries = grokbot_app.scan_tree(ax, ax.root)
+check(len(entries) == 1, "exactly one card in the deep tree")
+e = entries[0]
+mail = e["raw"]["email"] or {}
+check(e["kind"] == "email" and e["button"] == "Send", "deep Mail card: Send")
+check(mail.get("from") == "cloudtheboy@gmail.com",
+      "From read from the label/value static pair")
+check(mail.get("to") == "cloudtheboy@gmail.com",
+      "To read from the To field's value")
+check(mail.get("subject") == "Test from Bible",
+      "subject read from the Subject field's value")
+check(mail.get("body") == MAIL_BODY,
+      "body read from the Message field, not the transcript text")
+check(e["pressed"] and e["verified"], "deep Mail card pressed and verified")
 
 print("== status shape ==")
 st = grokbot_app.status()
