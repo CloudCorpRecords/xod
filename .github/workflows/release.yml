@@ -33,16 +33,40 @@ jobs:
         run: uv python install 3.12
       - name: Release check
         run: python3 scripts/check_release.py
-      - name: Build the installer
-        working-directory: electron
+      # AGE-57 follow-up (2026-12-02): the signing certificate is self-signed, so
+      # electron-builder's own CSC_LINK import lands it in a temp keychain WITHOUT
+      # trust and macOS reports it CSSMERR_TP_NOT_TRUSTED: signing is skipped and
+      # the designated-requirement gate then fails every release (v1.1.58-1.1.62).
+      # Import it ourselves into a keychain we control, trust it for code signing
+      # (the same trust the home Mac carries), and hand build-mac.sh the identity
+      # by name via XOD_MAC_SIGN_IDENTITY. No secret set: the step skips and the
+      # build stays ad-hoc with its loud warning, exactly as before.
+      - name: Import and trust the release signing certificate
         env:
-          # AGE-57 (docs/SIGNING.md): when the CSC_LINK and CSC_KEY_PASSWORD secrets exist,
-          # electron-builder imports that signing certificate and build-mac.sh signs every
-          # release with it, so macOS grants and keychain trust survive updates. While the
-          # secrets are unset these expand empty, build-mac.sh treats that as "no
-          # certificate", and the build stays ad-hoc with a loud warning.
           CSC_LINK: ${{ secrets.CSC_LINK }}
           CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          if [ -z "$CSC_LINK" ]; then echo "no CSC_LINK secret: build stays ad-hoc"; exit 0; fi
+          echo "$CSC_LINK" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          KC="$RUNNER_TEMP/build.keychain-db"
+          KP="$(openssl rand -hex 16)"
+          security create-keychain -p "$KP" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KP" "$KC"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$CSC_KEY_PASSWORD" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KP" "$KC"
+          security find-certificate -c "Xod Release Signing" -p "$KC" > "$RUNNER_TEMP/cert.pem"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k "$KC" "$RUNNER_TEMP/cert.pem"
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KC"
+          echo "XOD_MAC_SIGN_IDENTITY=Xod Release Signing" >> "$GITHUB_ENV"
+      - name: Build the installer
+        working-directory: electron
+        # AGE-57 (docs/SIGNING.md): the import step above exports
+        # XOD_MAC_SIGN_IDENTITY via $GITHUB_ENV, the identity build-mac.sh signs
+        # with (resolution order 1 in that script). CSC_LINK is deliberately NOT
+        # passed to this step: electron-builder would import it again, untrusted,
+        # into its own temp keychain.
         run: |
           npm ci
           npm run dist
