@@ -873,6 +873,111 @@ check(len(ax.pressed) == 2 and perm and
       "a granted dropdown prompt is not worked twice")
 grokbot_app._pid_fn = None
 
+print("== batch permission prompt: chevron opened, Allow all chosen, read back ==")
+reset()
+grokbot_app._pid_fn = lambda: 4242
+BATCH_SUB = "Create a post on X (default) about qwen4-35b-a3b"
+chevron = El("AXButton", None)
+batch_prompt = G(T("X (default)"),
+                 T("Allow Bible to send from X (default)?"),
+                 T(BATCH_SUB), T("Details"), T("1 of 3"),
+                 B("Not now"), B("Allow"), chevron)
+batch_win = window(batch_prompt)
+ax = FakeAX(batch_win)
+batch_presses = []
+menu_made = []
+
+
+def batch_hook(ax_, el):
+    batch_presses.append(el.label)   # capture now: labels mutate
+    if el is chevron and not menu_made:
+        menu_made.append(True)
+        for lab in ("Allow once", "Allow all"):
+            item = El("AXMenuItem", lab)
+            item.parent = batch_win
+            batch_win.kids.append(item)
+    elif el.label == "Allow all":
+        batch_prompt.kids = [
+            T("Allowed 3 / 3: Allow Bible to send from X (default)?"),
+            B("X (default) Allowed 3 / 3")]
+        for c in batch_prompt.kids:
+            c.parent = batch_prompt
+
+
+ax.on_press = batch_hook
+found = grokbot_app._find_prompts(ax, ax.root)
+check(len(found) == 1 and found[0].get("batch")
+      and found[0]["batch_total"] == 3
+      and found[0]["menu_el"] is chevron,
+      "the detector reads the carousel total and finds the chevron")
+entries = grokbot_app.scan_tree(ax, ax.root)
+perm = by_kind(entries, "tool_permission")
+check(len(perm) == 1 and perm[0]["pressed"],
+      "the batch prompt is granted")
+check(batch_presses == [None, "Allow all"],
+      "the chevron was pressed, then Allow all (never Allow, never Allow once)")
+check(grokbot_app._state["permissions"] == 1,
+      "the batch grant counts as a permission press")
+check(perm[0]["card_id"] == grokbot_app._prompt_id("X (default)", BATCH_SUB),
+      "the batch prompt id is the shared tool+subtitle hash")
+n_presses = len(ax.pressed)
+entries = grokbot_app.scan_tree(ax, ax.root)
+perm = by_kind(entries, "tool_permission")
+check(len(ax.pressed) == n_presses and perm
+      and "already" in perm[0]["reason"],
+      "a granted batch prompt is not worked twice")
+
+print("== batch prompt already resolved: never pressed ==")
+reset()
+grokbot_app._pid_fn = lambda: 4242
+resolved = G(T("Allowed 3 / 3: Allow Bible to send from X (default)?"),
+             B("X (default) Allowed 3 / 3"))
+ax = FakeAX(window(resolved))
+entries = grokbot_app.scan_tree(ax, ax.root)
+perm = by_kind(entries, "tool_permission")
+check(len(perm) == 1 and not perm[0]["pressed"]
+      and perm[0]["reason"] == "already fully allowed: nothing to press",
+      "a resolved batch prompt is stepped over")
+check(ax.pressed == [], "nothing was pressed for the resolved prompt")
+
+print("== batch menu without Allow all: nothing pressed, Allow untouched ==")
+reset()
+grokbot_app._pid_fn = lambda: 4242
+chevron2 = El("AXButton", None)
+batch2 = G(T("X (default)"), T("Allow Bible to send from X (default)?"),
+           T(BATCH_SUB), T("1 of 3"), B("Not now"), B("Allow"), chevron2)
+batch2_win = window(batch2)
+ax = FakeAX(batch2_win)
+made2 = []
+
+
+def batch2_hook(ax_, el):
+    if el is chevron2 and not made2:
+        made2.append(True)
+        item = El("AXMenuItem", "Allow once")
+        item.parent = batch2_win
+        batch2_win.kids.append(item)
+
+
+ax.on_press = batch2_hook
+entries = grokbot_app.scan_tree(ax, ax.root)
+perm = by_kind(entries, "tool_permission")
+check(len(perm) == 1 and not perm[0]["pressed"] and perm[0].get("uncertain"),
+      "no Allow all in the menu: the grant does not count")
+check(ax.pressed and all(el is chevron2 for el in ax.pressed),
+      "only the chevron was touched (plain Allow never pressed)")
+check(grokbot_app._state["permissions"] == 0,
+      "no permission counted without Allow all")
+
+print("== the batch detector leaves the button shape alone ==")
+btn_grp = G(T("Allow Bible to send from X (default)?"), T(BATCH_SUB),
+            B("Deny"), B("Always allow"), B("Allow"))
+_ax_b = FakeAX(window(btn_grp))
+_t, _b = grokbot_app._card_parts(_ax_b, btn_grp)
+check(grokbot_app._batch_prompt_parts(_ax_b, btn_grp, _t, _b) is None,
+      "a prompt with Always allow + Deny is not a batch prompt")
+grokbot_app._pid_fn = None
+
 print("== status shape ==")
 st = grokbot_app.status()
 check(st["target"] == "grokbot_app" and st["bundle_id"] == "com.anysphere.sand",

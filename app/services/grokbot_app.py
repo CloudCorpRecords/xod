@@ -220,6 +220,18 @@ tool, presses it to open its choice menu, and presses Always
 allow there — never Deny, never Allow once — then reads the row
 back: it must now read Always allow for the grant to count.
 
+BATCH PERMISSION PROMPTS (1.1.69) Bible also renders the ask as
+a card holding several queued actions at once: the title, one
+action line, a "1 of 3" carousel, and only two buttons — Not now
+and Allow — plus a chevron whose menu offers Allow once and
+Allow all (the 2026-12-04 12:30-slot prompt; 1.1.67 walked past
+it and the owner approved it by hand). Allow is allow-once for
+the first action only and is never pressed. The watcher opens
+the chevron, presses Allow all — the batch's Always allow — and
+reads the card back: it must show "Allowed N / N" for the grant
+to count. A card already showing that marker is resolved and is
+never pressed at all.
+
 Test mode: XOD_GROKBOT_APP_DRY_RUN=1 makes scans read-only
 (nothing is ever pressed), like XOD_MUSE_APP_DRY_RUN.
 """
@@ -514,6 +526,11 @@ def _batch_total(ax, root) -> Optional[int]:
 PERMISSION_TITLE_RE = re.compile(r"^Allow Bible to send from (.+)\?$")
 KNOWN_PERMISSION_TOOLS = ("X (default)",)
 ALWAYS_ALLOW = "always allow"
+ALLOW_ALL = "allow all"
+_ALLOWED_COUNT_RE = re.compile(r"Allowed\s+(\d+)\s*/\s*(\d+)")
+_CAROUSEL_RE = re.compile(r"^(\d+)\s+of\s+(\d+)$")
+_CHEVRON_LABELS = {"", "⌄", "˅", "chevron down", "more options",
+                   "show more", "allow options", "more actions"}
 
 
 def _permission_tool(title: str) -> Optional[str]:
@@ -589,6 +606,100 @@ def _dropdown_prompt_parts(texts: List[str],
     return None
 
 
+def _allowed_count_in(ax, node):
+    """An "Allowed N / N" completion marker in node's subtree (a
+    static text or a button label), as (n, total) with n == total,
+    or None. Bible renders it once a batch prompt is fully
+    approved; a partial count is not a resolution."""
+    for el in _subtree(ax, node):
+        m = _ALLOWED_COUNT_RE.search(str(_label(ax, el) or ""))
+        if m and m.group(1) == m.group(2):
+            return (int(m.group(1)), int(m.group(2)))
+    return None
+
+
+def _chevron_el(ax, node, buttons):
+    """The batch prompt's menu control: the button beside Allow
+    that is neither Allow nor Not now. A menu button first, then
+    an unlabelled button, then a chevron-labelled one, preferring
+    document order after the Allow button (the split-button
+    layout); carousel arrows are never candidates."""
+    labeled = {id(el) for el in buttons.values()}
+    order = _subtree(ax, node)
+    allow_idx = next((i for i, el in enumerate(order)
+                      if id(el) in labeled
+                      and str(_label(ax, el) or "").strip().casefold()
+                      == "allow"), -1)
+    cands = []
+    for i, el in enumerate(order):
+        if str(ax.attr(el, "AXRole") or "") \
+                not in ("AXButton", "AXMenuButton"):
+            continue
+        if id(el) in labeled:
+            continue
+        lab = str(_label(ax, el) or "").strip().casefold()
+        if lab in ("allow", "not now") or lab in NAV_LABELS \
+                or "prev" in lab or "next" in lab:
+            continue
+        role = str(ax.attr(el, "AXRole") or "")
+        cands.append(((0 if role == "AXMenuButton" else 1,
+                       0 if lab == "" else 1,
+                       0 if lab in _CHEVRON_LABELS else 1,
+                       0 if i > allow_idx else 1), el))
+    if not cands:
+        return None
+    cands.sort(key=lambda item: item[0])
+    return cands[0][1]
+
+
+def _batch_prompt_parts(ax, node, texts: List[str],
+                        buttons: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The batch shape of the permission prompt (see the module
+    docstring): a known-tool title, an Allow button with a Not
+    now twin and a chevron, no Always allow and no Deny. A
+    container already carrying an "Allowed N / N" marker is the
+    same prompt after its grant and is returned resolved."""
+    title = next((t for t in texts
+                  if PERMISSION_TITLE_RE.match(t.strip())), "")
+    tool = _permission_tool(title) if title else None
+    marker = _allowed_count_in(ax, node)
+    if marker is not None:
+        if tool is None:
+            tool = next((t for t in KNOWN_PERMISSION_TOOLS
+                         if any(t in str(_label(ax, el) or "")
+                                for el in _subtree(ax, node))), None)
+        if tool is None:
+            return None
+        rest = [t for t in texts if t.strip() != tool]
+        subtitle = max(rest, key=len) if rest else ""
+        return {"prompt_id": _prompt_id(tool, subtitle), "tool": tool,
+                "title": title or f"Allow Bible to send from {tool}?",
+                "subtitle": subtitle, "buttons": list(buttons),
+                "batch": True, "resolved": True,
+                "batch_total": marker[1]}
+    if tool is None:
+        return None
+    lows = {str(l).strip().casefold() for l in buttons}
+    if "allow" not in lows or "not now" not in lows:
+        return None
+    if ALWAYS_ALLOW in lows or "deny" in lows:
+        return None   # the button shape owns that prompt
+    rest = [t for t in texts if t != title and t.strip() != tool
+            and not _CAROUSEL_RE.match(t.strip())
+            and t.strip().casefold() != "details"]
+    subtitle = max(rest, key=len) if rest else ""
+    total = None
+    for t in texts:
+        m = _CAROUSEL_RE.match(str(t).strip())
+        if m:
+            total = int(m.group(2))
+    return {"prompt_id": _prompt_id(tool, subtitle), "tool": tool,
+            "title": title, "subtitle": subtitle,
+            "buttons": list(buttons), "batch": True,
+            "menu_el": _chevron_el(ax, node, buttons),
+            "batch_total": total}
+
+
 def _find_prompts(ax, root) -> List[Dict[str, Any]]:
     """The smallest containers in the tree carrying a permission
     prompt, in document order."""
@@ -600,6 +711,8 @@ def _find_prompts(ax, root) -> List[Dict[str, Any]]:
         if not buttons:
             continue
         p = _prompt_parts(texts, buttons) or _dropdown_prompt_parts(texts, buttons)
+        if p is None:
+            p = _batch_prompt_parts(ax, el, texts, buttons)
         if p is not None:
             p["node"] = el
             out.append(p)
@@ -1365,6 +1478,22 @@ def _dropdown_row_now(ax, root, prompt: Dict[str, Any]):
     return None
 
 
+def _batch_choice_el(ax, root):
+    """The Allow all control a pressed batch chevron reveals: a
+    menu item first, then any button/radio so labelled. Allow
+    once is never a candidate."""
+    fallback = None
+    for el in _subtree(ax, root):
+        role = str(ax.attr(el, "AXRole") or "")
+        if role not in ("AXMenuItem", "AXButton", "AXRadioButton"):
+            continue
+        if str(_label(ax, el) or "").strip().casefold() == ALLOW_ALL:
+            if role == "AXMenuItem":
+                return el
+            fallback = fallback or el
+    return fallback
+
+
 def _press_dropdown_prompt_tree(ax, prompt: Dict[str, Any],
                                 press: bool = True) -> Dict[str, Any]:
     """The dropdown shape of a tool-permission prompt: press the
@@ -1462,6 +1591,116 @@ def _press_dropdown_prompt_tree(ax, prompt: Dict[str, Any],
     return entry
 
 
+def _press_batch_prompt_tree(ax, prompt: Dict[str, Any],
+                             press: bool = True) -> Dict[str, Any]:
+    """The batch shape of a tool-permission prompt: open the
+    chevron beside Allow, press Allow all in its menu, then read
+    the card back — the grant counts only when the card shows
+    "Allowed N / N". The same ladder as the other shapes
+    (switch, presence, stamp, claim), minus the social gates.
+    Plain Allow is never pressed on any path: it is allow-once
+    for the first queued action only."""
+    from app.services import grokbot_approvals as gate
+    from app.services import muse_app as _core
+    pid_ = prompt["prompt_id"]
+    raw = {"kind": "tool_permission",
+           "context_label": prompt["title"], "text": prompt["subtitle"],
+           "source": None, "email": None, "slider": False,
+           "card_id": pid_, "tool": prompt["tool"],
+           "title": prompt["title"], "subtitle": prompt["subtitle"],
+           "pick": "Allow all"}
+    entry: Dict[str, Any] = {"card_id": pid_, "raw": raw,
+                             "kind": "tool_permission",
+                             "button": "Allow all",
+                             "pressed": False, "verified": False,
+                             "readback": "", "reason": "",
+                             "queue_class": "permission",
+                             "batch_total": prompt.get("batch_total"),
+                             "posts_today": gate.posts_today()}
+    if pid_ in _state["perm_pressed_ids"]:
+        entry["reason"] = "permission already granted for this prompt"
+        return entry
+    if prompt.get("resolved"):
+        _state["perm_pressed_ids"].add(pid_)
+        entry["reason"] = "already fully allowed: nothing to press"
+        return entry
+    if not _core.enabled():
+        entry["reason"] = "Muse approvals are off or paused"
+        _state["held"] += 1
+        return entry
+    if not _core.active():
+        entry["reason"] = "away mode: you're at this computer"
+        _state["held"] += 1
+        return entry
+    if not press or dry_run():
+        entry["decision"] = "would_press"
+        entry["reason"] = ("dry run: would press Allow all"
+                           if dry_run() else
+                           "read-only scan: not pressed")
+        return entry
+    if not _stamp_allows(entry, pid_):
+        entry["reason"] = entry.get("reason") or "held by the approver"
+        _state["held"] += 1
+        return entry
+    if not _core._claim_press(pid_):
+        entry["reason"] = "approval already attempted or paused"
+        return entry
+    menu_el = prompt.get("menu_el")
+    if menu_el is None:
+        entry["uncertain"] = True
+        entry["reason"] = "the batch prompt shows no menu control to open"
+        entry["readback"] = "not verified: no chevron found; " \
+                            "Allow is never pressed"
+        return entry
+    err = ax.perform(menu_el, "AXPress")
+    if err != 0:
+        entry["uncertain"] = True
+        entry["reason"] = f"permission outcome unknown: AXPress returned {err}"
+        entry["readback"] = "not verified: the press did not report success"
+        return entry
+    try:
+        pid_now = _grokbot_pid()
+    except Exception:
+        pid_now = None
+    choice = None
+    for action in ("AXPress", "AXShowMenu"):
+        if action == "AXShowMenu":
+            ax.perform(menu_el, "AXShowMenu")
+        time.sleep(0.9)
+        root2 = ax.create_app(pid_now) if pid_now else None
+        choice = _batch_choice_el(ax, root2) if root2 is not None else None
+        if choice is not None:
+            break
+    if choice is None:
+        ax.perform(menu_el, "AXCancel")
+        entry["uncertain"] = True
+        entry["reason"] = "the batch prompt opened no Allow all choice"
+        entry["readback"] = "not verified: no Allow all control appeared"
+        return entry
+    err = ax.perform(choice, "AXPress")
+    if err != 0:
+        entry["uncertain"] = True
+        entry["reason"] = f"permission outcome unknown: AXPress returned {err}"
+        entry["readback"] = "not verified: the menu press did not report success"
+        return entry
+    time.sleep(0.6)
+    root3 = ax.create_app(pid_now) if pid_now else None
+    if root3 is None or _allowed_count_in(ax, root3) is None:
+        entry["uncertain"] = True
+        entry["reason"] = "the batch grant did not take: no Allowed " \
+                          "N / N read-back"
+        entry["readback"] = "not verified: the card did not read back " \
+                            "as fully allowed"
+        return entry
+    entry["pressed"] = True
+    entry["readback"] = "Allowed N / N shown in the window"
+    _state["permissions"] += 1
+    _state["perm_pressed_ids"].add(pid_)
+    gate.log_tool_permission(prompt["tool"], prompt["title"],
+                             prompt["subtitle"])
+    return entry
+
+
 # ------------------------------------------------------------------ one tree (own walk)
 def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     """Find Grok Bot cards in one tree, gate them, press the ones the
@@ -1496,6 +1735,8 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
         present.add(prompt["prompt_id"])
         entry = (_press_dropdown_prompt_tree(ax, prompt, press=press)
                  if prompt.get("dropdown")
+                 else _press_batch_prompt_tree(ax, prompt, press=press)
+                 if prompt.get("batch")
                  else _press_prompt_tree(ax, prompt, press=press))
         entry["batch_total"] = batch_total
         entries.append(entry)
@@ -2332,6 +2573,9 @@ def status() -> Dict[str, Any]:
                       "passes, and re-pressed when it never took), "
                       "permission rows in the dropdown shape are "
                       "opened and set to Always allow the same way, "
+                      "batch prompts are granted with Allow all from "
+                      "their chevron menu the same way (plain Allow "
+                      "never pressed), "
                       "and an app wedged on a stale session is "
                       "relaunched when wakes stop helping",
             "last": _state["last"], "error": _state.get("error")}

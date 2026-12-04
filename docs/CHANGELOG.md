@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.69
+
+The Grok Bot watcher learns the third permission-prompt shape, first seen live on the 2026-12-04 12:30 slot:
+
+- **Batch permission prompts (`app/services/grokbot_app.py`)**: Bible also renders the tool-permission ask as a card holding several queued actions at once — the title, one action line, a "1 of 3" carousel, and only two buttons, **Not now** and **Allow**, plus a chevron whose menu offers Allow once and **Allow all**. 1.1.67 recognized neither existing shape in it (no Always allow button, no settings row), walked past it on every scan, and the owner approved it by hand. The watcher now recognizes the card for a known tool, opens the chevron, presses **Allow all** — the batch's Always allow — and reads the card back: the grant counts only when the card shows "Allowed N / N". Plain **Allow** is never pressed on any path: it is allow-once for the first queued action only. A card already showing the "Allowed N / N" marker is resolved and is stepped over unpressed.
+
 ## 1.1.68
 
 Underkeel is now Xod's own engine: a named provider, first in every picker, and the default on a fresh install.
