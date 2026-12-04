@@ -179,10 +179,46 @@ from the tree. The verified outcome is written to the gate
 module's decision log (decision "verified", the read-back proof
 recorded in its detail), which is also what the thread-cap gate
 counts. A card still showing unchanged is pressed-but-unverified:
-logged as such, never as done, and escalated to Tree once per
-showing (muse_escalate, card_press_unverified) like a Muse card
-whose press did not verify. No read-back available = unknown,
+logged as such, never as done. No read-back available = unknown,
 not done.
+
+DEFERRED VERIFY + PRESS RETRY (1.1.66, the 2026-12-04 phantom
+press) Bible flips a card only after the post actually goes out,
+which takes seconds to minutes — a single re-read one second
+after the press kept missing real flips, and the verified counter
+stayed at 0 through a run of posts proven live on X. Worse, a
+press can land in a half-loaded window and not take at all; the
+card then sat in the pressed set, still actionable, skipped
+forever. Now: an unverified press is remembered (press_attempts)
+and re-checked on every pass for a verify window; a flip found
+late still verifies. A card still showing WITH its buttons after
+the retry delay is pressed again (the stale intent claim is
+released first), up to a small attempt cap. Only when the window
+expires unverified does the press escalate to Tree, once
+(muse_escalate, card_press_unverified), like a Muse card whose
+press did not verify.
+
+WEDGED APP (1.1.66, the 2026-12-04 morning stall) The wake
+scroll fixes a frozen accessibility tree, but the Grok Bot app
+itself can wedge on a stale session — on 2026-12-04 its window
+sat on the previous night's conversation for twelve hours while
+Bible's morning cards lived only on the server, and 78 wake
+scrolls changed nothing. When the tree has been identical far
+beyond the wake's reach (a long still stretch with several wakes
+fired into it), the watcher relaunches the Grok Bot app —
+throttled to once an hour, counted on the status surface, and
+followed by a short settle window with no presses, so a press
+never lands in a half-loaded window again.
+
+DROPDOWN PERMISSION PROMPTS (1.1.66) Bible also renders the
+tool-permission ask as a settings row — one button reading
+"<tool> Allowed once · <action>" under the line "Allowed once:
+Allow Bible to send from <tool>?" — with no Always allow button
+in the tree at all (the 2026-12-04 Qwen4 prompt; the owner
+approved it by hand). The watcher recognizes the row for a known
+tool, presses it to open its choice menu, and presses Always
+allow there — never Deny, never Allow once — then reads the row
+back: it must now read Always allow for the grant to count.
 
 Test mode: XOD_GROKBOT_APP_DRY_RUN=1 makes scans read-only
 (nothing is ever pressed), like XOD_MUSE_APP_DRY_RUN.
@@ -235,6 +271,9 @@ _state: Dict[str, Any] = {"task": None, "thread": None, "loop": None,
                           "secrets": 0, "wakes": 0,
                           "still_scans": 0, "last_fingerprint": None,
                           "last_wake": 0.0,
+                          "still_since": None, "wakes_this_still": 0,
+                          "last_relaunch": 0.0, "relaunches": 0,
+                          "press_attempts": {},
                           "last": None, "error": None}
 _start_lock = threading.Lock()
 
@@ -517,6 +556,39 @@ def _prompt_parts(texts: List[str],
             "buttons": list(buttons), "always_el": always_el}
 
 
+_DROPDOWN_TITLE_RE = re.compile(
+    r"^(?:(Allowed once|Always allow|Denied|Not allowed):\s*)?"
+    r"(Allow Bible to send from .+\?)$")
+_DROPDOWN_BUTTON_RE = re.compile(r"^(.+?) (Allowed once|Always allow) · (.+)$")
+
+
+def _dropdown_prompt_parts(texts: List[str],
+                           buttons: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The dropdown shape of the same prompt (2026-12-04): no
+    Always allow button exists — the prompt is a settings row, one
+    button reading "<tool> <current choice> · <action>", under the
+    line "<current choice>: Allow Bible to send from <tool>?".
+    Pressing the row opens the choice menu. Eligible only for a
+    known tool, exactly like the button shape."""
+    title = ""
+    for t in texts:
+        m = _DROPDOWN_TITLE_RE.match(str(t or "").strip())
+        if m:
+            title = m.group(2)
+    tool = _permission_tool(title) if title else None
+    if tool is None:
+        return None
+    for label, el in buttons.items():
+        m = _DROPDOWN_BUTTON_RE.match(str(label or "").strip())
+        if m and m.group(1).strip() == tool:
+            subtitle = m.group(3).strip()
+            return {"prompt_id": _prompt_id(tool, subtitle), "tool": tool,
+                    "title": title, "subtitle": subtitle,
+                    "buttons": list(buttons), "menu_el": el,
+                    "current": m.group(2), "dropdown": True}
+    return None
+
+
 def _find_prompts(ax, root) -> List[Dict[str, Any]]:
     """The smallest containers in the tree carrying a permission
     prompt, in document order."""
@@ -527,7 +599,7 @@ def _find_prompts(ax, root) -> List[Dict[str, Any]]:
         texts, buttons = _card_parts(ax, el)
         if not buttons:
             continue
-        p = _prompt_parts(texts, buttons)
+        p = _prompt_parts(texts, buttons) or _dropdown_prompt_parts(texts, buttons)
         if p is not None:
             p["node"] = el
             out.append(p)
@@ -989,6 +1061,24 @@ def _find_flips(ax, root) -> List[Dict[str, str]]:
     # both a status head and an old copy of the text, and only the
     # tight group around the status is the flipped card itself
     flips.sort(key=lambda f: len(f["texts"]))
+    # The app also renders two flips as lone BUTTONS, invisible to
+    # the group scan above: "Posted: <the post text>" on a posted
+    # card, and "Replied to @handle" on a replied one (both seen
+    # live, 2026-12-03/04 — the group-only scan is why the verified
+    # counter stayed at 0 through posts proven live on X).
+    for el in _subtree(ax, root):
+        if str(ax.attr(el, "AXRole") or "") != "AXButton":
+            continue
+        label = str(_label(ax, el) or "").strip()
+        m = re.match(r"^Posted:\s*(.+)$", label, re.S)
+        if m:
+            flips.append({"head": "Posted", "texts": [label, m.group(1)],
+                          "context": ""})
+            continue
+        m = re.match(r"^Replied to\s+(@\S+)$", label)
+        if m:
+            flips.append({"head": label, "texts": [label],
+                          "context": "", "handle": m.group(1)})
     return flips
 
 
@@ -1037,18 +1127,66 @@ def _readback(ax, root, entry: Dict[str, Any]) -> (bool, str):
         if entry["raw"]["text"] and _flip_matches(entry["raw"]["text"],
                                                   flip["texts"]):
             return True, f"card flipped: {flip['head']}"
+        if flip.get("handle") and entry["raw"]["kind"] == "reply":
+            # A "Replied to @handle" chip carries no draft text; it
+            # proves the flip when the handle is this card's target.
+            hay = " ".join([entry["raw"].get("context_label") or "",
+                            entry["raw"]["text"] or ""])
+            if flip["handle"] in hay:
+                return True, f"card flipped: {flip['head']}"
     return True, "card gone from the tree after the press"
 
 
 READBACK_DELAY = 1.0   # a beat for the app to flip the card, as in muse_app._verify_gone
 
 
+def _mark_verified(entry: Dict[str, Any], proof: str) -> None:
+    """Record a verified flip, whenever it is proven — at the
+    immediate read-back or on a later pass (Bible flips a card
+    only once the post is actually out, which can take minutes).
+    The verified row is the one the thread-cap gate counts."""
+    from app.services import grokbot_approvals as gate
+    raw, cid = entry["raw"], entry["card_id"]
+    if cid in _state["verified_ids"]:
+        return
+    entry["verified"] = True
+    entry["readback"] = proof
+    _state["verified"] += 1
+    _state["verified_ids"].add(cid)
+    _state["press_attempts"].pop(cid, None)
+    if raw["kind"] != "email":
+        card = entry.get("gate_card") or _gate_card(raw)
+        card.readback_url = f"grokbot://card/{cid}@{int(time.time() * 1000)}"
+        gate.log_decision(card, "verified",
+                          f"grok bot window read-back: {proof}")
+
+
+def _escalate_unverified(raw: Dict[str, Any], cid: str,
+                         button: Optional[str]) -> None:
+    try:
+        from app.services import muse_escalate
+        muse_escalate.escalate(
+            "card_press_unverified", cid, surface="grokbot_app",
+            title=raw.get("context_label") or "Grok Bot card",
+            text=raw.get("text") or "", button=button,
+            tried=[f"pressed {button} in the Grok Bot app",
+                   "window re-read after the press, and on later passes"],
+            reason="the press landed but the card never flipped within "
+                   "the verify window; the action may not have taken "
+                   "effect")
+    except Exception:
+        pass
+
+
 def _after_press(entry: Dict[str, Any], readback) -> None:
     """Log a landed press and its read-back. The press decision
     (tap_* / turbo_auto_reply) is written for every landed press;
     the verified row — the one the thread-cap gate counts — only
-    on a verified read-back. Unverified presses escalate to Tree
-    once per showing, like Muse cards (muse_app._review_outcome)."""
+    on a verified read-back. An unverified press is NOT done and
+    NOT yet an escalation: it is remembered in press_attempts, and
+    later passes keep verifying it (and re-press it if it is still
+    actionable) until the verify window closes — see
+    _process_pending_verifies."""
     from app.services import grokbot_approvals as gate
     raw, cid = entry["raw"], entry["card_id"]
     verified, proof = readback
@@ -1061,28 +1199,45 @@ def _after_press(entry: Dict[str, Any], readback) -> None:
         gate.log_decision(card, decision,
                           f"pressed {entry.get('button')} in the Grok Bot "
                           f"app; read-back: {proof}")
-        if verified:
-            card.readback_url = f"grokbot://card/{cid}@{int(time.time() * 1000)}"
-            gate.log_decision(card, "verified",
-                              f"grok bot window read-back: {proof}")
     if verified:
-        entry["verified"] = True
-        _state["verified"] += 1
-        _state["verified_ids"].add(cid)
+        _mark_verified(entry, proof)
     else:
-        try:
-            from app.services import muse_escalate
-            muse_escalate.escalate(
-                "card_press_unverified", cid, surface="grokbot_app",
-                title=raw.get("context_label") or "Grok Bot card",
-                text=raw.get("text") or "", button=entry.get("button"),
-                tried=[f"pressed {entry.get('button')} in the Grok Bot app",
-                       "window re-read after the press"],
-                reason="the press landed but the card is still showing "
-                       "unchanged on the re-read; the action may not "
-                       "have taken effect")
-        except Exception:
-            pass
+        now = time.time()
+        att = _state["press_attempts"].get(cid) or {
+            "n": 0, "first": now, "escalated": False}
+        att["n"] = int(att.get("n") or 0) + 1
+        att["last"] = now
+        att["raw"] = raw
+        att["button"] = entry.get("button")
+        _state["press_attempts"][cid] = att
+
+
+PRESS_RETRY_AFTER_SEC = 45.0   # a still-actionable card may be re-pressed
+PRESS_MAX_ATTEMPTS = 3         # per showing, then it is held for a human
+VERIFY_WINDOW_SEC = 180.0      # late flips verify inside this window
+
+
+def _process_pending_verifies(ax, root) -> None:
+    """Re-check every unverified press against the current tree.
+    A flip found late still verifies; a card that never flipped
+    inside the window escalates once. Runs on the own walk's
+    passes, right after the tree scan."""
+    now = time.time()
+    for cid, att in list(_state["press_attempts"].items()):
+        if cid in _state["verified_ids"]:
+            _state["press_attempts"].pop(cid, None)
+            continue
+        probe = {"card_id": cid, "raw": att["raw"]}
+        ok, proof = _readback(ax, root, probe)
+        if ok:
+            _mark_verified(probe, proof)
+            continue
+        if now - float(att.get("first") or now) > VERIFY_WINDOW_SEC:
+            if not att.get("escalated"):
+                _escalate_unverified(att["raw"], cid, att.get("button"))
+                att["escalated"] = True
+            if cid not in _state.get("present_ids", set()):
+                _state["press_attempts"].pop(cid, None)
 
 
 # ------------------------------------------------------------------ shells (waiting / stuck)
@@ -1182,6 +1337,131 @@ def _press_prompt_tree(ax, prompt: Dict[str, Any],
     return entry
 
 
+def _dropdown_choice_el(ax, root):
+    """The Always allow control a pressed permission row reveals:
+    a menu item first, then any button/radio so labelled. Nothing
+    else is ever a candidate — Deny and Allow once are not."""
+    fallback = None
+    for el in _subtree(ax, root):
+        role = str(ax.attr(el, "AXRole") or "")
+        if role not in ("AXMenuItem", "AXButton", "AXRadioButton"):
+            continue
+        if str(_label(ax, el) or "").strip().casefold() == ALWAYS_ALLOW:
+            if role == "AXMenuItem":
+                return el
+            fallback = fallback or el
+    return fallback
+
+
+def _dropdown_row_now(ax, root, prompt: Dict[str, Any]):
+    """The row's current choice, re-read after a menu pick."""
+    for el in _subtree(ax, root):
+        if str(ax.attr(el, "AXRole") or "") != "AXButton":
+            continue
+        m = _DROPDOWN_BUTTON_RE.match(str(_label(ax, el) or "").strip())
+        if m and m.group(1).strip() == prompt["tool"] \
+                and m.group(3).strip() == prompt["subtitle"]:
+            return m.group(2)
+    return None
+
+
+def _press_dropdown_prompt_tree(ax, prompt: Dict[str, Any],
+                                press: bool = True) -> Dict[str, Any]:
+    """The dropdown shape of a tool-permission prompt: press the
+    row to open its choice menu, press Always allow there, then
+    read the row back — the grant counts only when the row reads
+    Always allow. The same ladder as the button shape (switch,
+    presence, stamp, claim), minus the social gates, and the press
+    is the row's AXPress — never AXShowMenu, which opens the
+    message's reaction menu instead (probed live, 2026-12-04)."""
+    from app.services import grokbot_approvals as gate
+    from app.services import muse_app as _core
+    pid_ = prompt["prompt_id"]
+    raw = {"kind": "tool_permission",
+           "context_label": prompt["title"], "text": prompt["subtitle"],
+           "source": None, "email": None, "slider": False,
+           "card_id": pid_, "tool": prompt["tool"],
+           "title": prompt["title"], "subtitle": prompt["subtitle"],
+           "pick": "Always allow"}
+    entry: Dict[str, Any] = {"card_id": pid_, "raw": raw,
+                             "kind": "tool_permission",
+                             "button": "Always allow",
+                             "pressed": False, "verified": False,
+                             "readback": "", "reason": "",
+                             "queue_class": "permission",
+                             "batch_total": None,
+                             "posts_today": gate.posts_today()}
+    if pid_ in _state["perm_pressed_ids"]:
+        entry["reason"] = "permission already granted for this prompt"
+        return entry
+    if prompt.get("current") == "Always allow":
+        _state["perm_pressed_ids"].add(pid_)
+        entry["reason"] = "already set to Always allow: nothing to press"
+        return entry
+    if not _core.enabled():
+        entry["reason"] = "Muse approvals are off or paused"
+        _state["held"] += 1
+        return entry
+    if not _core.active():
+        entry["reason"] = "away mode: you're at this computer"
+        _state["held"] += 1
+        return entry
+    if not press or dry_run():
+        entry["decision"] = "would_press"
+        entry["reason"] = ("dry run: would press Always allow"
+                           if dry_run() else
+                           "read-only scan: not pressed")
+        return entry
+    if not _stamp_allows(entry, pid_):
+        entry["reason"] = entry.get("reason") or "held by the approver"
+        _state["held"] += 1
+        return entry
+    if not _core._claim_press(pid_):
+        entry["reason"] = "approval already attempted or paused"
+        return entry
+    err = ax.perform(prompt["menu_el"], "AXPress")
+    if err != 0:
+        entry["uncertain"] = True
+        entry["reason"] = f"permission outcome unknown: AXPress returned {err}"
+        entry["readback"] = "not verified: the press did not report success"
+        return entry
+    time.sleep(0.9)
+    try:
+        pid_now = _grokbot_pid()
+    except Exception:
+        pid_now = None
+    root2 = ax.create_app(pid_now) if pid_now else None
+    choice = _dropdown_choice_el(ax, root2) if root2 is not None else None
+    if choice is None:
+        entry["uncertain"] = True
+        entry["reason"] = "the permission row opened no Always allow choice"
+        entry["readback"] = "not verified: no Always allow control appeared"
+        return entry
+    err = ax.perform(choice, "AXPress")
+    if err != 0:
+        entry["uncertain"] = True
+        entry["reason"] = f"permission outcome unknown: AXPress returned {err}"
+        entry["readback"] = "not verified: the menu press did not report success"
+        return entry
+    time.sleep(0.6)
+    root3 = ax.create_app(pid_now) if pid_now else None
+    now_choice = _dropdown_row_now(ax, root3, prompt) \
+        if root3 is not None else None
+    if now_choice != "Always allow":
+        entry["uncertain"] = True
+        entry["reason"] = ("the permission choice did not take: the row "
+                           f"still reads {now_choice or 'unchanged'}")
+        entry["readback"] = "not verified: the row did not read back " \
+                             "as Always allow"
+        return entry
+    entry["pressed"] = True
+    _state["permissions"] += 1
+    _state["perm_pressed_ids"].add(pid_)
+    gate.log_tool_permission(prompt["tool"], prompt["title"],
+                             prompt["subtitle"])
+    return entry
+
+
 # ------------------------------------------------------------------ one tree (own walk)
 def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     """Find Grok Bot cards in one tree, gate them, press the ones the
@@ -1214,7 +1494,9 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
         # the press, and the surfaced card is then worked by the
         # normal card flow with every gate.
         present.add(prompt["prompt_id"])
-        entry = _press_prompt_tree(ax, prompt, press=press)
+        entry = (_press_dropdown_prompt_tree(ax, prompt, press=press)
+                 if prompt.get("dropdown")
+                 else _press_prompt_tree(ax, prompt, press=press))
         entry["batch_total"] = batch_total
         entries.append(entry)
         _log(entry)
@@ -1259,7 +1541,27 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
                               and gate.turbo_mode())
         if entry["turbo"]:
             _state["turbo"] += 1
-        if cid in _state["pressed_ids"]:
+        if cid in _state["pressed_ids"] and cid not in _state["verified_ids"]:
+            # Pressed but never verified. If the card is STILL
+            # actionable long after the press, the press did not
+            # take (the 2026-12-04 phantom press into a half-loaded
+            # window) — press it again, up to the attempt cap,
+            # instead of skipping it forever.
+            att = _state["press_attempts"].get(cid)
+            retry_due = att is not None \
+                and int(att.get("n") or 0) < PRESS_MAX_ATTEMPTS \
+                and time.time() - float(att.get("last") or 0) \
+                >= PRESS_RETRY_AFTER_SEC
+            if not retry_due:
+                entry["reason"] = "already pressed: not pressing again"
+                _log(entry)
+                continue
+            entry["retry"] = int(att.get("n") or 0)
+            try:
+                _core._release_press(cid)   # the stale claim blocks a re-claim
+            except Exception:
+                pass
+        elif cid in _state["pressed_ids"]:
             entry["reason"] = "already pressed: not pressing again"
             _log(entry)
             continue
@@ -1762,6 +2064,10 @@ def scan() -> Dict[str, Any]:
 
 WAKE_AFTER_STILL_SCANS = 24   # ~2 min of identical trees at BACKSTOP_SEC
 WAKE_MIN_INTERVAL = 600.0     # at most one wake per 10 min
+WEDGE_AFTER_SEC = 1200.0      # 20 min of identical trees: past wake territory
+WEDGE_MIN_WAKES = 2           # wakes already fired into this still stretch
+RELAUNCH_MIN_INTERVAL = 3600.0   # at most one auto-relaunch per hour
+RELAUNCH_SETTLE_SEC = 30.0    # no presses while a relaunched app loads
 
 
 def _tree_fingerprint(ax, root) -> str:
@@ -1782,19 +2088,89 @@ def _tree_fingerprint(ax, root) -> str:
 def _note_still_tree(fp: str, now: float) -> bool:
     """Track consecutive identical trees; True when a wake is due.
     A live-but-idle window also reads identical, so the wake itself
-    is harmless and throttled (see _wake_window)."""
+    is harmless and throttled (see _wake_window). Also tracks how
+    long the tree has been still and how many wakes this stretch
+    has absorbed — the wedge signal (see _note_wedged)."""
     if fp == _state.get("last_fingerprint"):
         _state["still_scans"] = int(_state.get("still_scans") or 0) + 1
     else:
         _state["last_fingerprint"] = fp
         _state["still_scans"] = 0
+        _state["still_since"] = now
+        _state["wakes_this_still"] = 0
     if _state["still_scans"] >= WAKE_AFTER_STILL_SCANS \
             and now - float(_state.get("last_wake") or 0) >= WAKE_MIN_INTERVAL:
         _state["last_wake"] = now
         _state["still_scans"] = 0
         _state["wakes"] = int(_state.get("wakes") or 0) + 1
+        _state["wakes_this_still"] = int(_state.get("wakes_this_still") or 0) + 1
         return True
     return False
+
+
+def _note_wedged(now: float) -> bool:
+    """True when the tree has been identical far past what a wake
+    scroll can fix: a long still stretch that already absorbed
+    several wakes. That is the app wedged on a stale session, not
+    a frozen tree — on 2026-12-04 the Grok Bot window sat on the
+    previous night's conversation for twelve hours (78 wakes)
+    while the morning's cards existed only on the server."""
+    since = _state.get("still_since")
+    if since is None or now - float(since) < WEDGE_AFTER_SEC:
+        return False
+    if int(_state.get("wakes_this_still") or 0) < WEDGE_MIN_WAKES:
+        return False
+    return now - float(_state.get("last_relaunch") or 0) >= RELAUNCH_MIN_INTERVAL
+
+
+_relaunch_fn = None   # test seam: (pid) -> bool; default _relaunch_app
+
+
+def _relaunch_app(pid: int) -> bool:
+    """Quit and reopen the Grok Bot app. The conversation is
+    server-side (the phone keeps it live), so a relaunch loses
+    nothing and resyncs the window — proven by hand on 2026-12-04,
+    when a relaunch surfaced a morning of invisible cards at
+    once."""
+    try:
+        subprocess.run(["osascript", "-e", f'quit app "{APP_NAME}"'],
+                       timeout=15, capture_output=True)
+        for _ in range(20):
+            if _grokbot_pid() is None:
+                break
+            time.sleep(0.5)
+        subprocess.run(["open", "-a", APP_NAME], timeout=15,
+                       capture_output=True)
+        return True
+    except Exception:
+        return False
+
+
+def _escalate_wedge(now: float) -> None:
+    """The relaunch happened: count it, reset the still tracking,
+    and leave a note where Tree looks. Never more than the
+    RELAUNCH_MIN_INTERVAL throttle allows."""
+    _state["last_relaunch"] = now
+    _state["relaunches"] = int(_state.get("relaunches") or 0) + 1
+    _state["last_fingerprint"] = None
+    _state["still_scans"] = 0
+    _state["still_since"] = None
+    _state["wakes_this_still"] = 0
+    logger.warning("Grok Bot card watcher: the app looked wedged on a "
+                   "stale session (tree unchanged through several "
+                   "wakes); relaunched it")
+    try:
+        from app.services import muse_escalate
+        muse_escalate.escalate(
+            "grokbot_app_wedged", f"relaunch-{int(now)}",
+            surface="grokbot_app", title="Grok Bot app relaunched",
+            text="", button=None,
+            tried=["wake scrolls into an unchanged accessibility tree"],
+            reason="the Grok Bot window sat on a stale session with an "
+                   "unchanged tree well past the wake's reach; the "
+                   "watcher relaunched the app to resync it")
+    except Exception:
+        pass
 
 
 def _wake_window(pid: int) -> bool:
@@ -1843,12 +2219,25 @@ def _scan_own(pid: int) -> Dict[str, Any]:
     if not dry_run():
         try:
             fp = _tree_fingerprint(ax, ax.create_app(pid))
-            if _note_still_tree(fp, time.time()):
+            now = time.time()
+            if _note_still_tree(fp, now):
                 if _wake_window(pid):
                     logger.info("Grok Bot card watcher: woke a still window")
                     time.sleep(0.8)
+            if _note_wedged(now):
+                # Past the wake's reach: the app itself is wedged on
+                # a stale session. Relaunch it and sit this pass
+                # out; the next pass meets the fresh app.
+                if (_relaunch_fn or _relaunch_app)(pid):
+                    _escalate_wedge(now)
+                    return {"running": True, "approved": []}
         except Exception:
             pass
+    # A just-relaunched app is still loading its window: look, but
+    # do not press — a press into a half-loaded webview is how the
+    # 2026-12-04 phantom press happened.
+    press_ok = time.time() - float(_state.get("last_relaunch") or 0) \
+        >= RELAUNCH_SETTLE_SEC
     by_id: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     presses = 0
@@ -1857,7 +2246,8 @@ def _scan_own(pid: int) -> Dict[str, Any]:
     try:
         while True:
             root = ax.create_app(pid)
-            entries = scan_tree(ax, root, press=True)
+            entries = scan_tree(ax, root, press=press_ok)
+            _process_pending_verifies(ax, ax.create_app(pid))
             new_press = False
             waiting = False
             for e in entries:
@@ -1926,6 +2316,7 @@ def status() -> Dict[str, Any]:
             "unpressable": _state["unpressable"],
             "secrets_filled": _state["secrets"],
             "wakes": _state.get("wakes", 0),
+            "relaunches": _state.get("relaunches", 0),
             "secrets_stored": _stored_secret_names(),
             "policy": "the Muse approval presser, on Grok Bot's window: "
                       "gates first (privacy, thread cap, daily counter), "
@@ -1937,7 +2328,12 @@ def status() -> Dict[str, Any]:
                       "post, never counted, values never shown), "
                       "buttonless cards logged "
                       "as unpressable and stepped over, a press counts "
-                      "only on window read-back",
+                      "only on window read-back (re-checked on later "
+                      "passes, and re-pressed when it never took), "
+                      "permission rows in the dropdown shape are "
+                      "opened and set to Always allow the same way, "
+                      "and an app wedged on a stale session is "
+                      "relaunched when wakes stop helping",
             "last": _state["last"], "error": _state.get("error")}
 
 

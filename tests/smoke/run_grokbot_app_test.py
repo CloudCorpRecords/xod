@@ -206,8 +206,14 @@ def reset():
     secrets_store.clear()
     secrets_store["CHAT_PIN"] = DUMMY_PIN
     grokbot_app._state["last"] = None
+    grokbot_app._state["press_attempts"] = {}
+    grokbot_app._state["still_since"] = None
+    grokbot_app._state["wakes_this_still"] = 0
+    grokbot_app._state["last_relaunch"] = 0.0
+    grokbot_app._state["relaunches"] = 0
     grokbot_app._partner_ok_fn = None
     grokbot_app._pid_fn = None
+    grokbot_app._relaunch_fn = None
 
 
 def by_kind(entries, kind):
@@ -731,6 +737,141 @@ try:
           "a changed tree resets the still counter")
 finally:
     _st.update(_save)
+
+print("== wedged-app scheduling: a long still stretch past the wakes ==")
+_st = grokbot_app._state
+_save = {k: _st.get(k) for k in ("still_scans", "last_fingerprint", "last_wake",
+                                "wakes", "still_since", "wakes_this_still",
+                                "last_relaunch", "relaunches")}
+try:
+    _st.update(still_scans=0, last_fingerprint=None, last_wake=0.0, wakes=0,
+               still_since=None, wakes_this_still=0, last_relaunch=0.0,
+               relaunches=0)
+    t0 = 200000.0
+    grokbot_app._note_still_tree("fp-w", t0)
+    for i in range(1, 60):
+        grokbot_app._note_still_tree("fp-w", t0 + i * 30)
+    check(_st["wakes_this_still"] >= 2,
+          "the still stretch absorbed at least two wakes")
+    check(not grokbot_app._note_wedged(t0 + 900),
+          "fifteen still minutes is not yet a wedge")
+    check(grokbot_app._note_wedged(t0 + 59 * 30),
+          "twenty-plus still minutes with wakes fired is a wedge")
+    _st["last_relaunch"] = t0 + 59 * 30
+    check(not grokbot_app._note_wedged(t0 + 59 * 30),
+          "the relaunch throttle holds inside the hour")
+finally:
+    _st.update(_save)
+
+print("== phantom press: a still-actionable card is pressed again, capped ==")
+reset()
+ax = FakeAX(window(raschka_card()))   # no flip hook: the press never takes
+e1 = grokbot_app.scan_tree(ax, ax.root)
+cid = e1[0]["card_id"]
+check(len(ax.pressed) == 1 and grokbot_app._state["pressed"] == 1,
+      "the first press landed")
+check(grokbot_app._state["verified"] == 0
+      and grokbot_app._state["press_attempts"][cid]["n"] == 1,
+      "unverified, and the attempt is remembered")
+grokbot_app.scan_tree(ax, ax.root)
+check(len(ax.pressed) == 1, "no instant re-press: the retry waits its delay")
+grokbot_app._state["press_attempts"][cid]["last"] = 0.0
+grokbot_app.scan_tree(ax, ax.root)
+check(len(ax.pressed) == 2
+      and grokbot_app._state["press_attempts"][cid]["n"] == 2,
+      "after the delay the still-actionable card is pressed again")
+grokbot_app._state["press_attempts"][cid]["n"] = grokbot_app.PRESS_MAX_ATTEMPTS
+grokbot_app._state["press_attempts"][cid]["last"] = 0.0
+grokbot_app.scan_tree(ax, ax.root)
+check(len(ax.pressed) == 2, "the attempt cap holds: no fourth press")
+
+print("== deferred verify: a late flip still verifies the press ==")
+reset()
+card = rl_card()
+ax = FakeAX(window(card))
+e1 = grokbot_app.scan_tree(ax, ax.root)
+cid = e1[0]["card_id"]
+check(grokbot_app._state["verified"] == 0 and cid in grokbot_app._state["press_attempts"],
+      "pressed, unverified at the instant read-back, attempt remembered")
+card.kids = [c for c in card.kids if c.role != "AXButton"] + [T("Posted")]
+for c in card.kids:
+    c.parent = card
+grokbot_app._process_pending_verifies(ax, ax.root)
+check(grokbot_app._state["verified"] == 1 and cid in grokbot_app._state["verified_ids"],
+      "the late flip verifies on a later pass")
+check(cid not in grokbot_app._state["press_attempts"],
+      "a verified press leaves the attempts ledger")
+
+print("== button-shaped flips: Posted: <text> and Replied to @handle ==")
+probe = {"card_id": "probe-post", "raw": {"kind": "post", "text": RL_TEXT,
+                                          "context_label": ""}}
+tree_p = window(G(T("Post"), B("Posted: " + RL_TEXT)))
+ok, _ = grokbot_app._readback(FakeAX(tree_p), tree_p, probe)
+check(ok, "a Posted: <text> button flip verifies a post")
+probe_r = {"card_id": "probe-reply",
+           "raw": {"kind": "reply",
+                   "text": "@danielhanchen the mlx part is the one i care about",
+                   "context_label": "Reply to Daniel Hanchen on Qwen4:"}}
+tree_r = window(G(B("Replied to @danielhanchen")))
+ok, _ = grokbot_app._readback(FakeAX(tree_r), tree_r, probe_r)
+check(ok, "a Replied to @handle chip verifies that handle's reply")
+# a different reply must NOT verify off danielhanchen's chip when its own
+# card is still showing; build that exact case:
+own_card = G(T("Replying to @someoneelse"), T("@someoneelse a different reply"),
+             B("Discard"), B("Reply"))
+tree_x = window(own_card, G(B("Replied to @danielhanchen")))
+_ax_x = FakeAX(tree_x)
+_texts, _buttons = grokbot_app._card_parts(_ax_x, own_card)
+_raw_x = grokbot_app._extract(_texts, _buttons,
+                              grokbot_app._card_fields_ax(_ax_x, own_card))
+probe_x2 = {"card_id": grokbot_app._card_id(
+                _raw_x["kind"], _raw_x.get("context_label") or "",
+                _raw_x["text"], ""),
+            "raw": _raw_x}
+ok, _ = grokbot_app._readback(_ax_x, tree_x, probe_x2)
+check(not ok, "another handle's chip does not verify a still-showing card")
+
+print("== dropdown permission row: opened, Always allow chosen, read back ==")
+reset()
+grokbot_app._pid_fn = lambda: 4242
+DD_SUB = "Create a post on X (default) about qwen4 and quant posts"
+row = B("X (default) Allowed once · " + DD_SUB)
+dd_prompt = G(T("Allowed once: Allow Bible to send from X (default)?"), row)
+dd_win = window(dd_prompt)
+ax = FakeAX(dd_win)
+
+
+dd_presses = []
+
+
+def dd_hook(ax_, el):
+    dd_presses.append(el.label)   # capture now: the row's label mutates
+    if el is row:
+        choice = B("Always allow")
+        choice.parent = dd_win
+        dd_win.kids.append(choice)
+    elif el.label == "Always allow":
+        row.label = "X (default) Always allow · " + DD_SUB
+
+
+ax.on_press = dd_hook
+entries = grokbot_app.scan_tree(ax, ax.root)
+perm = by_kind(entries, "tool_permission")
+check(len(perm) == 1 and perm[0]["pressed"],
+      "the dropdown prompt is granted")
+check(dd_presses ==
+      ["X (default) Allowed once · " + DD_SUB, "Always allow"],
+      "the row was pressed, then Always allow in its menu (never Allow once)")
+check(grokbot_app._state["permissions"] == 1,
+      "the dropdown grant counts as a permission press")
+check(perm[0]["card_id"] == grokbot_app._prompt_id("X (default)", DD_SUB),
+      "the dropdown prompt id is the shared tool+subtitle hash")
+entries = grokbot_app.scan_tree(ax, ax.root)
+perm = by_kind(entries, "tool_permission")
+check(len(ax.pressed) == 2 and perm and
+      perm[0]["reason"] == "permission already granted for this prompt",
+      "a granted dropdown prompt is not worked twice")
+grokbot_app._pid_fn = None
 
 print("== status shape ==")
 st = grokbot_app.status()

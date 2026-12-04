@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.66
+
+Fixes for the morning the Grok Bot app wedged and the owner had to approve cards by hand (2026-12-04):
+
+- **Wedged-app relaunch (`app/services/grokbot_app.py`)**: the 1.1.65 wake scroll fixes a frozen accessibility tree, but the Grok Bot app itself can wedge on a stale session — its window sat on the previous night's conversation for twelve hours while Bible's morning cards existed only on the server, and 78 wake scrolls changed nothing. The watcher now tracks how long the tree has been identical and how many wakes that stretch absorbed; past twenty minutes with several wakes fired, it relaunches the Grok Bot app (the conversation is server-side, so nothing is lost), throttled to once an hour and counted on the status surface. After a relaunch the watcher looks but does not press for thirty seconds, so no press lands in a half-loaded window.
+- **Press retry (`app/services/grokbot_app.py`)**: a press that lands in a half-loaded window may not take at all; the card then sat in the pressed set, still actionable, skipped forever (the @danielhanchen reply needed a hand press). A card still showing with its buttons after a delay is now pressed again — the stale intent claim released first — up to three attempts per showing, after which it is held for a human.
+- **Deferred verify (`app/services/grokbot_app.py`)**: Bible flips a card only once the post is actually out, which takes seconds to minutes, so the single read-back one second after a press kept missing real flips and the verified counter stayed at 0 through posts proven live on X. Unverified presses are now re-checked on every pass inside a three-minute window; a late flip still verifies and writes the verified row the thread-cap gate counts. Escalation to Tree fires only when the window closes unverified. The flip scan also recognizes the two button-shaped flips the app renders — a `Posted: <text>` button and a `Replied to @handle` chip — which the group-only scan could not see.
+- **Dropdown permission prompts (`app/services/grokbot_app.py`)**: Bible also renders the tool-permission ask as a settings row — one button reading `X (default) Allowed once · <action>` under the line `Allowed once: Allow Bible to send from X (default)?` — with no Always allow button in the tree, so the 1.1.64 presser never saw it and the owner approved it by hand. The watcher now recognizes the row for a known tool, presses it with AXPress (never AXShowMenu, which opens the message's reaction menu), presses **Always allow** in the choice menu, and reads the row back: the grant counts only when the row reads Always allow. Deny and Allow once are never pressed, and the press never consumes the daily post counter, same as the button shape.
+
 ## 1.1.65
 
 Reliability fixes for the Grok Bot watcher, from a day of live use:
