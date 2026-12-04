@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.70
+
+- Underkeel model switching: picking a model in the switcher now loads it through the Underkeel server. The switcher lists the server's real GGUF catalog with sizes and marks the model actually resident. Turning Underkeel off and then picking it again now loads the model and answers locally instead of silently falling back to cloud.
+- Fix: a fresh install could not chat with its default Underkeel engine, because the local-inference policy list was missing the Underkeel provider and treated the engine as cloud/off. Fixed.
+
+
 ## 1.1.69
 
 The Grok Bot watcher learns the third permission-prompt shape, first seen live on the 2026-12-04 12:30 slot:
