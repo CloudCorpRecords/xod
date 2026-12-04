@@ -30,7 +30,7 @@ decision record kept in settings):
 
   - no saved llm_provider (a fresh install, or one that never chose):
         OFF, source "fresh_default"
-  - saved llm_provider is a local provider (xod / lm_studio / ollama / local):
+  - saved llm_provider is a local provider (underkeel / xod / lm_studio / ollama / local):
         ON, source "migration_existing_local" — that install already chose
         local; it counts as having opted in, and its behavior does not change
   - saved llm_provider is a cloud provider:
@@ -56,7 +56,7 @@ SETTING_KEY = "allow_local_inference"
 SOURCE_KEY = "allow_local_inference_source"
 DECISION_KEY = "allow_local_inference_decision"
 
-LOCAL_PROVIDERS = ("xod", "lm_studio", "ollama", "local")
+LOCAL_PROVIDERS = ("underkeel", "xod", "lm_studio", "ollama", "local")
 CLOUD_PROVIDERS = ("openai", "gemini", "groq", "openrouter", "fireworks", "anthropic", "custom")
 
 OFF_MESSAGE = ("Local inference is off and no cloud API key is configured. "

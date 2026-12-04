@@ -310,8 +310,10 @@ async def quick() -> Dict[str, Any]:
             # this it fell to the "In use" stand-in below and rendered as
             # missing / not available while it was working.
             add("Online", p, cur_m, f"{PROVIDER_NAMES.get(p, p)} · {str(cur_m).split('/')[-1]}")
+    uk_sizes = s["underkeel"].get("sizes") or {}
     for m in s["underkeel"]["models"]:
-        add("Underkeel", "underkeel", m, m, loaded=m == s["underkeel"].get("loaded"))
+        add("Underkeel", "underkeel", m, m, loaded=m == s["underkeel"].get("loaded"),
+            size_gb=uk_sizes.get(m))
     for m in s["ollama"]["models"]:
         add("Ollama", "ollama", m, m)
     for m in s["lm_studio"]["models"]:
