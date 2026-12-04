@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Social post content gate (built 2026-11-25, Rene order).
+"""Social post content gate (built 2026-11-25, owner order).
 
-Scans outbound social post text for Rene's private life: health care
+Scans outbound social post text for the owner's private life: health care
 (Planned Parenthood, screenings, medications), sexuality and sex life,
 and personal-life details. Exit 0 = PASS, exit 2 = BLOCK (final for that
-post; only Rene, in the current conversation, can lift it).
+post; only the owner, in the current conversation, can lift it).
 
 Usage:
   postcheck.py "post text here"
@@ -51,7 +51,7 @@ def main(argv):
     if hits:
         for category, matched in hits:
             print(f"BLOCK [{category}]: matched \"{matched}\"")
-        print("BLOCK: post touches Rene's private life. Do not post. Only Rene, in the current conversation, can lift this.")
+        print("BLOCK: post touches the owner's private life. Do not post. Only the owner, in the current conversation, can lift this.")
         return 2
     print("PASS: no private-life content detected")
     return 0
