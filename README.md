@@ -61,10 +61,12 @@ Most AI apps stop at text. **Xod is a full personal operating layer** that runs 
 
 ### macOS (Apple Silicon, macOS 13+)
 1. Download **[Xod-Mac.dmg](https://github.com/CloudCorpRecords/xod/releases/latest/download/Xod-Mac.dmg)** and drag **Xod** to **Applications**.
-2. Open Xod — it bundles its own Python runtime, detects local models (**Built-in MLX**, **LM Studio**, **Ollama**) or cloud BYOK keys (**Fireworks**, **OpenAI**, **Anthropic**, **Gemini**, **OpenRouter**), and auto-updates from GitHub.
+2. Open Xod — it bundles its own Python runtime, detects local models (**Underkeel** — Xod's own engine, first and default — **Built-in MLX**, **LM Studio**, **Ollama**) or cloud BYOK keys (**Fireworks**, **OpenAI**, **Anthropic**, **Gemini**, **OpenRouter**), and auto-updates from GitHub.
 3. Click **Control** in the top bar to enable **Screen Recording** & **Accessibility** for Mac computer control and connect your apps/MCPs.
 
 > **First launch note:** If macOS shows an unverified developer prompt, open **System Settings → Privacy & Security → Open Anyway** once.
+
+Local inference defaults to **Underkeel**, Xod's own engine. If an Underkeel server is already running on your Mac, Xod discovers it by name and uses it; otherwise Xod can start and supervise one for you. See **Engines** below.
 
 ### Windows 10 & 11
 1. Download **[Xod-Windows-Setup.exe](https://github.com/CloudCorpRecords/xod/releases/latest/download/Xod-Windows-Setup.exe)** and run it (user-level install, no admin required).
@@ -72,6 +74,18 @@ Most AI apps stop at text. **Xod is a full personal operating layer** that runs 
 
 ### Android Companion
 - Get the companion app from **[CloudCorpRecords/xod-android](https://github.com/CloudCorpRecords/xod-android)**, sign in with GitHub or join the same Wi-Fi/Tailscale network, and control your Mac from anywhere.
+
+---
+
+## Engines
+
+Xod runs on the inference engine you choose, and switching is always one click in the model switcher at the top of the window — nothing is locked in:
+
+- **Underkeel** — Xod's own engine: named, first in the switcher, and the default. Xod supervises its lifecycle (adopts a running server, or starts one and keeps it alive inside your memory budget). Picking a model loads it; turning the engine off is one click and stays off until you pick it again.
+- **Built-in engine** — an MLX engine bundled with the Mac app; nothing to install.
+- **Ollama** — discovered and used if you already run it; Xod can also install it in one click.
+- **LM Studio** — discovered and used if you already run it.
+- **Cloud models** — Claude, GPT, Gemini, Fireworks… only if you add a key.
 
 ---
 
@@ -87,6 +101,8 @@ See [SECURITY.md](.github/SECURITY.md) for responsible disclosure and [docs/RELI
 ---
 
 ## Build From Source
+
+> The inference engine is a separate repository — [CloudCorpRecords/underkeel](https://github.com/CloudCorpRecords/underkeel) — consumed over its OpenAI-compatible surface at `http://127.0.0.1:11435/v1`. Xod contains no engine code; this repo is the app, the agent and the UI.
 
 ```bash
 git clone https://github.com/CloudCorpRecords/xod.git
