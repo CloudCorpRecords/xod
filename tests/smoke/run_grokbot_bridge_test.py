@@ -177,6 +177,57 @@ try:
 except ValueError:
     check("unknown kind raises at the door", True)
 
+# ------------------------------------------------- secrets entry routes
+print("== secrets entry: the owner enters a code once, inside Xod ==")
+from app.services import grokbot_secrets as gs  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
+import json  # noqa: E402
+
+DUMMY_PIN = "TESTPIN-49381267"   # test-only dummy; routes never echo it
+fake_store = {}
+gs._get_fn = lambda n: fake_store.get(n, "")
+gs._set_fn = lambda n, v: fake_store.__setitem__(n, v)
+
+
+class FakeApp:
+    """register_routes' shape: @app.get/@app.post decorators."""
+
+    def __init__(self):
+        self.handlers = {}
+
+    def _reg(self, method, path):
+        def deco(fn):
+            self.handlers[(method, path)] = fn
+            return fn
+        return deco
+
+    def get(self, path):
+        return self._reg("GET", path)
+
+    def post(self, path):
+        return self._reg("POST", path)
+
+
+fake_app = FakeApp()
+b.register_routes(fake_app)
+set_secret = fake_app.handlers[("POST", "/api/grokbot/secrets")]
+list_secrets = fake_app.handlers[("GET", "/api/grokbot/secrets")]
+out = asyncio.run(set_secret(SimpleNamespace(name="CHAT_PIN", value=DUMMY_PIN)))
+check("entering CHAT_PIN stores it and answers name + stored only",
+      out == {"name": "CHAT_PIN", "stored": True}
+      and DUMMY_PIN not in json.dumps(out))
+out = asyncio.run(list_secrets())
+check("the list surface shows the registry with stored flags, no values",
+      out["secrets"][0]["name"] == "CHAT_PIN"
+      and out["secrets"][0]["stored"] is True
+      and DUMMY_PIN not in json.dumps(out))
+try:
+    asyncio.run(set_secret(SimpleNamespace(name="SOME_CODE", value=DUMMY_PIN)))
+    check("entering an unknown name is refused at the route", False)
+except Exception as e:
+    check("entering an unknown name is refused at the route",
+          getattr(e, "status_code", None) == 400)
+
 # ------------------------------------------------------------ summary
 failed = [n for n, ok in results if not ok]
 print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")

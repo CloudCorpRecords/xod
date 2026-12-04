@@ -98,6 +98,7 @@ Seams for tests (module-level, same pattern as muse_review._shot_fn):
 import hashlib
 import json
 import logging
+import os
 import subprocess
 import sys
 import time
@@ -114,6 +115,23 @@ IDENTITY_SETTING = "grokbot_identity"      # e.g. "@Cloudtheboi"
 THREAD_REPLY_CAP = 2                       # max comments per person per thread
 
 POSTCHECK = Path.home() / "workspace" / "hard-guards" / "postcheck.py"
+BUNDLED_POSTCHECK = Path(__file__).resolve().parent / "gate_data" / "postcheck.py"
+
+
+def postcheck_path() -> Path:
+    """Where the privacy gate lives on THIS machine. The owner's own
+    gate wins (~/workspace/hard-guards: its patterns evolve without an
+    app update); the copy bundled with the app is the fallback, so the
+    gate exists on machines that never had the workspace files. (The
+    2026-12-03 morning stall: the checker existed only on the build
+    machine, the gate failed closed, and 18 card sightings blocked
+    before anyone saw why.) An explicit XOD_POSTCHECK_PATH beats both."""
+    env = os.environ.get("XOD_POSTCHECK_PATH")
+    if env:
+        return Path(env)
+    if POSTCHECK.exists():
+        return POSTCHECK
+    return BUNDLED_POSTCHECK
 
 # Card kinds and the button each kind approves with.
 KIND_POST = "post"
@@ -138,7 +156,9 @@ EXPIRED = "expired"              # showing ended before any decision
 STUCK = "stuck"                  # presenter marked it unpressable/expired UI
 
 DECISIONS = ("tap_post", "tap_reply", "discard", "turbo_auto_reply",
-             "gate_block", "grok_posted", "verified")
+             "gate_block", "grok_posted", "verified",
+             "tool_permission_allow", "secret_fill",
+             "secret_awaiting_owner")
 
 # Test seams (see module docstring).
 _postcheck_fn: Optional[Callable[[str], Tuple[bool, str]]] = None
@@ -296,6 +316,139 @@ def read_decisions() -> List[Dict[str, Any]]:
     return rows
 
 
+# ------------------------------------------------- tool-permission prompts
+# Bible's own MCP tool permissions are not cards: before a card can
+# even surface, the Grok Bot app shows "Allow Bible to send from
+# <tool>?" with Deny / Always allow / Allow once, and the queue
+# stalls behind it (owner's screenshots, 2026-12-03). Xod presses
+# Always allow itself (the owner's standing grant-once intent) from
+# services/grokbot_app.py / partner/grokbot_ax.py; the press is
+# recorded HERE, in the same decision log as the card presses, so
+# the audit trail is one file. A permission press carries no post
+# content and is NOT a post: its decision kind is counted by
+# neither the thread-cap gate (grok_posted / verified rows only)
+# nor the daily post counter, and it never runs the privacy gate.
+
+def prompt_id(tool: str, subtitle: str) -> str:
+    """Stable id for one tool-permission showing. Must match
+    grokbot_app._prompt_id and grokbot_ax._prompt_id exactly: the
+    same prompt read by either hand carries the same id."""
+    full = "\n".join([tool, subtitle])
+    return "grokbot-perm-" + hashlib.sha256(full.encode()).hexdigest()[:16]
+
+
+def log_tool_permission(tool: str, title: str, subtitle: str) -> Dict[str, Any]:
+    """Append one tool-permission press row (decision
+    tool_permission_allow) with the prompt's title and subtitle.
+    Same swallow-on-write-failure rule as log_decision."""
+    rec = {
+        "ts": time.time(),
+        "card_id": prompt_id(tool, subtitle),
+        "kind": "tool_permission",
+        "source_url": "",
+        "thread_id": "",
+        "thread_person": "",
+        "text": subtitle,
+        "decision": "tool_permission_allow",
+        "detail": f"{title} [{tool}]",
+        "readback_url": "",
+        "slider": False,
+    }
+    try:
+        with open(log_path(), "a") as fh:
+            fh.write(json.dumps(rec, default=str) + "\n")
+    except Exception as e:  # pragma: no cover - filesystem failure only
+        logger.warning(f"grokbot decision log write failed: {e}")
+    return rec
+
+
+def tool_permissions_today() -> int:
+    """How many tool-permission prompts Xod has granted today
+    (local day), counted from the decision log. Deliberately NOT
+    part of posts_today: a permission grant is not a post and must
+    never consume the daily post counter."""
+    start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+    return sum(1 for r in read_decisions()
+               if r.get("decision") == "tool_permission_allow"
+               and float(r.get("ts") or 0) >= start)
+
+
+# ------------------------------------------------------- secrets cards
+# Bible also presents "Secrets" cards (owner's screenshot,
+# 2026-12-03): a named code (the X Chat PIN, field CHAT_PIN) with a
+# secure field and a Submit button, and waits. Xod fills the field
+# from its Keychain-backed store (services/grokbot_secrets.py) and
+# presses Submit itself. A fill is recorded HERE, in the same
+# decision log, as decision secret_fill — with the secret NAME,
+# the timestamp, and the app the code belongs to. THE VALUE IS
+# NEVER LOGGED: not in the row, not in its detail, nowhere. A fill
+# is not a post: it never runs the privacy gate (a PIN is not post
+# text) and it is counted by neither the thread-cap gate nor the
+# daily post counter. A card naming a secret Xod does not know, or
+# knows but holds no value for, is logged secret_awaiting_owner
+# and left untouched — Xod never guesses a code.
+
+def secret_id(name: str, title: str) -> str:
+    """Stable id for one Secrets-card showing. Must match
+    grokbot_app._secret_id and grokbot_ax._secret_id exactly."""
+    full = "\n".join([name, title])
+    return "grokbot-secret-" + hashlib.sha256(full.encode()).hexdigest()[:16]
+
+
+def _log_secret(name: str, title: str, app: str, decision: str,
+                detail: str) -> Dict[str, Any]:
+    """One secrets row in the decision log. The row's text is
+    empty by construction: a secret value has no place in it."""
+    rec = {
+        "ts": time.time(),
+        "card_id": secret_id(name, title),
+        "kind": "secret",
+        "source_url": "",
+        "thread_id": "",
+        "thread_person": "",
+        "text": "",
+        "decision": decision,
+        "detail": detail,
+        "readback_url": "",
+        "slider": False,
+        "secret_name": name,
+        "app": app,
+    }
+    try:
+        with open(log_path(), "a") as fh:
+            fh.write(json.dumps(rec, default=str) + "\n")
+    except Exception as e:  # pragma: no cover - filesystem failure only
+        logger.warning(f"grokbot decision log write failed: {e}")
+    return rec
+
+
+def log_secret_fill(name: str, title: str, app: str) -> Dict[str, Any]:
+    """Append one secret_fill row: the watcher filled the named
+    secret's field from the store and pressed Submit."""
+    return _log_secret(name, title, app, "secret_fill",
+                       f"filled {name} for {app or 'the app'} "
+                       f"from the stored code and pressed Submit")
+
+
+def log_secret_awaiting(name: str, title: str, app: str,
+                        reason: str) -> Dict[str, Any]:
+    """Append one secret_awaiting_owner row: a Secrets card Xod
+    left untouched (unknown name, or no value stored), for the
+    owner to see and act on."""
+    return _log_secret(name, title, app, "secret_awaiting_owner", reason)
+
+
+def secrets_filled_today() -> int:
+    """How many Secrets cards Xod has filled today (local day),
+    counted from the decision log, alongside
+    tool_permissions_today(). Deliberately NOT part of
+    posts_today: filling a code is not a post."""
+    start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
+    return sum(1 for r in read_decisions()
+               if r.get("decision") == "secret_fill"
+               and float(r.get("ts") or 0) >= start)
+
+
 # ------------------------------------------------------------------ the gates
 def run_postcheck(text: str) -> Tuple[bool, str]:
     """Gate 1: the social post privacy gate on the EXACT final text.
@@ -303,11 +456,12 @@ def run_postcheck(text: str) -> Tuple[bool, str]:
     fail closed, never fail open."""
     if _postcheck_fn is not None:
         return _postcheck_fn(text)
-    if not POSTCHECK.exists():
-        return False, f"privacy gate unavailable: {POSTCHECK} not found"
+    path = postcheck_path()
+    if not path.exists():
+        return False, f"privacy gate unavailable: {path} not found"
     try:
         proc = subprocess.run(
-            [sys.executable, str(POSTCHECK), text],
+            [sys.executable, str(path), text],
             capture_output=True, text=True, timeout=30)
     except Exception as e:
         return False, f"privacy gate could not run: {e}"
@@ -601,10 +755,18 @@ class ApprovalQueue:
 
 def status() -> Dict[str, Any]:
     rows = read_decisions()
+    stored: List[str] = []
+    try:
+        from app.services import grokbot_secrets
+        stored = grokbot_secrets.stored_names()
+    except Exception:
+        stored = []
     return {
         "live_posting": live_posting(),
         "turbo_mode": turbo_mode(),
         "identity": identity(),
         "decisions_logged": len(rows),
+        "secrets_stored": stored,
+        "secrets_filled_today": secrets_filled_today(),
         "log": str(log_path()),
     }

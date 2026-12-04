@@ -695,7 +695,7 @@ def make_server(cfg, core, walk, log, grokwalk=None):
 
         def do_POST(self):
             path = self.path.split("?")[0]
-            if path not in ("/ax/scan", "/ax/press", "/ax/press-once", "/ax/press-policy", "/ax/request-access", "/brain/key", "/ax/grokbot/scan", "/ax/grokbot/press"):
+            if path not in ("/ax/scan", "/ax/press", "/ax/press-once", "/ax/press-policy", "/ax/request-access", "/brain/key", "/ax/grokbot/scan", "/ax/grokbot/press", "/ax/grokbot/press-prompt", "/ax/grokbot/fill-secret"):
                 return self._send(404, {"error": "not found"})
             if not self._authed():
                 return self._send(401, {"error": "unauthorized"})
@@ -740,7 +740,7 @@ def make_server(cfg, core, walk, log, grokwalk=None):
             if not self._trusted_or_refuse():
                 return
             try:
-                if path in ("/ax/grokbot/scan", "/ax/grokbot/press"):
+                if path in ("/ax/grokbot/scan", "/ax/grokbot/press", "/ax/grokbot/press-prompt", "/ax/grokbot/fill-secret"):
                     # The Grok Bot surface: reads and presses only;
                     # every decision lives in Xod's grokbot_app. A
                     # build without the walk answers 503 and Xod
@@ -750,6 +750,36 @@ def make_server(cfg, core, walk, log, grokwalk=None):
                                                 "has no Grok Bot surface"})
                     if path == "/ax/grokbot/scan":
                         out = grokwalk.scan(front=bool(body.get("front")))
+                    elif path == "/ax/grokbot/fill-secret":
+                        # Bible's Secrets cards: Xod hands over one
+                        # stored code for one named card; the walk
+                        # re-derives the card, sets the field, and
+                        # presses Submit. The value arrives in this
+                        # body only: it is never logged here and
+                        # never echoed in the answer (the brain-key
+                        # discipline). The decision and the record
+                        # live in Xod's grokbot_app.
+                        want_secret = str(body.get("secret_id") or "")
+                        secret_value = body.get("value")
+                        if not want_secret:
+                            return self._send(400, {"error": "secret_id is required"})
+                        if not isinstance(secret_value, str) or not secret_value:
+                            return self._send(400, {"error": "a value is required"})
+                        out = grokwalk.fill_secret_by_id(
+                            want_secret, secret_value,
+                            front=bool(body.get("front")),
+                            away=bool(body.get("away")))
+                    elif path == "/ax/grokbot/press-prompt":
+                        # Bible's tool-permission prompts: the walk
+                        # can only press Always allow, re-derived
+                        # at press time; the decision and the log
+                        # live in Xod's grokbot_app.
+                        want_prompt = str(body.get("prompt_id") or "")
+                        if not want_prompt:
+                            return self._send(400, {"error": "prompt_id is required"})
+                        out = grokwalk.press_prompt_by_id(
+                            want_prompt, front=bool(body.get("front")),
+                            away=bool(body.get("away")))
                     else:
                         want = str(body.get("card_id") or "")
                         if not want:

@@ -313,6 +313,37 @@ def grokbot_press(card_id: str, front: bool = False, away: bool = False,
                   "expected_button": button}, timeout=25.0)
 
 
+def grokbot_press_prompt(prompt_id: str, front: bool = False,
+                         away: bool = False) -> Optional[Dict[str, Any]]:
+    """Ask the Partner to press Always allow on one named Bible
+    tool-permission prompt (2026-12-03). The Partner re-derives
+    the prompt at press time and can only ever press its Always
+    allow button; every decision (eligibility, stamp, claim,
+    record) stays in services/grokbot_app.py. A permission press
+    is not a post and touches no card counter."""
+    return _call("POST", "/ax/grokbot/press-prompt",
+                 {"prompt_id": prompt_id, "front": bool(front),
+                  "away": bool(away)}, timeout=25.0)
+
+
+def grokbot_fill_secret(secret_id: str, value: str, front: bool = False,
+                        away: bool = False) -> Optional[Dict[str, Any]]:
+    """Ask the Partner to fill one named Secrets card's field with
+    one stored code and press Submit (2026-12-03). The Partner
+    re-derives the card at fill time and can only fill a card
+    whose name is in its frozen registry; every decision
+    (eligibility, stamp, claim, record) stays in
+    services/grokbot_app.py. The value is in the request body
+    only: never in a log line, never in the answer (the
+    provision_brain_key discipline). A fill is not a post and
+    touches no card counter."""
+    if not value:
+        return None
+    return _call("POST", "/ax/grokbot/fill-secret",
+                 {"secret_id": secret_id, "value": value,
+                  "front": bool(front), "away": bool(away)}, timeout=25.0)
+
+
 # -- the Partner brain (v1.2): key provisioning and usage metering -----------
 # The Partner carries a judgment layer over its watchdog floor. It thinks
 # with its OWN key, so it can think while Xod is down: the user picks one

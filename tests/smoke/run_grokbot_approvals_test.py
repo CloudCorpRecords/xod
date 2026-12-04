@@ -36,6 +36,7 @@ def check(name, ok, detail=""):
 
 
 from app.services import grokbot_approvals as g  # noqa: E402
+from app.services import grokbot_secrets as gs  # noqa: E402
 from app.services.storage import set_setting  # noqa: E402
 
 # ------------------------------------------------------------ fixtures
@@ -239,6 +240,64 @@ check("expired card is marked expired, not pending",
       expired.state == g.EXPIRED and expired not in q8.pending())
 res = q8.decide(expired.card_id, approve=True)
 check("deciding an expired card is a skip, not a post", res.get("skipped") == "expired")
+
+# ------------------------------------------------- secrets store + log
+print("== secrets: the store, the registry, the fill log ==")
+DUMMY_PIN = "TESTPIN-49381267"   # test-only dummy; must never reach a log
+fake_store = {}
+gs._get_fn = lambda n: fake_store.get(n, "")
+gs._set_fn = lambda n, v: fake_store.__setitem__(n, v)
+check("the registry knows CHAT_PIN by name and by both labels",
+      gs.known_name("CHAT_PIN") is not None
+      and gs.match_secret("X Chat PIN")["name"] == "CHAT_PIN"
+      and gs.match_secret("chat_pin")["name"] == "CHAT_PIN")
+check("an unknown label matches nothing",
+      gs.match_secret("SOME_CODE") is None and gs.known_name("SOME_CODE") is None)
+try:
+    gs.set_value("SOME_CODE", DUMMY_PIN)
+    check("storing an unknown name is refused", False)
+except ValueError:
+    check("storing an unknown name is refused", True)
+gs.set_value("CHAT_PIN", DUMMY_PIN)
+check("a stored value reads back through the store seam only",
+      gs.get_value("CHAT_PIN") == DUMMY_PIN and gs.has_value("CHAT_PIN"))
+check("stored_names and describe carry names, never values",
+      gs.stored_names() == ["CHAT_PIN"]
+      and gs.describe()[0]["stored"] is True
+      and DUMMY_PIN not in json.dumps(gs.describe()))
+before_fills = g.secrets_filled_today()
+g.log_secret_fill("CHAT_PIN", "X Chat PIN", "X")
+g.log_secret_awaiting("CHAT_PIN", "X Chat PIN", "X", "test awaiting row")
+rows = g.read_decisions()
+fill = [r for r in rows if r["decision"] == "secret_fill"]
+check("secret_fill is logged with name, app, and empty text",
+      len(fill) == 1 and fill[0]["secret_name"] == "CHAT_PIN"
+      and fill[0]["app"] == "X" and fill[0]["text"] == "")
+check("secrets_filled_today counts fills, not awaiting rows",
+      g.secrets_filled_today() == before_fills + 1)
+check("the dummy value appears in no decision row",
+      DUMMY_PIN not in json.dumps(rows))
+st = g.status()
+check("gate status shows stored secret names and the fill counter",
+      st["secrets_stored"] == ["CHAT_PIN"]
+      and st["secrets_filled_today"] == g.secrets_filled_today()
+      and DUMMY_PIN not in json.dumps(st))
+
+# ------------------------------------------------------------ postcheck path resolution
+_saved_fn, _saved_pc = g._postcheck_fn, g.POSTCHECK
+try:
+    g._postcheck_fn = None
+    g.POSTCHECK = g.Path("/nonexistent-workspace/hard-guards/postcheck.py")
+    check("postcheck_path falls back to the bundled checker when the "
+          "workspace gate is absent",
+          g.postcheck_path() == g.BUNDLED_POSTCHECK and g.BUNDLED_POSTCHECK.exists())
+    ok, _ = g.run_postcheck("shipping a small fix today, build is green")
+    check("the bundled checker passes a clean post", ok)
+    ok, detail = g.run_postcheck("my planned parenthood appointment went fine")
+    check("the bundled checker blocks a private-life post",
+          not ok and "BLOCK" in detail)
+finally:
+    g._postcheck_fn, g.POSTCHECK = _saved_fn, _saved_pc
 
 # ------------------------------------------------------------ summary
 failed = [n for n, ok in results if not ok]

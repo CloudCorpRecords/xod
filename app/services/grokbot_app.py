@@ -118,6 +118,59 @@ failure is recorded on that card alone. scan() re-enumerates after
 presses (a press can advance the carousel), so the pass works the
 queue as it changes, up to QUEUE_MAX_PRESSES presses.
 
+TOOL-PERMISSION PROMPTS (owner's screenshots, 2026-12-03)
+Bible's own MCP tool permissions are not cards: inside the Grok
+Bot app, before a card can surface, Bible asks "Allow Bible to
+send from X (default)?" (Deny / Always allow / Allow once), and
+the queue stalls behind the prompt — the cards behind it never
+render their buttons. Xod presses Always allow itself: grant
+once, never asked again (Allow once would only re-stack the
+prompt on the next card; Deny is never pressed). The matcher is
+data-driven (KNOWN_PERMISSION_TOOLS): only a prompt whose title
+matches the pattern for a known tool surface is eligible. A
+permission press carries no post content, so the social gates do
+not run on it and it never consumes the daily post counter; it
+goes through the same switch, presence, approver stamp and press
+claim as a card press, and is logged in the gate module's
+decision log (decision tool_permission_allow, with the prompt's
+title and subtitle) plus the approvals history. After the press
+the pass re-enumerates: the card that was behind the prompt
+surfaces and is handled by the normal card flow above.
+
+UNPRESSABLE CARDS
+A card can render with a Discard button but no Post / Reply /
+Send button at all (the ToRL quote card, 2026-12-03: Bible itself
+reported it has no Post button). Such a card is classified
+unpressable, logged with its exact text, and stepped over — it
+never stalls the queue behind it.
+
+SECRETS CARDS (owner directive, 2026-12-03)
+X now requires a Chat PIN before messages can be sent, and Bible
+presents a "Secrets" card for it: a named field (CHAT_PIN, under
+the heading "X Chat PIN") and a Submit button, and waits. The
+owner gives Xod the code once (POST /api/grokbot/secrets); values
+live only in the Keychain-backed store
+(services/grokbot_secrets.py, names and labels data-driven
+there). Each pass works Secrets cards BEFORE permission prompts
+and cards: a card whose name is in the registry and holds a
+stored value is filled through the AX route and Submit is
+pressed, through the same switch, presence, approver stamp and
+press claim as every other press here. A card naming an unknown
+secret, or a known one with no stored value, is left untouched —
+nothing is typed, nothing is pressed — and logged
+secret_awaiting_owner for the owner. A fill is not a post: the
+social gates never run on it (a PIN is not post text) and it
+never consumes the daily post counter; it is logged in the gate
+module's decision log as secret_fill with the secret NAME only.
+The value never appears in any log, entry, or status.
+
+BOOT ARMING
+The watcher arms from muse_app._apply() per the persisted switch;
+main.py's startup hook calls _apply() at boot, so a backend
+restart re-arms this watcher without anyone re-applying the mode
+(the pre-1.1.64 wart: boot called muse_app.start() only, and the
+sibling watchers stayed dark until the mode was re-applied).
+
 READ-BACK (a press is not a result)
 After a press the Grok Bot window is re-read. A card counts as
 done (verified) only when the re-read shows it flipped — the card
@@ -172,10 +225,16 @@ _FLIP_RE = re.compile(r"^(posted|replied to)\b", re.I)
 
 _state: Dict[str, Any] = {"task": None, "thread": None, "loop": None,
                           "present_ids": set(), "pressed_ids": set(),
-                          "verified_ids": set(),
+                          "verified_ids": set(), "perm_pressed_ids": set(),
                           "shell_seen": set(), "logged_ids": set(),
+                          "secret_filled_ids": set(),
+                          "secret_awaiting_ids": set(),
                           "seen": 0, "pressed": 0, "verified": 0,
                           "held": 0, "gate_blocked": 0, "turbo": 0,
+                          "permissions": 0, "unpressable": 0,
+                          "secrets": 0, "wakes": 0,
+                          "still_scans": 0, "last_fingerprint": None,
+                          "last_wake": 0.0,
                           "last": None, "error": None}
 _start_lock = threading.Lock()
 
@@ -333,6 +392,16 @@ def _find_card_nodes(ax, root) -> List:
             parent = ax.attr(node, "AXParent")
             if parent is None:
                 break
+            if str(ax.attr(parent, "AXRole") or "") in (
+                    "AXWindow", "AXApplication"):
+                break   # the window is a container of cards, never a card
+            if sum(1 for e in _subtree(ax, parent)
+                   if str(ax.attr(e, "AXRole") or "") == "AXButton"
+                   and _label(ax, e).strip().casefold() == "discard") > 1:
+                break   # several cards' container, not this card: a
+                        # Discard whose own group carries no approve
+                        # button (an unpressable card) must not climb
+                        # into a sibling's card and borrow its button
             _, buttons = _card_parts(ax, parent)
             if buttons and _is_card_buttons(buttons):
                 if parent not in nodes:
@@ -396,6 +465,301 @@ def _batch_total(ax, root) -> Optional[int]:
     return None
 
 
+# ------------------------------------------------- tool-permission prompts
+# Bible's own MCP tool-permission prompts (see the module
+# docstring): "Allow Bible to send from <tool>?" with Deny /
+# Always allow / Allow once. The matcher is data-driven — a
+# prompt is eligible only when its title matches the pattern AND
+# the tool it names is a known surface. Frozen port of the same
+# rules in partner/grokbot_ax.py.
+PERMISSION_TITLE_RE = re.compile(r"^Allow Bible to send from (.+)\?$")
+KNOWN_PERMISSION_TOOLS = ("X (default)",)
+ALWAYS_ALLOW = "always allow"
+
+
+def _permission_tool(title: str) -> Optional[str]:
+    """The tool a permission prompt names, when the prompt is one
+    Xod may grant. Anything else is never pressed."""
+    m = PERMISSION_TITLE_RE.match(str(title or "").strip())
+    if not m:
+        return None
+    tool = m.group(1).strip()
+    return tool if tool in KNOWN_PERMISSION_TOOLS else None
+
+
+def _prompt_id(tool: str, subtitle: str) -> str:
+    """Must match partner/grokbot_ax.py._prompt_id and
+    grokbot_approvals.prompt_id exactly."""
+    full = "\n".join([tool, subtitle])
+    return "grokbot-perm-" + hashlib.sha256(full.encode()).hexdigest()[:16]
+
+
+def _prompt_parts(texts: List[str],
+                  buttons: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One container's permission prompt, or None: a known-tool
+    permission title plus the prompt's full button shape (Always
+    allow AND Deny — a partial shape is not pressed). The
+    subtitle is the longest remaining text: the line under the
+    title naming the exact action the prompt gates."""
+    lows = {str(l).strip().casefold() for l in buttons}
+    if ALWAYS_ALLOW not in lows or "deny" not in lows:
+        return None
+    title = next((t for t in texts if PERMISSION_TITLE_RE.match(t.strip())), "")
+    tool = _permission_tool(title)
+    if tool is None:
+        return None
+    rest = [t for t in texts if t != title and t.strip() != tool]
+    subtitle = max(rest, key=len) if rest else ""
+    always_el = next(el for l, el in buttons.items()
+                     if str(l).strip().casefold() == ALWAYS_ALLOW)
+    return {"prompt_id": _prompt_id(tool, subtitle), "tool": tool,
+            "title": title, "subtitle": subtitle,
+            "buttons": list(buttons), "always_el": always_el}
+
+
+def _find_prompts(ax, root) -> List[Dict[str, Any]]:
+    """The smallest containers in the tree carrying a permission
+    prompt, in document order."""
+    out = []
+    for el in _subtree(ax, root):
+        if str(ax.attr(el, "AXRole") or "") in ("AXWindow", "AXApplication"):
+            continue
+        texts, buttons = _card_parts(ax, el)
+        if not buttons:
+            continue
+        p = _prompt_parts(texts, buttons)
+        if p is not None:
+            p["node"] = el
+            out.append(p)
+    return [p for p in out
+            if not any(q is not p and q["node"] in _subtree(ax, p["node"])
+                       for q in out)]
+
+
+# ------------------------------------------------------- secrets cards
+# Bible's "Secrets" cards (see the module docstring): a named
+# secret label (field CHAT_PIN, heading "X Chat PIN") plus a
+# secure/empty text field plus a Submit button. The registry that
+# names the known secrets is data in services/grokbot_secrets.py;
+# the Partner walk (partner/grokbot_ax.py) carries the frozen
+# port of the same registry. Frozen port of the same rules there.
+SUBMIT_LABEL = "submit"
+
+
+def _secret_id(name: str, title: str) -> str:
+    """Must match partner/grokbot_ax.py._secret_id and
+    grokbot_approvals.secret_id exactly."""
+    full = "\n".join([name, title])
+    return "grokbot-secret-" + hashlib.sha256(full.encode()).hexdigest()[:16]
+
+
+def _secret_parts(ax, node) -> Optional[Dict[str, Any]]:
+    """One container's Secrets card, or None: a Submit button AND
+    a named text field (AXTextField / AXTextArea /
+    AXSecureTextField, named by its AXDescription or AXTitle).
+    A field whose label matches the registry names that secret;
+    a field matching nothing is returned with name None (an
+    unknown secret) so the caller can log it as awaiting the
+    owner. The field's current value is never read."""
+    from app.services import grokbot_secrets
+    texts, buttons = _card_parts(ax, node)
+    lows = {str(l).strip().casefold() for l in buttons}
+    if SUBMIT_LABEL not in lows:
+        return None
+    fields = []
+    for el in _subtree(ax, node):
+        role = str(ax.attr(el, "AXRole") or "")
+        if role not in ("AXTextField", "AXTextArea", "AXSecureTextField"):
+            continue
+        name = str(ax.attr(el, "AXDescription")
+                   or ax.attr(el, "AXTitle") or "").strip()
+        if name:
+            fields.append((name, el))
+    if not fields:
+        return None
+    submit_el = next(el for l, el in buttons.items()
+                     if str(l).strip().casefold() == SUBMIT_LABEL)
+    for fname, fel in fields:
+        entry = grokbot_secrets.match_secret(fname)
+        if entry is not None:
+            title = next((t for t in texts
+                          if grokbot_secrets.match_secret(t)
+                          and grokbot_secrets.match_secret(t)["name"]
+                          == entry["name"]), fname)
+            return {"secret_id": _secret_id(entry["name"], title),
+                    "name": entry["name"], "title": title,
+                    "app": entry.get("app") or "",
+                    "field_label": fname, "field_el": fel,
+                    "submit_el": submit_el, "buttons": list(buttons)}
+    fname, fel = fields[0]
+    title = next((t for t in texts if t.strip() != fname), fname)
+    return {"secret_id": _secret_id("unknown:" + fname, title),
+            "name": None, "title": title, "app": "",
+            "field_label": fname, "field_el": fel,
+            "submit_el": submit_el, "buttons": list(buttons)}
+
+
+def _find_secrets(ax, root) -> List[Dict[str, Any]]:
+    """The smallest containers in the tree carrying a Secrets
+    card, in document order."""
+    out = []
+    for el in _subtree(ax, root):
+        if str(ax.attr(el, "AXRole") or "") in ("AXWindow", "AXApplication"):
+            continue
+        s = _secret_parts(ax, el)
+        if s is not None:
+            s["node"] = el
+            out.append(s)
+    return [s for s in out
+            if not any(q is not s and q["node"] in _subtree(ax, s["node"])
+                       for q in out)]
+
+
+def _secret_entry(secret: Dict[str, Any]) -> Dict[str, Any]:
+    """The scan entry for one Secrets card, in scan_tree's shape.
+    The raw text is empty by construction: nothing about a fill
+    may carry the value, and the entry is what _log writes."""
+    from app.services import grokbot_approvals as gate
+    sid = secret["secret_id"]
+    raw = {"kind": "secret",
+           "context_label": secret["title"], "text": "",
+           "source": None, "email": None, "slider": False,
+           "card_id": sid, "secret_name": secret.get("name"),
+           "field_label": secret.get("field_label") or "",
+           "title": secret["title"], "app": secret.get("app") or "",
+           "pick": "Submit"}
+    return {"card_id": sid, "raw": raw, "kind": "secret",
+            "button": "Submit", "pressed": False, "verified": False,
+            "readback": "", "reason": "", "queue_class": "secret",
+            "batch_total": None, "posts_today": gate.posts_today()}
+
+
+def _await_secret(entry: Dict[str, Any], secret: Dict[str, Any],
+                  reason: str) -> Dict[str, Any]:
+    """A Secrets card Xod leaves untouched: unknown name, or no
+    value stored. Nothing is typed and nothing is pressed; the
+    card is logged once per showing as secret_awaiting_owner."""
+    from app.services import grokbot_approvals as gate
+    sid = entry["card_id"]
+    entry["queue_class"] = "secret_awaiting"
+    entry["button"] = None
+    entry["reason"] = reason
+    if sid not in _state["secret_awaiting_ids"]:
+        _state["secret_awaiting_ids"].add(sid)
+        gate.log_secret_awaiting(secret.get("name") or
+                                 ("unknown:" + (secret.get("field_label") or "")),
+                                 secret["title"], secret.get("app") or "",
+                                 reason)
+    return entry
+
+
+def _fill_secret_tree(ax, secret: Dict[str, Any],
+                      press: bool = True) -> Dict[str, Any]:
+    """One Secrets card in the own walk: decided here, filled
+    here. The ladder mirrors a permission prompt (switch,
+    presence, dry run, approver stamp, press claim) minus the
+    social gates (a PIN is not post text) and minus the daily
+    post counter, which a fill never touches. The stored value
+    is set on the field and pressed Submit; it is never logged,
+    never put on the entry, never read back."""
+    from app.services import grokbot_approvals as gate
+    from app.services import grokbot_secrets
+    from app.services import muse_app as _core
+    sid = secret["secret_id"]
+    entry = _secret_entry(secret)
+    if sid in _state["secret_filled_ids"]:
+        entry["reason"] = "secret already filled for this showing"
+        return entry
+    if secret.get("name") is None:
+        return _await_secret(
+            entry, secret,
+            f"unknown secret '{secret.get('field_label')}': Xod holds "
+            f"no code under that name; left untouched for the owner")
+    value = grokbot_secrets.get_value(secret["name"])
+    if not value:
+        return _await_secret(
+            entry, secret,
+            f"no stored value for {secret['name']}: awaiting the "
+            f"owner entering it in Xod; left untouched")
+    if not _core.enabled():
+        entry["reason"] = "Muse approvals are off or paused"
+        _state["held"] += 1
+        return entry
+    if not _core.active():
+        entry["reason"] = "away mode: you're at this computer"
+        _state["held"] += 1
+        return entry
+    if not press or dry_run():
+        entry["decision"] = "would_fill"
+        entry["reason"] = ("dry run: would fill and press Submit"
+                           if dry_run() else
+                           "read-only scan: not filled")
+        return entry
+    if not _stamp_allows(entry, sid):
+        entry["reason"] = entry.get("reason") or "held by the approver"
+        _state["held"] += 1
+        return entry
+    if not _core._claim_press(sid):
+        entry["reason"] = "approval already attempted or paused"
+        return entry
+    try:
+        ax.set_attr(secret["field_el"], "AXValue", value)
+    except Exception as e:
+        entry["uncertain"] = True
+        entry["reason"] = (f"secret outcome unknown: the field could "
+                           f"not be set ({type(e).__name__})")
+        return entry
+    err = ax.perform(secret["submit_el"], "AXPress")
+    if err != 0:
+        entry["uncertain"] = True
+        entry["reason"] = f"secret outcome unknown: AXPress returned {err}"
+        entry["readback"] = "not verified: the press did not report success"
+        return entry
+    entry["pressed"] = True
+    entry["filled"] = True
+    _state["secrets"] += 1
+    _state["secret_filled_ids"].add(sid)
+    gate.log_secret_fill(secret["name"], secret["title"],
+                         secret.get("app") or "")
+    return entry
+
+
+def _find_unpressables(ax, root, card_nodes: List,
+                       prompts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Card-shaped groups with a Discard button and card text but
+    no button Xod may press (the quote card with no Post button):
+    classified, logged with their text, and stepped over — never
+    pressed, never blocking the queue behind them. Mirrors
+    _find_shells for the buttonless case."""
+    out = []
+    skip_els = set()
+    for n in card_nodes:
+        skip_els.update(_subtree(ax, n))
+    for p in prompts:
+        skip_els.update(_subtree(ax, p["node"]))
+    for el in _subtree(ax, root):
+        if el in skip_els or str(ax.attr(el, "AXRole") or "") in (
+                "AXWindow", "AXApplication"):
+            continue
+        texts, buttons = _card_parts(ax, el)
+        lows = [str(l).strip().casefold() for l in buttons]
+        if "discard" not in lows or len(texts) < 2:
+            continue
+        if _pick_grokbot_button(list(buttons)) is not None:
+            continue
+        if any(_FLIP_RE.match(t) for t in texts):
+            continue   # a flipped card is done, not unpressable
+        raw = _extract(texts, buttons)
+        raw["slider"] = False
+        raw["card_id"] = _card_id(raw["kind"], raw.get("context_label") or "",
+                                  raw["text"],
+                                  (raw.get("source") or {}).get("url") or "")
+        out.append({"node": el, "raw": raw})
+    return [o for o in out
+            if not any(p is not o and p["node"] in _subtree(ax, o["node"])
+                       for p in out)]
+
+
 # ------------------------------------------------------------------ extraction
 def _extract(texts: List[str], buttons: Dict[str, Any],
              fields: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
@@ -437,6 +801,8 @@ def _extract(texts: List[str], buttons: Dict[str, Any],
         kind = gate.KIND_POST
     elif context:
         kind = gate.KIND_REPLY
+    elif pick is None and link:
+        kind = gate.KIND_QUOTE   # a card shape with no pressable button
     else:
         kind = gate.KIND_POST
 
@@ -626,10 +992,38 @@ def _find_flips(ax, root) -> List[Dict[str, str]]:
     return flips
 
 
+def _norm_text(s: str) -> str:
+    return re.sub(r"\s+", " ", (s or "").casefold()).strip().rstrip("….").strip()
+
+
+def _flip_matches(draft: str, flip_texts: List[str]) -> bool:
+    """Does a flipped card's text prove it carries this draft? The
+    app truncates long card text in the tree (an ellipsis where the
+    draft runs on), so an exact match misses real flips and the
+    verified counter stayed at 0 through a morning of proven posts.
+    Accept a normalized exact match, or a truncation: one side a
+    prefix of the other with at least 24 characters of overlap —
+    long enough that two different drafts cannot collide."""
+    d = _norm_text(draft)
+    if not d:
+        return False
+    for t in flip_texts:
+        ft = _norm_text(t)
+        if not ft:
+            continue
+        if ft == d:
+            return True
+        if len(ft) >= 24 and d.startswith(ft):
+            return True
+        if len(d) >= 24 and ft.startswith(d):
+            return True
+    return False
+
+
 def _readback(ax, root, entry: Dict[str, Any]) -> (bool, str):
     """Re-read the window after a press. Verified only on proof:
-    the card flipped (a status group now carries its exact text
-    under Posted / Replied to), or the card is gone from the tree.
+    the card flipped (a status group now carries its text under
+    Posted / Replied to), or the card is gone from the tree.
     Still showing unchanged = unverified, never done."""
     cid = entry["card_id"]
     nodes = _find_card_nodes(ax, root)
@@ -640,7 +1034,8 @@ def _readback(ax, root, entry: Dict[str, Any]) -> (bool, str):
                     raw["text"], (raw.get("source") or {}).get("url") or "") == cid:
             return False, "card still showing unchanged after the press"
     for flip in _find_flips(ax, root):
-        if entry["raw"]["text"] and entry["raw"]["text"] in flip["texts"]:
+        if entry["raw"]["text"] and _flip_matches(entry["raw"]["text"],
+                                                  flip["texts"]):
             return True, f"card flipped: {flip['head']}"
     return True, "card gone from the tree after the press"
 
@@ -722,6 +1117,71 @@ def _find_shells(ax, root, card_nodes: List) -> List[Dict[str, Any]]:
                        for p in out)]
 
 
+# ------------------------------------------------------- pressing a prompt
+def _press_prompt_tree(ax, prompt: Dict[str, Any],
+                       press: bool = True) -> Dict[str, Any]:
+    """One tool-permission prompt in the own walk: decided here,
+    pressed here. The ladder mirrors a card press (switch,
+    presence, dry run, approver stamp, press claim) minus the
+    social gates — a permission press carries no post content —
+    and minus the daily post counter, which it never touches.
+    Only the prompt's Always allow button can be pressed; Deny
+    and Allow once are not candidates on any path."""
+    from app.services import grokbot_approvals as gate
+    from app.services import muse_app as _core
+    pid_ = prompt["prompt_id"]
+    raw = {"kind": "tool_permission",
+           "context_label": prompt["title"], "text": prompt["subtitle"],
+           "source": None, "email": None, "slider": False,
+           "card_id": pid_, "tool": prompt["tool"],
+           "title": prompt["title"], "subtitle": prompt["subtitle"],
+           "pick": "Always allow"}
+    entry: Dict[str, Any] = {"card_id": pid_, "raw": raw,
+                             "kind": "tool_permission",
+                             "button": "Always allow",
+                             "pressed": False, "verified": False,
+                             "readback": "", "reason": "",
+                             "queue_class": "permission",
+                             "batch_total": None,
+                             "posts_today": gate.posts_today()}
+    if pid_ in _state["perm_pressed_ids"]:
+        entry["reason"] = "permission already granted for this prompt"
+        return entry
+    if not _core.enabled():
+        entry["reason"] = "Muse approvals are off or paused"
+        _state["held"] += 1
+        return entry
+    if not _core.active():
+        entry["reason"] = "away mode: you're at this computer"
+        _state["held"] += 1
+        return entry
+    if not press or dry_run():
+        entry["decision"] = "would_press"
+        entry["reason"] = ("dry run: would press Always allow"
+                           if dry_run() else
+                           "read-only scan: not pressed")
+        return entry
+    if not _stamp_allows(entry, pid_):
+        entry["reason"] = entry.get("reason") or "held by the approver"
+        _state["held"] += 1
+        return entry
+    if not _core._claim_press(pid_):
+        entry["reason"] = "approval already attempted or paused"
+        return entry
+    err = ax.perform(prompt["always_el"], "AXPress")
+    if err != 0:
+        entry["uncertain"] = True
+        entry["reason"] = f"permission outcome unknown: AXPress returned {err}"
+        entry["readback"] = "not verified: the press did not report success"
+        return entry
+    entry["pressed"] = True
+    _state["permissions"] += 1
+    _state["perm_pressed_ids"].add(pid_)
+    gate.log_tool_permission(prompt["tool"], prompt["title"],
+                             prompt["subtitle"])
+    return entry
+
+
 # ------------------------------------------------------------------ one tree (own walk)
 def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     """Find Grok Bot cards in one tree, gate them, press the ones the
@@ -736,6 +1196,28 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     sliders = _carousel_sliders(ax, root, nodes)
     batch_total = _batch_total(ax, root)
     present = set()
+    for secret in _find_secrets(ax, root):
+        # Secrets first: a code Bible is waiting on gates the
+        # prompts and cards behind it, so it is filled (or logged
+        # as awaiting the owner) before anything else in this
+        # tree is decided. The pass re-enumerates after the fill.
+        present.add(secret["secret_id"])
+        entry = _fill_secret_tree(ax, secret, press=press)
+        entry["batch_total"] = batch_total
+        entries.append(entry)
+        _log(entry)
+    prompts = _find_prompts(ax, root)
+    for prompt in prompts:
+        # Prompts first: a permission prompt gates the cards
+        # behind it, so it is granted (or held) before any card
+        # in this tree is decided. The pass re-enumerates after
+        # the press, and the surfaced card is then worked by the
+        # normal card flow with every gate.
+        present.add(prompt["prompt_id"])
+        entry = _press_prompt_tree(ax, prompt, press=press)
+        entry["batch_total"] = batch_total
+        entries.append(entry)
+        _log(entry)
     for node in nodes:
         texts, buttons = _card_parts(ax, node)
         raw = _extract(texts, buttons, _card_fields_ax(ax, node))
@@ -836,6 +1318,24 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
                  "posts_today": gate.posts_today()}
         entries.append(entry)
         _log(entry)
+    for unp in _find_unpressables(ax, root, nodes, prompts):
+        raw = unp["raw"]
+        cid = raw["card_id"]
+        present.add(cid)
+        if cid not in _state["logged_ids"]:
+            _state["unpressable"] += 1
+        entry = {"card_id": cid, "raw": raw, "kind": raw["kind"],
+                 "button": None, "pressed": False, "verified": False,
+                 "readback": "", "queue_class": "unpressable",
+                 "reason": "no Post / Reply / Send button on this card: "
+                           "logged with its text and stepped over",
+                 "batch_total": batch_total,
+                 "posts_today": gate.posts_today()}
+        entries.append(entry)
+        _log(entry)
+    _state["perm_pressed_ids"] &= present
+    _state["secret_filled_ids"] &= present
+    _state["secret_awaiting_ids"] &= present
     for stale in [i for i in _state["pressed_ids"] if i not in present]:
         _state["pressed_ids"].discard(stale)   # showing ended; a new showing may press
         if stale in _state["verified_ids"]:
@@ -967,6 +1467,158 @@ def _partner_press_card(raw: Dict[str, Any], skip_ids: Optional[set],
     return entry
 
 
+def _partner_press_prompt(raw: Dict[str, Any], skip_ids: Optional[set],
+                          want_front: bool, away: bool) -> Dict[str, Any]:
+    """One tool-permission prompt of a Partner Grok Bot scan,
+    decided here and pressed through the Partner:
+    _partner_press_card's ladder minus the social gates and the
+    post counter (a permission press carries no content and is
+    not a post). Only Always allow is ever requested."""
+    from app.services import grokbot_approvals as gate
+    from app.services import muse_app as _core
+    from app.services import partner_client
+    pid_ = raw.get("prompt_id") or ""
+    nraw = {"kind": "tool_permission",
+            "context_label": raw.get("title") or "",
+            "text": raw.get("subtitle") or "",
+            "source": None, "email": None, "slider": False,
+            "card_id": pid_, "tool": raw.get("tool") or "",
+            "title": raw.get("title") or "",
+            "subtitle": raw.get("subtitle") or "",
+            "pick": "Always allow"}
+    entry: Dict[str, Any] = {"card_id": pid_, "raw": nraw,
+                             "kind": "tool_permission",
+                             "button": "Always allow",
+                             "pressed": False, "verified": False,
+                             "readback": "", "reason": "",
+                             "queue_class": "permission",
+                             "batch_total": raw.get("batch_total"),
+                             "posts_today": gate.posts_today()}
+    try:
+        if pid_ in (skip_ids or set()) or pid_ in _state["perm_pressed_ids"]:
+            entry["reason"] = "permission already granted for this prompt"
+            return entry
+        if dry_run():
+            entry["decision"] = "would_press"
+            entry["reason"] = "dry run: not pressed (test mode)"
+            return entry
+        if pid_ in _core._pending_presses():
+            entry["reason"] = "approval already attempted: waiting for prompt to disappear"
+            return entry
+        if not _core.active():
+            entry["reason"] = "approval paused or user presence changed"
+            return entry
+        if not _stamp_allows(entry, pid_):
+            return entry   # the stamp held: entry['reason'] says which
+        if not _core._claim_press(pid_):
+            entry["reason"] = "approval already attempted or paused"
+            return entry
+        r = partner_client.grokbot_press_prompt(pid_, front=want_front,
+                                                away=away)
+        if r is None:
+            entry["reason"] = "permission outcome unknown: check Grok Bot before retrying"
+            entry["uncertain"] = True
+            return entry
+        if r.get("trusted") is False or r.get("_status"):
+            entry["reason"] = "partner press refused: the Partner is not trusted"
+            entry["uncertain"] = True
+            return entry
+        entry["pressed"] = bool(r.get("pressed")) \
+            and r.get("button") == "Always allow"
+        if not entry["pressed"]:
+            entry["reason"] = r.get("reason") or "press failed"
+            entry["uncertain"] = True
+            return entry
+        _state["permissions"] += 1
+        _state["perm_pressed_ids"].add(pid_)
+        gate.log_tool_permission(nraw["tool"], nraw["title"],
+                                 nraw["subtitle"])
+    except Exception as e:
+        # One prompt's failure is its own alone (the queue rule).
+        entry["reason"] = f"press failed for this prompt: {str(e)[:120]}"
+        entry["press_error"] = True
+        logger.warning(f"grokbot queue: prompt {pid_} failed in isolation: {e}")
+    return entry
+
+
+def _partner_fill_secret(raw: Dict[str, Any], skip_ids: Optional[set],
+                         want_front: bool, away: bool) -> Dict[str, Any]:
+    """One Secrets card of a Partner Grok Bot scan, decided here
+    and filled through the Partner: _partner_press_prompt's
+    ladder, with the stored value resolved here (the Partner only
+    fills and presses Submit). An unknown name, or a known name
+    with no stored value, is left untouched and logged
+    secret_awaiting_owner — Xod never guesses a code. The value
+    crosses to the Partner in the fill call's body only; it is
+    never logged and never put on the entry."""
+    from app.services import grokbot_approvals as gate
+    from app.services import grokbot_secrets
+    from app.services import muse_app as _core
+    from app.services import partner_client
+    secret = {"secret_id": raw.get("secret_id") or "",
+              "name": raw.get("name"), "title": raw.get("title") or "",
+              "app": raw.get("app") or "",
+              "field_label": raw.get("field_label") or ""}
+    entry = _secret_entry(secret)
+    sid = secret["secret_id"]
+    try:
+        if sid in (skip_ids or set()) or sid in _state["secret_filled_ids"]:
+            entry["reason"] = "secret already filled for this showing"
+            return entry
+        if secret["name"] is None:
+            return _await_secret(
+                entry, secret,
+                f"unknown secret '{secret['field_label']}': Xod holds "
+                f"no code under that name; left untouched for the owner")
+        value = grokbot_secrets.get_value(secret["name"])
+        if not value:
+            return _await_secret(
+                entry, secret,
+                f"no stored value for {secret['name']}: awaiting the "
+                f"owner entering it in Xod; left untouched")
+        if dry_run():
+            entry["decision"] = "would_fill"
+            entry["reason"] = "dry run: not filled (test mode)"
+            return entry
+        if sid in _core._pending_presses():
+            entry["reason"] = "approval already attempted: waiting for card to disappear"
+            return entry
+        if not _core.active():
+            entry["reason"] = "approval paused or user presence changed"
+            return entry
+        if not _stamp_allows(entry, sid):
+            return entry   # the stamp held: entry['reason'] says which
+        if not _core._claim_press(sid):
+            entry["reason"] = "approval already attempted or paused"
+            return entry
+        r = partner_client.grokbot_fill_secret(sid, value,
+                                               front=want_front, away=away)
+        if r is None:
+            entry["reason"] = "secret outcome unknown: check Grok Bot before retrying"
+            entry["uncertain"] = True
+            return entry
+        if r.get("trusted") is False or r.get("_status"):
+            entry["reason"] = "partner fill refused: the Partner is not trusted"
+            entry["uncertain"] = True
+            return entry
+        if not r.get("filled"):
+            entry["reason"] = r.get("reason") or "fill failed"
+            entry["uncertain"] = True
+            return entry
+        entry["pressed"] = True
+        entry["filled"] = True
+        _state["secrets"] += 1
+        _state["secret_filled_ids"].add(sid)
+        gate.log_secret_fill(secret["name"], secret["title"],
+                             secret["app"])
+    except Exception as e:
+        # One secret's failure is its own alone (the queue rule).
+        entry["reason"] = f"fill failed for this secret: {str(e)[:120]}"
+        entry["press_error"] = True
+        logger.warning(f"grokbot queue: secret {sid} failed in isolation: {e}")
+    return entry
+
+
 def _partner_readback(again: Optional[Dict[str, Any]],
                       entry: Dict[str, Any]) -> (bool, str):
     """The Partner-hand read-back: re-scan and apply the same proof
@@ -1002,20 +1654,55 @@ def _partner_scan_press(skip_ids: Optional[set] = None,
     if not first or first.get("trusted") is False or first.get("_status"):
         return None
     raws = first.get("cards") or []
+    scan_src = first
     if not want_front and not dry_run() and any(
             c.get("button") is None and not c.get("expired") for c in raws):
         second = partner_client.grokbot_scan(front=True)
         if second and second.get("trusted") is not False \
                 and not second.get("_status"):
             raws, want_front = second.get("cards") or [], True
+            scan_src = second
     away = bool((_core._state.get("away_now") or {}).get("away")) \
         if _core.mode() == "away" else False
     entries = []
+    for sraw in scan_src.get("secrets") or []:
+        # Secrets first, as in the own walk: the code gates the
+        # prompts and cards behind it.
+        e = _partner_fill_secret(sraw, skip_ids, want_front, away)
+        e.setdefault("batch_total", first.get("batch_total"))
+        entries.append(e)
+        _log(e)
+    for praw in scan_src.get("prompts") or []:
+        # Prompts first, as in the own walk: the card behind a
+        # prompt surfaces only once the prompt is granted, and
+        # scan()'s re-enumeration then works it with every gate.
+        e = _partner_press_prompt(praw, skip_ids, want_front, away)
+        e.setdefault("batch_total", first.get("batch_total"))
+        entries.append(e)
+        _log(e)
     for raw in raws:
         e = _partner_press_card(raw, skip_ids, want_front, away)
         e.setdefault("batch_total", first.get("batch_total"))
         entries.append(e)
         _log(e)
+    for unp in scan_src.get("unpressables") or []:
+        if unp.get("card_id") and unp["card_id"] not in _state["logged_ids"]:
+            _state["unpressable"] += 1
+        entries.append({"card_id": unp.get("card_id") or "",
+                        "raw": {"kind": unp.get("kind") or "post",
+                                "context_label": unp.get("context_label") or "",
+                                "text": unp.get("text") or "",
+                                "source": None, "email": None,
+                                "slider": False,
+                                "card_id": unp.get("card_id") or ""},
+                        "kind": unp.get("kind") or "post",
+                        "button": None, "pressed": False, "verified": False,
+                        "readback": "", "queue_class": "unpressable",
+                        "reason": "no Post / Reply / Send button on this "
+                                  "card: logged with its text and "
+                                  "stepped over",
+                        "batch_total": first.get("batch_total"),
+                        "posts_today": 0})
     for flip_shell in first.get("shells") or []:
         entries.append({"card_id": flip_shell.get("card_id") or "",
                         "raw": {"kind": flip_shell.get("kind") or "reply",
@@ -1073,12 +1760,95 @@ def scan() -> Dict[str, Any]:
     return _scan_own(pid)
 
 
+WAKE_AFTER_STILL_SCANS = 24   # ~2 min of identical trees at BACKSTOP_SEC
+WAKE_MIN_INTERVAL = 600.0     # at most one wake per 10 min
+
+
+def _tree_fingerprint(ax, root) -> str:
+    """A hash of everything in the tree that would change if the app
+    rendered anything new: static texts, button labels, links."""
+    import hashlib
+    h = hashlib.sha256()
+    for el in _subtree(ax, root):
+        role = str(ax.attr(el, "AXRole") or "")
+        if role in ("AXStaticText", "AXButton", "AXLink", "AXHeading",
+                    "AXTextArea", "AXTextField"):
+            h.update(role.encode())
+            h.update((_label(ax, el) or "").encode())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
+def _note_still_tree(fp: str, now: float) -> bool:
+    """Track consecutive identical trees; True when a wake is due.
+    A live-but-idle window also reads identical, so the wake itself
+    is harmless and throttled (see _wake_window)."""
+    if fp == _state.get("last_fingerprint"):
+        _state["still_scans"] = int(_state.get("still_scans") or 0) + 1
+    else:
+        _state["last_fingerprint"] = fp
+        _state["still_scans"] = 0
+    if _state["still_scans"] >= WAKE_AFTER_STILL_SCANS \
+            and now - float(_state.get("last_wake") or 0) >= WAKE_MIN_INTERVAL:
+        _state["last_wake"] = now
+        _state["still_scans"] = 0
+        _state["wakes"] = int(_state.get("wakes") or 0) + 1
+        return True
+    return False
+
+
+def _wake_window(pid: int) -> bool:
+    """Nudge a backgrounded Grok Bot window awake. Chromium freezes
+    a window's accessibility tree while the app sits in the
+    background, so cards that arrive then are invisible to the
+    watcher — the 2026-12-03 6:30 PM slot sat unpressed until a
+    scroll in the window woke the tree, and both cards pressed
+    within seconds. A net-zero scroll posted straight to the pid
+    wakes the renderer without stealing focus or moving anything."""
+    try:
+        import Quartz
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID)
+        target = None
+        for w in wins or []:
+            if int(w.get("kCGWindowOwnerPID") or 0) != pid:
+                continue
+            b = w.get("kCGWindowBounds") or {}
+            area = float(b.get("Width") or 0) * float(b.get("Height") or 0)
+            if area and (target is None or area > target[0]):
+                target = (area, b)
+        if target is None:
+            return False
+        b = target[1]
+        cx = float(b.get("X") or 0) + float(b.get("Width") or 0) / 2.0
+        cy = float(b.get("Y") or 0) + float(b.get("Height") or 0) / 2.0
+        for delta in (1, -1):
+            ev = Quartz.CGEventCreateScrollWheelEvent(
+                None, Quartz.kCGScrollEventUnitLine, 1, delta)
+            if ev is None:
+                return False
+            Quartz.CGEventSetLocation(ev, Quartz.CGPointMake(cx, cy))
+            Quartz.CGEventPostToPid(pid, ev)
+        return True
+    except Exception:
+        return False
+
+
 def _scan_own(pid: int) -> Dict[str, Any]:
     ax = _ax_api()
     if not ax.trusted():
         raise PermissionError("Xod needs Accessibility access to press buttons "
                               "in the Grok Bot app (not in effect: the grant "
                               "may be stale after an app update)")
+    if not dry_run():
+        try:
+            fp = _tree_fingerprint(ax, ax.create_app(pid))
+            if _note_still_tree(fp, time.time()):
+                if _wake_window(pid):
+                    logger.info("Grok Bot card watcher: woke a still window")
+                    time.sleep(0.8)
+        except Exception:
+            pass
     by_id: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     presses = 0
@@ -1123,6 +1893,16 @@ def _scan_own(pid: int) -> Dict[str, Any]:
 
 
 # ------------------------------------------------------------------ status + watcher
+def _stored_secret_names() -> List[str]:
+    """Stored secret NAMES for the status surface (never values):
+    the only secret-shaped thing status may carry."""
+    try:
+        from app.services import grokbot_secrets
+        return grokbot_secrets.stored_names()
+    except Exception:
+        return []
+
+
 def _task_running(task: Any) -> bool:
     if task is None:
         return False
@@ -1142,10 +1922,22 @@ def status() -> Dict[str, Any]:
             "seen": _state["seen"], "pressed": _state["pressed"],
             "verified": _state["verified"], "held": _state["held"],
             "gate_blocked": _state["gate_blocked"], "turbo": _state["turbo"],
+            "permissions_pressed": _state["permissions"],
+            "unpressable": _state["unpressable"],
+            "secrets_filled": _state["secrets"],
+            "wakes": _state.get("wakes", 0),
+            "secrets_stored": _stored_secret_names(),
             "policy": "the Muse approval presser, on Grok Bot's window: "
                       "gates first (privacy, thread cap, daily counter), "
                       "Discard never pressed, slider reply cards hit as "
-                      "Reply (Turbo), a press counts only on window read-back",
+                      "Reply (Turbo), Bible's tool-permission prompts "
+                      "granted with Always allow (never Deny, never a "
+                      "post, never counted), Secrets cards filled from "
+                      "the owner's stored codes and submitted (never a "
+                      "post, never counted, values never shown), "
+                      "buttonless cards logged "
+                      "as unpressable and stepped over, a press counts "
+                      "only on window read-back",
             "last": _state["last"], "error": _state.get("error")}
 
 
@@ -1158,7 +1950,10 @@ async def _watch() -> None:
                 await asyncio.to_thread(scan)
                 _state["error"] = None
         except Exception as e:
-            _state["error"] = f"Can't reach Grok Bot's cards: {str(e)[:200]}"
+            if "platform" in str(e) or "backend" in str(e):
+                _state["error"] = "waiting for the desktop backend to come up"
+            else:
+                _state["error"] = f"Can't reach Grok Bot's cards: {str(e)[:200]}"
             logger.warning(f"Grok Bot card watcher: {e}")
         await asyncio.sleep(BACKSTOP_SEC)
 
@@ -1215,9 +2010,12 @@ def start() -> None:
     from app.services import run_mode
     if run_mode.skip("muse_app"):
         return
-    from app.services import muse_backends as _backends
-    if _backends.backend() is None:
-        return   # Grok Bot is a Mac app; no surface where there's no backend
+    # No backend check here: at app boot _apply can run before the
+    # accessibility backend exists, and the old early return left the
+    # watcher dead until someone re-applied the setting by hand
+    # (2026-12-03 boot race: watching stayed false, seen stayed 0).
+    # The watch loop retries forever, so starting now and letting the
+    # first scans fail soft until the backend arrives is the fix.
     with _start_lock:
         if _task_running(_state.get("task")):
             return

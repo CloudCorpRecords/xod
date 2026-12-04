@@ -437,6 +437,10 @@ def register_routes(app) -> None:
         destination_url: Optional[str] = None
         sent_ref: Optional[str] = None
 
+    class SecretIn(BaseModel):
+        name: str
+        value: str
+
     @app.post("/api/grokbot/cards")
     async def grokbot_submit(req: CardIn):
         payload = req.model_dump()
@@ -473,3 +477,26 @@ def register_routes(app) -> None:
     @app.get("/api/grokbot/status")
     async def grokbot_status():
         return BRIDGE.status()
+
+    @app.get("/api/grokbot/secrets")
+    async def grokbot_secrets_list():
+        """The codes Xod can fill for Bible (services/
+        grokbot_secrets.py): registry names, labels, and whether
+        a value is stored. Names only — a value is never read
+        back out through any surface."""
+        from app.services import grokbot_secrets
+        return {"secrets": grokbot_secrets.describe()}
+
+    @app.post("/api/grokbot/secrets")
+    async def grokbot_secrets_set(req: SecretIn):
+        """The owner's one-time entry of a code, inside Xod. The
+        value goes straight into the Keychain-backed store; the
+        answer carries the name and the stored flag, never the
+        value. An empty value removes the stored code."""
+        from app.services import grokbot_secrets
+        try:
+            grokbot_secrets.set_value(req.name, req.value)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"name": req.name,
+                "stored": grokbot_secrets.has_value(req.name)}

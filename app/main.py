@@ -2345,6 +2345,16 @@ async def mail_draft_reply(mid: str):
     return await _mail_call(agent_mail.draft_reply)(mid)
 
 
+# ---- Grokbot bridge (services/grokbot_bridge.py): REAL approval cards for
+# Grok Bot / Bible. A card drawn in a chat executes nothing; a card submitted
+# here is gated, decided by the owner's tap, and only then dispatched —
+# email through agent_mail.send (bound in the bridge), X cards to Grok's
+# queue only. Contract: GROKBOT-BRIDGE.md at the tree root.
+from app.services import grokbot_bridge as _grokbot_bridge  # noqa: E402
+
+_grokbot_bridge.register_routes(app)
+
+
 @app.get("/api/mail/contacts")
 async def mail_contacts():
     from app.services import agent_mail
@@ -3908,6 +3918,16 @@ async def _watch_muse_app():
     if run_mode.skip("muse_app"):
         return
     muse_app.start()
+    try:
+        # Arm the sibling watchers (Grok Bot cards, chat options,
+        # Chrome surface) from the persisted switch at boot.
+        # _apply() is what set_mode() runs on a mode change; boot
+        # previously never called it, so the siblings stayed dark
+        # until the owner re-applied the mode (the Grok Bot
+        # watcher no-op wart fixed in 1.1.64).
+        muse_app._apply()
+    except Exception:
+        pass
 
 
 _xod_network_task = None

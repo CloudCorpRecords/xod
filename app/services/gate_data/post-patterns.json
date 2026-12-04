@@ -1,0 +1,61 @@
+{
+  "built": "2026-11-25",
+  "categories": {
+    "health-sexual": [
+      "planned\\s*parenthood",
+      "(?<![:\\w])stis?(?![\\w:])",
+      "(?<![:\\w])stds?(?![\\w:])",
+      "sexually transmitted",
+      "sexual health",
+      "sti screening",
+      "std test(ing)?",
+      "\\bhiv\\b",
+      "syphilis",
+      "chlamydia",
+      "gonorrhea",
+      "genital",
+      "sexual dysfunction"
+    ],
+    "personal-health": [
+      "wellbutrin",
+      "antidepressant",
+      "anti-anger medication",
+      "my medication",
+      "my prescription",
+      "my therapist",
+      "my psychiatrist",
+      "my doctor said",
+      "doctor appointment",
+      "clinic appointment",
+      "screening appointment",
+      "my diagnosis",
+      "diagnosed with"
+    ],
+    "personal-life": [
+      "my girlfriend",
+      "my boyfriend",
+      "date night",
+      "i'?m dating",
+      "we broke up",
+      "my dating life",
+      "my relationship with",
+      "my sex",
+      "in (my|the) bank account",
+      "bank balance",
+      "i have \\$[0-9]",
+      "i'?m broke",
+      "my rent is",
+      "my home address",
+      "where i live is"
+    ],
+    "sexuality-and-sex-life": [
+      "sex life",
+      "my sexuality",
+      "\\bsexuality\\b",
+      "hooked up with",
+      "hooking up with",
+      "my sex drive",
+      "libido"
+    ]
+  }
+}

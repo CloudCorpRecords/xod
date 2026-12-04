@@ -103,6 +103,11 @@ class FakeAX:
             self.on_press(self, el)
         return 0
 
+    def set_attr(self, el, name, value):
+        if name == "AXValue":
+            el.value = value
+        return None
+
 
 def flip_to(status_text):
     """A press hook: the pressed button's card group loses its
@@ -163,7 +168,17 @@ def window(*kids):
 
 # ---------------------------------------------------------------- setup
 from app.services import grokbot_app, grokbot_approvals as gate, muse_app  # noqa: E402
+from app.services import grokbot_secrets  # noqa: E402
 from app.services.storage import set_setting  # noqa: E402
+
+# The secrets store is a fake in-memory dict; the dummy value below
+# exists ONLY in this test file and must never appear in any log,
+# entry, or status the code produces (asserted in the secrets
+# sections at the end of this suite).
+DUMMY_PIN = "TESTPIN-49381267"
+secrets_store = {"CHAT_PIN": DUMMY_PIN}
+grokbot_secrets._get_fn = lambda n: secrets_store.get(n, "")  # noqa: E731
+grokbot_secrets._set_fn = lambda n, v: secrets_store.__setitem__(n, v)  # noqa: E731
 
 grokbot_app.READBACK_DELAY = 0
 set_setting("muse_auto_approve", "always")
@@ -182,10 +197,14 @@ def reset():
     set_setting("muse_pending_presses", "[]")   # the shared intent journal
     muse_app._state["reviews"].clear()
     muse_app._state["pressed_ids"].clear()
-    for k in ("seen", "pressed", "verified", "held", "gate_blocked", "turbo"):
+    for k in ("seen", "pressed", "verified", "held", "gate_blocked", "turbo",
+              "permissions", "unpressable", "secrets"):
         grokbot_app._state[k] = 0
-    for k in ("pressed_ids", "verified_ids", "shell_seen", "logged_ids"):
+    for k in ("pressed_ids", "verified_ids", "shell_seen", "logged_ids",
+              "perm_pressed_ids", "secret_filled_ids", "secret_awaiting_ids"):
         grokbot_app._state[k] = set()
+    secrets_store.clear()
+    secrets_store["CHAT_PIN"] = DUMMY_PIN
     grokbot_app._state["last"] = None
     grokbot_app._partner_ok_fn = None
     grokbot_app._pid_fn = None
@@ -456,10 +475,273 @@ check(mail.get("body") == MAIL_BODY,
       "body read from the Message field, not the transcript text")
 check(e["pressed"] and e["verified"], "deep Mail card pressed and verified")
 
+print("== tool-permission prompt: Always allow pressed, logged, no post counted ==")
+reset()
+PROMPT_A_SUB = "Post a reply in the X (default) MCP server"
+prompt_a = G(T("X (default)"), T("Allow Bible to send from X (default)?"),
+             T(PROMPT_A_SUB), B("Deny"), B("Always allow"), B("Allow once"))
+ax = FakeAX(window(prompt_a))
+entries = grokbot_app.scan_tree(ax, ax.root)
+check([el.label for el in ax.pressed] == ["Always allow"],
+      "only Always allow was pressed (never Deny, never Allow once)")
+perm = [e for e in entries if e["queue_class"] == "permission"]
+check(len(perm) == 1 and perm[0]["pressed"], "the prompt entry records the press")
+check(perm[0]["card_id"] == grokbot_app._prompt_id("X (default)", PROMPT_A_SUB),
+      "the prompt id is the shared tool+subtitle hash")
+check(grokbot_app._state["permissions"] == 1, "the permission counter ticked")
+rows = gate.read_decisions()
+perm_rows = [r for r in rows if r["decision"] == "tool_permission_allow"]
+check(len(perm_rows) == 1
+      and "Allow Bible to send from X (default)?" in perm_rows[0]["detail"]
+      and perm_rows[0]["text"] == PROMPT_A_SUB,
+      "the grant is logged with the prompt's title and subtitle")
+check(gate.tool_permissions_today() == 1, "tool_permissions_today counts the grant")
+check(not any(r["decision"] in ("tap_post", "tap_reply", "verified")
+              for r in rows),
+      "a permission press is not a post: no tap or verified rows, "
+      "the daily post counter never sees it")
+
+print("== an unknown tool's prompt is never pressed ==")
+reset()
+prompt_unknown = G(T("Allow Bible to send from SomeTool (default)?"),
+                   T("Post a reply in the SomeTool (default) MCP server"),
+                   B("Deny"), B("Always allow"), B("Allow once"))
+ax = FakeAX(window(prompt_unknown))
+entries = grokbot_app.scan_tree(ax, ax.root)
+check(ax.pressed == [] and entries == [],
+      "a prompt for an unlisted tool is not eligible and not pressed")
+check(gate.read_decisions() == [], "nothing logged for the ineligible prompt")
+
+print("== prompt-then-card: the grant surfaces the card, the card is gated and pressed ==")
+reset()
+JAY_CONTEXT = "Reply to Jay Alammar on NeurIPS research questions:"
+JAY_SOURCE = ("what are the open research questions everyone at NeurIPS "
+              "is circling this year?")
+JAY_TEXT = ("the ones i keep hearing: how do we evaluate agents on "
+            "long-horizon tasks without the benchmark leaking into "
+            "training?")
+jay_card = G(T(JAY_CONTEXT), T("Jay Alammar"), T("@JayAlammar"),
+             T("3h"), T(JAY_SOURCE), T("Replying to @JayAlammar"),
+             T(JAY_TEXT))
+prompt_b = G(T("Allow Bible to send from X (default)?"),
+             T("Draft reply to @JayAlammar's NeurIPS research-questions "
+               "thread as an X (default) approval card"),
+             B("Deny"), B("Always allow"), B("Allow once"))
+ax = FakeAX(window(G(prompt_b, jay_card)))
+
+
+def reveal_then_flip(ax_, el):
+    if el.label == "Always allow":
+        # the prompt dismisses and the card behind it renders its buttons
+        for b in (B("Discard"), B("Reply")):
+            b.parent = jay_card
+            jay_card.kids.append(b)
+    elif el.label == "Reply":
+        flip_to("Replied to @JayAlammar")(ax_, el)
+
+
+ax.on_press = reveal_then_flip
+entries1 = grokbot_app.scan_tree(ax, ax.root)
+check([el.label for el in ax.pressed] == ["Always allow"],
+      "pass 1 presses the grant and nothing else")
+check(not any(r["decision"] in ("tap_reply", "verified")
+              for r in gate.read_decisions()),
+      "pass 1: the card behind the prompt is not pressed yet")
+entries2 = grokbot_app.scan_tree(ax, ax.root)   # scan()'s re-enumeration, by hand
+check([el.label for el in ax.pressed] == ["Always allow", "Reply"],
+      "pass 2 presses the surfaced card's Reply; the grant is not re-pressed")
+jay = [e for e in entries2 if e["kind"] == "reply"]
+check(len(jay) == 1 and jay[0]["pressed"] and jay[0]["verified"],
+      "the surfaced card is pressed and verified on its flip")
+rows = gate.read_decisions()
+check(len([r for r in rows if r["decision"] == "verified"]) == 1,
+      "the daily counter ticks exactly once, for the card")
+check(len([r for r in rows if r["decision"] == "tool_permission_allow"]) == 1
+      and gate.tool_permissions_today() == 1,
+      "the grant stayed a single non-post row")
+
+print("== a quote card with no Post button: logged unpressable, queue moves on ==")
+reset()
+TORL_TEXT = ("grade the answer, not the stumbles. ToRL tried a -0.5 "
+             "penalty for tool calls whose code won't run, on top of "
+             "+1/-1 for the final answer. it didn't help.")
+TORL_LINK = "https://x.com/cwolferesearch/status/2127933521616400555"
+torl_card = G(T("Post"), T("@Cloudtheboi"), T(TORL_TEXT), T(TORL_LINK),
+              B("Discard"))
+ax = FakeAX(window(G(torl_card, rl_card())))
+ax.on_press = flip_to("Posted")
+entries = grokbot_app.scan_tree(ax, ax.root)
+unp = [e for e in entries if e["queue_class"] == "unpressable"]
+check(len(unp) == 1 and unp[0]["raw"]["text"] == TORL_TEXT,
+      "the buttonless quote card is classified unpressable with its text")
+check(unp[0]["kind"] == "quote_post" and unp[0]["button"] is None,
+      "it reads as a quote post with no pressable button")
+check(grokbot_app._state["unpressable"] == 1, "the unpressable counter ticked")
+quote_e = by_kind(entries, "quote_post")
+posted = [e for e in quote_e if e["pressed"]]
+check(len(posted) == 1 and [el.label for el in ax.pressed] == ["Post"],
+      "the good card behind it was still pressed; Discard never was")
+
+print("== secrets card: a stored CHAT_PIN is filled and submitted ==")
+reset()
+
+
+def secret_field(name):
+    el = El("AXTextField")
+    el.desc = name
+    el.value = ""
+    return el
+
+
+PIN_FIELD = secret_field("CHAT_PIN")
+pin_card = G(T("Secrets"), T("X Chat PIN"),
+             T("Unlocks your encrypted X DMs so I can draft the message to Max."),
+             T("CHAT_PIN"), PIN_FIELD, B("Submit"))
+ax = FakeAX(window(pin_card))
+entries = grokbot_app.scan_tree(ax, ax.root)
+sec = [e for e in entries if e["kind"] == "secret"]
+check(len(sec) == 1 and sec[0].get("filled") and sec[0]["pressed"],
+      "the CHAT_PIN card is detected and filled")
+check(PIN_FIELD.value == DUMMY_PIN, "the field was set from the stored code")
+check([el.label for el in ax.pressed] == ["Submit"],
+      "Submit was pressed, and nothing else")
+check(sec[0]["card_id"] == grokbot_app._secret_id("CHAT_PIN", "X Chat PIN")
+      == gate.secret_id("CHAT_PIN", "X Chat PIN"),
+      "the secret id is the shared name+title hash")
+check(grokbot_app._state["secrets"] == 1, "the secrets counter ticked")
+rows = gate.read_decisions()
+fill_rows = [r for r in rows if r["decision"] == "secret_fill"]
+check(len(fill_rows) == 1 and fill_rows[0]["secret_name"] == "CHAT_PIN"
+      and fill_rows[0]["app"] == "X" and fill_rows[0]["text"] == "",
+      "secret_fill logged with the name and app, and no text")
+check(gate.secrets_filled_today() == 1, "secrets_filled_today counts the fill")
+check(not any(r["decision"] in ("tap_post", "tap_reply", "verified")
+              for r in rows),
+      "a fill is not a post: no tap or verified rows, the daily post "
+      "counter never sees it")
+import json as _json  # noqa: E402
+check(DUMMY_PIN not in _json.dumps(rows) and DUMMY_PIN not in repr(entries)
+      and DUMMY_PIN not in _json.dumps(grokbot_app.status()),
+      "the stored value appears in no log row, entry, or status")
+
+print("== an unknown secret card is left untouched ==")
+reset()
+SOME_FIELD = secret_field("SOME_CODE")
+some_card = G(T("Secrets"), T("Some Code"),
+              T("Enter the code for the other thing."),
+              T("SOME_CODE"), SOME_FIELD, B("Submit"))
+ax = FakeAX(window(some_card))
+entries = grokbot_app.scan_tree(ax, ax.root)
+sec = [e for e in entries if e["kind"] == "secret"]
+check(len(sec) == 1 and sec[0]["queue_class"] == "secret_awaiting"
+      and not sec[0]["pressed"],
+      "the unknown secret is classified awaiting the owner")
+check(ax.pressed == [] and SOME_FIELD.value == "",
+      "nothing was pressed and nothing was typed")
+check(any(r["decision"] == "secret_awaiting_owner"
+          for r in gate.read_decisions()),
+      "the unknown secret is logged secret_awaiting_owner")
+
+print("== a known secret with no stored value is left untouched ==")
+reset()
+secrets_store.clear()   # CHAT_PIN known to the registry, nothing stored
+PIN_FIELD2 = secret_field("CHAT_PIN")
+pin_card2 = G(T("Secrets"), T("X Chat PIN"),
+              T("Unlocks your encrypted X DMs so I can draft the message to Max."),
+              T("CHAT_PIN"), PIN_FIELD2, B("Submit"))
+ax = FakeAX(window(pin_card2))
+entries = grokbot_app.scan_tree(ax, ax.root)
+sec = [e for e in entries if e["kind"] == "secret"]
+check(len(sec) == 1 and sec[0]["queue_class"] == "secret_awaiting"
+      and not sec[0]["pressed"],
+      "the valueless CHAT_PIN card is classified awaiting the owner")
+check(ax.pressed == [] and PIN_FIELD2.value == "",
+      "nothing was pressed and nothing was typed")
+rows = gate.read_decisions()
+check(any(r["decision"] == "secret_awaiting_owner"
+          and r.get("secret_name") == "CHAT_PIN" for r in rows),
+      "the missing value is logged under the secret's name")
+check(not any(r["decision"] == "secret_fill" for r in rows),
+      "no fill was logged")
+
+print("== a fill, then a normal card in the same pass ==")
+reset()
+PIN_FIELD3 = secret_field("CHAT_PIN")
+pin_card3 = G(T("Secrets"), T("X Chat PIN"),
+              T("Unlocks your encrypted X DMs so I can draft the message to Max."),
+              T("CHAT_PIN"), PIN_FIELD3, B("Submit"))
+ax = FakeAX(window(G(pin_card3, raschka_card())))
+
+
+def submit_or_flip(ax_, el):
+    if el.label == "Reply":
+        flip_to("Replied to @rasbt")(ax_, el)
+
+
+ax.on_press = submit_or_flip
+entries = grokbot_app.scan_tree(ax, ax.root)
+check([el.label for el in ax.pressed] == ["Submit", "Reply"],
+      "the fill's Submit lands first, then the card's Reply")
+sec = [e for e in entries if e["kind"] == "secret"]
+rep = by_kind(entries, "reply")
+check(sec and sec[0].get("filled") and PIN_FIELD3.value == DUMMY_PIN,
+      "the secret was filled in the same pass")
+check(len(rep) == 1 and rep[0]["pressed"] and rep[0]["verified"],
+      "the normal card behind it was still pressed and verified")
+rows = gate.read_decisions()
+check(len([r for r in rows if r["decision"] == "secret_fill"]) == 1
+      and len([r for r in rows if r["decision"] == "verified"]) == 1,
+      "one fill row and exactly one post row: the counters stay separate")
+
+print("== flip matching tolerates truncation ==")
+DRAFT = ("xod 1.1.63 just shipped auto approve. xod watches the approval "
+         "cards from my assistant and presses post itself")
+check(grokbot_app._flip_matches(DRAFT, [DRAFT]),
+      "an exact flip text verifies")
+check(grokbot_app._flip_matches(
+        DRAFT, ["xod 1.1.63 just shipped auto approve. xod watches the appr…"]),
+      "a truncated flip text (ellipsis) still verifies")
+check(not grokbot_app._flip_matches(
+        DRAFT, ["a completely different post about something else entirely, "
+                "long enough to clear the overlap bar"]),
+      "a different long text does not verify")
+check(not grokbot_app._flip_matches("short one", ["short one but different"]),
+      "short texts need an exact match, no prefix freebies")
+check(grokbot_app._flip_matches("short one", ["SHORT  ONE"]),
+      "short exact match is case/whitespace tolerant")
+
+print("== frozen-tree wake scheduling ==")
+_st = grokbot_app._state
+_save = {k: _st.get(k) for k in ("still_scans", "last_fingerprint", "last_wake", "wakes")}
+try:
+    _st.update(still_scans=0, last_fingerprint=None, last_wake=0.0, wakes=0)
+    t0 = 100000.0
+    check(grokbot_app._note_still_tree("fp-a", t0) is False,
+          "a first sighting never wakes")
+    woke = any(grokbot_app._note_still_tree("fp-a", t0 + i)
+               for i in range(1, grokbot_app.WAKE_AFTER_STILL_SCANS + 2))
+    check(woke and _st["wakes"] == 1,
+          "enough identical trees schedule exactly one wake")
+    woke2 = any(grokbot_app._note_still_tree("fp-a", t0 + 60 + i)
+                for i in range(grokbot_app.WAKE_AFTER_STILL_SCANS + 2))
+    check(not woke2 and _st["wakes"] == 1,
+          "the wake throttle holds inside the interval")
+    check(grokbot_app._note_still_tree("fp-b", t0 + 700) is False
+          and _st["still_scans"] == 0,
+          "a changed tree resets the still counter")
+finally:
+    _st.update(_save)
+
 print("== status shape ==")
 st = grokbot_app.status()
 check(st["target"] == "grokbot_app" and st["bundle_id"] == "com.anysphere.sand",
       "status names the surface and the bundle")
+check(st["permissions_pressed"] == grokbot_app._state["permissions"]
+      and st["unpressable"] == grokbot_app._state["unpressable"],
+      "status carries the permission and unpressable counters")
+check(st["secrets_filled"] == grokbot_app._state["secrets"]
+      and st["secrets_stored"] == ["CHAT_PIN"],
+      "status carries the secrets counter and the stored NAMES only")
 
 print()
 print("FAILED" if FAIL else "ALL PASS", f"({FAIL} failures)")

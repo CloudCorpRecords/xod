@@ -54,6 +54,100 @@ _LINK_RE = re.compile(r"^https?://\S+$")
 _FLIP_RE = re.compile(r"^(posted|replied to)\b", re.IGNORECASE)
 _BATCH_RE = re.compile(r"you'?ll be at\s+(\d+)\s+for the day", re.IGNORECASE)
 
+# Bible's own MCP tool-permission prompts (owner's screenshots,
+# 2026-12-03): inside the Grok Bot app, before a card can surface,
+# Bible asks "Allow Bible to send from <tool>?" with Deny / Always
+# allow / Allow once. These are NOT cards (no Discard twin), so the
+# card walk never saw them and the queue stalled behind them. Xod
+# presses Always allow itself (grant once, never asked again);
+# Deny is never pressed and Allow once is never pressed (it would
+# just re-stack the prompt on the next card). The matcher is
+# data-driven: a prompt is eligible only when its title matches
+# the pattern AND the tool it names is a known surface below.
+PERMISSION_TITLE_RE = re.compile(r"^Allow Bible to send from (.+)\?$")
+KNOWN_PERMISSION_TOOLS = ("X (default)",)
+ALWAYS_ALLOW = "always allow"
+
+# Bible's "Secrets" cards (owner's screenshot, 2026-12-03): a named
+# code (the X Chat PIN, field label CHAT_PIN under the heading
+# "X Chat PIN") with a secure/empty text field and a Submit button.
+# The registry is data, mirroring app/services/grokbot_secrets.py:
+# a card matches when its field label (or heading) equals an
+# entry's name or any of its labels, case-insensitively. This walk
+# only reads, fills (with a value Xod hands it for one named card,
+# over the authenticated Partner channel) and presses Submit: the
+# decision — known name? value stored? stamp? claim? — lives in
+# Xod's grokbot_app, and the value is never logged here, never
+# echoed, never carried in any scan output (scans carry the secret
+# NAME and id only).
+KNOWN_SECRETS = (
+    {"name": "CHAT_PIN", "labels": ("X Chat PIN", "CHAT_PIN"), "app": "X"},
+)
+SUBMIT_LABEL = "submit"
+
+
+def _secret_for_label(label: str) -> Optional[Dict[str, Any]]:
+    """The registry entry a Secrets card's field label or heading
+    names, or None. Must mirror grokbot_secrets.match_secret."""
+    want = str(label or "").strip().casefold()
+    if not want:
+        return None
+    for e in KNOWN_SECRETS:
+        names = (e["name"],) + tuple(e.get("labels") or ())
+        if any(want == str(n).strip().casefold() for n in names):
+            return e
+    return None
+
+
+def _secret_id(name: str, title: str) -> str:
+    """Must match app/services/grokbot_app.py._secret_id and
+    grokbot_approvals.secret_id exactly."""
+    full = "\n".join([name, title])
+    return "grokbot-secret-" + hashlib.sha256(full.encode()).hexdigest()[:16]
+
+
+def _permission_tool(title: str) -> Optional[str]:
+    """The tool a permission prompt names, when the prompt is one
+    Xod may grant: the title matches "Allow Bible to send from
+    <tool>?" and the tool is a known surface. Anything else (an
+    unknown tool, a differently worded ask) is not eligible and is
+    never pressed."""
+    m = PERMISSION_TITLE_RE.match(str(title or "").strip())
+    if not m:
+        return None
+    tool = m.group(1).strip()
+    return tool if tool in KNOWN_PERMISSION_TOOLS else None
+
+
+def _prompt_id(tool: str, subtitle: str) -> str:
+    """Must match app/services/grokbot_app.py._prompt_id and
+    grokbot_approvals.prompt_id exactly."""
+    full = "\n".join([tool, subtitle])
+    return "grokbot-perm-" + hashlib.sha256(full.encode()).hexdigest()[:16]
+
+
+def _prompt_parts(ax: Any, texts: List[str],
+                  buttons: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One container's permission prompt, or None: a title text
+    matching the permission pattern for a known tool, plus the
+    prompt's full button shape (Always allow AND Deny — a partial
+    shape is not pressed). The subtitle is the longest remaining
+    text (the line under the title naming the exact action)."""
+    lows = {str(l).strip().casefold() for l in buttons}
+    if ALWAYS_ALLOW not in lows or "deny" not in lows:
+        return None
+    title = next((t for t in texts if PERMISSION_TITLE_RE.match(t.strip())), "")
+    tool = _permission_tool(title)
+    if tool is None:
+        return None
+    rest = [t for t in texts if t != title and t.strip() != tool]
+    subtitle = max(rest, key=len) if rest else ""
+    always_el = next(el for l, el in buttons.items()
+                     if str(l).strip().casefold() == ALWAYS_ALLOW)
+    return {"prompt_id": _prompt_id(tool, subtitle), "tool": tool,
+            "title": title, "subtitle": subtitle,
+            "buttons": list(buttons), "always_el": always_el}
+
 
 def _children(ax: Any, el: Any):
     return ax.attr(el, "AXChildren") or []
@@ -81,6 +175,60 @@ def _parts(ax: Any, node: Any):
         elif label and role == "AXStaticText":
             texts.append(label)
     return texts, buttons
+
+
+def _fields(ax: Any, node: Any):
+    """Named input fields inside one container: (name, element)
+    pairs for AXTextField / AXTextArea / AXSecureTextField
+    elements, the name being the element's AXDescription or
+    AXTitle (CHAT_PIN on a Secrets card). Values are never read
+    here: a field's current content is Bible's, not Xod's."""
+    out = []
+    for el in _subtree(ax, node):
+        role = str(ax.attr(el, "AXRole") or "")
+        if role not in ("AXTextField", "AXTextArea", "AXSecureTextField"):
+            continue
+        name = str(ax.attr(el, "AXDescription")
+                   or ax.attr(el, "AXTitle") or "").strip()
+        if name:
+            out.append((name, el))
+    return out
+
+
+def _secret_parts(ax: Any, node: Any, texts: List[str],
+                  buttons: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """One container's Secrets card, or None: a Submit button AND
+    a named text field whose label (or the card's heading text)
+    matches the secret registry. An unknown label matches the
+    field shape but no registry entry, and is returned with
+    name None so Xod can log it as awaiting the owner — this walk
+    never fills anything on its own say-so."""
+    lows = {str(l).strip().casefold() for l in buttons}
+    if SUBMIT_LABEL not in lows:
+        return None
+    fields = _fields(ax, node)
+    if not fields:
+        return None
+    submit_el = next(el for l, el in buttons.items()
+                     if str(l).strip().casefold() == SUBMIT_LABEL)
+    for fname, fel in fields:
+        entry = _secret_for_label(fname)
+        if entry is not None:
+            title = next((t for t in texts
+                          if _secret_for_label(t) is entry), fname)
+            return {"secret_id": _secret_id(entry["name"], title),
+                    "name": entry["name"], "title": title,
+                    "app": entry.get("app") or "",
+                    "field_label": fname, "field_el": fel,
+                    "submit_el": submit_el, "buttons": list(buttons)}
+    # Shape matches but no label is a known secret: report the
+    # first field's label as an unknown secret, name None.
+    fname, fel = fields[0]
+    title = next((t for t in texts if t.strip() != fname), fname)
+    return {"secret_id": _secret_id("unknown:" + fname, title),
+            "name": None, "title": title, "app": "",
+            "field_label": fname, "field_el": fel,
+            "submit_el": submit_el, "buttons": list(buttons)}
 
 
 def _is_card(buttons: Dict[str, Any]) -> bool:
@@ -156,6 +304,8 @@ def _extract(texts: List[str], buttons: Dict[str, Any]) -> Dict[str, Any]:
         kind = "post"
     elif context:
         kind = "reply"
+    elif pick is None and link:
+        kind = "quote_post"   # a card shape with no pressable button
     else:
         kind = "post"
 
@@ -320,18 +470,112 @@ class GrokWalk:
                     batch_total = int(m.group(1))
         return entries, shells, flips, batch_total
 
-    # -- the two operations ----------------------------------------------
+    def _prompts_unpressables(self, pid: int):
+        """(prompts, unpressables) in the app's tree, beside the
+        cards. A prompt is the smallest container carrying a
+        known-tool permission title and its Always allow button.
+        An unpressable is the smallest container carrying a Discard
+        button and card text but NO button Xod may press (the
+        quote card Bible renders with no Post button): it is read
+        and logged, never pressed, and never stalls the queue."""
+        ax = self.ax
+        app = ax.create_app(pid)
+        if app is None:
+            return [], []
+        all_els = _subtree(ax, app)
+        cnodes = []
+        for el in all_els:
+            _, buttons = _parts(ax, el)
+            if buttons and _is_card(buttons):
+                cnodes.append(el)
+        cnodes = [n for n in cnodes
+                  if not any(o is not n and o in _subtree(ax, n)
+                             for o in cnodes)]
+        card_els = set()
+        for n in cnodes:
+            card_els.update(_subtree(ax, n))
+        prompts = []
+        for el in all_els:
+            if el in card_els or str(ax.attr(el, "AXRole") or "") in (
+                    "AXWindow", "AXApplication"):
+                continue
+            texts, buttons = _parts(ax, el)
+            if not buttons:
+                continue
+            p = _prompt_parts(ax, texts, buttons)
+            if p is not None:
+                p["node"] = el
+                prompts.append(p)
+        prompts = [p for p in prompts
+                   if not any(q is not p and q["node"] in _subtree(ax, p["node"])
+                              for q in prompts)]
+        prompt_els = set()
+        for p in prompts:
+            prompt_els.update(_subtree(ax, p["node"]))
+        unpressables = []
+        for el in all_els:
+            if el in card_els or el in prompt_els or str(
+                    ax.attr(el, "AXRole") or "") in ("AXWindow", "AXApplication"):
+                continue
+            texts, buttons = _parts(ax, el)
+            lows = [str(l).strip().casefold() for l in buttons]
+            if "discard" not in lows or len(texts) < 2:
+                continue
+            if _pick_grokbot_button(list(buttons)) is not None:
+                continue
+            if any(_FLIP_RE.match(t) for t in texts):
+                continue
+            raw = _extract(texts, buttons)
+            raw["card_id"] = _card_id(
+                raw["kind"], raw.get("context_label") or "", raw["text"],
+                (raw.get("source") or {}).get("url") or "")
+            unpressables.append({"node": el, "raw": raw, "texts": texts})
+        unpressables = [u for u in unpressables
+                        if not any(v is not u
+                                   and v["node"] in _subtree(ax, u["node"])
+                                   for v in unpressables)]
+        return prompts, unpressables
+
+    def _secrets_list(self, pid: int):
+        """Secrets cards in the app's tree: the smallest containers
+        carrying a Submit button and a registry-shaped named field.
+        Scan output carries the secret NAME and id only — never a
+        field value."""
+        ax = self.ax
+        app = ax.create_app(pid)
+        if app is None:
+            return []
+        all_els = _subtree(ax, app)
+        out = []
+        for el in all_els:
+            if str(ax.attr(el, "AXRole") or "") in ("AXWindow", "AXApplication"):
+                continue
+            texts, buttons = _parts(ax, el)
+            if not buttons:
+                continue
+            s = _secret_parts(ax, el, texts, buttons)
+            if s is not None:
+                s["node"] = el
+                out.append(s)
+        return [s for s in out
+                if not any(q is not s and q["node"] in _subtree(ax, s["node"])
+                           for q in out)]
+
+    # -- the operations ----------------------------------------------
     def scan(self, front: bool = False) -> Dict[str, Any]:
         """Read-only: the cards showing now. Never presses anything."""
         pid = self.pid_of()
         if pid is None:
             return {"running": False, "cards": [], "shells": [], "flips": [],
+                    "prompts": [], "unpressables": [], "secrets": [],
                     "batch_total": None}
         prev = self._bring_forward(pid) if front else None
         if front and prev is not None:
             time.sleep(FRONT_SETTLE)
         try:
             entries, shells, flips, batch_total = self._cards(pid)
+            prompts, unpressables = self._prompts_unpressables(pid)
+            secrets_found = self._secrets_list(pid)
         finally:
             if front and prev is not None:
                 time.sleep(FRONT_SETTLE)
@@ -352,7 +596,22 @@ class GrokWalk:
                 "shells": [{"card_id": s["card_id"], "kind": s["kind"],
                             "context_label": s.get("context_label") or "",
                             "text": s["text"]} for s in shells],
-                "flips": flips, "batch_total": batch_total}
+                "flips": flips, "batch_total": batch_total,
+                "prompts": [{"prompt_id": p["prompt_id"], "tool": p["tool"],
+                             "title": p["title"], "subtitle": p["subtitle"],
+                             "buttons": p["buttons"]} for p in prompts],
+                "unpressables": [{"card_id": u["raw"]["card_id"],
+                                  "kind": u["raw"]["kind"],
+                                  "context_label":
+                                      u["raw"].get("context_label") or "",
+                                  "text": u["raw"]["text"]}
+                                 for u in unpressables],
+                "secrets": [{"secret_id": s["secret_id"],
+                             "name": s["name"], "title": s["title"],
+                             "app": s["app"],
+                             "field_label": s["field_label"],
+                             "buttons": s["buttons"]}
+                            for s in secrets_found]}
 
     def press_by_id(self, card_id: str, front: bool = False,
                     away: bool = False,
@@ -399,6 +658,104 @@ class GrokWalk:
                                   "returned %d" % err}
             return {"pressed": False, "button": None, "card_id": card_id,
                     "reason": "card not showing"}
+        finally:
+            if front and prev is not None:
+                time.sleep(FRONT_SETTLE)
+                self._put_back(prev)
+
+    def press_prompt_by_id(self, prompt_id: str, front: bool = False,
+                           away: bool = False) -> Dict[str, Any]:
+        """Press Always allow on one named tool-permission prompt,
+        re-derived at press time: the prompt is re-found by id and
+        its eligibility re-checked (known tool, full button shape)
+        before anything is pressed. Only the Always allow button
+        can ever be pressed here — Deny and Allow once are not
+        candidates on any path. A permission press is not a post
+        and touches no card counter; Xod logs it from its side."""
+        pid = self.pid_of()
+        if pid is None:
+            return {"pressed": False, "button": None,
+                    "prompt_id": prompt_id,
+                    "reason": "Grok Bot is not running", "running": False}
+        prev = self._bring_forward(pid) if front else None
+        if front and prev is not None:
+            time.sleep(FRONT_SETTLE)
+        try:
+            prompts, _unpressables = self._prompts_unpressables(pid)
+            for p in prompts:
+                if p["prompt_id"] != prompt_id:
+                    continue
+                base = {"button": None, "prompt_id": prompt_id,
+                        "tool": p["tool"], "title": p["title"],
+                        "subtitle": p["subtitle"]}
+                err = self.ax.perform(p["always_el"], "AXPress")
+                if err == 0:
+                    self.log("grokbot prompt press: pressed 'Always allow' "
+                             "on %r (%s) (away=%s)"
+                             % (p["title"], p["subtitle"], away))
+                    return {**base, "pressed": True, "button": "Always allow",
+                            "reason": ""}
+                return {**base, "pressed": False, "button": "Always allow",
+                        "reason": "permission outcome unknown: AXPress "
+                                  "returned %d" % err}
+            return {"pressed": False, "button": None,
+                    "prompt_id": prompt_id, "reason": "prompt not showing"}
+        finally:
+            if front and prev is not None:
+                time.sleep(FRONT_SETTLE)
+                self._put_back(prev)
+
+    def fill_secret_by_id(self, secret_id: str, value: str,
+                          front: bool = False,
+                          away: bool = False) -> Dict[str, Any]:
+        """Fill one named Secrets card's field with the value Xod
+        hands over for it, then press Submit. The card is re-found
+        by id and its shape re-checked at fill time (known registry
+        name, Submit button, named field); an unknown-name card is
+        never filled. The value is set on the field and nowhere
+        else: it is never logged, never echoed in the answer, and
+        never carried in a scan. Every decision (eligibility,
+        stored value, stamp, claim, record) stays in Xod."""
+        pid = self.pid_of()
+        if pid is None:
+            return {"filled": False, "button": None,
+                    "secret_id": secret_id,
+                    "reason": "Grok Bot is not running", "running": False}
+        if not value:
+            return {"filled": False, "button": None,
+                    "secret_id": secret_id,
+                    "reason": "no value was provided for the fill"}
+        prev = self._bring_forward(pid) if front else None
+        if front and prev is not None:
+            time.sleep(FRONT_SETTLE)
+        try:
+            for s in self._secrets_list(pid):
+                if s["secret_id"] != secret_id:
+                    continue
+                base = {"button": None, "secret_id": secret_id,
+                        "name": s["name"], "title": s["title"]}
+                if s["name"] is None:
+                    return {**base, "filled": False,
+                            "reason": "the card names a secret Xod "
+                                      "does not hold: not filled"}
+                try:
+                    self.ax.set_attr(s["field_el"], "AXValue", value)
+                except Exception as exc:
+                    return {**base, "filled": False,
+                            "reason": "the field could not be set: %s"
+                                      % type(exc).__name__}
+                err = self.ax.perform(s["submit_el"], "AXPress")
+                if err == 0:
+                    self.log("grokbot secret fill: filled %s and "
+                             "pressed Submit (away=%s)"
+                             % (s["name"], away))
+                    return {**base, "filled": True, "button": "Submit",
+                            "reason": ""}
+                return {**base, "filled": False, "button": "Submit",
+                        "reason": "secret outcome unknown: AXPress "
+                                  "returned %d" % err}
+            return {"filled": False, "button": None,
+                    "secret_id": secret_id, "reason": "secret card not showing"}
         finally:
             if front and prev is not None:
                 time.sleep(FRONT_SETTLE)

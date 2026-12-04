@@ -36,6 +36,8 @@ def check(cond, msg):
 class El:
     def __init__(self, role, label=None, children=()):
         self.role, self.label = role, label
+        self.desc = None    # AXDescription when it differs from the label
+        self.value = None   # AXValue when set (a filled field)
         self.kids = list(children)
         for c in self.kids:
             c.parent = self
@@ -69,6 +71,10 @@ class FakeAx:
     def attr(self, el, name):
         if name == "AXRole":
             return el.role
+        if name == "AXDescription" and el.desc is not None:
+            return el.desc
+        if name == "AXValue" and el.value is not None:
+            return el.value
         if name in ("AXTitle", "AXDescription", "AXValue"):
             return el.label
         if name == "AXChildren":
@@ -87,6 +93,11 @@ class FakeAx:
     def perform(self, el, action):
         self.pressed.append(el.label)
         return 0
+
+    def set_attr(self, el, name, value):
+        if name == "AXValue":
+            el.value = value
+        return None
 
 
 RASCHKA_CONTEXT = "Reply to Sebastian Raschka on RSI:"
@@ -196,6 +207,133 @@ check(r["pressed"] is True and ax4.pressed == ["Reply"],
       "the matching press lands on Reply and only Reply")
 r = walk4.press_by_id("grokbot-nope", expected_button="Reply")
 check(r["pressed"] is False, "an unknown card id presses nothing")
+
+PROMPT_A_SUB = "Post a reply in the X (default) MCP server"
+PROMPT_B_SUB = ("Draft reply to @JayAlammar's NeurIPS research-questions "
+                "thread as an X (default) approval card")
+PROMPT_TITLE = "Allow Bible to send from X (default)?"
+
+
+def prompt_a():
+    return G(T("X (default)"), T(PROMPT_TITLE), T(PROMPT_A_SUB),
+             B("Deny"), B("Always allow"), B("Allow once"))
+
+
+def prompt_b():
+    return G(T(PROMPT_TITLE), T(PROMPT_B_SUB),
+             B("Deny"), B("Always allow"), B("Allow once"))
+
+
+print("== tool-permission prompts: both shapes read, ids agree ==")
+ax6 = FakeAx(El("AXWindow", "Grok Bot", [prompt_a()]))
+out6 = grokbot_ax.GrokWalk(ax6, lambda m: None, pid_of=lambda: 777).scan()
+check(len(out6["prompts"]) == 1, "shape (a) prompt detected")
+p = out6["prompts"][0]
+check(p["tool"] == "X (default)" and p["title"] == PROMPT_TITLE
+      and p["subtitle"] == PROMPT_A_SUB,
+      "shape (a): tool, title and subtitle read")
+check(p["prompt_id"] == grokbot_ax._prompt_id("X (default)", PROMPT_A_SUB)
+      == grokbot_app._prompt_id("X (default)", PROMPT_A_SUB),
+      "prompt id matches Xod's own walk")
+ax7 = FakeAx(El("AXWindow", "Grok Bot", [prompt_b()]))
+out7 = grokbot_ax.GrokWalk(ax7, lambda m: None, pid_of=lambda: 777).scan()
+check(len(out7["prompts"]) == 1
+      and out7["prompts"][0]["subtitle"] == PROMPT_B_SUB,
+      "shape (b) prompt detected with its draft-reply subtitle")
+check(out7["cards"] == [], "a prompt is not a card")
+
+print("== an unknown tool's prompt is not eligible ==")
+unknown = G(T("Allow Bible to send from SomeTool (default)?"),
+            T("Post a reply in the SomeTool (default) MCP server"),
+            B("Deny"), B("Always allow"), B("Allow once"))
+ax8 = FakeAx(El("AXWindow", "Grok Bot", [unknown]))
+walk8 = grokbot_ax.GrokWalk(ax8, lambda m: None, pid_of=lambda: 777)
+out8 = walk8.scan()
+check(out8["prompts"] == [], "an unlisted tool's prompt is never offered")
+r = walk8.press_prompt_by_id("grokbot-perm-nope")
+check(r["pressed"] is False and ax8.pressed == [],
+      "an unknown prompt id presses nothing")
+
+print("== press_prompt_by_id: Always allow and only Always allow ==")
+ax9 = FakeAx(El("AXWindow", "Grok Bot", [prompt_b()]))
+walk9 = grokbot_ax.GrokWalk(ax9, lambda m: None, pid_of=lambda: 777)
+pid9 = walk9.scan()["prompts"][0]["prompt_id"]
+r = walk9.press_prompt_by_id(pid9)
+check(r["pressed"] is True and r["button"] == "Always allow"
+      and ax9.pressed == ["Always allow"],
+      "the grant lands on Always allow; Deny and Allow once untouched")
+
+print("== prompt in front of a card: both listed, card unchanged ==")
+ax10 = FakeAx(El("AXWindow", "Grok Bot", [G(prompt_b(), raschka_card())]))
+out10 = grokbot_ax.GrokWalk(ax10, lambda m: None, pid_of=lambda: 777).scan()
+check(len(out10["prompts"]) == 1 and len(out10["cards"]) == 1
+      and out10["cards"][0]["button"] == "Reply",
+      "the prompt and the card behind it are both read")
+
+print("== a quote card with no Post button: unpressable, not a card ==")
+TORL_TEXT = ("grade the answer, not the stumbles. ToRL tried a -0.5 "
+             "penalty for tool calls whose code won't run, on top of "
+             "+1/-1 for the final answer. it didn't help.")
+TORL_LINK = "https://x.com/cwolferesearch/status/2127933521616400555"
+torl = G(T("Post"), T("@Cloudtheboi"), T(TORL_TEXT), T(TORL_LINK),
+         B("Discard"))
+ax11 = FakeAx(El("AXWindow", "Grok Bot", [torl]))
+out11 = grokbot_ax.GrokWalk(ax11, lambda m: None, pid_of=lambda: 777).scan()
+check(out11["cards"] == [], "the buttonless quote card is not a card")
+check(len(out11["unpressables"]) == 1
+      and out11["unpressables"][0]["text"] == TORL_TEXT
+      and out11["unpressables"][0]["kind"] == "quote_post",
+      "it is listed unpressable with its text, as a quote post")
+
+DUMMY_PIN = "TESTPIN-49381267"   # test-only dummy; scans must never carry it
+
+
+def secret_card(field_label="CHAT_PIN", heading="X Chat PIN"):
+    field = El("AXTextField", field_label)
+    field.value = ""
+    card = G(T("Secrets"), T(heading),
+             T("Unlocks your encrypted X DMs so I can draft the message to Max."),
+             T(field_label), field, B("Submit"))
+    return card, field
+
+
+print("== secrets card: read with name and id only, filled on request ==")
+card_s, field_s = secret_card()
+ax12 = FakeAx(El("AXWindow", "Grok Bot", [card_s]))
+walk12 = grokbot_ax.GrokWalk(ax12, lambda m: None, pid_of=lambda: 777)
+out12 = walk12.scan()
+check(len(out12["secrets"]) == 1, "the CHAT_PIN secrets card is detected")
+s = out12["secrets"][0]
+check(s["name"] == "CHAT_PIN" and s["title"] == "X Chat PIN"
+      and s["app"] == "X",
+      "the scan carries the secret's name, title and app")
+check(s["secret_id"] == grokbot_ax._secret_id("CHAT_PIN", "X Chat PIN")
+      == grokbot_app._secret_id("CHAT_PIN", "X Chat PIN"),
+      "secret id matches Xod's own walk")
+import json as _json  # noqa: E402
+check(DUMMY_PIN not in _json.dumps(out12) and out12["cards"] == [],
+      "a secrets card is not a card, and no value rides the scan")
+r = walk12.fill_secret_by_id(s["secret_id"], DUMMY_PIN)
+check(r["filled"] is True and r["button"] == "Submit"
+      and ax12.pressed == ["Submit"],
+      "the fill sets the field and presses Submit, nothing else")
+check(field_s.value == DUMMY_PIN, "the field holds the filled value")
+check(DUMMY_PIN not in _json.dumps(r),
+      "the fill answer never echoes the value")
+
+print("== an unknown secret card is never filled ==")
+card_u, field_u = secret_card("SOME_CODE", "Some Code")
+ax13 = FakeAx(El("AXWindow", "Grok Bot", [card_u]))
+walk13 = grokbot_ax.GrokWalk(ax13, lambda m: None, pid_of=lambda: 777)
+out13 = walk13.scan()
+check(len(out13["secrets"]) == 1 and out13["secrets"][0]["name"] is None,
+      "the unknown secret is listed with name None for Xod to log")
+r = walk13.fill_secret_by_id(out13["secrets"][0]["secret_id"], DUMMY_PIN)
+check(r["filled"] is False and ax13.pressed == [] and field_u.value == "",
+      "an unknown secret is never filled and never submitted")
+r = walk13.fill_secret_by_id("grokbot-secret-nope", DUMMY_PIN)
+check(r["filled"] is False and ax13.pressed == [],
+      "an unknown secret id fills nothing")
 
 print("== no app, no cards ==")
 ax5 = FakeAx(El("AXWindow", "Grok Bot", []))
