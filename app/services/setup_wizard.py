@@ -3,7 +3,7 @@ First-run setup: checks the Mac, finds an AI model Xod can use, and gets one if 
 
 Order of preference shown to the user:
   1. An API key you already saved (a cloud model: nothing to download, no local model running)
-  2. A model already running in LM Studio or Ollama (nothing to download)
+  2. A model already running in Underkeel, LM Studio or Ollama (nothing to download)
   3. Xod's built-in engine with the model recommended for this Mac's memory (one download)
 A cloud key can be added any time in Settings; while Xod still picks the model itself, a saved key wins (prefer_key()).
 """
@@ -66,6 +66,20 @@ async def _lm_studio() -> Dict[str, Any]:
         return {"online": False, "models": [], "loaded": None}
 
 
+async def _underkeel() -> Dict[str, Any]:
+    try:
+        from app.services.llm import llm_service
+        s = await llm_service.get_underkeel_status()
+        if not s or not s.get("online"):
+            return {"online": False, "models": [], "loaded": None}
+        chat = [m["key"] for m in s.get("models", [])]
+        loaded = (s.get("loaded_model") or {}).get("key")
+        sizes = {m["key"]: m.get("size_gb") for m in s.get("models", [])}
+        return {"online": True, "models": chat, "loaded": loaded, "sizes": sizes}
+    except Exception:
+        return {"online": False, "models": [], "loaded": None}
+
+
 def is_complete() -> bool:
     from app.services.storage import get_setting
     return get_setting(SETUP_KEY, "") == "1"
@@ -87,14 +101,14 @@ async def status() -> Dict[str, Any]:
     # The built-in engine is MLX: Apple silicon only, so other computers don't see it.
     builtin = [{**m, "downloaded": is_downloaded(m["repo"]), "recommended": m["id"] == rec["id"],
                 "fits": m["min_ram_gb"] <= mac["ram_gb"], "download": download_status(m["repo"])} for m in CATALOG] if mac["apple_silicon"] else []
-    lm, ol = await _lm_studio(), await _ollama()
+    lm, ol, uk = await _lm_studio(), await _ollama(), await _underkeel()
     cloud = saved_keys()
     return {
         "complete": is_complete(),
         "show_on_start": not is_complete() and not _has_chats(),
         "mac": mac,
         "current": {"provider": settings.llm_provider, "model": settings.llm_model},
-        "lm_studio": lm, "ollama": ol,
+        "underkeel": uk, "lm_studio": lm, "ollama": ol,
         "builtin": builtin, "recommended": rec["repo"],
         "cloud_keys": cloud,
         "cloud": [key_choice(p) for p in cloud],
@@ -146,7 +160,7 @@ def prefer_key(respect_saved: bool = False) -> Dict[str, Any]:
 def choose(provider: str, model: str, base_url: str = "", how: str = "you") -> Dict[str, Any]:
     """Switches Xod's model. base_url: where a "local" server is (autoconnect found it). how: "you" when the person
     picked it, "auto" when Xod did; Xod only changes a model on its own while the choice is still its own."""
-    allowed = {"xod", "lm_studio", "ollama", "local", "custom", "anthropic", "openai", "gemini", "groq", "openrouter", "fireworks"}
+    allowed = {"underkeel", "xod", "lm_studio", "ollama", "local", "custom", "anthropic", "openai", "gemini", "groq", "openrouter", "fireworks"}
     if provider not in allowed:
         return {"success": False, "error": f"Unknown provider {provider}"}
     if provider == "xod":
@@ -188,6 +202,10 @@ def choose(provider: str, model: str, base_url: str = "", how: str = "you") -> D
         update_env_variable("LLM_BASE_URL", ollama_url)
     elif provider == "lm_studio":
         update_env_variable("LLM_BASE_URL", base_url or "http://localhost:1234/v1")
+    elif provider == "underkeel":
+        update_env_variable("LLM_BASE_URL", base_url or "http://127.0.0.1:11435/v1")
+        from app.services import underkeel_engine
+        underkeel_engine.set_user_off(False)   # picking it again is what turns it back on
     elif provider in ("local", "custom"):
         update_env_variable("LLM_BASE_URL", base_url)
     from app.services.storage import set_setting
@@ -198,8 +216,9 @@ def choose(provider: str, model: str, base_url: str = "", how: str = "you") -> D
 
 
 async def quick() -> Dict[str, Any]:
-    """Everything the model switcher at the top of the page offers: online models with a saved key, models in Ollama
-    and LM Studio when they're running, built-in models that are downloaded. Each says whether it's the one in use."""
+    """Everything the model switcher at the top of the page offers: online models with a saved key, models in
+    Underkeel, Ollama and LM Studio when they're running, built-in models that are downloaded. Each says
+    whether it's the one in use."""
     from app.config import settings
     from app.services import secret_store
     from app.services.llm import PROVIDER_NAMES
@@ -215,6 +234,8 @@ async def quick() -> Dict[str, Any]:
     for p in s["cloud_keys"]:
         m = cur_m if p == cur_p and cur_m else CLOUD_DEFAULTS[p]
         add("Online", p, m, f"{PROVIDER_NAMES.get(p, p)} · {m.split('/')[-1]}")
+    for m in s["underkeel"]["models"]:
+        add("Underkeel", "underkeel", m, m, loaded=m == s["underkeel"].get("loaded"))
     for m in s["ollama"]["models"]:
         add("Ollama", "ollama", m, m)
     for m in s["lm_studio"]["models"]:
@@ -225,7 +246,8 @@ async def quick() -> Dict[str, Any]:
     if not any(c["current"] for c in out):     # in use but not offered above (its key or server is missing): still shown
         add("In use", cur_p, cur_m, f"{PROVIDER_NAMES.get(cur_p, cur_p)} · {str(cur_m).split('/')[-1]}", missing=True)
     return {"choices": out, "keys": secret_store.health(), "lm_studio_online": s["lm_studio"]["online"],
-            "ollama_online": s["ollama"]["online"], "chosen_by": chosen_by()}
+            "ollama_online": s["ollama"]["online"], "underkeel_online": s["underkeel"]["online"],
+            "chosen_by": chosen_by()}
 
 
 CHOSEN_BY_KEY = "model_chosen_by"

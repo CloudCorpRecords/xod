@@ -2,9 +2,9 @@
 Xod plugs itself in: it keeps finding the AI on this computer and keeps it working, without being asked.
 
 Every CHECK_EVERY seconds (and whenever the model picker opens) it looks at:
-  - model servers on this computer: Ollama, LM Studio, and any other OpenAI-compatible one on the usual ports
-    (llama.cpp, Jan, KoboldCpp, GPT4All, text-generation-webui) or listed in XOD_LOCAL_SERVERS
-    (comma-separated, e.g. http://localhost:9000), with their models
+  - model servers on this computer: Underkeel (by name, on its own port), Ollama, LM Studio, and any other
+    OpenAI-compatible one on the usual ports (llama.cpp, Jan, KoboldCpp, GPT4All, text-generation-webui)
+    or listed in XOD_LOCAL_SERVERS (comma-separated, e.g. http://localhost:9000), with their models
   - model apps that are installed but not running (Ollama, LM Studio, Jan)
   - this computer (services/machine.py): GPU, memory, power
 
@@ -125,8 +125,22 @@ async def discover() -> List[Dict[str, Any]]:
             found.append({"provider": "local", "name": owner, "base_url": f"{base}/v1",
                           "models": [{"id": m["id"], "tools": None, "size_gb": None} for m in models]})
 
+        async def underkeel():
+            # By name, not by port alone: /api/status must say the engine is Underkeel.
+            # The status call is quick; the server's full model list takes seconds (it
+            # scans its stores), so discovery carries the resident model — the picker
+            # asks setup_wizard for the full list when it opens.
+            from app.services.llm import llm_service
+            st = await llm_service.get_underkeel_status(with_models=False)
+            if not st.get("online"):
+                return
+            loaded = (st.get("loaded_model") or {}).get("key")
+            found.append({"provider": "underkeel", "name": "Underkeel", "base_url": f"{st['server_url']}/v1",
+                          "loaded": loaded,
+                          "models": [{"id": loaded, "tools": None, "size_gb": st.get("weight_gb")}] if loaded else []})
+
         extra = [u.strip().rstrip("/").removesuffix("/v1") for u in os.environ.get("XOD_LOCAL_SERVERS", "").split(",") if u.strip()]
-        await asyncio.gather(ollama(), lm_studio(), *[other(f"http://127.0.0.1:{p}", n) for p, n in OTHER_SERVERS],
+        await asyncio.gather(ollama(), lm_studio(), underkeel(), *[other(f"http://127.0.0.1:{p}", n) for p, n in OTHER_SERVERS],
                              *[other(u, "Local server") for u in extra if u.startswith(("http://127.0.0.1", "http://localhost"))],
                              return_exceptions=True)
     return found
@@ -251,7 +265,7 @@ def rank(servers: List[Dict[str, Any]], budget_gb: float) -> List[Dict[str, Any]
 
 async def _usable(provider: str, model: str, servers: List[Dict[str, Any]]) -> Optional[str]:
     """None if the current choice can answer; else why not."""
-    if provider not in ("ollama", "lm_studio", "local"):
+    if provider not in ("ollama", "lm_studio", "local", "underkeel"):
         return None            # cloud models and the built-in engine look after themselves
     from app.services.llm import PROVIDER_NAMES
     from app.config import settings
@@ -311,10 +325,26 @@ async def check() -> Dict[str, Any]:
                 started = (await ollama_hub.start_ollama()).get("success", False)
             elif provider == "lm_studio" and _may_try("lm_studio"):
                 started = await _start_lm_studio(_apps.get("lm_studio") or "")
+            elif provider == "underkeel" and _may_try("underkeel"):
+                # Adopt-first lives in the supervisor: it starts one only when nothing
+                # answers. A server the person turned off is never restarted here.
+                from app.services import underkeel_engine
+                if not underkeel_engine.user_off() and underkeel_engine.binary_path():
+                    try:
+                        await underkeel_engine.underkeel_engine.ensure_running(model)
+                        started = True
+                    except Exception as e:
+                        logger.debug(f"Underkeel start failed: {e}")
             if started:
-                _event("fixed", f"Started {'Ollama' if provider == 'ollama' else 'LM Studio'}, which wasn't running.")
+                from app.services.llm import PROVIDER_NAMES
+                _event("fixed", f"Started {PROVIDER_NAMES.get(provider, provider)}, which wasn't running.")
                 servers = await discover()
                 problem = await _usable(provider, model, servers + added)
+
+        if provider == "underkeel" and problem:
+            from app.services import underkeel_engine
+            if underkeel_engine.user_off():
+                notes.append("Underkeel is turned off, as you left it. Pick Underkeel in the model menu to turn it back on.")
 
         pc = await asyncio.to_thread(machine.profile)
         ranked = rank(servers, pc["ai_memory_gb"])
@@ -332,7 +362,7 @@ async def check() -> Dict[str, Any]:
                 alt = f" {best['server']} has {best['model']} ready: pick it in Tools → Setup & AI model." if best else ""
                 if problem != _last_problem:          # once per problem, not every check
                     _event("problem", f"{problem}.{alt}")
-            elif problem and not best and provider in ("ollama", "lm_studio", "local"):
+            elif problem and not best and provider in ("ollama", "lm_studio", "local", "underkeel"):
                 notes.append(f"{problem}, and no other model was found on this computer. Open Tools → Setup & AI model to get one.")
 
         # Searching memory by meaning needs a small embedding model (services/embeddings.py). With Ollama as the model
@@ -377,7 +407,7 @@ async def check() -> Dict[str, Any]:
             room = await ollama_hub.room_now(pc)
             if room < pc["ai_memory_gb"] * 0.4:
                 notes.append(f"Other programs are using most of your GPU's memory (only {room:g} GB free for models), so answers may be slower.")
-        if pc.get("power", {}).get("battery") and not pc["power"]["plugged_in"] and provider in ("ollama", "lm_studio", "local", "xod"):
+        if pc.get("power", {}).get("battery") and not pc["power"]["plugged_in"] and provider in ("ollama", "lm_studio", "local", "xod", "underkeel"):
             notes.append("On battery: local models use a lot of power.")
 
         _servers, _notes, _last_check, _last_problem = servers, notes, time.time(), problem

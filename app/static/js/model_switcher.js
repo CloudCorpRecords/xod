@@ -1,5 +1,6 @@
 // The model switcher at the top of the page: the model answering chats, and one click to use another one you have
-// (online with a saved key, Ollama, LM Studio, built-in). Also says when macOS won't let Xod read its saved keys.
+// (Underkeel first, then online with a saved key, Ollama, LM Studio, built-in). Switching is instant: it goes
+// through /api/setup/choose, with no restart. Also says when macOS won't let Xod read its saved keys.
 let modelSwitcher = null;
 
 function toggleModelSwitcher() {
@@ -42,7 +43,7 @@ function renderModelSwitcher() {
       <button onclick="retryKeychain()" class="px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100">Try again</button>
       <span class="text-amber-300/80">then choose <b>Always Allow</b></span>
     </div>` : "";
-  const order = ["In use", "Online", "Ollama", "LM Studio", "Built-in"];
+  const order = ["In use", "Underkeel", "Online", "Ollama", "LM Studio", "Built-in"];
   p.innerHTML = keys + order.filter((g) => groups[g]).map((g) => `
     <div class="px-2 pt-2 pb-1 text-[10px] uppercase tracking-wider text-zinc-500">${g === "Online" ? "Online (your API keys)" : g}</div>
     ${groups[g].map(row).join("")}`).join("") + `
