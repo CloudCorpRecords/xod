@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.68
+
+Underkeel is now Xod's own engine: a named provider, first in every picker, and the default on a fresh install.
+
+- **Named, first-listed, default (, )**: the provider  (display name "Underkeel") joins the local providers and heads the provider registry, the setup wizard, the model switcher, and the Settings dropdown ("Underkeel (Local • Xod's Engine) - Recommended"). A fresh configuration starts on Underkeel at  with ; settings already saved on a machine are kept exactly as they are. A cloud-shaped saved model id is never sent to the local server — it falls back to .
+- **Found by name ()**: discovery probes Underkeel the way it probes Ollama and LM Studio, and a server counts as Underkeel only when its  answers  — adoption is by identity, not by port.  relocates the lookup, as  does for Ollama. Because the server's model lists take seconds (they scan the model stores), Xod probes the fast status endpoint first and fetches the full list only when a picker opens.
+- **Supervised, never hand-started ()**: Xod probes, starts, health-checks, restarts, and stops the engine. It adopts first: whatever already answers on the port — the managed Underkeel service, for example — is used as-is, re-probed after a pause in case a managed service is mid-restart, and Xod never starts a second server on the port. A start Xod does make goes through the RAM broker's gate with the model sized from its GGUF file on disk, so a model that fits is never refused on a guessed size.
+- **Counted by the RAM broker ()**: Underkeel is a fourth engine in the budget; the resident model is observed at its real weight from the server's own report, and the idle unloader frees it through the server's unload endpoint.
+- **Switching stays free, and off means off (, )**: every engine stays listed and selectable, and switching is the usual runtime act — no restart, no config files. The local-servers panel carries an Underkeel entry (running, resident model, memory) whose Stop is the off switch: for a server Xod started it stops the process; for an adopted one it unloads the model and leaves the server running, because Xod does not kill what it does not own. Either way the choice is recorded, and supervision, auto-connect, and the chat path all honour it — a deliberately stopped Underkeel is never restarted behind your back. Picking Underkeel again is what turns it back on. Switching to another engine is not switching off: it stops only a server Xod started, and never touches an adopted one.
+
 ## 1.1.67
 
 Bundle fix: 1.1.66's backend answered HTTP 500 on every API request, so the app could not run.
