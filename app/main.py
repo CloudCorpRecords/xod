@@ -4533,6 +4533,20 @@ async def unload_lmstudio_model(req: ModelActionRequest):
     res = await llm_service.unload_lmstudio_model(req.instance_id)
     return res
 
+@app.post("/api/underkeel/load")
+async def load_underkeel_model(req: ModelActionRequest):
+    """Loads a model into the Underkeel server's memory, through the server's own
+    /api/models/load (feature #3: the picker's load control)."""
+    if not req.model_key:
+        raise HTTPException(status_code=400, detail="model_key is required")
+    res = await llm_service.load_underkeel_model(req.model_key)
+    return {k: v for k, v in res.items() if k != "decision"}
+
+@app.post("/api/underkeel/unload")
+async def unload_underkeel_model():
+    """Unloads the model resident in the Underkeel server (the server keeps running)."""
+    return await llm_service.unload_underkeel_model()
+
 class AuditRequest(BaseModel):
     target: str
 
@@ -6060,7 +6074,18 @@ async def secrets_retry_endpoint():
 @app.post("/api/setup/choose")
 async def setup_choose_endpoint(req: SetupChoice):
     from app.services import setup_wizard
-    return setup_wizard.choose(req.provider, req.model, req.base_url or "")
+    res = setup_wizard.choose(req.provider, req.model, req.base_url or "")
+    if res.get("success") and req.provider == "underkeel":
+        # Feature #3: picking an Underkeel model loads it, through the server's
+        # own /api/models/load, before the next chat — so the OFF -> ON sequence
+        # (pick it again after turning it off) brings local answering back. A
+        # load that cannot happen (memory budget, no server) is stated in the
+        # response as a warning, never left to reroute a later chat silently.
+        load = await llm_service.load_underkeel_model(req.model)
+        res["load"] = {k: v for k, v in load.items() if k != "decision"}
+        if not load.get("success"):
+            res["warning"] = load.get("message", "The model did not load.")
+    return res
 
 @app.post("/api/setup/test")
 async def setup_test_endpoint():

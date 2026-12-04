@@ -913,6 +913,121 @@ class LLMService:
                 "models": models, "total_models": len(models), "weight_gb": weight_gb,
                 "max_ctx": st.get("max_ctx"), "tok_s": st.get("last_tok_s")}
 
+
+    async def load_underkeel_model(self, model_key: str) -> Dict[str, Any]:
+        """Loads a model into the Underkeel server through the server's own
+        /api/models/load, gated by the memory budget (FIX C) at the model's real
+        size. This is the explicit load the picker drives (feature #3): picking a
+        model makes it resident, instead of leaving the load to the next chat
+        request — where a budget refusal used to reroute the chat to a cloud
+        model without saying so (the OFF -> ON gap in the 1.1.68 acceptance).
+        An explicit load is a pick: it also turns Underkeel back on if it was
+        turned off. Returns the LM Studio load shape ({success, message, ...});
+        a budget refusal also carries the broker's decision, so the chat path
+        can raise it verbatim instead of rerouting."""
+        # Cloud-first policy (R11): with local inference OFF, nothing loads a
+        # local model — not even an explicit load request.
+        from app.services import inference_policy
+        if not inference_policy.allowed():
+            return {"success": False, "local_inference_off": True,
+                    "message": "Local inference is off. Turn on \"Allow local inference\" in "
+                               "Settings → AI model to load models on this computer."}
+        from app.services import model_budget, underkeel_engine
+        if underkeel_engine.user_off():
+            underkeel_engine.set_user_off(False)   # asking for a load is picking it again
+        status = await self.get_underkeel_status()
+        if not status.get("online"):
+            # Not answering: the supervisor starts it, with this model loaded —
+            # through the same budget gate as every other start.
+            try:
+                st = await underkeel_engine.underkeel_engine.ensure_running(model_key)
+            except model_budget.ModelBudgetRefused as e:
+                return {"success": False, "budget_refused": True, "route": e.decision.get("route"),
+                        "queued": e.decision.get("queued"), "decision": e.decision,
+                        "message": str(e)}
+            except RuntimeError as e:
+                return {"success": False, "message": str(e)}
+            loaded = (st or {}).get("loaded_model")
+            if loaded and str(loaded).lower() == model_key.lower():
+                gb = round((st.get("weight_bytes") or 0) / (1024 ** 3), 2) or None
+                model_budget.model_budget.note_loaded("underkeel", model_key, gb, "underkeel_load")
+                return {"success": True, "message": f"Successfully loaded {model_key}!"}
+            return {"success": False,
+                    "message": f"Underkeel started, but {model_key} is not the loaded model."}
+        loaded = status.get("loaded_model") or {}
+        if loaded.get("key") and loaded["key"].lower() == model_key.lower():
+            model_budget.model_budget.note_used("underkeel", model_key)
+            return {"success": True, "message": f"{model_key} is already loaded in memory."}
+        # FIX C budget gate (services/model_budget.py), BEFORE the load: the
+        # projected total across all engines must fit, or this load does not
+        # happen and the refusal says why. Underkeel holds one resident model,
+        # so the one this load evicts stops counting against the projection.
+        row = next((m for m in status.get("models", [])
+                    if (m.get("key") or "").lower() == model_key.lower()), None)
+        est = model_budget.estimate_gb(row["size_gb"]) if row and row.get("size_gb") \
+            else underkeel_engine._estimate_gb(model_key)
+        replace_gb = (model_budget.estimate_gb(loaded["size_gb"])
+                      if loaded.get("key") and loaded.get("size_gb") else None)
+        decision = await model_budget.model_budget.check_load(
+            "underkeel", model_key, est, "underkeel_load", replace_gb=replace_gb)
+        if not decision["allowed"]:
+            return {"success": False, "budget_refused": True, "route": decision.get("route"),
+                    "queued": decision.get("queued"), "decision": decision,
+                    "message": str(model_budget.ModelBudgetRefused(decision))}
+        root_url = self.get_underkeel_native_base()
+        try:
+            async with httpx.AsyncClient(timeout=300.0) as client:
+                res = await client.post(f"{root_url}/api/models/load", json={"model": model_key})
+            if res.status_code != 200:
+                try:
+                    err = res.json().get("error") or res.text
+                except Exception:
+                    err = res.text
+                model_budget.model_budget.note_load_failed("underkeel", model_key, "underkeel_load")
+                return {"success": False, "message": f"Load failed: {err}"}
+        except Exception as e:
+            model_budget.model_budget.note_load_failed("underkeel", model_key, "underkeel_load")
+            return {"success": False, "message": f"Connection error loading model: {str(e)}"}
+        # Read back, don't assume: the server's own status names the resident model.
+        st = await self.get_underkeel_status(with_models=False)
+        now = (st.get("loaded_model") or {}).get("key")
+        if not now or now.lower() != model_key.lower():
+            model_budget.model_budget.note_load_failed("underkeel", model_key, "underkeel_load")
+            return {"success": False,
+                    "message": f"Load did not land: the server is holding {now or 'no model'}."}
+        model_budget.model_budget.note_loaded(
+            "underkeel", model_key,
+            row.get("size_gb") if row else st.get("weight_gb"), "underkeel_load")
+        underkeel_engine.underkeel_engine.model = model_key
+        if settings.llm_provider == "underkeel":
+            settings.llm_model = model_key
+        return {"success": True, "message": f"Successfully loaded {model_key}!"}
+
+    async def unload_underkeel_model(self) -> Dict[str, Any]:
+        """Unloads the model resident in the Underkeel server, through its own
+        /api/models/unload. The server itself keeps running (whoever owns it —
+        Xod or the standalone service — keeps owning it)."""
+        from app.services import model_budget
+        status = await self.get_underkeel_status(with_models=False)
+        if not status.get("online"):
+            return {"success": False, "message": "Underkeel isn't running."}
+        loaded = (status.get("loaded_model") or {}).get("key")
+        if not loaded:
+            return {"success": True, "message": "No model is loaded."}
+        root_url = self.get_underkeel_native_base()
+        try:
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                res = await client.post(f"{root_url}/api/models/unload", json={})
+            if res.status_code != 200:
+                return {"success": False, "message": f"Unload failed: {res.text[:200]}"}
+        except Exception as e:
+            return {"success": False, "message": f"Connection error unloading model: {str(e)}"}
+        model_budget.model_budget.note_unloaded("underkeel", loaded, "explicit", "underkeel_unload")
+        from app.services import underkeel_engine
+        if underkeel_engine.underkeel_engine.model == loaded:
+            underkeel_engine.underkeel_engine.model = None
+        return {"success": True, "message": f"Unloaded {loaded}."}
+
     async def load_lmstudio_model(self, model_key: str) -> Dict[str, Any]:
         """Loads a model into LM Studio memory, safely unloading others first."""
         # Cloud-first policy (R11): with local inference OFF, nothing loads a
@@ -1019,6 +1134,17 @@ class LLMService:
             logger.debug(f"budget cloud lookup failed: {e}")
         return None
 
+    def _underkeel_is_users_pick(self, model: str) -> bool:
+        """The saved selection is the person's own explicit Underkeel pick, as
+        opposed to one Xod made by itself: the settings name Underkeel with this
+        model, and the choice is recorded as theirs (setup_wizard.chosen_by)."""
+        try:
+            from app.services import setup_wizard
+            return (settings.llm_provider == "underkeel" and settings.llm_model == model
+                    and setup_wizard.chosen_by() == "you")
+        except Exception:
+            return False
+
     async def _gate_local_chat_or_cloud(self, info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """For LM Studio / Ollama / Underkeel chats: if sending this request would pull a model
         into memory, the FIX C gate decides first. Returns a cloud endpoint to
@@ -1068,6 +1194,14 @@ class LLMService:
         decision = await model_budget.model_budget.check_load(engine, model, est, "chat")
         if decision["allowed"]:
             return None
+        if engine == "underkeel" and self._underkeel_is_users_pick(model):
+            # The person picked this engine and model themselves. A budget
+            # refusal is stated to them (the caller raises it as the chat's
+            # answer), never answered by silently sending their chat to a
+            # cloud model instead — the 1.1.68 OFF -> ON acceptance gap was
+            # exactly that reroute. A pick Xod made by itself keeps the
+            # designed reroute below.
+            raise model_budget.ModelBudgetRefused(decision)
         cloud = self._budget_cloud_endpoint()
         if cloud is not None:
             logger.warning(f"{engine} model {model} refused by the memory budget; "
@@ -1124,8 +1258,10 @@ class LLMService:
             if rerouted is not None:
                 return rerouted, None
             try:
-                await underkeel_engine.underkeel_engine.ensure_running(info["model"])
+                st = await underkeel_engine.underkeel_engine.ensure_running(info["model"])
             except model_budget.ModelBudgetRefused:
+                if self._underkeel_is_users_pick(info["model"]):
+                    raise   # their own pick: the refusal is the answer (see the gate)
                 cloud = self._budget_cloud_endpoint()
                 if cloud is None:
                     raise
@@ -1133,6 +1269,19 @@ class LLMService:
                                f"routing this chat to {cloud['provider']}")
                 return cloud, None
             engine_start = underkeel_engine.underkeel_engine.started_at
+            resident = (st or {}).get("loaded_model")
+            if not resident or str(resident).lower() != str(info["model"]).lower():
+                # The answering server (an adopted one, usually) holds another
+                # model — or none, the state a deliberate OFF leaves behind.
+                # Load the picked model explicitly through the server's own
+                # route instead of leaving the load to the chat request, where
+                # its failure could only surface as a reroute or a server error.
+                res = await self.load_underkeel_model(info["model"])
+                if not res.get("success"):
+                    if res.get("budget_refused") and res.get("decision"):
+                        raise model_budget.ModelBudgetRefused(res["decision"])
+                    raise RuntimeError(res.get("message")
+                                       or f"Underkeel could not load {info['model']}.")
         elif provider in ("lm_studio", "ollama"):
             rerouted = await self._gate_local_chat_or_cloud(info)
             if rerouted is not None:

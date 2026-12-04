@@ -51,12 +51,13 @@ function renderModelSwitcher(keepFocus = false) {
     }
     (groups[c.group] = groups[c.group] || []).push([c, i]);
   });
-  const isLocal = (g) => g === "Ollama" || g === "LM Studio" || g === "Built-in";
+  const isLocal = (g) => g === "Underkeel" || g === "Ollama" || g === "LM Studio" || g === "Built-in";
   const row = ([c, i]) => `
     <button onclick="useModelChoice(${i})" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${c.current ? "bg-brand-500/15 text-white" : "text-zinc-300 hover:bg-surface-700"}">
       <span class="size-1.5 rounded-full shrink-0 ${c.current ? (c.missing ? "bg-amber-400" : "bg-emerald-400") : "bg-transparent"}"></span>
       <span class="flex-1 min-w-0 truncate" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
       ${isLocal(c.group) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 shrink-0">Local</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">Cloud</span>`}
+      ${c.size_gb ? `<span class="text-[10px] text-zinc-500">${c.size_gb} GB</span>` : ""}
       ${c.loaded ? `<span class="text-[10px] text-zinc-500">loaded</span>` : ""}
       ${c.missing ? `<span class="text-[10px] text-amber-300">offline</span>` : c.current ? `<span class="text-[10px] text-brand-300">in use</span>` : ""}
     </button>`;
@@ -94,7 +95,12 @@ async function useModelChoice(i) {
   const res = await (await fetch("/api/setup/choose", { method: "POST", headers: { "Content-Type": "application/json" },
                                                         body: JSON.stringify({ provider: c.provider, model: c.model }) })).json();
   if (!res.success) { showToast(res.error || "Couldn't switch."); return; }
-  showToast(`Chats now use ${c.label}`);
+  // An Underkeel pick also loads the model (the server's own /api/models/load):
+  // the answer says which happened — loaded now, already loaded, or the stated
+  // reason it could not load (never a silent fallback later).
+  if (res.warning) showToast(res.warning);
+  else if (res.load && res.load.message) showToast(res.load.message);
+  else showToast(`Chats now use ${c.label}`);
   document.getElementById("modelSwitcherPanel").classList.add("hidden");
   modelSwitcher = null;
   if (typeof loadConfig === "function") await loadConfig(); else await updateLMStudioUI();

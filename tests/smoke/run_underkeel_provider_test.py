@@ -11,6 +11,11 @@ autoconnect.py, local_servers.py, model_budget.py):
     when absent (a stand-in executable), stops only its own, and a deliberate OFF sticks:
     ensure_running refuses until the user picks Underkeel again
   - the RAM broker accounts its resident model from the server's own weight_bytes
+  - feature #3/#4: the picker lists the server's catalog with sizes and its actual
+    resident model; picking a model drives the server's /api/models/load; and the
+    OFF -> ON round-trip (unload, pick again, chat) loads the pick and answers
+    locally — a budget refusal after the person's own pick is stated, never a
+    silent cloud reroute
 
 The server is stood in for by a small stand-in speaking its real API shape (probed live
 2026-12-04). Throwaway data folder and keyring; the budget fractions are widened by env
@@ -255,6 +260,97 @@ async def main() -> None:
         check("broker observes the resident model at its real weight",
               bool(uk_models) and uk_models[0]["model"] == "phi4:mini"
               and abs((uk_models[0]["gb"] or 0) - 2.31) < 0.05, json.dumps(uk_models)[:200])
+
+
+        # ---- feature #3/#4: the pick drives the load; OFF -> ON round-trips
+        out = await setup_wizard.quick()
+        uk_rows = {c["model"]: c for c in out["choices"] if c["group"] == "Underkeel"}
+        check("picker catalog lists the server's models with sizes",
+              (uk_rows.get("phi4:mini") or {}).get("size_gb") == 2.31
+              and (uk_rows.get("gemma3:4b") or {}).get("size_gb", 0) > 2,
+              json.dumps(uk_rows)[:200])
+        check("picker marks the resident model loaded, the other not",
+              (uk_rows.get("phi4:mini") or {}).get("loaded") is True
+              and (uk_rows.get("gemma3:4b") or {}).get("loaded") is False)
+
+        res = await llm.load_underkeel_model("gemma3:4b")
+        check("load drives the server's own /api/models/load",
+              res.get("success") is True, res.get("message", ""))
+        check("the picked model is resident (the old one evicted)",
+              (await eng.probe() or {}).get("loaded_model") == "gemma3:4b")
+        out = await setup_wizard.quick()
+        uk_rows = {c["model"]: c for c in out["choices"] if c["group"] == "Underkeel"}
+        check("the picker reflects the server's actual resident model",
+              (uk_rows.get("gemma3:4b") or {}).get("loaded") is True
+              and (uk_rows.get("phi4:mini") or {}).get("loaded") is False)
+        res = await llm.load_underkeel_model("phi4:mini")
+        check("switching back loads phi4:mini", res.get("success") is True
+              and (await eng.probe() or {}).get("loaded_model") == "phi4:mini")
+        loads_before = Path(state_a).read_text().count("load")
+        res = await llm.load_underkeel_model("phi4:mini")
+        check("loading the resident model is a no-op success",
+              res.get("success") is True and "already loaded" in res.get("message", "")
+              and Path(state_a).read_text().count("load") == loads_before)
+
+        # The OFF -> ON round-trip through the chat path: unload (the state a
+        # deliberate OFF leaves behind), then a chat must load the pick and
+        # proceed locally. The 1.1.68 acceptance gap was this exact sequence
+        # ending in a cloud answer nobody asked for.
+        res = await llm.unload_underkeel_model()
+        check("unload empties the server (it keeps running)",
+              res.get("success") is True and (await eng.probe() or {}).get("loaded_model") is None)
+        info, _ = await llm._ensure_local_or_route(llm._build_endpoint("underkeel", "phi4:mini"))
+        check("chat after OFF -> ON proceeds on Underkeel (no reroute)",
+              info["provider"] == "underkeel", info["provider"])
+        check("the chat path loaded the picked model",
+              (await eng.probe() or {}).get("loaded_model") == "phi4:mini")
+
+        # A deliberate OFF still sticks through the chat path.
+        ue.set_user_off(True)
+        try:
+            await llm._ensure_local_or_route(llm._build_endpoint("underkeel", "phi4:mini"))
+            check("chat path honours a deliberate off", False)
+        except RuntimeError as e:
+            check("chat path honours a deliberate off", "turned off" in str(e))
+        r = setup_wizard.choose("underkeel", "phi4:mini", base_a)
+        check("picking Underkeel again clears the off for the chat path",
+              r["success"] and ue.user_off() is False)
+
+        # A budget refusal after the person's own pick is stated, never a
+        # silent cloud reroute — even with a cloud model configured. A pick
+        # Xod made by itself keeps the designed reroute.
+        await llm.unload_underkeel_model()
+        orig_check_load = model_budget.model_budget.check_load
+        orig_cloud = llm._budget_cloud_endpoint
+
+        async def refuse_load(engine, model, est_gb, source, replace_gb=None):
+            return {"allowed": False, "engine": engine, "model": model, "est_gb": est_gb,
+                    "route": "cloud", "queued": False, "reasons": ["test refusal"]}
+
+        model_budget.model_budget.check_load = refuse_load
+        llm._budget_cloud_endpoint = lambda: {"provider": "fireworks", "model": "test-cloud",
+                                              "base_url": "http://127.0.0.1:9/v1", "api_key": "k"}
+        try:
+            await llm._ensure_local_or_route(llm._build_endpoint("underkeel", "phi4:mini"))
+            check("a refusal after an explicit pick raises instead of rerouting", False)
+        except model_budget.ModelBudgetRefused as e:
+            check("a refusal after an explicit pick raises instead of rerouting",
+                  "test refusal" in str(e))
+        res = await llm.load_underkeel_model("phi4:mini")
+        check("the load states a budget refusal (no silent fallback)",
+              res.get("success") is False and res.get("budget_refused") is True
+              and "test refusal" in res.get("message", ""), res.get("message", ""))
+        set_setting("model_chosen_by", "auto")
+        info, _ = await llm._ensure_local_or_route(llm._build_endpoint("underkeel", "phi4:mini"))
+        check("a pick Xod made itself keeps the designed cloud reroute",
+              info["provider"] == "fireworks", info["provider"])
+        model_budget.model_budget.check_load = orig_check_load
+        llm._budget_cloud_endpoint = orig_cloud
+        set_setting("model_chosen_by", "you")
+        res = await llm.load_underkeel_model("phi4:mini")
+        check("the round-trip ends with the picked model resident",
+              res.get("success") is True
+              and (await eng.probe() or {}).get("loaded_model") == "phi4:mini")
 
         # ---- start-if-absent, with a stand-in executable; stop kills only our own
         fake_a.terminate()
