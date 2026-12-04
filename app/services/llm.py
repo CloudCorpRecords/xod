@@ -101,11 +101,12 @@ def parse_llm_json(text: str) -> Dict[str, Any]:
 
 
 CLOUD_PROVIDERS = ("openai", "gemini", "groq", "openrouter", "fireworks", "anthropic", "custom")   # custom: an online server you added
-# Models on this computer. "local": any other OpenAI-compatible server here (llama.cpp, Jan, KoboldCpp, GPT4All…),
-# found by services/autoconnect.py.
-LOCAL_PROVIDERS = ("xod", "lm_studio", "ollama", "local")
-ENDS_WITH_DONE = ("ollama", "lm_studio")   # local servers that always finish a stream with [DONE]
-PROVIDER_NAMES = {"ollama": "Ollama", "lm_studio": "LM Studio", "xod": "The built-in model", "local": "The local model server", "openai": "OpenAI",
+# Models on this computer. "underkeel": the Underkeel engine, Xod's own first choice, supervised by
+# services/underkeel_engine.py. "local": any other OpenAI-compatible server here (llama.cpp, Jan, KoboldCpp,
+# GPT4All…), found by services/autoconnect.py.
+LOCAL_PROVIDERS = ("underkeel", "xod", "lm_studio", "ollama", "local")
+ENDS_WITH_DONE = ("ollama", "lm_studio", "underkeel")   # local servers that always finish a stream with [DONE]
+PROVIDER_NAMES = {"underkeel": "Underkeel", "ollama": "Ollama", "lm_studio": "LM Studio", "xod": "The built-in model", "local": "The local model server", "openai": "OpenAI",
                   "gemini": "Gemini", "groq": "Groq", "openrouter": "OpenRouter", "fireworks": "Fireworks", "anthropic": "Claude",
                   "custom": "Your model server"}
 CLOUD_THINK_HEADROOM = 2048      # tokens a cloud reasoning model may spend thinking before the answer even starts
@@ -272,7 +273,7 @@ def _quiet_thinking(payload: Dict[str, Any], info: Dict[str, Any], think: Option
     p = info["provider"]
     if p in ("lm_studio", "ollama"):
         payload["reasoning_effort"] = "none"
-    elif p in ("xod", "local"):     # mlx_lm.server, llama.cpp and most other servers read the chat template's switch
+    elif p in ("xod", "local", "underkeel"):     # mlx_lm.server, llama.cpp, Underkeel and most other servers read the chat template's switch
         payload["chat_template_kwargs"] = {"enable_thinking": False}
     elif p in CLOUD_PROVIDERS:
         if p == "fireworks" and (p, info["model"]) not in _no_effort:
@@ -581,6 +582,15 @@ class LLMService:
             api_key = "local"
             cand = model or settings.llm_model or ""
             m = cand if cand.startswith("mlx-community/") or "/" in cand else recommend()["repo"]
+        elif provider == "underkeel":
+            # LLM_BASE_URL is Underkeel's only when Underkeel is the provider (with Ollama it's Ollama's port).
+            base_url = settings.llm_base_url if settings.llm_provider == "underkeel" and settings.llm_base_url else "http://127.0.0.1:11435/v1"
+            api_key = "underkeel"
+            cand = model or settings.llm_model
+            if not cand or cand.startswith("accounts/") or cand.startswith("claude-") or "fireworks" in cand:
+                m = "phi4:mini"          # a cloud model id left in the settings is not an Underkeel model
+            else:
+                m = cand
         elif provider == "ollama":
             base_url = settings.llm_base_url or "http://localhost:11434/v1"
             api_key = "ollama"
@@ -684,7 +694,7 @@ class LLMService:
         local_configured = settings.llm_provider in LOCAL_PROVIDERS
         return {
             "local_ready": True,
-            "local_provider": settings.llm_provider if local_configured else "lm_studio",
+            "local_provider": settings.llm_provider if local_configured else "underkeel",
             "local_model": settings.llm_model,
             "cloud_ready": len(cloud_options) > 0,
             "cloud_options": cloud_options,
@@ -840,6 +850,69 @@ class LLMService:
             "total_models": 0
         }
 
+    # ------------------------------------------------------------------
+    # Underkeel server API Integration (/api/status, /api/models)
+    # ------------------------------------------------------------------
+    def get_underkeel_native_base(self) -> str:
+        """Derives root URL for Underkeel's native /api/* endpoints (status, model load/unload)."""
+        import os
+        # An explicit address wins (XOD_UNDERKEEL_URL, the way OLLAMA_HOST relocates Ollama):
+        # an Underkeel serving somewhere other than the default port is looked for there.
+        env = os.environ.get("XOD_UNDERKEEL_URL", "").strip().rstrip("/")
+        if env:
+            return env.removesuffix("/v1")
+        # LLM_BASE_URL is Underkeel's only when Underkeel is the provider (with Ollama it's Ollama's port).
+        url = (settings.llm_base_url if settings.llm_provider == "underkeel" else "") or "http://127.0.0.1:11435/v1"
+        return url.replace("/v1", "").rstrip("/")
+
+    async def get_underkeel_status(self, with_models: bool = True) -> Dict[str, Any]:
+        """Queries Underkeel's /api/status: is it answering, and which model is resident.
+        The answer only counts when the server names itself ("engine": "underkeel") — the
+        port is Underkeel's by configuration, but adoption is by name, not by port alone.
+        The model list (/api/models) can take seconds (the server scans its model stores),
+        so callers that only need the resident model pass with_models=False."""
+        root_url = self.get_underkeel_native_base()
+        offline = {"online": False, "server_url": root_url, "loaded_model": None,
+                   "models": [], "total_models": 0, "weight_gb": None}
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                res = await client.get(f"{root_url}/api/status")
+                if res.status_code != 200:
+                    return offline
+                st = res.json()
+            if st.get("engine") != "underkeel":
+                return offline
+        except Exception as e:
+            logger.debug(f"Underkeel status check error: {e}")
+            return offline
+        weight_gb = round((st.get("weight_bytes") or 0) / (1024 ** 3), 2) or None
+        loaded = st.get("loaded_model")
+        models: List[Dict[str, Any]] = []
+        if with_models:
+            try:
+                async with httpx.AsyncClient(timeout=20.0) as client:
+                    res = await client.get(f"{root_url}/api/models")
+                    if res.status_code == 200:
+                        for m in res.json().get("models", []):
+                            models.append({
+                                "key": m.get("name"),
+                                "display_name": m.get("name"),
+                                "type": "llm",
+                                "size_gb": round((m.get("size_bytes") or 0) / (1024 ** 3), 2),
+                                "is_loaded": bool(m.get("loaded")) or m.get("name") == loaded,
+                                "context_length": m.get("ctx_len"),
+                            })
+            except Exception as e:
+                logger.debug(f"Underkeel model list error: {e}")
+        loaded_model = next((m for m in models if m.get("key") == loaded), None)
+        if loaded and loaded_model is None:
+            loaded_model = {"key": loaded, "display_name": loaded, "type": "llm",
+                            "size_gb": weight_gb, "is_loaded": True, "context_length": st.get("max_ctx")}
+            models.append(loaded_model)
+        return {"online": True, "server_url": root_url, "loaded_model": loaded_model,
+                "models": models, "total_models": len(models), "weight_gb": weight_gb,
+                "max_ctx": st.get("max_ctx"), "tok_s": st.get("last_tok_s")}
+
     async def load_lmstudio_model(self, model_key: str) -> Dict[str, Any]:
         """Loads a model into LM Studio memory, safely unloading others first."""
         # Cloud-first policy (R11): with local inference OFF, nothing loads a
@@ -947,7 +1020,7 @@ class LLMService:
         return None
 
     async def _gate_local_chat_or_cloud(self, info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """For LM Studio / Ollama chats: if sending this request would pull a model
+        """For LM Studio / Ollama / Underkeel chats: if sending this request would pull a model
         into memory, the FIX C gate decides first. Returns a cloud endpoint to
         reroute to, or None to proceed with the local request as planned. Raises
         ModelBudgetRefused when the load is refused and no cloud is configured."""
@@ -963,7 +1036,7 @@ class LLMService:
                 return None
             row = next((m for m in st.get("models", []) if m.get("key") == model), None)
             est = model_budget.estimate_gb(row["size_gb"]) if row and row.get("size_gb") else 7.0
-        else:  # ollama: a request for a model that is not resident IS a load
+        elif engine == "ollama":  # a request for a model that is not resident IS a load
             import httpx
             from app.services import ollama_context
             from app.services.ollama_hub import root
@@ -981,6 +1054,17 @@ class LLMService:
             except Exception:
                 return None                      # Ollama unreachable: no load can happen
             est = model_budget.estimate_gb(size / 1024 ** 3) if size else 6.5
+        else:  # underkeel: like Ollama, a request for a model that is not resident IS a load
+            st = await self.get_underkeel_status(with_models=False)
+            if not st.get("online"):
+                return None                      # server down: no load can happen (the supervisor starts it, gated there)
+            loaded = st.get("loaded_model") or {}
+            if loaded.get("key") == model:
+                model_budget.model_budget.note_used(engine, model)
+                return None
+            full = await self.get_underkeel_status()
+            row = next((m for m in full.get("models", []) if m.get("key") == model), None)
+            est = model_budget.estimate_gb(row["size_gb"]) if row and row.get("size_gb") else 7.0
         decision = await model_budget.model_budget.check_load(engine, model, est, "chat")
         if decision["allowed"]:
             return None
@@ -994,7 +1078,9 @@ class LLMService:
     async def _ensure_local_or_route(self, info: Dict[str, Any]):
         """Starts whatever a local chat needs before the request goes out, under the
         FIX C budget gate: reloads a broker-paused teacher, starts the built-in
-        engine, and gates any load a request to LM Studio / Ollama would trigger.
+        engine, makes sure the Underkeel server is there (adopting one that is
+        already running, starting one that isn't), and gates any load a request
+        to LM Studio / Ollama / Underkeel would trigger.
         On a refusal with a cloud model configured, returns the cloud endpoint
         instead (the chat runs there); with no cloud, the refusal raises so the
         caller sees the honest reason. Returns (info, engine_start)."""
@@ -1030,6 +1116,23 @@ class LLMService:
                                f"routing this chat to {cloud['provider']}")
                 return cloud, None
             engine_start = local_engine.started_at
+        elif provider == "underkeel":
+            from app.services import model_budget, underkeel_engine
+            if underkeel_engine.user_off():
+                raise RuntimeError(underkeel_engine.OFF_MESSAGE)   # turned off on purpose: it stays off
+            rerouted = await self._gate_local_chat_or_cloud(info)
+            if rerouted is not None:
+                return rerouted, None
+            try:
+                await underkeel_engine.underkeel_engine.ensure_running(info["model"])
+            except model_budget.ModelBudgetRefused:
+                cloud = self._budget_cloud_endpoint()
+                if cloud is None:
+                    raise
+                logger.warning(f"Underkeel model {info['model']} refused by the memory budget; "
+                               f"routing this chat to {cloud['provider']}")
+                return cloud, None
+            engine_start = underkeel_engine.underkeel_engine.started_at
         elif provider in ("lm_studio", "ollama"):
             rerouted = await self._gate_local_chat_or_cloud(info)
             if rerouted is not None:
@@ -1321,7 +1424,7 @@ class LLMService:
                 return False                   # unloaded for an image/video job: don't load it just to warm it
         except Exception:
             pass
-        if info["provider"] in ("lm_studio", "ollama"):
+        if info["provider"] in ("lm_studio", "ollama", "underkeel"):
             # Same doctrine, one level down: a warm-up must never CAUSE a load. If the
             # FIX C ledger does not show the model resident, there is nothing to warm.
             try:
@@ -1405,7 +1508,7 @@ class LLMService:
         }
         if info["provider"] == "ollama":
             payload["model"] = await ollama_context.long_context_model(info["base_url"], info["model"])
-        if info["provider"] in ("openai", "openrouter", "groq", "fireworks", "gemini", "ollama", "lm_studio", "local", "custom"):
+        if info["provider"] in ("openai", "openrouter", "groq", "fireworks", "gemini", "ollama", "lm_studio", "underkeel", "local", "custom"):
             payload["stream_options"] = {"include_usage": True}   # token counts (cost, and the Usage tab for local models too)
         _usage: Optional[Dict[str, Any]] = None
         if tools:
@@ -1584,7 +1687,7 @@ class LLMService:
         }
         if info["provider"] == "ollama":
             payload["model"] = await ollama_context.long_context_model(info["base_url"], info["model"])
-        if info["provider"] in ("openai", "openrouter", "groq", "fireworks", "gemini", "ollama", "lm_studio", "local", "custom"):
+        if info["provider"] in ("openai", "openrouter", "groq", "fireworks", "gemini", "ollama", "lm_studio", "underkeel", "local", "custom"):
             payload["stream_options"] = {"include_usage": True}   # token counts (cost, and the Usage tab for local models too)
         _usage: Optional[Dict[str, Any]] = None
         if tools:

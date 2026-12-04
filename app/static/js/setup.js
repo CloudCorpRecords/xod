@@ -58,7 +58,7 @@
   function stepChoose() {
     const s = state;
     const opts = [];
-    const lm = s.lm_studio, ol = s.ollama;
+    const lm = s.lm_studio, ol = s.ollama, uk = s.underkeel || {};
     // An API key you already saved comes first: nothing to download and no local model running.
     for (const [i, c] of (s.cloud || []).entries()) {
       opts.push({ provider: c.provider, model: c.model, label: c.label, icon: "cloud", title: `${c.label} (your API key)`,
@@ -66,6 +66,15 @@
                   recommended: i === 0 });
     }
     const keyFirst = opts.length > 0;
+    if (uk.online && (uk.loaded || (uk.models || []).length)) {
+      const m = uk.loaded || uk.models[0];
+      const gb = (uk.sizes || {})[m];
+      const heavy = gb && s.mac.ram_gb && gb > s.mac.ram_gb * 0.38;
+      opts.push({ provider: "underkeel", model: m, label: m, icon: "server", title: `Underkeel: ${m}`,
+                  sub: (uk.loaded ? "Already running. Nothing to download." : "Installed in Underkeel. Xod loads it when needed.")
+                       + (heavy ? ` At ${gb.toFixed(1)} GB it's large for a ${s.mac.ram_gb} GB Mac, so answers will be slow.` : ""),
+                  recommended: !!uk.loaded && !heavy && !keyFirst });
+    }
     if (lm.online && (lm.loaded || lm.models.length)) {
       const m = lm.loaded || lm.models[0];
       // A model over ~6 GB on a 16 GB Mac pushes it into swap, and every answer waits on the disk.

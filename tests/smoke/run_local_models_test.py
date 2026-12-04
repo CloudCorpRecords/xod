@@ -438,7 +438,17 @@ def machine_tests(py, env):
 
 def autoconnect_tests(py):
     ollama, other = StandIn(), StandIn(OtherServer)
-    xod = Xod(py, OLLAMA_HOST=f"127.0.0.1:{ollama.port}", XOD_LOCAL_SERVERS=f"http://127.0.0.1:{other.port}")
+    # The computer this scenario simulates has no Underkeel on it, so isolate both ways
+    # Xod finds one: the server it looks for (XOD_UNDERKEEL_URL relocates that lookup,
+    # the same isolation OLLAMA_HOST gives Ollama above — point it at a closed port,
+    # and the fresh config's own endpoint with it) and the program it would start,
+    # which lives under the home folder (give this install an empty one). On a computer
+    # where Underkeel IS installed or running, a new install starting/connecting to it
+    # first is the intended behaviour.
+    xod = Xod(py, OLLAMA_HOST=f"127.0.0.1:{ollama.port}", XOD_LOCAL_SERVERS=f"http://127.0.0.1:{other.port}",
+              LLM_BASE_URL=f"http://127.0.0.1:{free_port()}/v1",
+              XOD_UNDERKEEL_URL=f"http://127.0.0.1:{free_port()}",
+              HOME=tempfile.mkdtemp(prefix="xod-no-underkeel-home-"))
     o = ollama.ollama
     try:
         st, body = http("POST", xod.base + "/api/autoconnect/check", timeout=60)

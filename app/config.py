@@ -16,9 +16,9 @@ from app.services.storage import get_setting, set_setting, get_all_settings, has
 class Settings(BaseModel):
     trustmrr_api_key: str = ""
     you_api_key: str = ""
-    llm_provider: str = "lm_studio"
-    llm_base_url: str = "http://localhost:1234/v1"
-    llm_model: str = "google/gemma-4-12b-qat"
+    llm_provider: str = "underkeel"
+    llm_base_url: str = "http://127.0.0.1:11435/v1"
+    llm_model: str = "phi4:mini"
     openai_api_key: str = ""
     anthropic_api_key: str = ""
     gemini_api_key: str = ""

@@ -6,6 +6,12 @@ memory used for nothing, so the header says so (report()) and offers to stop it 
   builtin    Xod's own engine (services/local_engine.py): Xod started it, so Xod stops it. It also stops by itself
              when you switch to another model (after_switch()) and after IDLE_MINUTES with no requests (idle_loop());
              the next request that needs it starts it again.
+  underkeel  The Underkeel server (services/underkeel_engine.py): adopted when it was already running, started
+             by Xod when it wasn't. "Stop" turns it off: a server Xod started is stopped as a process; an
+             adopted one's model is unloaded (the server itself keeps running — it isn't Xod's to kill).
+             Turning it off is recorded (the "underkeel_off" setting): supervision leaves it off until
+             Underkeel is picked again. A server Xod started also stops when you switch to another model
+             (after_switch()); an adopted one is left alone, like LM Studio's and Ollama's.
   lm_studio  LM Studio's loaded models: "stop" unloads them (LM Studio itself keeps running).
   ollama     Ollama's loaded models: "stop" unloads them (keep_alive 0; Ollama itself keeps running).
 Xod never unloads LM Studio's or Ollama's models by itself: other apps may be using them.
@@ -23,7 +29,7 @@ logger = logging.getLogger("xod.local_servers")
 PROBE_TIMEOUT = 0.8
 IDLE_DEFAULT = 15            # minutes; the setting "engine_idle_minutes" (0 = never) or XOD_ENGINE_IDLE_MINUTES
 CHECK_EVERY = 60
-LOCAL_PROVIDERS = ("xod", "lm_studio", "ollama", "local")
+LOCAL_PROVIDERS = ("underkeel", "xod", "lm_studio", "ollama", "local")
 
 
 def idle_minutes() -> int:
@@ -56,6 +62,34 @@ def _builtin(answering: str) -> Dict[str, Any]:
             "models": [{"id": repo, "label": label}] if on and repo else [],
             "memory_gb": _family_rss_gb(local_engine.proc.pid) if on and local_engine.proc else None,
             "idle_seconds": round(time.time() - used) if on and used else None, "can_stop": on}
+
+
+async def _underkeel(c: httpx.AsyncClient, answering: str) -> Dict[str, Any]:
+    from app.services.llm import llm_service
+    from app.services import underkeel_engine
+    eng = underkeel_engine.underkeel_engine
+    out = {"id": "underkeel", "name": "Underkeel", "running": False, "in_use": answering == "underkeel", "models": [],
+           "memory_gb": None, "can_stop": False}
+    try:
+        r = await c.get(f"{llm_service.get_underkeel_native_base()}/api/status")
+        if r.status_code != 200:
+            return out
+        st = r.json()
+        if st.get("engine") != "underkeel":
+            return out                      # something else is on the port: not Underkeel
+    except Exception:
+        return out
+    out["running"] = True
+    out["can_stop"] = True                  # turning it off is always offered while it runs (see stop())
+    loaded = st.get("loaded_model")
+    if loaded:
+        gb = (st.get("weight_bytes") or 0) / 1024 ** 3
+        rss = eng.family_rss_gb()           # a server Xod started: the process family is the truer footprint
+        out["models"] = [{"id": loaded, "label": loaded}]
+        out["memory_gb"] = round(rss if rss is not None else gb, 1)
+        used = eng.last_used
+        out["idle_seconds"] = round(time.time() - used) if used else None
+    return out
 
 
 async def _lm_studio(c: httpx.AsyncClient, answering: str) -> Dict[str, Any]:
@@ -111,8 +145,9 @@ async def report() -> Dict[str, Any]:
     """What answers chats, and every model server on this computer with what it holds in memory."""
     a = answering()
     async with httpx.AsyncClient(timeout=PROBE_TIMEOUT) as c:
-        lm, ol = await asyncio.gather(_lm_studio(c, a["provider"]), _ollama(c, a["provider"]))
-    servers = [_builtin(a["provider"]), lm, ol]
+        uk, lm, ol = await asyncio.gather(_underkeel(c, a["provider"]), _lm_studio(c, a["provider"]),
+                                          _ollama(c, a["provider"]))
+    servers = [_builtin(a["provider"]), lm, ol, uk]
     # Loaded but not what answers chats: memory a cloud (or other) model doesn't need. Small embedding models don't count.
     idle = [s for s in servers if s["can_stop"] and not s["in_use"] and any(not m.get("embedding") for m in s["models"])]
     # FIX C visibility: per-engine state, model and footprint against the budget
@@ -141,6 +176,30 @@ async def stop(server: str, reason: str = "user_stop") -> Dict[str, Any]:
             model_budget.model_budget.note_unloaded("builtin", repo, reason, "local_servers")
         return {"success": True, "stopped": was, "message": "Stopped the built-in engine. It starts again when a chat needs it."
                 if was else "The built-in engine wasn't running."}
+    if server == "underkeel":
+        from app.services import underkeel_engine
+        from app.services.llm import llm_service
+        eng = underkeel_engine.underkeel_engine
+        st = await eng.probe()
+        was = st is not None or eng.ours_running()
+        loaded = (st or {}).get("loaded_model") or eng.model
+        if eng.ours_running():
+            await eng.stop()                # Xod started it: Xod stops it
+        elif st is not None and loaded:
+            # Adopted: not Xod's process to kill. Unload its model; the server keeps running.
+            try:
+                async with httpx.AsyncClient(timeout=30) as c:
+                    await c.post(f"{llm_service.get_underkeel_native_base()}/api/models/unload", json={})
+            except Exception as e:
+                logger.warning(f"Underkeel unload on stop failed: {e}")
+        # Deliberate: supervision leaves it off (no auto-start, no idle revival) until
+        # Underkeel is picked again — setup_wizard.choose() is what turns it back on.
+        underkeel_engine.set_user_off(True)
+        if was and loaded:
+            model_budget.model_budget.note_unloaded("underkeel", loaded, reason, "local_servers")
+        return {"success": True, "stopped": was,
+                "message": "Turned Underkeel off. It stays off until you pick it again in the model menu."
+                if was else "Underkeel wasn't running. It stays off until you pick it in the model menu."}
     async with httpx.AsyncClient(timeout=30) as c:
         if server == "lm_studio":
             from app.services.llm import llm_service
@@ -166,21 +225,31 @@ async def stop(server: str, reason: str = "user_stop") -> Dict[str, Any]:
 
 
 def after_switch(provider: str) -> None:
-    """The chat model changed: if it's no longer the built-in engine, stop that engine now (it holds 3–16 GB)."""
-    if provider == "xod":
-        return
-    from app.services.local_engine import local_engine
-    if not local_engine.running():
-        return
+    """The chat model changed: an engine Xod started for the old choice stops now (it holds gigabytes).
+    The built-in engine, and an Underkeel server Xod started — an adopted Underkeel server is left
+    alone, like LM Studio's and Ollama's. Switching away is not turning Underkeel off: picking it
+    again later starts it again."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return
-    logger.info(f"Switched to {provider}: stopping the built-in engine")
-    if local_engine.repo:
-        from app.services import model_budget
-        model_budget.model_budget.note_unloaded("builtin", local_engine.repo, "switch", "local_servers")
-    loop.create_task(local_engine.stop())
+    if provider != "xod":
+        from app.services.local_engine import local_engine
+        if local_engine.running():
+            logger.info(f"Switched to {provider}: stopping the built-in engine")
+            if local_engine.repo:
+                from app.services import model_budget
+                model_budget.model_budget.note_unloaded("builtin", local_engine.repo, "switch", "local_servers")
+            loop.create_task(local_engine.stop())
+    if provider != "underkeel":
+        from app.services import underkeel_engine
+        eng = underkeel_engine.underkeel_engine
+        if eng.ours_running():
+            logger.info(f"Switched to {provider}: stopping the Underkeel server Xod started")
+            if eng.model:
+                from app.services import model_budget
+                model_budget.model_budget.note_unloaded("underkeel", eng.model, "switch", "local_servers")
+            loop.create_task(eng.stop())
 
 
 async def _busy(pid: int) -> bool:

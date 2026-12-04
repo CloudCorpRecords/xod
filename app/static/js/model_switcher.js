@@ -1,5 +1,7 @@
-// The model switcher at the top of the page: searchable across all cloud + local models
-// (online with a saved key, Ollama, LM Studio, built-in), filtering out embedding-only models.
+// The model switcher at the top of the page: searchable across all cloud + local models, and one click to
+// use another one you have (Underkeel first, then online with a saved key, Ollama, LM Studio, built-in).
+// Switching is instant: it goes through /api/setup/choose, with no restart. Also says when macOS won't let
+// Xod read its saved keys.
 let modelSwitcher = null;
 let modelSwitcherQuery = "";
 
@@ -71,7 +73,7 @@ function renderModelSwitcher(keepFocus = false) {
              placeholder="Search models (e.g. glm, gpt, qwen, local)…"
              class="w-full bg-surface-900 border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-[12px] text-white placeholder-zinc-500 focus:outline-none focus:border-brand-500" />
     </div>`;
-  const order = ["In use", "Online", "Ollama", "LM Studio", "Built-in"];
+  const order = ["In use", "Underkeel", "Online", "Ollama", "LM Studio", "Built-in"];
   const body = order.filter((g) => groups[g]).map((g) => `
     <div class="px-2 pt-2 pb-1 text-[10px] uppercase tracking-wider text-zinc-500">${g === "Online" ? "Cloud (your API keys)" : g + " (local)"}</div>
     ${groups[g].map(row).join("")}`).join("") || `<div class="p-3 text-[12px] text-zinc-500">No models match "${escapeHtml(modelSwitcherQuery)}".</div>`;

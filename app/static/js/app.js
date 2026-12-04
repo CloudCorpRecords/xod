@@ -843,6 +843,13 @@ function handleProviderChange(resetChoice = true) {
     if (pills) pills.classList.add("hidden");
     if (resetChoice) document.getElementById("inputLlmBaseUrl").value = "http://localhost:1234/v1";
     refreshLlmModels({ silent: true });
+  } else if (provider === "underkeel") {
+    grpBaseUrl.classList.remove("hidden");
+    grpCloud.classList.add("hidden");
+    if (pills) pills.classList.add("hidden");
+    if (lmContainer) lmContainer.classList.add("hidden");
+    document.getElementById("inputLlmBaseUrl").value = "http://127.0.0.1:11435/v1";
+    refreshLlmModels({ silent: true });
   } else if (provider === "ollama") {
     grpBaseUrl.classList.remove("hidden");
     grpCloud.classList.add("hidden");
@@ -1549,7 +1556,7 @@ function openSettingsModal() {
   loadSavedLogins();
   if (typeof loadOnePassword === "function") loadOnePassword();
   const provider = document.getElementById("selectLlmProvider")?.value;
-  if (provider === "lm_studio") {
+  if (provider === "lm_studio" || provider === "underkeel") {
     refreshLlmModels({ silent: true });
   }
 }

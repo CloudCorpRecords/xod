@@ -81,7 +81,7 @@ PENDING_CONFIRM_SEC = 180     # an approved load the observer never sees within 
 LEDGER_PATH = DATA_DIR / "model-load-ledger.jsonl"
 QUEUE_PATH = DATA_DIR / "model-budget-queue.json"
 
-ENGINES = ("builtin", "lm_studio", "ollama")
+ENGINES = ("builtin", "lm_studio", "ollama", "underkeel")
 
 
 def estimate_gb(file_gb: float, bounded_kv_gb: Optional[float] = None) -> float:
@@ -187,7 +187,7 @@ def _cloud_configured() -> bool:
 async def _observe() -> Dict[str, Any]:
     """Live per-engine resident models, from the engines' own APIs (observed footprint
     is what the engine reports: Ollama's resident size, LM Studio's model size, the
-    built-in engine's process-family RSS)."""
+    built-in engine's process-family RSS, Underkeel's weight_bytes)."""
     from app.services import local_servers
     snap: Dict[str, Any] = {"answering": local_servers.answering(),
                             "engines": {e: {"running": False, "models": []} for e in ENGINES}}
@@ -221,12 +221,23 @@ async def _observe() -> Dict[str, Any]:
             snap["engines"]["ollama"] = {"running": True, "models": models}
     except Exception as e:
         logger.debug(f"ollama observe failed: {e}")
+    try:
+        from app.services.llm import llm_service
+        st = await llm_service.get_underkeel_status(with_models=False)
+        if st.get("online"):
+            loaded = st.get("loaded_model") or {}
+            models = [{"model": loaded["key"], "gb": st.get("weight_gb"),
+                       "in_use": snap["answering"]["provider"] == "underkeel"}] if loaded.get("key") else []
+            snap["engines"]["underkeel"] = {"running": True, "models": models}
+    except Exception as e:
+        logger.debug(f"underkeel observe failed: {e}")
     return snap
 
 
 async def _unload(engine: str, model: str) -> bool:
     """Unload ONE model from an engine Xod manages models in. Never quits an app:
-    LM Studio and Ollama themselves keep running; only the model leaves memory."""
+    LM Studio, Ollama and the Underkeel server themselves keep running; only the
+    model leaves memory. (Stopping a server Xod started is local_servers' job.)"""
     try:
         if engine == "builtin":
             from app.services.local_engine import local_engine
@@ -247,6 +258,12 @@ async def _unload(engine: str, model: str) -> bool:
             from app.services.ollama_hub import root
             async with httpx.AsyncClient(timeout=10) as c:
                 r = await c.post(f"{root()}/api/generate", json={"model": model, "keep_alive": 0})
+            return r.status_code < 300
+        if engine == "underkeel":
+            import httpx
+            from app.services.llm import llm_service
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.post(f"{llm_service.get_underkeel_native_base()}/api/models/unload", json={})
             return r.status_code < 300
     except Exception as e:
         logger.warning(f"unload {engine}/{model} failed: {e}")
