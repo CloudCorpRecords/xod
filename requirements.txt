@@ -6,6 +6,7 @@
 
 # Web framework & server
 fastapi==0.143.2
+opentelemetry-api==1.45.3    # transitive via fastapi, pinned: 1.46.0's _logs.get_logger breaks fastapi 0.143's telemetry middleware (every API request 500s; the 1.1.66 bundle, 2026-12-04)
 mcp==2.3.0                   # connected apps (MCP client and Xod's MCP server)
 starlette==1.8.0
 uvicorn==0.54.0

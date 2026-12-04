@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.67
+
+Bundle fix: 1.1.66's backend answered HTTP 500 on every API request, so the app could not run.
+
+- **Pinned `opentelemetry-api==1.45.3` (`requirements.txt`)**: the package is a transitive dependency of FastAPI and was unpinned, so the 1.1.66 bundle resolved 1.46.0 while the previous build had 1.45.3. In 1.46.0 the `_logs.get_logger` proxy takes one positional argument, but FastAPI 0.143's telemetry middleware calls it with three (plus a keyword), so every request threw `TypeError` inside `fastapi/telemetry/_asgi.py` and 500'd. Reproduced in isolation (FastAPI 0.143.2 + opentelemetry-api 1.46.0 → 500; + 1.45.3 → 200) and pinned to the proven version. The 1.1.66 features (Grok Bot wedged-app relaunch, press retry with deferred verify, dropdown permission prompts) are unchanged in this release.
+
 ## 1.1.66
 
 Fixes for the morning the Grok Bot app wedged and the owner had to approve cards by hand (2026-12-04):
