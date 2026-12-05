@@ -30,6 +30,17 @@ window is in front. So when a pressed card is still showing, or a card shows no 
 that one look, presses, and puts the app you were in back in front: about a second, and only then. An expired card
 is logged as expired and never pressed.
 
+TURBO PRESS (1.1.71, owner order 2026-12-04): the auto-approve switch is Xod's turbo for Muse's own
+background approval cards, the same way turbo auto-approves Bible's prompts in the Grok Bot app: with the
+switch on, every card is approved, whatever its shape. The Muse app accepts some AX presses without
+acting on them (2026-12-04: 112 of 122 stamped presses re-read as still showing, and the unapproved cards
+stacked in the owner's queue until they expired), so a press that the re-read shows did not take is
+retried once as a real mouse click on the same button, Muse brought forward for the click and the other
+app put back after. Only the re-read decides whether a press counted: a press by either mechanism that
+leaves the card showing is recorded as not taken, never as pressed. Cards the panel shows only as
+tappable rows (no "Approval request" group until the row is opened) are opened by pressing the row,
+which approves nothing; the next look handles the card through the same reviewed press path.
+
 Test mode: XOD_MUSE_APP_DRY_RUN=1 makes scans read-only (nothing is ever pressed), so the switch and the
 UI can be click-tested without touching real cards.
 
@@ -650,6 +661,220 @@ def _review_outcome(entry: Dict[str, Any], cid: str, action: str,
             screenshot_error=review.get("screenshot_error"))
 
 
+# ------------------------------------------------------------------ turbo press fallback (1.1.71)
+def _element_center(el) -> Optional[Any]:
+    """The screen center of an accessibility element, or None when its
+    frame cannot be read. Mirrors services/desktop.py's frame read."""
+    try:
+        import ApplicationServices as AS
+    except Exception:
+        return None
+    ax = _ax_api()
+    pos, size = ax.attr(el, "AXPosition"), ax.attr(el, "AXSize")
+    if pos is None or size is None:
+        return None
+    try:
+        ok1, p = AS.AXValueGetValue(pos, AS.kAXValueCGPointType, None)
+        ok2, s = AS.AXValueGetValue(size, AS.kAXValueCGSizeType, None)
+    except Exception:
+        return None
+    if not (ok1 and ok2) or s.width <= 1 or s.height <= 1:
+        return None
+    return (float(p.x) + float(s.width) / 2.0, float(p.y) + float(s.height) / 2.0)
+
+
+def _real_click(el) -> bool:
+    """One real mouse click at the element's center, posted the way a
+    person's click arrives. The Muse app takes these on cards where
+    an AX press is accepted but ignored. True when the click was
+    posted; whether it WORKED is the re-read's call, never this one's."""
+    center = _element_center(el)
+    if center is None:
+        return False
+    try:
+        import Quartz
+    except Exception:
+        return False
+    x, y = center
+    try:
+        for etype in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
+            ev = Quartz.CGEventCreateMouseEvent(None, etype, (x, y), Quartz.kCGMouseButtonLeft)
+            if ev is None:
+                return False
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+            time.sleep(0.1)
+        return True
+    except Exception:
+        return False
+
+
+def _card_still_showing(cid: str) -> Optional[bool]:
+    """A beat after a press: is this card still on the panel? None when
+    the re-read itself failed (no conclusion either way)."""
+    time.sleep(1.0)
+    try:
+        res = _scan(False)
+    except Exception:
+        return None
+    ids = {_card_id(c) for c in res.get("approved") or []}
+    return cid in ids
+
+
+def _hunt_label(ax, root_el, skip_card, label):
+    """The named button in root_el's subtree, never descending into an
+    approval card group: another card's buttons are not this card's."""
+    found = []
+
+    def hunt(x, d):
+        if found:
+            return
+        if x is not skip_card and str(ax.attr(x, "AXRole") or "") == "AXGroup" \
+                and "approval request" in _label(ax, x).lower():
+            return
+        if str(ax.attr(x, "AXRole") or "") == "AXButton" and _label(ax, x).strip() == label:
+            found.append(x)
+            return
+        if d < 8:
+            for c in ax.attr(x, "AXChildren") or []:
+                hunt(c, d + 1)
+
+    hunt(root_el, 0)
+    return found[0] if found else None
+
+
+def _find_card_button(cid: str, chosen: str):
+    """Re-find one card's approving button element, fresh, for the
+    click retry: fronting Muse can re-render the panel, so the
+    element from the pressing scan is never reused. Inside the card
+    first, then the panel around it, never inside another card (the
+    same rule _scan's nearby hunt follows)."""
+    ax = _ax_api()
+    pid = _muse_pid()
+    if pid is None:
+        return None
+    deadline = time.time() + SCAN_TIMEOUT
+
+    def parts(card):
+        texts, buttons = [], {}
+
+        def inner(el, depth):
+            if depth > 12:
+                return
+            role, label = str(ax.attr(el, "AXRole") or ""), _label(ax, el).strip()
+            if role == "AXButton" and label:
+                buttons.setdefault(label, el)
+            elif label and role == "AXStaticText":
+                texts.append(label)
+            for ch in ax.attr(el, "AXChildren") or []:
+                inner(ch, depth + 1)
+
+        inner(card, 0)
+        return buttons, " ".join(" ".join(texts).split()), texts
+
+    def walk(el, depth):
+        if time.time() > deadline or depth > 40:
+            return None
+        if str(ax.attr(el, "AXRole") or "") == "AXGroup" and "approval request" in _label(ax, el).lower():
+            buttons, what, texts = parts(el)
+            entry = {"title": _label(ax, el), "what": what,
+                     "type": _card_type(_label(ax, el)), **_card_fields(what, texts)}
+            if _card_id(entry) != cid:
+                return None
+            if chosen in buttons:
+                return buttons[chosen]
+            node = el
+            for _ in range(3):
+                parent = ax.attr(node, "AXParent")
+                if parent is None:
+                    return None
+                hit = _hunt_label(ax, parent, el, chosen)
+                if hit is not None:
+                    return hit
+                node = parent
+            return None
+        for ch in ax.attr(el, "AXChildren") or []:
+            hit = walk(ch, depth + 1)
+            if hit is not None:
+                return hit
+        return None
+
+    try:
+        return walk(ax.create_app(pid), 0)
+    except Exception:
+        return None
+
+
+def _click_retry(cid: str, chosen: str) -> bool:
+    """The turbo press fallback: the AX press was accepted but the
+    card is still showing, so press it the way a person would. Muse
+    comes forward for the click (a posted click lands on the front
+    window) and the app that was in front goes back. The button is
+    re-found by card id first, so if the AX press landed late the
+    card is already gone and no click is posted at all. True when
+    the click was posted; the outcome re-read still decides."""
+    prev = _bring_forward()
+    try:
+        if prev is not None:
+            time.sleep(FRONT_SETTLE)
+        btn = _find_card_button(cid, chosen)
+        if btn is None:
+            return False
+        return _real_click(btn)
+    except Exception as e:
+        logger.warning(f"muse queue: click retry for card {cid} failed: {e}")
+        return False
+    finally:
+        if prev is not None:
+            _put_back(prev)
+
+
+def _open_composite_card() -> bool:
+    """Some cards reach the panel only as tappable rows (one button
+    carrying the card's whole text) until the row is opened; the
+    "Approval request" group the press path works on does not exist
+    before that. Pressing the row approves nothing: it opens the
+    card, and the next look handles it through the same reviewed
+    press path. One row per call, and a row already opened in the
+    last two minutes is not opened again."""
+    if not active():
+        return False
+    ax = _ax_api()
+    pid = _muse_pid()
+    if pid is None:
+        return False
+    opened = _state.setdefault("composite_opened", {})
+    now = time.time()
+    hit = []
+
+    def walk(el, depth, in_card):
+        if hit or depth > 40:
+            return
+        role = str(ax.attr(el, "AXRole") or "")
+        label = _label(ax, el).strip()
+        card = in_card or (role == "AXGroup" and "approval request" in label.lower())
+        if role == "AXButton" and not card and label:
+            low = label.lower()
+            if "assistant wants to" in low or low.startswith("allow tree to"):
+                if now - float(opened.get(label) or 0.0) >= 120.0:
+                    hit.append((el, label))
+                    return
+        for ch in ax.attr(el, "AXChildren") or []:
+            walk(ch, depth + 1, card)
+
+    try:
+        walk(ax.create_app(pid), 0, False)
+    except Exception:
+        return False
+    if not hit:
+        return False
+    el, label = hit[0]
+    opened[label] = now
+    err = ax.perform(el, "AXPress")
+    if err == 0:
+        logger.info(f"muse queue: opened a card row so its approval card can be pressed: {label[:80]}")
+    return err == 0
+
+
 def _scan(press: bool, skip_ids: Optional[set] = None) -> Dict[str, Any]:
     """Find each approval card (a group named "Approval request for …"), read what it asks, choose its
     approving button, and press it when press=True (and this isn't a dry run). press=False only reads.
@@ -756,6 +981,16 @@ def _scan(press: bool, skip_ids: Optional[set] = None) -> Dict[str, Any]:
                     else:
                         err = ax.perform(buttons[chosen], "AXPress")
                         entry["pressed"] = err == 0
+                        entry["press_method"] = "ax"
+                        if err == 0 and _press_one() and _card_still_showing(cid):
+                            # Turbo press fallback (1.1.71): the press was
+                            # accepted and the card did not move. Retry once
+                            # as a real click, inside this same claim, so
+                            # the card is never approved twice: the retry
+                            # re-finds the card by id first, and a press
+                            # that landed late leaves it nothing to click.
+                            if _click_retry(cid, chosen):
+                                entry["press_method"] = "ax+click"
                         if err != 0:
                             entry["uncertain"] = True
                             entry["reason"] = f"approval outcome unknown: AXPress returned {err}"
@@ -1189,6 +1424,7 @@ async def scan_once() -> List[Dict[str, Any]]:
         return []
     async with _state["scan_lock"]:
         cards: List[Dict[str, Any]] = []
+        opened_composite = False
         while True:
             _state["scan_again"] = False
             now = time.time()
@@ -1260,9 +1496,20 @@ async def scan_once() -> List[Dict[str, Any]]:
                 if moved:
                     await asyncio.sleep(FRONT_SETTLE)
                     await asyncio.to_thread(_put_back, prev)
+            if not cards and not use_partner and not DRY_RUN and not opened_composite:
+                # No group-form cards at all: a card may be sitting in
+                # the panel as an unopened row. Open one and look again
+                # at once; the press itself happens on the next look,
+                # through the same reviewed path as every other card.
+                opened_composite = True
+                if await asyncio.to_thread(_open_composite_card):
+                    continue
             for c in cards:
                 if c.get("pressed") and c.get("review") is not None and not c.get("_audited"):
-                    _review_outcome(c, _card_id(c), f"pressed {c.get('button')}",
+                    _act = f"pressed {c.get('button')}"
+                    if c.get("press_method") == "ax+click":
+                        _act += " (real click retry: the AX press did not take)"
+                    _review_outcome(c, _card_id(c), _act,
                                     _state.get("last_path") == "partner", want_front)
             if want_front:
                 # Bound the retry even if Partner vanished and the direct

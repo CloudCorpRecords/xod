@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.71
+
+Fix for Muse's own background approval cards stacking up unapproved (2026-12-04):
+
+- **Real click retry (`app/services/muse_app.py`)**: the Muse app accepts some AX presses without acting on them (of 122 stamped presses on 2026-12-04, only 10 cleared their card), so cards sat in the queue until they expired. A press whose re-read shows the card still on the panel is now retried once as a real mouse click on the same button, inside the same press claim: Muse comes forward for the click, the button is re-found by card id first (a press that landed late leaves nothing to click, so no card can be approved twice), and the app that was in front goes back after. Only the outcome re-read decides whether a press counted, and the audit line names the mechanism when the retry was needed.
+- **Row opener (`app/services/muse_app.py`)**: cards the panel shows only as tappable rows (no "Approval request" group until the row is opened) were invisible to the scanner. A pass that finds no group-form cards now presses one row to open its card form (pressing a row approves nothing) and looks again at once, so the card is pressed through the same reviewed path.
+
 ## 1.1.70
 
 - Underkeel model switching: picking a model in the switcher now loads it through the Underkeel server. The switcher lists the server's real GGUF catalog with sizes and marks the model actually resident. Turning Underkeel off and then picking it again now loads the model and answers locally instead of silently falling back to cloud.

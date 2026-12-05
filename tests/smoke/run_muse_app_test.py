@@ -447,8 +447,9 @@ def main():
         finally:
             muse_app.REPRESS_AFTER = 4.0
     n0 = _asyncio.run(repress())
-    check("a successful press still visible is not blindly repeated",
-          n0 == [] and fronts == [] and allow8.presses == 1, f"{n0} {fronts} {allow8.presses}")
+    check("a successful press still visible gets one real-click retry (Muse fronted, then put back), never a blind re-press",
+          n0 == ["forward", ("back", 99)] and fronts == ["forward", ("back", 99)] and allow8.presses == 1,
+          f"{n0} {fronts} {allow8.presses}")
 
     fronts.clear()
     hidden_card = El("AXGroup", "Approval request for Threads Messages", [
@@ -466,7 +467,7 @@ def main():
     # muse_escalation row next to it (covered in run_muse_review_test.py).
     rows = [r for r in new_rows if r["kind"] == "muse_app"]
     check("a card showing no buttons: Muse comes forward, its Allow is pressed in the same look, logged once",
-          allow9.pressed and fronts == ["forward", ("back", 99)] and len(rows) == 1 and rows[0]["decision"] == "allowed by Xod"
+          allow9.pressed and fronts == ["forward", "forward", ("back", 99), ("back", 99)] and len(rows) == 1 and rows[0]["decision"] == "allowed by Xod"
           and "front" in rows[0]["detail"], f"{fronts} {[(r['decision'], r['detail'][:80]) for r in new_rows]}")
     check("…and the still-showing card escalated to Tree in its own row",
           any(r["kind"] == "muse_escalation" and "card_press_unverified" in r["detail"]
