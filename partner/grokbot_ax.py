@@ -26,6 +26,7 @@ fallback would allow here).
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import re
 import subprocess
@@ -366,6 +367,44 @@ def grokbot_pid() -> Optional[int]:
     return None
 
 
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+_CG_EVENTS = None
+
+
+def _mouse_click(x: float, y: float) -> int:
+    """One real left click at the screen point (x, y): the CGEvent
+    sequence a trackpad tap produces (move, down, up), posted to the
+    HID tap. 0 when the events posted, -1 when CoreGraphics cannot
+    be loaded (the caller then falls back to AXPress)."""
+    global _CG_EVENTS
+    try:
+        if _CG_EVENTS is None:
+            cg = ctypes.CDLL(
+                "/System/Library/Frameworks/CoreGraphics.framework/"
+                "CoreGraphics")
+            mk = cg.CGEventCreateMouseEvent
+            mk.restype, mk.argtypes = (ctypes.c_void_p,
+                                       [ctypes.c_void_p, ctypes.c_int,
+                                        _CGPoint, ctypes.c_int])
+            post = cg.CGEventPost
+            post.restype, post.argtypes = None, [ctypes.c_int,
+                                                 ctypes.c_void_p]
+            _CG_EVENTS = (mk, post)
+        mk, post = _CG_EVENTS
+        pt = _CGPoint(float(x), float(y))
+        post(0, mk(None, 5, pt, 0))   # kCGEventMouseMoved
+        time.sleep(0.1)
+        post(0, mk(None, 1, pt, 0))   # kCGEventLeftMouseDown
+        time.sleep(0.09)
+        post(0, mk(None, 2, pt, 0))   # kCGEventLeftMouseUp
+        return 0
+    except Exception:
+        return -1
+
+
 class GrokWalk:
     """Reads and presses Grok Bot cards through the injected AX
     bridge — partner_ax.CtypesAx in production, a fake in tests.
@@ -394,6 +433,43 @@ class GrokWalk:
     def _put_back(self, prev):
         if prev:
             _activate(prev)
+
+    def _press_button(self, pid: int, el: Any) -> int:
+        """Press one button on this surface so the press lands.
+
+        AXPress is accepted by the Grok Bot app (it returns 0) but
+        never reaches the app's handlers — proven live 2026-12-05:
+        three AXPress presses on a card's Post button changed
+        nothing at all, while a real mouse click on the same
+        surface's 'View conversation details' button opened its
+        panel on the first try (and AXPress on that same button,
+        moments earlier, had not). This app honors mouse events,
+        not AX actions. So the press is a real click at the
+        button's center: the app comes forward, the click posts,
+        and the previously front app is restored. (The caller's
+        own fronting composes: an already-front app is left alone
+        here and restored by the caller.) A button with no readable
+        geometry, or a machine where the click cannot be posted,
+        keeps the AXPress path. Whether the press TOOK is still
+        decided by the read-back on Xod's side, never here."""
+        pos = self.ax.attr(el, "AXPosition")
+        size = self.ax.attr(el, "AXSize")
+        if not (isinstance(pos, tuple) and isinstance(size, tuple)
+                and len(pos) == 2 and len(size) == 2):
+            return self.ax.perform(el, "AXPress")
+        prev = self._bring_forward(pid)
+        if prev is not None:
+            time.sleep(FRONT_SETTLE)
+        try:
+            rc = _mouse_click(pos[0] + size[0] / 2.0,
+                              pos[1] + size[1] / 2.0)
+        finally:
+            if prev is not None:
+                time.sleep(FRONT_SETTLE)
+                self._put_back(prev)
+        if rc != 0:
+            return self.ax.perform(el, "AXPress")
+        return 0
 
     # -- the walk ------------------------------------------------------
     def _cards(self, pid: int):
@@ -647,14 +723,14 @@ class GrokWalk:
                 if picked is None:
                     return {**base, "pressed": False,
                             "reason": "no button Xod may press on this card"}
-                err = self.ax.perform(buttons[picked], "AXPress")
+                err = self._press_button(pid, buttons[picked])
                 if err == 0:
                     self.log("grokbot press: pressed %r on %s card (away=%s)"
                              % (picked, raw["kind"], away))
                     return {**base, "pressed": True, "button": picked,
                             "reason": ""}
                 return {**base, "pressed": False, "button": picked,
-                        "reason": "approval outcome unknown: AXPress "
+                        "reason": "approval outcome unknown: press "
                                   "returned %d" % err}
             return {"pressed": False, "button": None, "card_id": card_id,
                     "reason": "card not showing"}
@@ -688,7 +764,7 @@ class GrokWalk:
                 base = {"button": None, "prompt_id": prompt_id,
                         "tool": p["tool"], "title": p["title"],
                         "subtitle": p["subtitle"]}
-                err = self.ax.perform(p["always_el"], "AXPress")
+                err = self._press_button(pid, p["always_el"])
                 if err == 0:
                     self.log("grokbot prompt press: pressed 'Always allow' "
                              "on %r (%s) (away=%s)"
@@ -696,7 +772,7 @@ class GrokWalk:
                     return {**base, "pressed": True, "button": "Always allow",
                             "reason": ""}
                 return {**base, "pressed": False, "button": "Always allow",
-                        "reason": "permission outcome unknown: AXPress "
+                        "reason": "permission outcome unknown: press "
                                   "returned %d" % err}
             return {"pressed": False, "button": None,
                     "prompt_id": prompt_id, "reason": "prompt not showing"}
@@ -744,7 +820,7 @@ class GrokWalk:
                     return {**base, "filled": False,
                             "reason": "the field could not be set: %s"
                                       % type(exc).__name__}
-                err = self.ax.perform(s["submit_el"], "AXPress")
+                err = self._press_button(pid, s["submit_el"])
                 if err == 0:
                     self.log("grokbot secret fill: filled %s and "
                              "pressed Submit (away=%s)"
@@ -752,7 +828,7 @@ class GrokWalk:
                     return {**base, "filled": True, "button": "Submit",
                             "reason": ""}
                 return {**base, "filled": False, "button": "Submit",
-                        "reason": "secret outcome unknown: AXPress "
+                        "reason": "secret outcome unknown: press "
                                   "returned %d" % err}
             return {"filled": False, "button": None,
                     "secret_id": secret_id, "reason": "secret card not showing"}

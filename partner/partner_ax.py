@@ -42,6 +42,18 @@ def _release(ref):
             pass
 
 
+class _CGPoint(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class _CGSize(ctypes.Structure):
+    _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
+
+
+class _CGRect(ctypes.Structure):
+    _fields_ = [("origin", _CGPoint), ("size", _CGSize)]
+
+
 class El:
     """One AXUIElementRef, owned (+1). Equality is by ref, like the pyobjc walk."""
 
@@ -95,13 +107,17 @@ class CtypesAx:
                     (asv, "AXUIElementPerformAction", it, [vp, vp]),
                     (asv, "AXUIElementSetAttributeValue", it, [vp, vp, vp]),
                     (asv, "AXUIElementSetMessagingTimeout", it, [vp, fl]),
-                    (asv, "AXUIElementGetTypeID", ul, [])):
+                    (asv, "AXUIElementGetTypeID", ul, []),
+                    (asv, "AXValueGetTypeID", ul, []),
+                    (asv, "AXValueGetType", it, [vp]),
+                    (asv, "AXValueGetValue", bl, [vp, it, vp])):
                 fn = getattr(lib, name)
                 fn.restype, fn.argtypes = restype, argtypes
             self._cf, self._asv = cf, asv
             self._str_t, self._arr_t = cf.CFStringGetTypeID(), cf.CFArrayGetTypeID()
             self._bool_t, self._num_t = cf.CFBooleanGetTypeID(), cf.CFNumberGetTypeID()
             self._el_t = asv.AXUIElementGetTypeID()
+            self._axv_t = asv.AXValueGetTypeID()
             _cf = cf
             self.ok = True
         except Exception:
@@ -228,6 +244,10 @@ class CtypesAx:
             ok = cf.CFNumberGetValue(ref, 13, ctypes.byref(buf))  # kCFNumberDoubleType
             _release(ref)
             return buf.value if ok else None
+        if tid == self._axv_t:
+            value = self._axvalue(ref)
+            _release(ref)
+            return value
         if tid == self._arr_t:
             items = []
             for i in range(cf.CFArrayGetCount(ref)):
@@ -239,6 +259,32 @@ class CtypesAx:
             return items
         _release(ref)
         return None
+
+    def _axvalue(self, ref):
+        """Decode one AXValue: CGPoint -> (x, y), CGSize -> (w, h),
+        CGRect -> (x, y, w, h); anything else None. The bridge used
+        to drop AXValues on the floor, so AXPosition / AXSize read
+        back None and no reader could aim at a button by point."""
+        try:
+            t = int(self._asv.AXValueGetType(ref))
+            if t == 1:
+                buf = _CGPoint()
+            elif t == 2:
+                buf = _CGSize()
+            elif t == 3:
+                buf = _CGRect()
+            else:
+                return None
+            if not self._asv.AXValueGetValue(ref, t, ctypes.byref(buf)):
+                return None
+            if t == 1:
+                return (float(buf.x), float(buf.y))
+            if t == 2:
+                return (float(buf.w), float(buf.h))
+            return (float(buf.origin.x), float(buf.origin.y),
+                    float(buf.size.w), float(buf.size.h))
+        except Exception:
+            return None
 
     def _str_value(self, ref):
         cf = self._cf
