@@ -73,3 +73,25 @@ cleared by the app.
   most 300 message nodes in the DOM during live use (live-turn nodes are never
   trimmed); the shell's shed request trims harder (150).
 - `electron/preload.js`: `xodDesktop.onMemoryShed`, same pattern as `onTalk`.
+
+## Verification status
+
+Proven on the M1 in the worktree (2026-12-06 ~04:05 PT): `node --test
+electron/mode.test.js electron/memory.test.js` = 12/12 pass (run via the
+installed app's Electron with ELECTRON_RUN_AS_NODE, no node on the M1's PATH);
+`--check` clean on main.js and app.js; `scripts/check_release.py --staged`
+clean.
+
+Deferred until the KTB-12 training window on the M1 clears (contention rule:
+no heavy loads alongside it). Run from the worktree:
+
+1. Cold launch from source with a throwaway data dir and port, confirm the
+   window comes up, the watchdog's "watchdog on" line lands in
+   `<data dir>/logs/memory.log`, and total footprint idles at ~0.6 GB:
+   `XOD_DATA_DIR=/tmp/xod-mem-test XOD_PORT=8123 electron .` (electron from
+   `electron/node_modules`), then quit and confirm the server stopped.
+2. Soak: with the real data dir, open the longest chats, run a browser
+   mission, open and close built-app previews; over 30+ minutes confirm the
+   footprint stays under the 1.5 GB soft limit (or sheds back under it and
+   `logs/memory.log` says so), and the chat view never holds more than ~340
+   message nodes (CHAT_DOM_KEEP + hysteresis).
