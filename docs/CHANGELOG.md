@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.74
+
+The answering model is the headline everywhere, and inference is observable:
+
+- **Answering first (`app/services/local_servers.py`, `app/services/setup_wizard.py`, `app/main.py`, `app/static/js/app.js`, `app/static/js/models.js`, `app/static/js/surfaces.js`, `app/static/js/work.js`)**: 1.1.73 computed one brain state but several surfaces still headlined the pick. The status popover's "Chats are answered by" took the configured endpoint and named the pick while its own server list showed the loaded model answering; now the popover, Settings, the AI models page and the Connections row all lead with the model that actually answers, and the pick renders as its own secondary line ("Your pick: … — not loaded"). The mismatch sentence renders in full on its own wrapping line in Settings and the popover — it no longer ellipsizes inside the headline. Status dots mean one thing: emerald = pick loaded and answering, amber = answering through another model, red = nothing answering. The status line counts a brain problem as needs-you and leads with it — "All good" cannot stand over a mismatch. And when the memory budget has already refused a pick's load, the brain line says why (the refusal reason, the queued state) instead of advising "pick it again" into the same refusal.
+- **Inference, observable (`app/services/llm.py`, `app/main.py`, `app/static/js/models.js`, `app/static/js/app.js`)**: the AI models page gains an Inference section fed by the serving engine's own status — engine and version, the serving model, last decode tok/s, last prefill, context position, weights in memory, busy — refreshed every second while the page is open; anything the server does not report is named as not reported, never estimated. In chat, the reply stream is measured as it arrives: tokens are counted and timestamped, so the live status shows tokens, tok/s, time to first token and elapsed during generation, and the measured line stays under the finished reply.
+
 ## 1.1.73
 
 Settings told the truth about the brain, and the Grok Bot presser lands its presses:
