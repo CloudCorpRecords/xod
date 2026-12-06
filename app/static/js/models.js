@@ -181,9 +181,7 @@
   let infTimer = null;
   function infRow(k, v) {
     if (v === null || v === undefined || v === "") return "";
-    // Inline styles, not utility classes: label and value must sit on the
-    // same row, value right-aligned — guaranteed by the flex row itself.
-    return `<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;padding:2px 0;font-size:12px"><span style="color:#a1a1aa">${k}</span><span style="color:#fff;font-family:monospace;text-align:right">${esc(String(v))}</span></div>`;
+    return `<div class="flex items-center justify-between gap-2 text-[12px]"><span class="text-zinc-400">${k}</span><span class="text-white font-mono">${esc(String(v))}</span></div>`;
   }
   function renderInference(s) {
     const bodyEl = document.getElementById("xmInferenceBody");
