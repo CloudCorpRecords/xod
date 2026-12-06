@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.79
+
+- **Engine merge is about engines (`app/services/setup_wizard.py`)**: 1.1.77's per-model engine choice also merged two quant variants held in the SAME store (Qwen4-35B-A3B Q2_K and Q4_K_M, both Underkeel) into one row with two "Underkeel" buttons - different downloads are not engine choices. A merge now requires the model to span more than one distinct provider; variants keep their own rows.
+
 ## 1.1.77
 
 The consolidated build: everything photographed on the AI models surface, in one install (it carries 1.1.76's state-sync core and adds the rest):
