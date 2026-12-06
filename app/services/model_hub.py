@@ -143,6 +143,64 @@ def _same(a: str, b: str) -> bool:
     return a == b or a == f"{b}:latest" or b == f"{a}:latest"
 
 
+import re as _re
+
+_VL_NAME = _re.compile(r"(qwen\d(\.\d)?-?vl|llava|gemma-?3|moondream|minicpm-?v|bakllava|"
+                        r"llama-3\.2-vision|phi-4-multimodal|internvl|cogvlm)", _re.I)
+
+
+async def _vision_elsewhere() -> List[Dict[str, str]]:
+    """Vision models that ARE on this computer but Xod's seeing cannot use:
+    seeing runs through Ollama (services/vision.py), so a VLM sitting in
+    LM Studio's store or in Underkeel's store is installed-but-unservable —
+    a different fact from "no vision model", and the slot must say which.
+    Returns [{name, where, missing}] in the order to report them."""
+    found: List[Dict[str, str]] = []
+    try:
+        from app.services.llm import llm_service
+        st = await llm_service.get_lmstudio_status()
+        for m in st.get("models", []):
+            if m.get("type") == "vlm":
+                found.append({"name": m.get("key") or m.get("display_name") or "a vision model",
+                              "where": "LM Studio",
+                              "missing": "Xod's seeing runs through Ollama for now, so it can't use it yet"})
+    except Exception:
+        pass
+    try:
+        from app.services.llm import llm_service
+        st = await llm_service.get_underkeel_status(with_models=True)
+        for m in st.get("models", []):
+            if _VL_NAME.search(m.get("key") or ""):
+                found.append({"name": m["key"], "where": "Underkeel",
+                              "missing": "Underkeel can't take image input, so it can't serve a model's vision"})
+    except Exception:
+        pass
+    return found
+
+
+async def _seeing_state(sees, helper, chosen) -> Dict[str, Any]:
+    """The Seeing slot's truth, by case — never the flat "nothing can see
+    images yet", which read as a capability claim about Xod itself when the
+    actual fact (verified on the M4, 2026-12-06) was narrower: no vision
+    model installed in any local store, and the chat model can't see."""
+    if sees:
+        return {"model": None, "chosen": chosen, "state": "chat_sees",
+                "how": "the chat model sees"}
+    if helper:
+        return {"model": helper, "chosen": chosen, "state": "helper",
+                "how": f"{helper} describes images for the chat model"}
+    elsewhere = await _vision_elsewhere()
+    if elsewhere:
+        e = elsewhere[0]
+        return {"model": None, "chosen": chosen, "state": "installed_unservable",
+                "how": f"{e['name']} is installed in {e['where']}, but {e['missing']}."}
+    pick = VISION_CATALOG[0] if VISION_CATALOG else None
+    how = ("no vision model installed on this computer"
+           + (f" — add {pick['label']} ({pick['size_gb']} GB) in Get more and Ollama will "
+              f"describe images for the chat model" if pick else ""))
+    return {"model": None, "chosen": chosen, "state": "none_installed", "how": how}
+
+
 async def roles() -> Dict[str, Any]:
     from app.config import settings
     from app.services import vision
@@ -153,9 +211,7 @@ async def roles() -> Dict[str, Any]:
     return {
         "chat": {"provider": settings.llm_provider, "model": settings.llm_model,
                  "server": PROVIDER_NAMES.get(settings.llm_provider, settings.llm_provider)},
-        "seeing": {"model": None if sees else helper, "chosen": get_setting(VISION_KEY, "") or None,
-                   "how": "the chat model sees" if sees else f"{helper} describes images for the chat model" if helper
-                   else "nothing can see images yet"},
+        "seeing": await _seeing_state(sees, helper, get_setting(VISION_KEY, "") or None),
         "memory": {"model": "nomic-embed-text", "fixed": True,
                    "why": "Xod's memory is indexed with this model; another would make what's already saved unsearchable."},
     }
