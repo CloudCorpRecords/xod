@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.77
+
+The consolidated build: everything photographed on the AI models surface, in one install (it carries 1.1.76's state-sync core and adds the rest):
+
+- **Role rows are doors (`app/services/model_hub.py`, `app/main.py`, `app/static/js/models.js`)**: the IN USE rows (Chat / Your pick / Seeing / Memory search) were dead labels. Each now shows its assignment AND opens the picker scoped to that role: Chat goes to the switch-or-search list on the same page; Seeing opens the vision choices (models that can serve images now, vision models installed where Xod can't route to them yet - named as such - and catalog models that aren't installed, with a Get); Memory search opens its embedding choices, with the re-index truth stated where a switch isn't possible yet.
+- **Role slots tell the truth (`app/services/model_hub.py`)**: the Seeing slot flatly said "nothing can see images yet". It now states the actual case computed from the machine: the chat model sees / an Ollama vision helper (named) / a vision model is installed but no provider can serve its image input yet (which one, where, what's missing) / no vision model installed - plus the catalog model that would work.
+- **Per-model engine choice (`app/services/setup_wizard.py`, `app/static/js/model_switcher.js`)**: the same model under two local engines (gpt-oss-20b in Underkeel and LM Studio) was two picker rows with no say over which engine serves it. It is now one row with an engine strip: each engine named, the serving one lit, loaded marked; choosing an engine serves the model from it, and the choice sticks per model (Underkeel first by default). No "Keel" label is shown: the engine's server reports no per-model execution path, so Xod names the engine only rather than claiming a fast path it cannot attest.
+- **Settings has one switching door (`app/static/index.html`)**: the AI models row that sat under the Switch... button duplicated it; removed. The AI models page remains, reached from the switcher's "All models & Local AI" link.
+- **Positive phrasing, aligned rows (`app/services/model_budget.py`, `app/static/js/models.js`)**: a memory shortfall past zero is stated in positive terms ("needs N GB more than this computer can spare..."), never as a negative amount of "free" memory; the live inference panel's label and value sit on the same row by construction.
+
 ## 1.1.76
 
 The state-sync core, on its own (supersedes 1.1.75, which was cut bundled before the split was ordered and was never installed):
