@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.76
+
+The state-sync core, on its own (supersedes 1.1.75, which was cut bundled before the split was ordered and was never installed):
+
+- **The picker speaks brain (`app/services/setup_wizard.py`, `app/static/js/model_switcher.js`)**: the Switch dropdown tagged the pick "in use" while the loaded model — the one answering — was merely "loaded". Every choice now carries a state computed from the same brain state as every headline: "answering chats", "loaded", "your pick", or "your pick · waiting for memory"; the answering row is the highlighted one, and a non-answering pick is never called "in use".
+- **The budget names its checks (`app/services/model_budget.py`, `app/services/setup_wizard.py`)**: a load refusal involves two different checks and each reason now names its own — the memory budget (a cap on what local models may hold together) and the free-memory floor (what must stay free for the rest of the computer) — with the real percentages, and the brain line carries all of a refusal's reasons instead of whichever single one a surface happened to show.
+
 ## 1.1.75
 
 One state vocabulary in the picker, one language for the memory budget:
