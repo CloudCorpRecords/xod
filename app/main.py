@@ -3447,6 +3447,8 @@ async def get_lmstudio_status():
         status = {**status, "active": {"provider": "underkeel", "server": "Underkeel",
                                        "model": brain.get("answering_model") or info.get("model"),
                                        "ready": brain.get("state") == "ready",
+                                       "state": brain.get("state"),
+                                       "online": brain.get("online"),
                                        "problem": brain.get("problem")}}
     elif info.get("provider") == "xod":
         # The built-in engine: ready when its model is on this computer (it starts on the first chat). LM Studio's state

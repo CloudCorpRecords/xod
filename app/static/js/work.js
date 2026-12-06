@@ -144,9 +144,13 @@
     const line = $("xodStatusText");
     if (!line) return;
     try {
-      const [counts, ms] = await Promise.all([api("/api/tasks/counts"), api("/api/missions")]);
+      const [counts, ms, su] = await Promise.all([api("/api/tasks/counts"), api("/api/missions"), api("/api/setup").catch(() => null)]);
       const missions = (Array.isArray(ms.missions) ? ms.missions : []).filter((m) => !m.scratch);
-      const needs = (counts.waiting || 0) + missions.filter((m) => m.state === "paused").length;
+      // A brain problem (the picked model isn't loaded, the engine is off)
+      // needs the user exactly like a waiting task does: "All good" must
+      // never stand while it exists.
+      const brainProblem = su && su.brain && su.brain.state !== "ready" && su.brain.problem ? su.brain.problem : null;
+      const needs = (counts.waiting || 0) + missions.filter((m) => m.state === "paused").length + (brainProblem ? 1 : 0);
       const working = (counts.working || 0) + (counts.queued || 0)
         + missions.filter((m) => m.state === "planning" || m.state === "running").length;
       window.__xodStatus = { needsYou: needs, working };
@@ -155,11 +159,13 @@
       if (dot) dot.className = `size-2 rounded-full ${needs ? "bg-amber-400" : working ? "bg-sky-400" : "bg-emerald-400"}`;
       const detail = $("xodStatusDetailLine");
       if (detail) {
-        detail.textContent = needs
-          ? `${needs} ${needs === 1 ? "thing needs" : "things need"} your decision. Open Work to answer.`
-          : working
-            ? `Xod is working on ${working} ${working === 1 ? "thing" : "things"}. Nothing needs you right now.`
-            : "All good. Nothing needs you right now.";
+        detail.textContent = brainProblem
+          ? brainProblem + (needs > 1 ? ` And ${needs - 1} more ${needs - 1 === 1 ? "thing needs" : "things need"} your decision.` : "")
+          : needs
+            ? `${needs} ${needs === 1 ? "thing needs" : "things need"} your decision. Open Work to answer.`
+            : working
+              ? `Xod is working on ${working} ${working === 1 ? "thing" : "things"}. Nothing needs you right now.`
+              : "All good. Nothing needs you right now.";
       }
     } catch (_) { /* keep the last known line rather than guessing */ }
   }

@@ -141,9 +141,30 @@ def answering() -> Dict[str, Any]:
             "ready": info.get("api_key") not in ("", "missing", None) if online else None}
 
 
+def _apply_brain(a: Dict[str, Any], brain: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The popover's "Chats are answered by" must name the model that actually
+    answers — brain_state's answering model — not the configured pick. (The
+    pick is what the endpoint config says; when a different model is loaded,
+    the pick is not what answers.) The pick rides along as its own field so
+    the panel can show it as a secondary line when it differs."""
+    if not brain or brain.get("provider") != a.get("provider"):
+        return a
+    if brain.get("answering_model"):
+        a["model"] = brain["answering_model"]
+    a["pick"] = brain.get("model")
+    a["brain_state"] = brain.get("state")
+    a["problem"] = brain.get("problem")
+    return a
+
+
 async def report() -> Dict[str, Any]:
     """What answers chats, and every model server on this computer with what it holds in memory."""
     a = answering()
+    try:
+        from app.services import setup_wizard
+        a = _apply_brain(a, await setup_wizard.brain_state())
+    except Exception as e:
+        logger.debug(f"brain overlay failed: {e}")
     async with httpx.AsyncClient(timeout=PROBE_TIMEOUT) as c:
         uk, lm, ol = await asyncio.gather(_underkeel(c, a["provider"]), _lm_studio(c, a["provider"]),
                                           _ollama(c, a["provider"]))

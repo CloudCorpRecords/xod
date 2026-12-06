@@ -188,6 +188,14 @@
     const mirror = $("statusBrainMirror");
     const src = $("headerStatusText");
     if (mirror && src) mirror.textContent = src.textContent || "";
+    // The brain problem (a pick that isn't loaded) mirrors too, in full —
+    // it wraps on its own line and never ellipsizes.
+    const prob = $("statusBrainProblem");
+    if (prob && src) {
+      const p = src.dataset.problem || "";
+      prob.textContent = p;
+      prob.classList.toggle("hidden", !p);
+    }
   }
   window.__xodSyncBrainMirror = syncBrainMirror;
   const origToggleStatus = window.toggleStatusDetail;

@@ -128,6 +128,43 @@ def main():
         llm_service.get_underkeel_status = orig_status
         settings.llm_provider, settings.llm_model = orig_provider, orig_model
 
+    # ---- the 1.1.74 correction: answering is the headline, honest advice ----
+    from app.services import local_servers, model_budget
+
+    a = {"provider": "underkeel", "name": "Underkeel", "model": "qwen3-moe:30b", "where": "this computer"}
+    out = local_servers._apply_brain(a, {"provider": "underkeel", "model": "qwen3-moe:30b",
+                                         "answering_model": "phi4:mini", "state": "not_loaded",
+                                         "problem": "mismatch"})
+    check("popover answering is the loaded model, not the pick",
+          out["model"] == "phi4:mini" and out["pick"] == "qwen3-moe:30b", str(out))
+    fresh = {"provider": "underkeel", "name": "Underkeel", "model": "qwen3-moe:30b", "where": "this computer"}
+    out2 = local_servers._apply_brain(fresh, {"provider": "lm_studio", "model": "x",
+                                              "answering_model": "y", "state": "ready", "problem": None})
+    check("brain overlay ignores a different provider", out2["model"] == "qwen3-moe:30b" and "pick" not in out2, str(out2))
+
+    orig_budget_status = model_budget.budget_status
+    try:
+        model_budget.budget_status = lambda: {"queue": [
+            {"engine": "underkeel", "model": "qwen3-moe:30b", "status": "waiting_for_memory",
+             "reasons": ["local models would hold 23.4 GB, over the 19.2 GB budget (40% of 48 GB RAM)"]}]}
+        note = setup_wizard._pick_block_note("underkeel", "qwen3-moe:30b")
+        check("a budget-refused pick explains itself", bool(note) and "memory budget refused" in note
+              and "waiting for memory" in note, str(note))
+        llm_service.get_underkeel_status = stub(True, "phi4:mini")
+        settings.llm_provider, settings.llm_model = "underkeel", "qwen3-moe:30b"
+        b = asyncio.run(setup_wizard.brain_state())
+        check("brain problem names the budget refusal, not 'pick again'",
+              "memory budget refused" in (b["problem"] or "") and "Pick qwen3-moe:30b again" not in (b["problem"] or ""),
+              str(b["problem"]))
+        model_budget.budget_status = lambda: {"queue": []}
+        b = asyncio.run(setup_wizard.brain_state())
+        check("without a refusal on record, the advice is pick again",
+              "Pick qwen3-moe:30b again to load it." in (b["problem"] or ""), str(b["problem"]))
+    finally:
+        model_budget.budget_status = orig_budget_status
+        llm_service.get_underkeel_status = orig_status
+        settings.llm_provider, settings.llm_model = orig_provider, orig_model
+
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0

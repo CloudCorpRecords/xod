@@ -178,6 +178,7 @@
               <span id="statusBrainMirror" class="flex-1 min-w-0 truncate text-zinc-300">…</span>
               <button id="statusBrainSwitchBtn" onclick="toggleStatusDetail();goSurface('settings');if(document.getElementById('modelSwitcherPanel').classList.contains('hidden'))toggleModelSwitcher()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 shrink-0" title="Switch the model answering your chats.">Switch model</button>
             </div>
+            <div id="statusBrainProblem" class="hidden mt-1.5 text-[12px] leading-snug text-amber-200"></div>
           </div>
           <div class="mt-3 pt-3 border-t border-white/[0.05]">
             <div class="text-[10px] uppercase tracking-wider text-zinc-500">On this computer</div>
@@ -366,6 +367,7 @@
             <span id="headerStatusText" class="flex-1 min-w-0 truncate text-zinc-300">Connecting…</span>
             <button id="modelSwitcherBtn" onclick="toggleModelSwitcher()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 shrink-0" title="The AI model answering your chats. Click to switch.">Switch…</button>
           </div>
+          <div id="headerStatusProblem" class="hidden mt-1.5 text-[12px] leading-snug text-amber-200"></div>
           <div id="modelSwitcherPanel" class="hidden mt-2 w-full max-h-[50vh] overflow-y-auto p-2 rounded-xl bg-surface-900 border border-white/[0.08] text-[12px]"></div>
         <button class="surface-row" onclick="closeSettingsPanel();openModelsPanel()">
           <i data-lucide="cpu" class="size-4 text-violet-400 shrink-0"></i>

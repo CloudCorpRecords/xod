@@ -138,6 +138,24 @@ def key_choice(provider: str) -> Dict[str, str]:
     return {"provider": provider, "model": model, "label": f"{PROVIDER_NAMES.get(provider, provider)}: {model.split('/')[-1]}"}
 
 
+def _pick_block_note(engine: str, model: str):
+    """Why the pick isn't loaded, when the memory budget already refused the
+    load: the refusal sits in the budget queue with its reasons. Without this
+    the brain line advises "pick it again to load it" — and picking it again
+    is refused again, forever. Returns the honest note, or None."""
+    try:
+        from app.services import model_budget
+        for row in model_budget.budget_status().get("queue", []):
+            if row.get("engine") == engine and (row.get("model") or "").lower() == model.lower():
+                reasons = row.get("reasons") or []
+                why = reasons[0] if reasons else "the memory budget refused it"
+                return (f"Xod tried to load {model} and its memory budget refused: {why}. "
+                        f"The load is queued as waiting for memory.")
+    except Exception:
+        pass
+    return None
+
+
 async def brain_state() -> Dict[str, Any]:
     """The one answer to "which model answers chats, and is it ready?" — computed
     once, here, and rendered identically by the header, Settings and the AI
@@ -184,12 +202,16 @@ async def brain_state() -> Dict[str, Any]:
                 base["state"] = "not_loaded"
                 base["answering_model"] = loaded
                 base["headline"] = f"Underkeel · {loaded} loaded"
+                note = _pick_block_note("underkeel", model)
                 base["problem"] = (f"Your pick is {model}, but Underkeel has {loaded} loaded — "
-                                   f"chats are answered by {loaded}. Pick {model} again to load it.")
+                                   f"chats are answered by {loaded}. "
+                                   + (note or f"Pick {model} again to load it."))
             else:
                 base["state"] = "not_loaded"
                 base["headline"] = "Underkeel · nothing loaded"
-                base["problem"] = f"{model} is your pick, but Underkeel has no model loaded. Pick it to load it."
+                note = _pick_block_note("underkeel", model)
+                base["problem"] = (f"{model} is your pick, but Underkeel has no model loaded. "
+                                   + (note or "Pick it to load it."))
             return base
         if provider == "lm_studio":
             st = await llm_service.get_lmstudio_status()

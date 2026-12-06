@@ -21,11 +21,20 @@
 
   function inUse() {
     const r = data.roles;
+    const b = data.brain;
+    // The headline is the model that actually ANSWERS (brain_state's
+    // answering model). The pick is a secondary line when it differs —
+    // never the headline while something else is doing the answering.
+    const chatRow = b
+      ? `<div class="xm-role"><b>Chat</b><span>${esc(b.answering_model || b.model)} <span class="text-zinc-500">· ${esc(b.provider_label)}</span></span></div>`
+        + (b.state === "not_loaded" && b.model && b.model !== b.answering_model
+          ? `<div class="xm-role"><b>Your pick</b><span>${esc(b.model)} <span class="text-amber-300">· not loaded</span></span></div>` : "")
+      : `<div class="xm-role"><b>Chat</b><span>${esc(r.chat.model)} <span class="text-zinc-500">· ${esc(r.chat.server)}</span></span></div>`;
     return `
       <section class="space-y-2">
         <h4 class="xm-h">In use</h4>
-        <div class="xm-role"><b>Chat</b><span>${esc(r.chat.model)} <span class="text-zinc-500">· ${esc(r.chat.server)}</span></span></div>
-        ${data.brain && data.brain.state !== "ready" && data.brain.problem ? `<p class="text-[12px] text-amber-300">${esc(data.brain.problem)}</p>` : ""}
+        ${chatRow}
+        ${b && b.state !== "ready" && b.problem ? `<p class="text-[12px] text-amber-300">${esc(b.problem)}</p>` : ""}
         <div class="xm-role"><b>Seeing</b><span>${esc(r.seeing.how)}</span></div>
         <div class="xm-role"><b>Memory search</b><span>${esc(r.memory.model)} <span class="text-zinc-500" title="${esc(r.memory.why)}">· fixed</span></span></div>
       </section>`;

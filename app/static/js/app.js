@@ -565,10 +565,17 @@ async function updateLMStudioUI() {
     } else if (data.active && ["ollama", "local", "underkeel"].includes(data.active.provider)) {
       const a = data.active;
       const who = a.server || "Ollama";
+      // One truth everywhere: the headline names the model that ANSWERS
+      // (a.model is the answering model), and the dot means one thing —
+      // emerald: pick loaded and answering; amber: answering, but the pick
+      // is not loaded; red: nothing answering. The problem gets its own
+      // wrapping line under the headline (setHeaderStatus's third argument),
+      // never stuffed into the truncating headline span.
       llmText.textContent = `AI model: ${a.model} (${who})`;
       llmText.title = a.problem || `${who}: ${a.model}`;
-      if (pulseDot) pulseDot.className = `size-2 rounded-full ${a.ready ? "bg-emerald-400" : "bg-red-400"}`;
-      setHeaderStatus(a.ready ? "ok" : "off", a.ready ? `${who} · ${a.model}` : a.problem);
+      const warn = !a.ready && a.state === "not_loaded";
+      if (pulseDot) pulseDot.className = `size-2 rounded-full ${a.ready ? "bg-emerald-400" : warn ? "bg-amber-400" : "bg-red-400"}`;
+      setHeaderStatus(a.ready ? "ok" : warn ? "warn" : "off", `${who} · ${a.model}`, a.ready ? null : a.problem);
     } else if (data.online) {
       if (data.loaded_model) {
         const m = data.loaded_model;
@@ -645,6 +652,7 @@ function renderLocalServers() {
   p.innerHTML = `
     <div class="text-zinc-400">Chats are answered by</div>
     <div class="text-white font-medium mb-2">${escapeHtml(a.name)}: ${escapeHtml(a.model)} <span class="text-zinc-500 font-normal">(${a.where === "online" ? "online, API key" : "on this computer"})</span></div>
+    ${a.pick && a.pick !== a.model ? `<div class="text-amber-200 mb-2">Your pick: ${escapeHtml(a.pick)} — not loaded. Chats use ${escapeHtml(a.model)} until it loads.</div>` : ""}
     ${r.unused.length ? `<div class="mb-2 p-2 rounded-lg bg-amber-500/10 text-amber-200">A local model is holding ${r.unused_gb} GB of memory that chats don't use.</div>` : ""}
     <div>${r.servers.map(row).join("")}</div>
     <label class="flex items-center justify-between gap-2 mt-2 pt-2 border-t border-white/[0.05] text-zinc-400">Stop the built-in engine when unused
@@ -2550,12 +2558,17 @@ document.addEventListener("click", (e) => {
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeToolsMenu(); });
 
-function setHeaderStatus(state, label) {
+function setHeaderStatus(state, label, problem) {
   const dot = document.getElementById("headerStatusDot");
   const txt = document.getElementById("headerStatusText");
   const colors = { ok: "bg-emerald-400", warn: "bg-amber-400", off: "bg-red-400", idle: "bg-zinc-500" };
   if (dot) dot.className = `size-2 rounded-full ${colors[state] || colors.idle}`;
-  if (txt) txt.textContent = label;
+  if (txt) { txt.textContent = label; txt.dataset.problem = problem || ""; }
+  // The problem (e.g. a pick that isn't loaded) renders in full on its own
+  // wrapping line under the headline — in Settings here, and mirrored into
+  // the status popover by surfaces.js. It never ellipsizes.
+  const prob = document.getElementById("headerStatusProblem");
+  if (prob) { prob.textContent = problem || ""; prob.classList.toggle("hidden", !problem); }
 }
 
 function usePrompt(text) {
