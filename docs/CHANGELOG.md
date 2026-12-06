@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.84
+
+- **A pick is a swap, not an addition (`app/services/model_budget.py`, `app/services/setup_wizard.py`, `app/static/js/model_switcher.js`)**: choosing a model was budgeted as if the new model would be added on top of everything already resident, so a pick that only fit by replacing the current model was refused and queued as "waiting for memory" forever - the memory never frees itself, because nothing unloads the model being replaced. The budget is now judged on the after-swap state, priced from the engines' live status at decision time: the residents the pick's own load path evicts (an engine like Underkeel releases its old model as part of loading the new one) come off the total before the cap and the free-memory floor are judged. A refusal is never bare anymore: it names every resident counted (model, engine, GB, from live status), what the pick already replaces, and the concrete unloads that would make it fit; the picker shows such a pick as "needs memory freed" instead of "waiting for memory", which now appears only while a load is genuinely in flight, with that load named.
+
 ## 1.1.83
 
 The memory-management build (the work claimed as 1.1.81, merged onto the 1.1.82 tree and stamped forward so no installed machine's updater ever steps backward):
