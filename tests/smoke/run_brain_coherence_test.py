@@ -242,6 +242,15 @@ def main():
     gpt = next(c for c in merged if c.get("engines"))
     check("the current pick's engine wins over the preference",
           gpt["provider"] == "underkeel" and gpt["current"] is True, str(gpt))
+    variants = [
+        {"group": "Underkeel", "provider": "underkeel", "model": "Qwen4-35B-A3B-Q2_K", "label": "Qwen4-35B-A3B-Q2_K",
+         "current": False, "loaded": False, "state": None, "size_gb": 25.95},
+        {"group": "Underkeel", "provider": "underkeel", "model": "Qwen4-35B-A3B-Q4_K_M", "label": "Qwen4-35B-A3B-Q4_K_M",
+         "current": False, "loaded": False, "state": None, "size_gb": 30.64},
+    ]
+    merged_v = setup_wizard._merge_engine_choices([dict(c) for c in variants])
+    check("quant variants in ONE store keep their own rows (not engine choices)",
+          len(merged_v) == 2 and all("engines" not in c for c in merged_v), str(merged_v))
 
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")

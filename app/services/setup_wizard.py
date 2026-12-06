@@ -502,7 +502,11 @@ def _merge_engine_choices(choices: List[Dict[str, Any]]) -> List[Dict[str, Any]]
     for c in choices:
         if c.get("provider") in ENGINE_ORDER:
             groups.setdefault(_engine_key(c.get("model") or ""), []).append(c)
-    multi = {k for k, v in groups.items() if len(v) > 1}
+    # A merge is about ENGINES: two quant variants in the SAME store
+    # (Qwen4 Q2_K and Q4_K_M, both Underkeel) are different downloads, not
+    # engine choices — they keep their own rows. Only a key spanning more
+    # than one provider merges, one engines entry per provider.
+    multi = {k for k, v in groups.items() if len({m["provider"] for m in v}) > 1}
     if not multi:
         return choices
     prefs = _engine_prefs()
@@ -524,9 +528,15 @@ def _merge_engine_choices(choices: List[Dict[str, Any]]) -> List[Dict[str, Any]]
         row = dict(active)
         row["label"] = min((m["label"] for m in members), key=len)
         row["current"] = any(m.get("current") for m in members)
-        row["engines"] = [{"provider": m["provider"], "model": m["model"], "engine": m["group"],
-                           "loaded": bool(m.get("loaded")), "current": bool(m.get("current")),
-                           "state": m.get("state"), "size_gb": m.get("size_gb")} for m in members]
+        engines, seen_providers = [], set()
+        for m in members:
+            if m["provider"] in seen_providers:
+                continue
+            seen_providers.add(m["provider"])
+            engines.append({"provider": m["provider"], "model": m["model"], "engine": m["group"],
+                            "loaded": bool(m.get("loaded")), "current": bool(m.get("current")),
+                            "state": m.get("state"), "size_gb": m.get("size_gb")})
+        row["engines"] = engines
         out.append(row)
     return out
 
