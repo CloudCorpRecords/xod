@@ -2566,6 +2566,98 @@ function welcomeStartersHtml() {
     </button>`).join("");
 }
 
+// -------------------------------------------------------------
+// CHAT MEMORY: render a window of the history, not all of it
+// -------------------------------------------------------------
+// A chat's messages live in the server (xod.db); the page used to render every one
+// and keep them all in the DOM for as long as the app ran. Long chats, and chats
+// full of screenshot cards (each a base64 image the renderer decodes and holds),
+// grew the renderer until macOS ran out of application memory (2026-12-06, Xod at
+// 8.92 GB; docs/MEMORY-DIAGNOSIS-2026-12-06.md). Now the page renders a window:
+// opening a chat shows the newest CHAT_DOM_PAGE messages, "show earlier" pages
+// older ones in from the fetched list, and trimChatDom() tucks the oldest rendered
+// messages away again when the view grows past CHAT_DOM_KEEP. Only nodes rendered
+// from the stored list are ever trimmed: a live turn's nodes sit after them in the
+// DOM and are never pulled from under an in-progress answer. The desktop shell's
+// memory watchdog can also ask for a harder trim (xod:memory-shed, via preload).
+const CHAT_DOM_PAGE = 200;
+const CHAT_DOM_KEEP = 300;
+let currentSessionMessages = [];   // the open chat's messages, as the server sent them
+let chatRenderedFrom = 0;          // index into that list of the oldest rendered message
+let chatDomFromArray = 0;          // rendered nodes that came from the list (live turns add more, after them)
+let chatRenderSink = null;         // while paging older messages in, renderers append here instead
+let chatPagingHold = false;        // bulk renders (open, page-in) do not trigger trims
+
+function renderStoredMessage(m) {
+  if (m.role === "user") { appendUserMessage(m.content); return true; }
+  if (m.role === "assistant") { renderStoredAssistantMessage(m); return true; }
+  return false;
+}
+
+function renderStoredRange(from, to) {
+  for (let i = from; i < to; i++) {
+    if (renderStoredMessage(currentSessionMessages[i])) chatDomFromArray++;
+  }
+}
+
+function updateChatEarlierBar() {
+  const container = document.getElementById("chatMessages");
+  if (!container) return;
+  let bar = document.getElementById("chatEarlierBar");
+  if (chatRenderedFrom <= 0) { if (bar) bar.remove(); return; }
+  if (!bar) {
+    bar = document.createElement("div");
+    bar.id = "chatEarlierBar";
+    bar.className = "max-w-4xl mx-auto w-full flex justify-center py-2";
+    bar.innerHTML = `<button type="button" onclick="showEarlierMessages()" class="px-3 py-1.5 rounded-full bg-surface-800 hover:bg-surface-750 text-zinc-300 hover:text-white border border-white/[0.08] text-xs transition-colors"></button>`;
+    container.insertBefore(bar, container.firstChild);
+  }
+  bar.firstElementChild.textContent = `${chatRenderedFrom} earlier message${chatRenderedFrom === 1 ? "" : "s"} tucked away to keep Xod light. Show them`;
+}
+
+function showEarlierMessages() {
+  if (chatRenderedFrom <= 0) return;
+  const container = document.getElementById("chatMessages");
+  if (!container) return;
+  const from = Math.max(0, chatRenderedFrom - CHAT_DOM_PAGE);
+  const buffer = document.createElement("div");
+  const prevHeight = container.scrollHeight, prevTop = container.scrollTop;
+  chatPagingHold = true;
+  chatRenderSink = buffer;
+  try { renderStoredRange(from, chatRenderedFrom); } finally { chatRenderSink = null; chatPagingHold = false; }
+  chatRenderedFrom = from;
+  const ref = container.querySelector(":scope > .message-bubble-animate");
+  while (buffer.firstChild) container.insertBefore(buffer.firstChild, ref);
+  updateChatEarlierBar();
+  container.scrollTop = prevTop + (container.scrollHeight - prevHeight);   // stay where you were reading
+  if (window.lucide) lucide.createIcons();
+}
+
+function trimChatDom(keep = CHAT_DOM_KEEP) {
+  const container = document.getElementById("chatMessages");
+  if (!container) return;
+  const nodes = container.querySelectorAll(":scope > .message-bubble-animate");
+  let excess = nodes.length - keep, trimmed = 0;
+  for (let i = 0; i < nodes.length && excess > 0 && chatDomFromArray > 0; i++, excess--, trimmed++) {
+    nodes[i].remove();
+    chatDomFromArray--;
+    chatRenderedFrom++;
+  }
+  if (trimmed) updateChatEarlierBar();
+}
+
+function maybeTrimChatDom() {
+  if (chatPagingHold) return;
+  const container = document.getElementById("chatMessages");
+  if (container && container.querySelectorAll(":scope > .message-bubble-animate").length > CHAT_DOM_KEEP + 40) {
+    trimChatDom(CHAT_DOM_KEEP);
+  }
+}
+
+if (window.xodDesktop && window.xodDesktop.onMemoryShed) {
+  window.xodDesktop.onMemoryShed(() => trimChatDom(150));
+}
+
 async function selectSession(sessionId) {
   if (isStreaming) return;
   currentSessionId = sessionId;
@@ -2589,14 +2681,18 @@ async function selectSession(sessionId) {
     conversationHistory = [];
 
     for (const m of messages) {
-      if (m.role === "user") {
-        appendUserMessage(m.content);
-        conversationHistory.push({ role: "user", content: m.content });
-      } else if (m.role === "assistant") {
-        renderStoredAssistantMessage(m);
-        conversationHistory.push({ role: "assistant", content: m.content });
+      if (m.role === "user" || m.role === "assistant") {
+        conversationHistory.push({ role: m.role, content: m.content });
       }
     }
+
+    // Render only the newest page; older messages page in on request (memory block above).
+    currentSessionMessages = messages;
+    chatRenderedFrom = Math.max(0, messages.length - CHAT_DOM_PAGE);
+    chatDomFromArray = 0;
+    chatPagingHold = true;
+    try { renderStoredRange(chatRenderedFrom, messages.length); } finally { chatPagingHold = false; }
+    updateChatEarlierBar();
 
     await loadSessions();
     scrollChatToBottom(false);
@@ -2949,7 +3045,7 @@ function initThoughtReviewer(parentEl, id, rawReasoning, messageObj) {
 }
 
 function renderStoredAssistantMessage(m) {
-  const container = document.getElementById("chatMessages");
+  const container = chatRenderSink || document.getElementById("chatMessages");
   const wrapper = document.createElement("div");
   wrapper.className = "flex items-start gap-3.5 message-bubble-animate max-w-4xl mx-auto w-full";
 
@@ -3117,12 +3213,16 @@ function renderStoredAssistantMessage(m) {
   }
 
   if (window.lucide) lucide.createIcons();
+  maybeTrimChatDom();
 }
 
 function startNewSession() {
   if (isStreaming) stopResearch();
   currentSessionId = null;
   conversationHistory = [];
+  currentSessionMessages = [];
+  chatRenderedFrom = 0;
+  chatDomFromArray = 0;
   const container = document.getElementById("chatMessages");
   container.innerHTML = "";
   const welcome = document.getElementById("welcomeHero");
@@ -3542,7 +3642,7 @@ function updateLiveStatusBar(show, text = "") {
 }
 
 function appendUserMessage(text, imageBase64 = null) {
-  const container = document.getElementById("chatMessages");
+  const container = chatRenderSink || document.getElementById("chatMessages");
   const div = document.createElement("div");
   div.className = "flex justify-end gap-3 message-bubble-animate max-w-4xl mx-auto w-full";
   div.innerHTML = `
@@ -3552,7 +3652,7 @@ function appendUserMessage(text, imageBase64 = null) {
     </div>
   `;
   container.appendChild(div);
-  scrollChatToBottom(false);
+  if (!chatRenderSink) { scrollChatToBottom(false); maybeTrimChatDom(); }
 }
 
 function initBrowserInteractiveCard(card, initialUri) {
@@ -3761,7 +3861,7 @@ function initBrowserInteractiveCard(card, initialUri) {
 }
 
 function createAssistantMessageContainer() {
-  const container = document.getElementById("chatMessages");
+  const container = chatRenderSink || document.getElementById("chatMessages");
   const wrapper = document.createElement("div");
   wrapper.className = "flex items-start gap-3.5 message-bubble-animate max-w-4xl mx-auto w-full";
   const msgId = "live-msg-" + Date.now() + "-" + Math.random().toString(36).substr(2, 5);
