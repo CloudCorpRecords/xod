@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.83
+
+The memory-management build (the work claimed as 1.1.81, merged onto the 1.1.82 tree and stamped forward so no installed machine's updater ever steps backward):
+
+- **The shell watches its own footprint (`electron/memory.js`, `electron/main.js`)**: Xod on a 16 GB machine grew from ~0.6 GB idle to 8.92 GB over a long session and tripped the macOS out-of-application-memory dialog. A 60-second watchdog now sums the app's process metrics against a 1.5 GB soft limit (shed: clear the session cache, ask the page to trim, close excess preview windows) and a 2.5 GB hard limit (a hidden window's renderer is destroyed and recreated - everything real lives in the server). Every shed is logged to `logs/memory.log` in the data dir, so the next growth curve is attributable. Chromium's disk cache is bounded at 256 MB (it had passed 400 MB unbounded), preview windows are LRU-capped at 3, and a startup audit closes any window the launch did not open - a crash restore reopens the active chat only.
+- **The chat view caps its DOM (`app/static/js/app.js`)**: opening a chat renders only the newest 200 messages, with "show earlier" paging the rest in; a live trim keeps at most 300 message nodes (live-turn nodes are never trimmed), and the shell's shed request trims harder, to 150. Diagnosis and the deferred verification record: `docs/MEMORY-DIAGNOSIS-2026-12-06.md`.
+
 ## 1.1.82
 
 - **Serving identity is device + engine + model (`app/services/setup_wizard.py`, `app/static/js/model_switcher.js`)**: picker rows badged only "Local" - no way to tell whether Underkeel, LM Studio, Ollama or a server on another device would serve a model. Every choice now carries its engine and device (Underkeel / LM Studio / Ollama / Built-in / the cloud provider by name; on this computer / on <device> / online), the switcher badge shows the engine with the device beside it, and the BRAIN headline names all three ("Underkeel - phi4:mini - on this computer"). Servers added as model sources that are actually up and serving join the picker under their own name with their address, and picking one serves inference from that device; a source that isn't answering isn't offered. Staying on this computer remains simply picking any of its engines.
