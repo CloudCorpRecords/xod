@@ -109,7 +109,7 @@ def main():
         llm_service.get_underkeel_status = stub(True, "qwen3-moe:30b")
         b = asyncio.run(setup_wizard.brain_state())
         check("ready when pick is loaded", b["state"] == "ready" and b["answering_model"] == "qwen3-moe:30b"
-              and b["headline"] == "Underkeel · qwen3-moe:30b", str(b))
+              and b["headline"] == "Underkeel · qwen3-moe:30b · on this computer", str(b))
 
         llm_service.get_underkeel_status = stub(True, "phi4:mini")   # the M4's live state, 2026-12-05
         b = asyncio.run(setup_wizard.brain_state())
@@ -251,6 +251,39 @@ def main():
     merged_v = setup_wizard._merge_engine_choices([dict(c) for c in variants])
     check("quant variants in ONE store keep their own rows (not engine choices)",
           len(merged_v) == 2 and all("engines" not in c for c in merged_v), str(merged_v))
+
+    # Engine + device labels (1.1.82): every picker row names the engine
+    # that would serve it and the device it runs on; a serving network
+    # source joins the picker under its own name with its address.
+    from app.services import model_sources
+    orig_status_fn, orig_discover = setup_wizard.status, model_sources.discover
+
+    async def fake_status():
+        return {"cloud_keys": [], "brain": {"provider": "underkeel", "answering_model": "phi4:mini", "state": "ready"},
+                "underkeel": {"models": ["phi4:mini"], "sizes": {"phi4:mini": 2.32}, "loaded": "phi4:mini", "online": True},
+                "ollama": {"models": [], "online": False},
+                "lm_studio": {"models": [], "loaded": None, "online": False},
+                "builtin": []}
+
+    async def fake_discover():
+        return [{"provider": "local", "name": "Razer", "base_url": "http://razer.ts.net:11434/v1",
+                 "where": "your network", "online": True, "models": [{"id": "llama3.1"}]}]
+
+    orig_p2, orig_m2 = settings.llm_provider, settings.llm_model
+    try:
+        setup_wizard.status, model_sources.discover = fake_status, fake_discover
+        settings.llm_provider, settings.llm_model = "underkeel", "phi4:mini"
+        q = asyncio.run(setup_wizard.quick())
+        phi = next(c for c in q["choices"] if c["model"] == "phi4:mini")
+        check("a local row names its engine and device",
+              phi["engine_label"] == "Underkeel" and phi["device_label"] == "on this computer", str(phi))
+        raz = next((c for c in q["choices"] if c["model"] == "llama3.1"), None)
+        check("a serving network source joins the picker, device named",
+              raz is not None and raz["provider"] == "local" and raz["device_label"] == "on Razer"
+              and raz["base_url"] == "http://razer.ts.net:11434/v1", str(raz))
+    finally:
+        setup_wizard.status, model_sources.discover = orig_status_fn, orig_discover
+        settings.llm_provider, settings.llm_model = orig_p2, orig_m2
 
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")

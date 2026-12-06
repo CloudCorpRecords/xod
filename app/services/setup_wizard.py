@@ -162,6 +162,45 @@ def _pick_block_note(engine: str, model: str):
 
 
 async def brain_state() -> Dict[str, Any]:
+    """brain_state plus the device the inference runs on: serving identity
+    is device + engine + model, so the headline names all three (e.g.
+    "Underkeel · phi4:mini · on this computer", "Local · model · on
+    Razer"). The device comes from the provider and, for an added server,
+    from the source record that matches the brain's address — never
+    guessed."""
+    base = await _brain_state()
+    if base.get("state") in ("ready", "not_loaded") and base.get("headline"):
+        device = await _brain_device(base.get("provider") or "")
+        if device:
+            base["device"] = device
+            base["headline"] = f"{base['headline']} · {device}"
+    return base
+
+
+async def _brain_device(provider: str) -> str:
+    from app.config import settings
+    from app.services.llm import CLOUD_PROVIDERS
+    if provider in ("underkeel", "lm_studio", "ollama", "xod"):
+        return "on this computer"
+    if provider in CLOUD_PROVIDERS:
+        return "online"
+    if provider in ("local", "custom"):
+        try:
+            from app.services import model_sources
+            for s in await model_sources.discover():
+                if s.get("base_url") == (settings.llm_base_url or ""):
+                    if s.get("where") == "your network":
+                        return f"on {s.get('name') or 'your network'}"
+                    if s.get("where") == "this computer":
+                        return "on this computer"
+                    return "online"
+        except Exception:
+            pass
+        return "on your network" if provider == "local" else "online"
+    return ""
+
+
+async def _brain_state() -> Dict[str, Any]:
     """The one answer to "which model answers chats, and is it ready?" — computed
     once, here, and rendered identically by the header, Settings and the AI
     models page. Before this, each surface worked it out from a different
@@ -554,8 +593,23 @@ async def quick() -> Dict[str, Any]:
     out: List[Dict[str, Any]] = []
 
     def add(group: str, provider: str, model: str, label: str, **extra):
+        # Every choice names its serving engine and the device it runs on:
+        # a bare "Local" badge cannot say whether Underkeel, LM Studio or
+        # a server in the next room would serve the model.
+        if group == "In use":   # the fallback row for a pick no server offered
+            engine_label = extra.pop("engine_label", None) or PROVIDER_NAMES.get(provider, provider)
+            device_label = extra.pop("device_label", None) or (
+                "on this computer" if provider in ("underkeel", "lm_studio", "ollama", "xod", "local")
+                else "online")
+        else:
+            engine_label = extra.pop("engine_label", None) or (
+                PROVIDER_NAMES.get(provider, provider) if group == "Online" else group)
+            device_label = extra.pop("device_label", None) or (
+                "online" if group == "Online" else "on this computer")
         out.append({"group": group, "provider": provider, "model": model, "label": label,
-                    "current": provider == cur_p and model == cur_m, **extra})
+                    "current": provider == cur_p and model == cur_m,
+                    "engine_label": engine_label, "device_label": device_label,
+                    "base_url": extra.pop("base_url", ""), **extra})
 
     for p in s["cloud_keys"]:
         m = CLOUD_DEFAULTS[p]
@@ -577,6 +631,29 @@ async def quick() -> Dict[str, Any]:
     for m in s["builtin"]:
         if m["downloaded"]:
             add("Built-in", "xod", m["repo"], m.get("label") or m["repo"].split("/")[-1])
+    # Servers you added yourself (model_sources): another device on your
+    # network that is actually up and serving joins the picker under its
+    # own name, with its address — choosing one serves inference FROM
+    # THAT DEVICE. One that isn't answering isn't offered (it still shows
+    # in AI models with its state). Staying on this computer is simply
+    # picking any of the engines above; nothing here is picked for you.
+    try:
+        from app.services import model_sources
+        for src in await model_sources.discover():
+            if not src.get("online"):
+                continue
+            for m in src.get("models", []):
+                mid = m.get("id") or ""
+                if not mid:
+                    continue
+                add(src["name"], src["provider"], mid, mid,
+                    base_url=src["base_url"], engine_label=src["name"],
+                    device_label=(f"on {src['name']}" if src.get("where") == "your network"
+                                  else (src.get("where") or "")),
+                    current=(src["provider"] == cur_p and mid == cur_m
+                             and src["base_url"] == (settings.llm_base_url or "")))
+    except Exception:
+        pass
     if not any(c["current"] for c in out):     # in use but not offered above (its key or server is missing): still shown
         add("In use", cur_p, cur_m, f"{PROVIDER_NAMES.get(cur_p, cur_p)} · {str(cur_m).split('/')[-1]}", missing=True)
     queued = set()

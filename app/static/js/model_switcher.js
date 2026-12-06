@@ -79,7 +79,8 @@ function renderModelSwitcher(keepFocus = false) {
     <button onclick="useModelChoice(${i})" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${c.state === "answering" ? "bg-brand-500/15 text-white" : "text-zinc-300 hover:bg-surface-700"}">
       <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.missing ? "bg-amber-400" : "bg-transparent"}"></span>
       <span class="flex-1 min-w-0 truncate" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
-      ${isLocal(c.group) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 shrink-0">Local</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">Cloud</span>`}
+      ${c.device_label === "online" ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">${escapeHtml(c.engine_label || "Cloud")}</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 shrink-0">${escapeHtml(c.engine_label || c.group)}</span>`}
+      ${c.device_label ? `<span class="text-[10px] text-zinc-500 shrink-0">${escapeHtml(c.device_label)}</span>` : ""}
       ${c.size_gb ? `<span class="text-[10px] text-zinc-500">${c.size_gb} GB</span>` : ""}
       ${stateTag(c)}
     </button>
@@ -98,9 +99,10 @@ function renderModelSwitcher(keepFocus = false) {
              placeholder="Search models (e.g. glm, gpt, qwen, local)…"
              class="w-full bg-surface-900 border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-[12px] text-white placeholder-zinc-500 focus:outline-none focus:border-brand-500" />
     </div>`;
-  const order = ["In use", "Underkeel", "Online", "Ollama", "LM Studio", "Built-in"];
+  const fixedOrder = ["In use", "Underkeel", "Online", "Ollama", "LM Studio", "Built-in"];
+  const order = [...fixedOrder, ...Object.keys(groups).filter((g) => !fixedOrder.includes(g))];
   const body = order.filter((g) => groups[g]).map((g) => `
-    <div class="px-2 pt-2 pb-1 text-[10px] uppercase tracking-wider text-zinc-500">${g === "Online" ? "Cloud (your API keys)" : g + " (local)"}</div>
+    <div class="px-2 pt-2 pb-1 text-[10px] uppercase tracking-wider text-zinc-500">${g === "Online" ? "Cloud (your API keys)" : fixedOrder.includes(g) ? g + " (local)" : g + " (your network)"}</div>
     ${groups[g].map(row).join("")}`).join("") || `<div class="p-3 text-[12px] text-zinc-500">No models match "${escapeHtml(modelSwitcherQuery)}".</div>`;
   p.innerHTML = searchBox + keys + `<div class="max-h-72 overflow-y-auto">${body}</div>` + `
     <div class="mt-2 pt-2 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-2 px-2 pb-1 text-[11.5px] text-zinc-400">
@@ -117,7 +119,7 @@ async function useModelChoice(i) {
   const c = modelSwitcher.choices[i];
   if (c.current || c.missing) return;
   const res = await (await fetch("/api/setup/choose", { method: "POST", headers: { "Content-Type": "application/json" },
-                                                        body: JSON.stringify({ provider: c.provider, model: c.model }) })).json();
+                                                        body: JSON.stringify({ provider: c.provider, model: c.model, base_url: c.base_url || undefined }) })).json();
   if (!res.success) { showToast(res.error || "Couldn't switch."); return; }
   // An Underkeel pick also loads the model (the server's own /api/models/load):
   // the answer says which happened — loaded now, already loaded, or the stated
