@@ -148,7 +148,10 @@ def _pick_block_note(engine: str, model: str):
         for row in model_budget.budget_status().get("queue", []):
             if row.get("engine") == engine and (row.get("model") or "").lower() == model.lower():
                 reasons = row.get("reasons") or []
-                why = reasons[0] if reasons else "the memory budget refused it"
+                # All of the refusal's reasons, not just the first: different
+                # surfaces were showing different single reasons (one the
+                # cap, another the floor) and read as two contradictory rules.
+                why = "; ".join(reasons) if reasons else "the memory budget refused it"
                 return (f"Xod tried to load {model} and its memory budget refused: {why}. "
                         f"The load is queued as waiting for memory.")
     except Exception:
@@ -421,6 +424,27 @@ def configuration() -> Dict[str, Any]:
             "mlx_unavailable": "" if is_apple_silicon() else INTEL_MESSAGE}
 
 
+def _annotate_choice_states(choices: List[Dict[str, Any]], brain: Dict[str, Any], queued) -> None:
+    """One state vocabulary for the picker, from the same brain_state every
+    headline renders: "answering" (this model answers chats now), "loaded"
+    (resident in its engine, not answering), "pick" (chosen, not loaded),
+    "waiting" (the pick, whose load the memory budget queued). The switcher
+    renders these words and no others — in particular it must never call a
+    non-answering pick "in use"."""
+    answering = (brain.get("answering_model") or "")
+    for c in choices:
+        state = None
+        if (answering and c.get("provider") == brain.get("provider")
+                and (c.get("model") or "").lower() == answering.lower()
+                and brain.get("state") in ("ready", "not_loaded")):
+            state = "answering"
+        elif c.get("loaded"):
+            state = "loaded"
+        elif c.get("current"):
+            state = "waiting" if (c.get("provider"), (c.get("model") or "").lower()) in queued else "pick"
+        c["state"] = state
+
+
 async def quick() -> Dict[str, Any]:
     """Everything the model switcher at the top of the page offers: online models with a saved key, models in
     Underkeel, Ollama and LM Studio when they're running, built-in models that are downloaded. Each says
@@ -459,6 +483,14 @@ async def quick() -> Dict[str, Any]:
             add("Built-in", "xod", m["repo"], m.get("label") or m["repo"].split("/")[-1])
     if not any(c["current"] for c in out):     # in use but not offered above (its key or server is missing): still shown
         add("In use", cur_p, cur_m, f"{PROVIDER_NAMES.get(cur_p, cur_p)} · {str(cur_m).split('/')[-1]}", missing=True)
+    queued = set()
+    try:
+        from app.services import model_budget
+        for row in model_budget.budget_status().get("queue", []):
+            queued.add((row.get("engine"), (row.get("model") or "").lower()))
+    except Exception:
+        pass
+    _annotate_choice_states(out, s.get("brain") or {}, queued)
     return {"choices": out, "brain": s.get("brain"), "keys": secret_store.health(), "lm_studio_online": s["lm_studio"]["online"],
             "ollama_online": s["ollama"]["online"], "underkeel_online": s["underkeel"]["online"],
             "chosen_by": chosen_by()}

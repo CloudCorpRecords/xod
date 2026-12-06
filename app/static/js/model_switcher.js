@@ -52,14 +52,26 @@ function renderModelSwitcher(keepFocus = false) {
     (groups[c.group] = groups[c.group] || []).push([c, i]);
   });
   const isLocal = (g) => g === "Underkeel" || g === "Ollama" || g === "LM Studio" || g === "Built-in";
+  // One state vocabulary, computed by the backend from brain_state (the
+  // same source every headline renders): "answering chats" / "loaded" /
+  // "your pick" / "your pick · waiting for memory". A non-answering pick is
+  // never called "in use" here.
+  const stateTag = (c) => c.state === "answering"
+    ? `<span class="text-[10px] text-brand-300">answering chats</span>`
+    : c.state === "loaded"
+      ? `<span class="text-[10px] text-zinc-500">loaded</span>`
+      : c.state === "waiting"
+        ? `<span class="text-[10px] text-amber-300">your pick · waiting for memory</span>`
+        : c.state === "pick"
+          ? `<span class="text-[10px] text-brand-300">your pick</span>`
+          : c.missing ? `<span class="text-[10px] text-amber-300">offline</span>` : "";
   const row = ([c, i]) => `
-    <button onclick="useModelChoice(${i})" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${c.current ? "bg-brand-500/15 text-white" : "text-zinc-300 hover:bg-surface-700"}">
-      <span class="size-1.5 rounded-full shrink-0 ${c.current ? (c.missing ? "bg-amber-400" : "bg-emerald-400") : "bg-transparent"}"></span>
+    <button onclick="useModelChoice(${i})" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${c.state === "answering" ? "bg-brand-500/15 text-white" : "text-zinc-300 hover:bg-surface-700"}">
+      <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.missing ? "bg-amber-400" : "bg-transparent"}"></span>
       <span class="flex-1 min-w-0 truncate" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
       ${isLocal(c.group) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 shrink-0">Local</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">Cloud</span>`}
       ${c.size_gb ? `<span class="text-[10px] text-zinc-500">${c.size_gb} GB</span>` : ""}
-      ${c.loaded ? `<span class="text-[10px] text-zinc-500">loaded</span>` : ""}
-      ${c.missing ? `<span class="text-[10px] text-amber-300">offline</span>` : c.current ? `<span class="text-[10px] text-brand-300">in use</span>` : ""}
+      ${stateTag(c)}
     </button>`;
   const keys = r.keys && !r.keys.readable ? `
     <div class="m-1 mb-2 p-2 rounded-lg bg-amber-500/10 text-amber-200 space-y-1.5">

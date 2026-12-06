@@ -165,6 +165,54 @@ def main():
         llm_service.get_underkeel_status = orig_status
         settings.llm_provider, settings.llm_model = orig_provider, orig_model
 
+    # ---- the 1.1.75 correction: picker vocabulary + budget wording ---------
+    from app.services.model_budget import evaluate_budget
+
+    both = evaluate_budget(48, 25.4, 3.3, 23.4, replace_gb=2.3)
+    check("both budget checks fire together", len(both["reasons"]) == 2, str(both["reasons"]))
+    joined = "; ".join(both["reasons"])
+    check("the cap names itself as the memory budget cap",
+          "memory budget:" in joined and "cap" in joined, joined)
+    check("the floor names itself as the free-memory floor",
+          "free-memory floor:" in joined and "would leave 2.0 GB free" in joined, joined)
+
+    neg = evaluate_budget(48, 9.7, 3.3, 15.2)
+    check("a shortfall is stated in positive terms",
+          len(neg["reasons"]) == 1 and "needs 5.5 GB more than this computer can spare" in neg["reasons"][0]
+          and "-5.5" not in neg["reasons"][0] and "leave -" not in neg["reasons"][0], str(neg["reasons"]))
+
+    brain_m = {"provider": "underkeel", "answering_model": "phi4:mini", "state": "not_loaded",
+               "model": "gpt-oss-20b-MXFP4"}
+    choices = [
+        {"provider": "underkeel", "model": "gpt-oss-20b-MXFP4", "current": True, "loaded": False},
+        {"provider": "underkeel", "model": "phi4:mini", "current": False, "loaded": True},
+        {"provider": "underkeel", "model": "qwen3-moe:30b", "current": False, "loaded": False},
+        {"provider": "lm_studio", "model": "gpt-oss-20b", "current": False, "loaded": True},
+    ]
+    setup_wizard._annotate_choice_states(choices, brain_m, {("underkeel", "gpt-oss-20b-mxfp4")})
+    states = {c["model"]: c["state"] for c in choices}
+    check("the answering model is 'answering', never the pick",
+          states["phi4:mini"] == "answering", str(states))
+    check("a queued pick is 'waiting', not 'in use'",
+          states["gpt-oss-20b-MXFP4"] == "waiting", str(states))
+    check("an uninvolved model has no state", states["qwen3-moe:30b"] is None, str(states))
+    check("a loaded non-answering model is 'loaded'", states["gpt-oss-20b"] == "loaded", str(states))
+    choices2 = [{"provider": "underkeel", "model": "qwen3-moe:30b", "current": True, "loaded": False}]
+    setup_wizard._annotate_choice_states(choices2, brain_m, set())
+    check("an unqueued pick is 'pick'", choices2[0]["state"] == "pick", str(choices2))
+
+    orig_bs = model_budget.budget_status
+    try:
+        model_budget.budget_status = lambda: {"queue": [
+            {"engine": "underkeel", "model": "qwen3-moe:30b", "status": "waiting_for_memory",
+             "reasons": ["memory budget: local models would hold 24.4 GB, over the 19.2 GB cap (40% of 48 GB RAM)",
+                         "free-memory floor: loading would leave 2.0 GB free, under the 12.0 GB floor (25% of RAM)"]}]}
+        note = setup_wizard._pick_block_note("underkeel", "qwen3-moe:30b")
+        check("the brain note carries BOTH refusal reasons",
+              bool(note) and "memory budget:" in note and "free-memory floor:" in note, str(note))
+    finally:
+        model_budget.budget_status = orig_bs
+
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0

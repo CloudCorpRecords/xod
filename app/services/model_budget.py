@@ -137,17 +137,30 @@ def evaluate_budget(total_gb: float, available_gb: float, resident_gb: float,
     projected_gb = resident_gb - replace_gb + new_gb
     free_after_gb = available_gb - new_gb
     free_floor_gb = total_gb * free_floor_frac
+    # Two DIFFERENT checks, and each reason names its own check, so wherever
+    # either one surfaces (a refusal, the queue, the brain line) it cannot be
+    # read as one rule contradicting itself: the memory budget is a CAP on
+    # what local models may hold together; the free-memory floor is a FLOOR
+    # under what must stay free for the rest of the computer.
     reasons = []
     if projected_gb > budget_gb:
         reasons.append(
-            f"local models would hold {projected_gb:.1f} GB, over the {budget_gb:.1f} GB "
-            f"budget (40% of {total_gb:.0f} GB RAM)")
+            f"memory budget: local models would hold {projected_gb:.1f} GB, over the "
+            f"{budget_gb:.1f} GB cap ({budget_frac * 100:.0f}% of {total_gb:.0f} GB RAM)")
     # A free floor of 0 turns this check off (the per-machine override's "no
     # floor"); the production default is 0.25 and the check always applies there.
     if free_floor_frac > 0 and free_after_gb < free_floor_gb:
-        reasons.append(
-            f"loading would leave {free_after_gb:.1f} GB free, under the "
-            f"{free_floor_gb:.1f} GB floor (25% of RAM)")
+        if free_after_gb < 0:
+            # Never print a negative "free" figure — it reads as a bug. Say
+            # what is missing, in positive terms.
+            reasons.append(
+                f"free-memory floor: loading needs {abs(free_after_gb):.1f} GB more than "
+                f"this computer can spare while keeping {free_floor_gb:.1f} GB free "
+                f"({free_floor_frac * 100:.0f}% of RAM)")
+        else:
+            reasons.append(
+                f"free-memory floor: loading would leave {free_after_gb:.1f} GB free, "
+                f"under the {free_floor_gb:.1f} GB floor ({free_floor_frac * 100:.0f}% of RAM)")
     return {"allowed": not reasons, "reasons": reasons, "budget_gb": round(budget_gb, 2),
             "projected_gb": round(projected_gb, 2), "free_after_gb": round(free_after_gb, 2),
             "free_floor_gb": round(free_floor_gb, 2)}
