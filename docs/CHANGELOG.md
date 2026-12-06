@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.75
+
+One state vocabulary in the picker, one language for the memory budget:
+
+- **The picker speaks brain (`app/services/setup_wizard.py`, `app/static/js/model_switcher.js`)**: the Switch dropdown tagged the pick "in use" while the loaded model — the one answering — was merely "loaded". Every choice now carries a state computed from the same brain state as every headline: "answering chats", "loaded", "your pick", or "your pick · waiting for memory"; the answering row is the highlighted one, and a non-answering pick is never called "in use".
+- **The budget names its checks (`app/services/model_budget.py`, `app/services/setup_wizard.py`)**: a load refusal involves two different checks and each reason now names its own — the memory budget (a cap on what local models may hold together) and the free-memory floor (what must stay free for the rest of the computer) — with the real percentages, and the brain line carries all of a refusal's reasons instead of whichever single one a surface happened to show. A shortfall past zero is stated in positive terms ("needs N GB more than this computer can spare…"), never as a negative amount of "free" memory.
+- **Inference rows aligned (`app/static/js/models.js`)**: the live inference panel's label and value sit on the same row by construction (inline flex rows, value right-aligned).
+
 ## 1.1.74
 
 The answering model is the headline everywhere, and inference is observable:
