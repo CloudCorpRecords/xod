@@ -26,6 +26,13 @@ because the gate does not exist there; with FIX C every part passes.
      configured cloud endpoint (and raises the honest refusal with none), and
      load_lmstudio_model refuses at the gate before touching LM Studio
   H  the probe-free quick gate used on hot paths (embeddings)
+  I  swap semantics (1.1.84): a pick is judged on the after-swap state (the
+     2026-12-06 M4 refusal replayed: gpt-oss alone resident in Underkeel, a
+     qwen3-moe pick in the same engine); a pick too big even after the swap
+     refuses with every counted resident named and the concrete unload that
+     would make it fit; stale ledger records lose to the engines' live
+     status at decision time; and the one honest "waiting for memory" is a
+     refusal behind a load genuinely in flight, with the blocker named
 
 The engines are fakes: an in-memory "world" the observer reads and the unloder
 edits, on a fake 16 GB machine - the incident's machine. No real model loads.
@@ -311,6 +318,127 @@ async def amain():
     report("H the probe-free quick gate refuses a second big load, passes a resident one",
            not d1["allowed"] and d1["queued"] and d2["allowed"] and d2.get("already_resident"),
            f"d1_route={d1['route']}")
+
+    # ---------------------------------------------------------------- I: swap semantics (1.1.84)
+    # The 2026-12-06 M4 refusal, replayed at the gate: on a 48 GB machine the
+    # only model actually resident anywhere is gpt-oss (12.1 GB) in Underkeel,
+    # and the pick is qwen3-moe:30b (17.35 GB) in the same engine. The pick
+    # REPLACES gpt-oss — Underkeel's load releases the old model first — so
+    # the gate judges 17.35 GB against the 19.2 GB cap, not 12.1 + 17.35,
+    # and the pick is allowed instead of queued forever.
+    w8, m8 = World(), {"total_gb": 48.0, "available_gb": 35.0}
+    w8.engines["underkeel"] = {"gpt-oss-20b-MXFP4": 12.1}
+    w8.answering = {"provider": "underkeel", "model": "gpt-oss-20b-MXFP4"}
+    b8 = make_budget(w8, m8, name="swap")
+    d = await b8.check_load("underkeel", "qwen3-moe:30b", 17.35, "test")
+    report("I a pick that only fits as a swap is allowed, not queued",
+           d["allowed"] and d["projected_gb"] == 17.35 and not d["queued"]
+           and b8._queue_read() == []
+           and d["swap"]["freed_gb"] == 12.1
+           and [r["model"] for r in d["swap"]["replaces"]] == ["gpt-oss-20b-MXFP4"]
+           and [r["model"] for r in d["residents"]] == ["gpt-oss-20b-MXFP4"],
+           f"projected={d.get('projected_gb')} swap={d.get('swap')}")
+
+    # Too big even after the swap: another engine's resident keeps the
+    # after-swap total over the cap. The refusal names every resident it
+    # counted and the concrete unload that would make the pick fit — and
+    # once that unload happens, the same pick is allowed.
+    w9, m9 = World(), {"total_gb": 48.0, "available_gb": 30.0}
+    w9.engines["underkeel"] = {"gpt-oss-20b-MXFP4": 12.1}
+    w9.engines["ollama"] = {"big-ollama": 10.0}
+    w9.answering = {"provider": "underkeel", "model": "gpt-oss-20b-MXFP4"}
+    b9 = make_budget(w9, m9, name="swap-blocked")
+    d = await b9.check_load("underkeel", "qwen3-moe:30b", 17.35, "test")
+    q9 = b9._queue_read()
+    report("I a pick too big even after the swap refuses with its residents named",
+           not d["allowed"] and d["projected_gb"] == 27.35
+           and {(r["engine"], r["model"], r["gb"]) for r in d["residents"]}
+               == {("underkeel", "gpt-oss-20b-MXFP4", 12.1), ("ollama", "big-ollama", 10.0)}
+           and [(u["engine"], u["model"]) for u in d["suggested_unloads"]] == [("ollama", "big-ollama")]
+           and d["transient"] is False
+           and len(q9) == 1 and q9[0]["suggested_unloads"] == d["suggested_unloads"]
+           and q9[0]["residents"] == d["residents"] and q9[0]["transient"] is False,
+           f"suggested={d.get('suggested_unloads')}")
+    row9 = q9[0] if q9 else {}
+    w9.engines["ollama"].pop("big-ollama")
+    d = await b9.check_load("underkeel", "qwen3-moe:30b", 17.35, "test")
+    report("I after the named unload, the same pick is allowed",
+           d["allowed"] and d["projected_gb"] == 17.35,
+           f"projected={d.get('projected_gb')}")
+
+    # The ledger's memory is not the truth: load records for models no
+    # engine holds any more must not count. Reconciliation at decision time
+    # takes the engines' live status over the ledger's stale records.
+    (RUN / "stale.jsonl").write_text("\n".join(json.dumps(e) for e in [
+        {"kind": "loaded", "engine": "underkeel", "model": "stale-model",
+         "est_gb": 9.0, "observed_gb": 9.0, "managed": True, "at": time.time() - 86400},
+        {"kind": "loaded", "engine": "lm_studio", "model": "ghost-model",
+         "est_gb": 8.0, "observed_gb": 8.0, "managed": True, "at": time.time() - 86400},
+    ]) + "\n")
+    w10, m10 = World(), {"total_gb": 48.0, "available_gb": 35.0}
+    w10.engines["underkeel"] = {"gpt-oss-20b-MXFP4": 12.1}
+    b10 = make_budget(w10, m10, name="stale")
+    d = await b10.check_load("underkeel", "small-pick", 3.0, "test")
+    report("I live engine status overrules stale ledger records at decision time",
+           d["allowed"]
+           and d["residents"] == [{"engine": "underkeel", "model": "gpt-oss-20b-MXFP4", "gb": 12.1}]
+           and {e["model"] for e in b10.resident()} == {"gpt-oss-20b-MXFP4", "small-pick"},
+           f"residents={d.get('residents')} resident_gb={b10.resident_gb()}")
+
+    # The one honest "waiting for memory": a refusal while another load is
+    # genuinely in flight. The decision and the queue row say the wait is
+    # transient and name the load that blocks it.
+    w11, m11 = World(), {"total_gb": 48.0, "available_gb": 35.0}
+    w11.engines["underkeel"] = {}
+    b11 = make_budget(w11, m11, name="swap-transient")
+    await b11.check_load("underkeel", "landing-model", 5.0, "test")   # approved, still landing
+    d = await b11.check_load("underkeel", "huge-model", 30.0, "test")
+    q11 = b11._queue_read()
+    report("I a refusal behind a load in flight is transient and names the blocker",
+           not d["allowed"] and d["transient"] is True
+           and d["blocked_by"] == [{"engine": "underkeel", "model": "landing-model"}]
+           and len(q11) == 1 and q11[0].get("transient") is True
+           and q11[0].get("blocked_by") == d["blocked_by"],
+           f"blocked_by={d.get('blocked_by')}")
+    row11 = q11[0] if q11 else {}
+
+    # The brain note for each kind of queue row: a standing refusal names
+    # the residents and the unload that frees it (never a bare wait); a
+    # transient one names the load it waits on; a legacy row (written
+    # before the gate recorded any of this) keeps the old sentence.
+    from app.services import setup_wizard
+    saved_bs = MB.budget_status
+    try:
+        MB.budget_status = lambda: {"queue": [row9]}
+        note = setup_wizard._pick_block_note("underkeel", "qwen3-moe:30b")
+        report("I the brain note for a standing refusal names residents and the unload",
+               bool(note) and "gpt-oss-20b-MXFP4" in note and "big-ollama" in note
+               and "Unloading" in note and "waiting for memory" not in note, str(note))
+        MB.budget_status = lambda: {"queue": [row11]}
+        note = setup_wizard._pick_block_note("underkeel", "huge-model")
+        report("I the brain note for a transient refusal names the load it waits on",
+               bool(note) and "landing-model" in note and "waiting for memory" in note,
+               str(note))
+        MB.budget_status = lambda: {"queue": [
+            {"engine": "underkeel", "model": "qwen3-moe:30b", "status": "waiting_for_memory",
+             "reasons": ["memory budget: local models would hold 37.8 GB, over the "
+                         "19.2 GB cap (40% of 48 GB RAM)"]}]}
+        note = setup_wizard._pick_block_note("underkeel", "qwen3-moe:30b")
+        report("I a legacy queue row keeps the old note",
+               bool(note) and "waiting for memory" in note, str(note))
+    finally:
+        MB.budget_status = saved_bs
+
+    # And the picker vocabulary: a standing-refused pick is "blocked",
+    # not "waiting" — waiting is only for the transient kind.
+    choices = [{"provider": "underkeel", "model": "qwen3-moe:30b",
+                "current": True, "loaded": False}]
+    setup_wizard._annotate_choice_states(
+        choices, {"provider": "underkeel", "answering_model": "phi4:mini",
+                  "state": "not_loaded", "model": "qwen3-moe:30b"},
+        set(), {("underkeel", "qwen3-moe:30b")})
+    report("I a standing-refused pick is 'blocked', not 'waiting'",
+           choices[0]["state"] == "blocked", str(choices))
 
 
 def main():

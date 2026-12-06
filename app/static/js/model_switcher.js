@@ -54,17 +54,21 @@ function renderModelSwitcher(keepFocus = false) {
   const isLocal = (g) => g === "Underkeel" || g === "Ollama" || g === "LM Studio" || g === "Built-in";
   // One state vocabulary, computed by the backend from brain_state (the
   // same source every headline renders): "answering chats" / "loaded" /
-  // "your pick" / "your pick · waiting for memory". A non-answering pick is
-  // never called "in use" here.
+  // "your pick" / "your pick · waiting for memory" (a load is genuinely in
+  // flight) / "your pick · needs memory freed" (the budget refused it
+  // outright; waiting will not change that, and the brain line names the
+  // memory to free). A non-answering pick is never called "in use" here.
   const stateTag = (c) => c.state === "answering"
     ? `<span class="text-[10px] text-brand-300">answering chats</span>`
     : c.state === "loaded"
       ? `<span class="text-[10px] text-zinc-500">loaded</span>`
       : c.state === "waiting"
         ? `<span class="text-[10px] text-amber-300">your pick · waiting for memory</span>`
-        : c.state === "pick"
-          ? `<span class="text-[10px] text-brand-300">your pick</span>`
-          : c.missing ? `<span class="text-[10px] text-amber-300">offline</span>` : "";
+        : c.state === "blocked"
+          ? `<span class="text-[10px] text-amber-300">your pick · needs memory freed</span>`
+          : c.state === "pick"
+            ? `<span class="text-[10px] text-brand-300">your pick</span>`
+            : c.missing ? `<span class="text-[10px] text-amber-300">offline</span>` : "";
   // A model that exists under more than one local engine gets ONE row
   // with an engine strip: each engine is named, the serving one is lit,
   // and clicking another engine serves the model from that engine (the
@@ -77,7 +81,7 @@ function renderModelSwitcher(keepFocus = false) {
   const row = ([c, i]) => `
     <div>
     <button onclick="useModelChoice(${i})" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${c.state === "answering" ? "bg-brand-500/15 text-white" : "text-zinc-300 hover:bg-surface-700"}">
-      <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.missing ? "bg-amber-400" : "bg-transparent"}"></span>
+      <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.state === "blocked" || c.missing ? "bg-amber-400" : "bg-transparent"}"></span>
       <span class="flex-1 min-w-0 truncate" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
       ${c.device_label === "online" ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">${escapeHtml(c.engine_label || "Cloud")}</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 shrink-0">${escapeHtml(c.engine_label || c.group)}</span>`}
       ${c.device_label ? `<span class="text-[10px] text-zinc-500 shrink-0">${escapeHtml(c.device_label)}</span>` : ""}

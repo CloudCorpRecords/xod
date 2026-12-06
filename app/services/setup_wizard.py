@@ -144,7 +144,14 @@ def _pick_block_note(engine: str, model: str):
     """Why the pick isn't loaded, when the memory budget already refused the
     load: the refusal sits in the budget queue with its reasons. Without this
     the brain line advises "pick it again to load it" — and picking it again
-    is refused again, forever. Returns the honest note, or None."""
+    is refused again, forever. Returns the honest note, or None.
+
+    A refusal the gate wrote since 1.1.84 is never a bare "waiting for
+    memory": the note names the residents the refusal counted and the
+    unloads that would make the pick fit. "Waiting for memory" is said only
+    when a load is genuinely in flight, and the note names that load.
+    Queue rows written before then carry none of this and keep the old
+    sentence."""
     try:
         from app.services import model_budget
         for row in model_budget.budget_status().get("queue", []):
@@ -154,8 +161,31 @@ def _pick_block_note(engine: str, model: str):
                 # surfaces were showing different single reasons (one the
                 # cap, another the floor) and read as two contradictory rules.
                 why = "; ".join(reasons) if reasons else "the memory budget refused it"
-                return (f"Xod tried to load {model} and its memory budget refused: {why}. "
-                        f"The load is queued as waiting for memory.")
+                note = f"Xod tried to load {model} and its memory budget refused: {why}."
+                if "residents" not in row:
+                    return note + " The load is queued as waiting for memory."
+                residents = row.get("residents") or []
+                if residents:
+                    note += f" Holding memory: {model_budget.format_residents(residents)}."
+                unloads = row.get("suggested_unloads") or []
+                if unloads:
+                    note += (f" Unloading {model_budget.format_residents(unloads)} "
+                             f"would make room for it — free that memory, then pick "
+                             f"{model} again to load it.")
+                elif row.get("transient"):
+                    blockers = row.get("blocked_by") or []
+                    who = (f"{blockers[0]['model']} is still loading"
+                           if blockers else "Another load is still in progress")
+                    note += f" {who}; the load is queued as waiting for memory."
+                elif residents:
+                    note += (" Even unloading all of it would not make it fit on "
+                             "this computer, so it is not waiting on memory that "
+                             "will free itself.")
+                else:
+                    note += (" It does not fit on this computer even with nothing "
+                             "else loaded, so it is not waiting on memory that "
+                             "will free itself.")
+                return note
     except Exception:
         pass
     return None
@@ -467,13 +497,16 @@ def configuration() -> Dict[str, Any]:
             "mlx_unavailable": "" if is_apple_silicon() else INTEL_MESSAGE}
 
 
-def _annotate_choice_states(choices: List[Dict[str, Any]], brain: Dict[str, Any], queued) -> None:
+def _annotate_choice_states(choices: List[Dict[str, Any]], brain: Dict[str, Any], queued,
+                            blocked=frozenset()) -> None:
     """One state vocabulary for the picker, from the same brain_state every
     headline renders: "answering" (this model answers chats now), "loaded"
     (resident in its engine, not answering), "pick" (chosen, not loaded),
-    "waiting" (the pick, whose load the memory budget queued). The switcher
-    renders these words and no others — in particular it must never call a
-    non-answering pick "in use"."""
+    "waiting" (the pick, whose load the memory budget queued behind a load
+    genuinely in flight), "blocked" (the pick, whose load the budget refused
+    outright: it fits only once named memory is freed, and waiting will not
+    change that). The switcher renders these words and no others — in
+    particular it must never call a non-answering pick "in use"."""
     answering = (brain.get("answering_model") or "")
     for c in choices:
         state = None
@@ -484,7 +517,8 @@ def _annotate_choice_states(choices: List[Dict[str, Any]], brain: Dict[str, Any]
         elif c.get("loaded"):
             state = "loaded"
         elif c.get("current"):
-            state = "waiting" if (c.get("provider"), (c.get("model") or "").lower()) in queued else "pick"
+            key = (c.get("provider"), (c.get("model") or "").lower())
+            state = "blocked" if key in blocked else ("waiting" if key in queued else "pick")
         c["state"] = state
 
 
@@ -656,14 +690,22 @@ async def quick() -> Dict[str, Any]:
         pass
     if not any(c["current"] for c in out):     # in use but not offered above (its key or server is missing): still shown
         add("In use", cur_p, cur_m, f"{PROVIDER_NAMES.get(cur_p, cur_p)} · {str(cur_m).split('/')[-1]}", missing=True)
-    queued = set()
+    queued, blocked = set(), set()
     try:
         from app.services import model_budget
         for row in model_budget.budget_status().get("queue", []):
-            queued.add((row.get("engine"), (row.get("model") or "").lower()))
+            key = (row.get("engine"), (row.get("model") or "").lower())
+            # A queue row the gate wrote with its transient flag settled is
+            # one of two kinds of wait: a load genuinely in flight (waiting)
+            # or a standing refusal only freeing memory resolves (blocked).
+            # Rows written before the flag existed keep the old reading.
+            if "transient" in row and not row.get("transient"):
+                blocked.add(key)
+            else:
+                queued.add(key)
     except Exception:
         pass
-    _annotate_choice_states(out, s.get("brain") or {}, queued)
+    _annotate_choice_states(out, s.get("brain") or {}, queued, blocked)
     out = _merge_engine_choices(out)
     return {"choices": out, "brain": s.get("brain"), "keys": secret_store.health(), "lm_studio_online": s["lm_studio"]["online"],
             "ollama_online": s["ollama"]["online"], "underkeel_online": s["underkeel"]["online"],

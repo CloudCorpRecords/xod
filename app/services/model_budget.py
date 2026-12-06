@@ -42,6 +42,24 @@ What lives here:
   header surface, GET /api/model-budget serves it, and the Computer Health readout
   speaks the totals.
 
+  Swap semantics (1.1.84): a pick is a SWAP, not an addition. Every engine here
+  except Ollama holds one working model at a time, and its own load path evicts
+  the resident model as part of the load (Underkeel's /api/models/load releases
+  the old arena before allocating the new one; an LM Studio load unloads the
+  active model first; the built-in engine stops its old model). So the gate
+  judges the AFTER-SWAP state: the residents the load itself evicts stop
+  counting before the new model is added. The 2026-12-06 refusal got this
+  wrong twice over: it priced a qwen3-moe pick on top of everything the ledger
+  remembered (37.8 GB, over a 19.2 GB cap) when the only model actually
+  resident was the 12.1 GB gpt-oss the pick would have replaced — and then
+  queued the pick as "waiting for memory" for memory that would never free
+  itself. Now the decision is computed from the LIVE reconciled state (the
+  engines' own status at decision time, never the ledger's memory alone), and
+  a refusal carries what it counted: every resident (model, engine, GB), the
+  swap it already accounted for, and the concrete unloads that would make the
+  load fit. "Waiting for memory" is claimed only when a load is genuinely in
+  flight, and the refusal names that load as the blocker.
+
 Estimates: a model's footprint is estimated as its file size plus a context
 allowance (35% of file size, at least 0.5 GB, for the KV cache and runtime overhead).
 Calibrated on the incident itself: the qwen's 4.7 GB file was observed resident at
@@ -166,6 +184,16 @@ def evaluate_budget(total_gb: float, available_gb: float, resident_gb: float,
             "free_floor_gb": round(free_floor_gb, 2)}
 
 
+ENGINE_NAMES = {"builtin": "the built-in engine", "lm_studio": "LM Studio",
+                "ollama": "Ollama", "underkeel": "Underkeel"}
+
+
+def format_residents(rows: List[Dict[str, Any]]) -> str:
+    """The residents a decision counted, in plain words: name, engine, size."""
+    return ", ".join(f"{r['model']} in {ENGINE_NAMES.get(r['engine'], r['engine'])} "
+                     f"({r['gb']:.1f} GB)" for r in rows)
+
+
 class ModelBudgetRefused(RuntimeError):
     """A local load the budget refused. Carries the decision so callers can route the
     work (cloud) or show the honest status (queued, waiting for memory)."""
@@ -177,7 +205,16 @@ class ModelBudgetRefused(RuntimeError):
         if d.get("route") == "cloud":
             msg += " A cloud model is configured, so this work can run there instead."
         elif d.get("queued"):
-            msg += " It is queued as waiting for memory."
+            if d.get("suggested_unloads"):
+                msg += (f" Unloading {format_residents(d['suggested_unloads'])} "
+                        f"would make room for it.")
+            elif d.get("transient"):
+                blockers = d.get("blocked_by") or []
+                who = (f"{blockers[0]['model']} is still loading"
+                       if blockers else "Another load is still in progress")
+                msg += f" It is queued as waiting for memory while {who}."
+            else:
+                msg += " It is queued as waiting for memory."
         super().__init__(msg)
 
 
@@ -369,9 +406,17 @@ class ModelBudget:
     def _queue_add(self, decision: Dict[str, Any]) -> None:
         rows = [r for r in self._queue_read() if not (
             r["engine"] == decision["engine"] and r["model"] == decision["model"])]
-        rows.append({"engine": decision["engine"], "model": decision["model"],
-                     "est_gb": decision["est_gb"], "at": time.time(),
-                     "status": "waiting_for_memory", "reasons": decision["reasons"]})
+        row = {"engine": decision["engine"], "model": decision["model"],
+               "est_gb": decision["est_gb"], "at": time.time(),
+               "status": "waiting_for_memory", "reasons": decision["reasons"]}
+        # A queue row is never bare: it carries what the refusal counted (the
+        # live residents), the unloads that would make the pick fit, and
+        # whether the wait is a genuine one (a load in flight, named in
+        # blocked_by) or a standing block that only freeing memory resolves.
+        for k in ("residents", "suggested_unloads", "swap", "transient", "blocked_by"):
+            if k in decision:
+                row[k] = decision[k]
+        rows.append(row)
         self._queue_write(rows)
 
     def _queue_clear(self, engine: str, model: str) -> None:
@@ -491,12 +536,64 @@ class ModelBudget:
 
     # ------------------------------------------------------------ the gate
 
+    def _swap_entries(self, engine: str, model: str) -> List[Dict[str, Any]]:
+        """The residents a load in this engine evicts as part of loading, by
+        that engine's own load path: every engine here except Ollama works
+        one model at a time and puts the resident down to load the next
+        (Underkeel's load releases the old arena first; LM Studio's load
+        unloads the active model first; the built-in engine stops its old
+        model). Ollama keeps models side by side, so a load there evicts
+        nothing. Read from the reconciled state, so the swap is priced on
+        what the engines actually hold, not on what the ledger remembers."""
+        if engine == "ollama":
+            return []
+        return [e for e in self.resident()
+                if e["engine"] == engine and e["model"] != model]
+
     def _replace_gb(self, engine: str, model: str) -> float:
         """What a load in this engine frees first, by that engine's own load path."""
-        if engine == "ollama":
-            return 0.0                        # Ollama keeps models side by side
-        return round(sum(self._footprint(e) for e in self._resident.values()
-                         if e["engine"] == engine and e["model"] != model), 2)
+        return round(sum(e["gb"] for e in self._swap_entries(engine, model)), 2)
+
+    def _resident_rows(self) -> List[Dict[str, Any]]:
+        """Every resident the gate is counting, as plain rows (engine, model, GB)."""
+        return [{"engine": e["engine"], "model": e["model"], "gb": e["gb"]}
+                for e in self.resident()]
+
+    def _pending_blockers(self, exclude_key: str) -> List[Dict[str, Any]]:
+        """Loads approved and still landing (in _pending, not yet observed):
+        the only state in which 'waiting for memory' is a genuine wait."""
+        out = []
+        for key in self._pending:
+            if key == exclude_key:
+                continue
+            eng, _, mod = key.partition("|")
+            out.append({"engine": eng, "model": mod})
+        return out
+
+    def _suggested_unloads(self, engine: str, model: str, est_gb: float,
+                           rep: float, machine: Dict[str, float]) -> List[Dict[str, Any]]:
+        """The concrete unloads that would make a refused load fit: residents
+        beyond the ones the load's own swap already frees, largest first,
+        accumulated until the after-unload state passes BOTH checks. The
+        search prices an unload physically — a freed model raises the
+        machine's available memory as well as lowering the resident total —
+        which is exactly the state a fresh check sees after the unload.
+        Empty when no set of unloads makes it fit (the pick alone is over)."""
+        swapped = {(e["engine"], e["model"]) for e in self._swap_entries(engine, model)}
+        cands = [r for r in self._resident_rows()
+                 if (r["engine"], r["model"]) not in swapped and r["model"] != model]
+        cands.sort(key=lambda r: r["gb"], reverse=True)
+        chosen: List[Dict[str, Any]] = []
+        freed = 0.0
+        for r in cands:
+            chosen.append(r)
+            freed = round(freed + r["gb"], 2)
+            verdict = evaluate_budget(machine["total_gb"], machine["available_gb"] + freed,
+                                      self.resident_gb(), est_gb, rep + freed,
+                                      self._budget_frac, self._free_floor_frac)
+            if verdict["allowed"]:
+                return chosen
+        return []
 
     async def check_load(self, engine: str, model: str, est_gb: float, source: str,
                          replace_gb: Optional[float] = None) -> Dict[str, Any]:
@@ -514,11 +611,21 @@ class ModelBudget:
                     "model": model, "est_gb": est_gb, "route": "load", "queued": False,
                     "reasons": []}
         m = self._machine_fn()
-        rep = self._replace_gb(engine, model) if replace_gb is None else replace_gb
+        # Swap semantics, priced on the state reconcile() just took from the
+        # engines themselves: the residents this load's own path evicts stop
+        # counting before the new model is added. A caller may still pass
+        # replace_gb for a load path whose eviction the reconciled state
+        # cannot see; it is honored only when the state shows no swap, so the
+        # projection always subtracts on the same basis it added on.
+        swap = self._swap_entries(engine, model)
+        rep = round(sum(e["gb"] for e in swap), 2)
+        if replace_gb is not None and rep == 0:
+            rep = replace_gb
         tension = resolve_8gb_catalog_tension(m["total_gb"], m["available_gb"], model, est_gb)
         effective_est = tension["adjusted_est_gb"] if engine == "builtin" else est_gb
         verdict = evaluate_budget(m["total_gb"], m["available_gb"], self.resident_gb(),
                                    effective_est, rep, self._budget_frac, self._free_floor_frac)
+        residents = self._resident_rows()
         unmanaged_residents = [
             {"engine": e["engine"], "model": e["model"], "gb": e["gb"]}
             for e in self.resident()
@@ -528,6 +635,10 @@ class ModelBudget:
                     "est_gb": effective_est, "source": source, "route": "load", "queued": False,
                     "bounded_kv_tokens": tension.get("bounded_kv_tokens"),
                     "steered_model": tension.get("steered_model"),
+                    "residents": residents,
+                    "swap": {"replaces": [{"engine": e["engine"], "model": e["model"],
+                                           "gb": e["gb"]} for e in swap],
+                             "freed_gb": rep},
                     "unmanaged_residents": unmanaged_residents,
                     "reasons": verdict["reasons"], **{k: verdict[k] for k in
                     ("budget_gb", "projected_gb", "free_after_gb", "free_floor_gb")}}
@@ -539,17 +650,29 @@ class ModelBudget:
             self._append({"kind": "load_allowed", "engine": engine, "model": model,
                           "est_gb": est_gb, "managed": True, "source": source,
                           "projected_gb": verdict["projected_gb"],
-                          "budget_gb": verdict["budget_gb"]})
+                          "budget_gb": verdict["budget_gb"],
+                          "swap_freed_gb": rep})
             self._queue_clear(engine, model)
         else:
             decision["route"] = "cloud" if self._cloud_fn() else "queue"
             decision["queued"] = decision["route"] == "queue"
+            # A refusal is never bare: it names what it counted and the
+            # unloads that would make the load fit, and it claims a genuine
+            # wait only when another load is actually in flight (named).
+            blockers = self._pending_blockers(key)
+            decision["blocked_by"] = blockers
+            decision["transient"] = bool(blockers)
+            decision["suggested_unloads"] = self._suggested_unloads(
+                engine, model, effective_est, rep, m)
             self._append({"kind": "load_refused", "engine": engine, "model": model,
                           "est_gb": est_gb, "managed": True, "source": source,
                           "route": decision["route"], "reasons": verdict["reasons"],
                           "projected_gb": verdict["projected_gb"],
                           "budget_gb": verdict["budget_gb"],
-                          "free_after_gb": verdict["free_after_gb"]})
+                          "free_after_gb": verdict["free_after_gb"],
+                          "residents": residents,
+                          "suggested_unloads": decision["suggested_unloads"],
+                          "transient": decision["transient"]})
             if decision["queued"]:
                 self._queue_add(decision)
                 self._append({"kind": "queued", "engine": engine, "model": model,
@@ -580,13 +703,25 @@ class ModelBudget:
                     "model": model, "est_gb": est_gb, "route": "load", "queued": False,
                     "reasons": []}
         m = self._machine_fn()
+        rep = self._replace_gb(engine, model)
         verdict = evaluate_budget(m["total_gb"], m["available_gb"], self.resident_gb(),
-                                   est_gb, self._replace_gb(engine, model),
+                                   est_gb, rep,
                                    self._budget_frac, self._free_floor_frac)
         decision = {"allowed": verdict["allowed"], "engine": engine, "model": model,
                     "est_gb": est_gb, "source": source,
                     "route": "load" if verdict["allowed"] else "queue",
-                    "queued": not verdict["allowed"], "reasons": verdict["reasons"]}
+                    "queued": not verdict["allowed"], "reasons": verdict["reasons"],
+                    "residents": self._resident_rows(),
+                    "swap": {"replaces": [{"engine": e["engine"], "model": e["model"],
+                                           "gb": e["gb"]}
+                                          for e in self._swap_entries(engine, model)],
+                             "freed_gb": rep}}
+        if not verdict["allowed"]:
+            blockers = self._pending_blockers(key)
+            decision["blocked_by"] = blockers
+            decision["transient"] = bool(blockers)
+            decision["suggested_unloads"] = self._suggested_unloads(
+                engine, model, est_gb, rep, m)
         if verdict["allowed"]:
             self._pending[key] = time.time()
             self._resident[key] = {"engine": engine, "model": model, "est_gb": est_gb,
