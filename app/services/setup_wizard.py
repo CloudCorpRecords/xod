@@ -7,8 +7,10 @@ Order of preference shown to the user:
   3. Xod's built-in engine with the model recommended for this Mac's memory (one download)
 A cloud key can be added any time in Settings; while Xod still picks the model itself, a saved key wins (prefer_key()).
 """
+import json
 import os
 import platform
+import re
 import shutil
 from typing import Any, Dict, List
 
@@ -402,6 +404,8 @@ def _save_choice(provider: str, model: str, base_url: str, how: str) -> Dict[str
         inference_policy.set_allowed(True, source="user_model_choice")
     from app.services.local_servers import after_switch
     after_switch(provider)        # not the built-in engine any more: free its memory now
+    if how == "you" and provider in ENGINE_ORDER:
+        _record_engine_pref(provider, model)
     return result
 
 
@@ -443,6 +447,88 @@ def _annotate_choice_states(choices: List[Dict[str, Any]], brain: Dict[str, Any]
         elif c.get("current"):
             state = "waiting" if (c.get("provider"), (c.get("model") or "").lower()) in queued else "pick"
         c["state"] = state
+
+
+ENGINE_ORDER = ("underkeel", "lm_studio", "ollama")
+ENGINE_PREFS_KEY = "model_engine_prefs"
+_QUANT_SUFFIXES = ("mxfp4", "nvfp4", "q4km", "q5km", "q3km", "q2k", "q3k", "q4k", "q5k",
+                   "q6k", "q8", "q80", "fp16", "bf16", "f16", "int4", "int8", "qat")
+
+
+def _engine_key(model: str) -> str:
+    """The identity of a model across engines: the same weights wear
+    different names per store (Underkeel's gpt-oss-20b-MXFP4 is LM Studio's
+    gpt-oss-20b). Conservative on purpose: lowercase, drop the publisher
+    prefix and separators, strip ONE trailing quant suffix — names that
+    differ structurally (qwen3-moe:30b vs qwen3-30b-a3b) stay separate
+    rather than being guessed into one model."""
+    k = re.sub(r"[^a-z0-9]", "", (model or "").lower().split("/")[-1])
+    for suf in _QUANT_SUFFIXES:
+        if k.endswith(suf) and len(k) - len(suf) >= 4:
+            return k[: -len(suf)]
+    return k
+
+
+def _engine_prefs() -> Dict[str, str]:
+    from app.services.storage import get_setting
+    try:
+        prefs = json.loads(get_setting(ENGINE_PREFS_KEY, "") or "{}")
+        return prefs if isinstance(prefs, dict) else {}
+    except Exception:
+        return {}
+
+
+def _record_engine_pref(provider: str, model: str) -> None:
+    """The per-model engine choice sticks: picking a model under one engine
+    is remembered, so the picker preselects that engine for the model next
+    time. Default when nothing is remembered: Underkeel first."""
+    from app.services.storage import set_setting
+    prefs = _engine_prefs()
+    prefs[_engine_key(model)] = provider
+    try:
+        set_setting(ENGINE_PREFS_KEY, json.dumps(prefs))
+    except Exception:
+        pass
+
+
+def _merge_engine_choices(choices: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """One picker row per model, not per store: when the same model exists
+    under more than one local engine, the rows merge into one carrying an
+    `engines` list (each engine's own key, loaded flag and state). The
+    row's active engine is the current pick's engine when the model is
+    picked, else the remembered preference, else Underkeel first — the
+    standing default."""
+    groups: Dict[str, List[Dict[str, Any]]] = {}
+    for c in choices:
+        if c.get("provider") in ENGINE_ORDER:
+            groups.setdefault(_engine_key(c.get("model") or ""), []).append(c)
+    multi = {k for k, v in groups.items() if len(v) > 1}
+    if not multi:
+        return choices
+    prefs = _engine_prefs()
+    out: List[Dict[str, Any]] = []
+    done = set()
+    for c in choices:
+        k = _engine_key(c.get("model") or "") if c.get("provider") in ENGINE_ORDER else None
+        if k not in multi:
+            out.append(c)
+            continue
+        if k in done:
+            continue
+        done.add(k)
+        members = sorted(groups[k], key=lambda m: ENGINE_ORDER.index(m["provider"]))
+        active = next((m for m in members if m.get("current")), None)
+        if active is None and prefs.get(k):
+            active = next((m for m in members if m["provider"] == prefs[k]), None)
+        active = active or members[0]
+        row = dict(active)
+        row["label"] = min((m["label"] for m in members), key=len)
+        row["current"] = any(m.get("current") for m in members)
+        row["engines"] = [{"provider": m["provider"], "model": m["model"], "engine": m["group"],
+                           "loaded": bool(m.get("loaded")), "current": bool(m.get("current")),
+                           "state": m.get("state"), "size_gb": m.get("size_gb")} for m in members]
+        out.append(row)
+    return out
 
 
 async def quick() -> Dict[str, Any]:
@@ -491,6 +577,7 @@ async def quick() -> Dict[str, Any]:
     except Exception:
         pass
     _annotate_choice_states(out, s.get("brain") or {}, queued)
+    out = _merge_engine_choices(out)
     return {"choices": out, "brain": s.get("brain"), "keys": secret_store.health(), "lm_studio_online": s["lm_studio"]["online"],
             "ollama_online": s["ollama"]["online"], "underkeel_online": s["underkeel"]["online"],
             "chosen_by": chosen_by()}

@@ -213,6 +213,36 @@ def main():
     finally:
         model_budget.budget_status = orig_bs
 
+    # Per-model engine choice (1.1.77): the same model under two engines is
+    # ONE picker row with an engines list; Underkeel is the default; a
+    # remembered preference sticks; the current pick's engine wins.
+    check("engine identity matches across stores",
+          setup_wizard._engine_key("gpt-oss-20b-MXFP4") == setup_wizard._engine_key("gpt-oss-20b")
+          and setup_wizard._engine_key("qwen3-moe:30b") != setup_wizard._engine_key("qwen3-30b-a3b"))
+    pair = [
+        {"group": "Underkeel", "provider": "underkeel", "model": "gpt-oss-20b-MXFP4", "label": "gpt-oss-20b-MXFP4",
+         "current": False, "loaded": True, "state": "loaded", "size_gb": 11.3},
+        {"group": "LM Studio", "provider": "lm_studio", "model": "gpt-oss-20b", "label": "gpt-oss-20b",
+         "current": False, "loaded": False, "state": None, "size_gb": None},
+        {"group": "Underkeel", "provider": "underkeel", "model": "phi4:mini", "label": "phi4:mini",
+         "current": False, "loaded": False, "state": None, "size_gb": 2.5},
+    ]
+    merged = setup_wizard._merge_engine_choices([dict(c) for c in pair])
+    gpt = next((c for c in merged if c.get("engines")), None)
+    check("a two-engine model merges into one row, Underkeel default",
+          len(merged) == 2 and gpt is not None and gpt["provider"] == "underkeel"
+          and [e["provider"] for e in gpt["engines"]] == ["underkeel", "lm_studio"]
+          and gpt["label"] == "gpt-oss-20b", str(merged))
+    setup_wizard._record_engine_pref("lm_studio", "gpt-oss-20b")
+    merged = setup_wizard._merge_engine_choices([dict(c) for c in pair])
+    gpt = next(c for c in merged if c.get("engines"))
+    check("the remembered engine preference sticks", gpt["provider"] == "lm_studio", str(gpt))
+    pair[0]["current"] = True
+    merged = setup_wizard._merge_engine_choices([dict(c) for c in pair])
+    gpt = next(c for c in merged if c.get("engines"))
+    check("the current pick's engine wins over the preference",
+          gpt["provider"] == "underkeel" and gpt["current"] is True, str(gpt))
+
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0

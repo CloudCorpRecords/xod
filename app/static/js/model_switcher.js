@@ -46,7 +46,7 @@ function renderModelSwitcher(keepFocus = false) {
   (r.choices || []).forEach((c, i) => {
     if (!c.current && _EMBED_MODEL_RE.test(String(c.model || c.label || ""))) return;
     if (q) {
-      const hay = `${c.label || ""} ${c.model || ""} ${c.provider || ""} ${c.group || ""} ${c.group === "Online" ? "cloud" : "local"}`.toLowerCase();
+      const hay = `${c.label || ""} ${c.model || ""} ${c.provider || ""} ${c.group || ""} ${c.group === "Online" ? "cloud" : "local"} ${(c.engines || []).map((e) => `${e.engine} ${e.model}`).join(" ")}`.toLowerCase();
       if (!hay.includes(q)) return;
     }
     (groups[c.group] = groups[c.group] || []).push([c, i]);
@@ -65,14 +65,26 @@ function renderModelSwitcher(keepFocus = false) {
         : c.state === "pick"
           ? `<span class="text-[10px] text-brand-300">your pick</span>`
           : c.missing ? `<span class="text-[10px] text-amber-300">offline</span>` : "";
+  // A model that exists under more than one local engine gets ONE row
+  // with an engine strip: each engine is named, the serving one is lit,
+  // and clicking another engine serves the model from that engine (the
+  // choice sticks per model; Underkeel is the default).
+  const engineStrip = (c, i) => (c.engines && c.engines.length > 1) ? `
+    <div class="flex items-center gap-1 pl-6 pr-2 pb-1.5">
+      <span class="text-[10px] text-zinc-500">engine:</span>
+      ${c.engines.map((e, j) => `<button onclick="useEngineChoice(${i}, ${j})" class="text-[10px] px-1.5 py-0.5 rounded ${e.provider === c.provider ? "bg-brand-500/20 text-brand-200" : "bg-white/[0.04] text-zinc-400 hover:text-white"}" title="${escapeHtml(e.model)}">${escapeHtml(e.engine)}${e.loaded ? " · loaded" : ""}</button>`).join("")}
+    </div>` : "";
   const row = ([c, i]) => `
+    <div>
     <button onclick="useModelChoice(${i})" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${c.state === "answering" ? "bg-brand-500/15 text-white" : "text-zinc-300 hover:bg-surface-700"}">
       <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.missing ? "bg-amber-400" : "bg-transparent"}"></span>
       <span class="flex-1 min-w-0 truncate" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
       ${isLocal(c.group) ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 shrink-0">Local</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">Cloud</span>`}
       ${c.size_gb ? `<span class="text-[10px] text-zinc-500">${c.size_gb} GB</span>` : ""}
       ${stateTag(c)}
-    </button>`;
+    </button>
+    ${engineStrip(c, i)}
+    </div>`;
   const keys = r.keys && !r.keys.readable ? `
     <div class="m-1 mb-2 p-2 rounded-lg bg-amber-500/10 text-amber-200 space-y-1.5">
       <div>Your saved API keys are safe, but macOS isn't letting Xod read them right now.</div>
@@ -113,6 +125,21 @@ async function useModelChoice(i) {
   if (res.warning) showToast(res.warning);
   else if (res.load && res.load.message) showToast(res.load.message);
   else showToast(`Chats now use ${c.label}`);
+  document.getElementById("modelSwitcherPanel").classList.add("hidden");
+  modelSwitcher = null;
+  if (typeof loadConfig === "function") await loadConfig(); else await updateLMStudioUI();
+}
+
+async function useEngineChoice(i, j) {
+  const c = modelSwitcher.choices[i];
+  const e = (c.engines || [])[j];
+  if (!e || (e.provider === c.provider && e.model === c.model)) return;
+  const res = await (await fetch("/api/setup/choose", { method: "POST", headers: { "Content-Type": "application/json" },
+                                                        body: JSON.stringify({ provider: e.provider, model: e.model }) })).json();
+  if (!res.success) { showToast(res.error || "Couldn't switch."); return; }
+  if (res.warning) showToast(res.warning);
+  else if (res.load && res.load.message) showToast(res.load.message);
+  else showToast(`${c.label} now served by ${e.engine}`);
   document.getElementById("modelSwitcherPanel").classList.add("hidden");
   modelSwitcher = null;
   if (typeof loadConfig === "function") await loadConfig(); else await updateLMStudioUI();
