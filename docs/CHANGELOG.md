@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.82
+
+- **Serving identity is device + engine + model (`app/services/setup_wizard.py`, `app/static/js/model_switcher.js`)**: picker rows badged only "Local" - no way to tell whether Underkeel, LM Studio, Ollama or a server on another device would serve a model. Every choice now carries its engine and device (Underkeel / LM Studio / Ollama / Built-in / the cloud provider by name; on this computer / on <device> / online), the switcher badge shows the engine with the device beside it, and the BRAIN headline names all three ("Underkeel - phi4:mini - on this computer"). Servers added as model sources that are actually up and serving join the picker under their own name with their address, and picking one serves inference from that device; a source that isn't answering isn't offered. Staying on this computer remains simply picking any of its engines.
+
 ## 1.1.80
 
 - **The serving vision model is not "elsewhere" (`app/services/model_hub.py`, `app/services/llm.py`)**: once a vision model was pulled into Ollama and set for seeing, the Seeing picker also listed it as installed-but-unservable in Underkeel - the engine's model list is a unified scan across stores, and the slot audit treated every VL-named entry in it as an Underkeel-store model. The engine's per-model store source is now carried through, and the audit skips other stores' files (and anything Ollama has installed - that is the servable path).
