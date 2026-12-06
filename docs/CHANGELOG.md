@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.80
+
+- **The serving vision model is not "elsewhere" (`app/services/model_hub.py`, `app/services/llm.py`)**: once a vision model was pulled into Ollama and set for seeing, the Seeing picker also listed it as installed-but-unservable in Underkeel - the engine's model list is a unified scan across stores, and the slot audit treated every VL-named entry in it as an Underkeel-store model. The engine's per-model store source is now carried through, and the audit skips other stores' files (and anything Ollama has installed - that is the servable path).
+
 ## 1.1.79
 
 - **Engine merge is about engines (`app/services/setup_wizard.py`)**: 1.1.77's per-model engine choice also merged two quant variants held in the SAME store (Qwen4-35B-A3B Q2_K and Q4_K_M, both Underkeel) into one row with two "Underkeel" buttons - different downloads are not engine choices. A merge now requires the model to span more than one distinct provider; variants keep their own rows.
