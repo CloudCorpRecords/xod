@@ -14,6 +14,7 @@ const updater = require("./updater");
 const { resolveMode, shouldShedOnClose } = require("./mode");
 const { startCaptureBridge } = require("./capture_bridge");
 const { rotateLogIfNeeded, rotateLogInPlace } = require("./log_rotate");
+const mem = require("./memory");
 
 // Electron's own cache goes in a subfolder; Xod's data (xod.db, projects, models…) is next to it.
 // A run from source with its own data folder (XOD_DATA_DIR) keeps its cache there too, so a dev
@@ -21,6 +22,10 @@ const { rotateLogIfNeeded, rotateLogInPlace } = require("./log_rotate");
 const DATA_DIR = process.env.XOD_DATA_DIR || path.join(app.getPath("appData"), "Xod");
 app.setPath("userData", !app.isPackaged && process.env.XOD_DATA_DIR
   ? path.join(DATA_DIR, "Electron") : path.join(app.getPath("appData"), "Xod", "Electron"));
+
+// Bound Chromium's disk cache: unbounded it had passed 400 MB on a 16 GB M1 (Cache +
+// Code Cache in the profile). The watchdog (memory.js) clears it on a soft shed too.
+try { app.commandLine.appendSwitch("disk-cache-size", String(256 * 1024 * 1024)); } catch (e) { /* the watchdog still bounds it */ }
 
 // From source: the repository and its .venv. Installed (Xod.app): the Python code and a Python
 // with every package already installed are both inside the app (electron/scripts/bundle-python.js),
@@ -497,26 +502,39 @@ function lockDown() {
 
 const SECURE_PREFS = { contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true };
 
+// Every window this launch creates, so a startup audit can tell ours from any window
+// the OS restored after a crash or force quit: a relaunch reopens the main window
+// (the active chat) only, never a restored window set.
+const ourWindows = new Set();
+function trackWindow(w) {
+  ourWindows.add(w);
+  w.on("closed", () => ourWindows.delete(w));
+  return w;
+}
+
 // ------------------------------------------------------------------ windows
 
 function showSplash() {
-  splash = new BrowserWindow({
+  splash = trackWindow(new BrowserWindow({
     width: 420, height: 300, frame: false, resizable: false, show: false,
     backgroundColor: "#0f1222", webPreferences: SECURE_PREFS,
-  });
+  }));
   splash.loadFile(path.join(__dirname, "splash.html"));
   splash.once("ready-to-show", () => splash.show());
 }
 
+let keepHiddenOnce = false;     // the memory watchdog recreated a hidden window: it stays hidden
+
 function showMain() {
-  mainWindow = new BrowserWindow({
+  mainWindow = trackWindow(new BrowserWindow({
     width: 1440, height: 920, minWidth: 900, minHeight: 600, show: false,
     title: "Xod", backgroundColor: "#0f1222", autoHideMenuBar: WIN,
     webPreferences: { ...SECURE_PREFS, preload: path.join(__dirname, "preload.js") },
-  });
+  }));
   mainWindow.loadURL(appUrl);
   mainWindow.once("ready-to-show", () => {
-    if (hiddenStartPending) hiddenStartPending = false;     // opened at login: only the first window stays hidden
+    if (keepHiddenOnce) keepHiddenOnce = false;             // watchdog reset: rebuilt, still hidden
+    else if (hiddenStartPending) hiddenStartPending = false;     // opened at login: only the first window stays hidden
     else mainWindow.show();
     if (splash && !splash.isDestroyed()) splash.close();
   });
@@ -635,23 +653,97 @@ ipcMain.on("xod:listening", (e, on) => {
 });
 
 // "Launch it": an app Xod built opens in its own window, sandboxed, with no bridge to Xod.
-const appWindows = new Map();
+// Each one is a full Chromium window (~150-300 MB), so they are capped (memory.js):
+// opening one past the cap closes the least recently used, and the memory watchdog
+// closes excess ones on a soft shed. Reopening an app whose window closed is one click.
+const appWindows = new Map();     // key -> { win, lastUsedAt }
+function closeAppWindow(key) {
+  const ent = appWindows.get(key);
+  appWindows.delete(key);
+  if (ent && !ent.win.isDestroyed()) ent.win.destroy();
+}
+function closeExcessAppWindows() {
+  const entries = [...appWindows].map(([key, v]) => ({ key, lastUsedAt: v.lastUsedAt }));
+  for (const key of mem.lruExcess(entries, mem.APP_WINDOW_CAP)) closeAppWindow(key);
+}
 ipcMain.on("xod:open-app", (e, url, title) => {
   if (!mainWindow || e.sender !== mainWindow.webContents || typeof url !== "string") return;
   const full = new URL(url, appUrl).toString();
   if (!isPreviewUrl(full)) return;
   const key = new URL(full).pathname.split("/").slice(0, 4).join("/");      // one window per app
   const existing = appWindows.get(key);
-  if (existing && !existing.isDestroyed()) { existing.loadURL(full); existing.focus(); return; }
-  const w = new BrowserWindow({
+  if (existing && !existing.win.isDestroyed()) { existing.lastUsedAt = Date.now(); existing.win.loadURL(full); existing.win.focus(); return; }
+  appWindows.delete(key);
+  for (const k of mem.lruExcess([...appWindows].map(([key2, v]) => ({ key: key2, lastUsedAt: v.lastUsedAt })), mem.APP_WINDOW_CAP - 1)) closeAppWindow(k);
+  const w = trackWindow(new BrowserWindow({
     width: 1100, height: 760, minWidth: 360, minHeight: 300, title: String(title || "App").slice(0, 80),
     backgroundColor: "#000000", webPreferences: { ...SECURE_PREFS },
-  });
+  }));
   w.on("page-title-updated", (ev) => ev.preventDefault());
   w.loadURL(full);
-  appWindows.set(key, w);
+  appWindows.set(key, { win: w, lastUsedAt: Date.now() });
+  w.on("focus", () => { const ent = appWindows.get(key); if (ent) ent.lastUsedAt = Date.now(); });
   w.on("closed", () => appWindows.delete(key));
 });
+
+// ------------------------------------------------------------------ memory watchdog
+//
+// The 2026-12-06 blow-up (docs/MEMORY-DIAGNOSIS-2026-12-06.md): the page never
+// reloads in background mode, its DOM and decoded images grew for days, and the app
+// reached 8.92 GB before macOS paused it. The policy lives in memory.js; this is
+// the wiring. Sheds and resets are logged to logs/memory.log in the data dir, so
+// the next growth curve is attributable instead of anecdotal.
+const MEMORY_LOG = path.join(DATA_DIR, "logs", "memory.log");
+function memoryLog(line) {
+  try {
+    fs.mkdirSync(path.dirname(MEMORY_LOG), { recursive: true });
+    fs.appendFileSync(MEMORY_LOG, `${new Date().toISOString()} ${line}\n`);
+  } catch (e) { /* logging must never break the app */ }
+}
+let lastSoftShedAt = 0, lastResetAt = 0;
+function resetMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  keepHiddenOnce = true;               // only ever called while hidden (memory.js decides)
+  mainWindow.destroy();                // 'closed' clears mainWindow; the page's state lives in the server
+  showMain();
+}
+function startMemoryWatchdog() {
+  memoryLog(`watchdog on: soft shed at ${mem.SOFT_LIMIT_MB} MB, renderer reset at ${mem.HARD_LIMIT_MB} MB (hidden window only), preview windows capped at ${mem.APP_WINDOW_CAP}`);
+  const tick = () => {
+    let total = 0;
+    try { total = mem.totalMB(app.getAppMetrics()); } catch (e) { return; }
+    const win = mainWindow && !mainWindow.isDestroyed() ? mainWindow : null;
+    const action = mem.decideShed({ totalMB: total, windowVisible: !!(win && win.isVisible()) });
+    if (action === "none") return;
+    const now = Date.now();
+    if (action === "reset" && mem.due(lastResetAt, now, mem.RESET_COOLDOWN_MS)) {
+      lastResetAt = now; lastSoftShedAt = now;
+      memoryLog(`renderer reset: footprint ${Math.round(total)} MB with the window hidden`);
+      resetMainWindow();
+      return;
+    }
+    if (mem.due(lastSoftShedAt, now, mem.SOFT_COOLDOWN_MS)) {
+      lastSoftShedAt = now;
+      memoryLog(`soft shed: footprint ${Math.round(total)} MB`);
+      session.defaultSession.clearCache().catch(() => {});
+      if (win) win.webContents.send("xod:memory-shed", { level: "soft", totalMB: Math.round(total) });
+      closeExcessAppWindows();
+    }
+  };
+  setInterval(tick, mem.CHECK_MS).unref();
+}
+
+// After a crash or force quit, macOS offers to reopen the app's windows. The shell
+// only ever wants its own: anything open at startup that this launch did not create
+// is closed, so a relaunch comes back with the main window (the active chat) only.
+function auditWindows() {
+  for (const w of BrowserWindow.getAllWindows()) {
+    if (!ourWindows.has(w)) {
+      memoryLog("closing a window this launch did not open (crash restore)");
+      try { w.destroy(); } catch (e) { /* already gone */ }
+    }
+  }
+}
 
 // ⌃⌥Space from any app starts (or ends) a conversation. Xod answers out loud, so the window
 // doesn't need to come forward; it's only shown (without taking focus) if it was minimized.
@@ -740,6 +832,8 @@ app.whenReady().then(async () => {
       if (startedHidden && process.platform === "darwin" && app.dock) app.dock.hide();
     }
     registerTalkShortcut();
+    startMemoryWatchdog();
+    setTimeout(auditWindows, 5000).unref();
     const updates = updater.start(() => mainWindow, () => appUrl);
     setMenu(() => updates.menuCheck());
     // The page's version pill (app/static/js/updates.js): status, "Check now", "Update". Only Xod's own page.
