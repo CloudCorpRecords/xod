@@ -1284,3 +1284,67 @@ html.xod-calm * {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+
+/* Responsive mobile / iPad / laptop layout */
+.xod-topbar button { white-space: nowrap; }
+
+@media (max-width: 1279px) {
+  /* Version pill lives in Settings; keep it out of narrow/mobile top bars */
+  #xodVersionTop { display: none !important; }
+}
+
+@media (max-width: 1120px) {
+  .surface-nav-btn { padding: 0.35rem 0.5rem; font-size: 12px; gap: 0.25rem; }
+}
+
+@media (max-width: 960px) {
+  /* On iPad portrait / narrow laptops, make the sidebar a floating overlay when open
+     so the chat canvas stays wide and readable */
+  #sidebarSessions:not(.hidden) {
+    position: fixed;
+    top: 3.5rem;
+    left: 0;
+    bottom: 0;
+    z-index: 40;
+    width: min(268px, 84vw);
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+  }
+}
+
+@media (max-width: 767px) {
+  /* Mobile: dock the 5-surface nav as a clean native-style bottom tab bar */
+  #surfaceNav {
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 45;
+    border-radius: 0;
+    border-left: 0;
+    border-right: 0;
+    border-bottom: 0;
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(14, 17, 29, 0.96);
+    backdrop-filter: blur(18px);
+    padding: 0.35rem 0.4rem calc(0.35rem + env(safe-area-inset-bottom, 0px));
+    justify-content: space-around;
+    gap: 0.15rem;
+  }
+  #surfaceNav .surface-nav-btn {
+    flex: 1;
+    flex-direction: column;
+    justify-content: center;
+    padding: 0.35rem 0.25rem;
+    font-size: 10.5px;
+    gap: 0.15rem;
+    border-radius: 0.6rem;
+  }
+  /* Keep composer and chat messages clear of the bottom tab bar */
+  #chatForm, .chat-input-shell, main {
+    padding-bottom: calc(3.75rem + env(safe-area-inset-bottom, 0px));
+  }
+  /* Single-column welcome starter cards on phones */
+  #welcomeScreen .grid {
+    grid-template-columns: 1fr !important;
+  }
+}

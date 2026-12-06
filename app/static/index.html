@@ -150,27 +150,25 @@
   <div class="paper-grain" aria-hidden="true"></div>
 
   <!-- Top Navigation Bar -->
-  <header class="h-14 border-b border-white/[0.06] bg-surface-900/70 backdrop-blur-xl px-4 flex items-center justify-between shrink-0 z-30 relative">
-    <div class="flex items-center gap-2.5">
-      <button onclick="toggleSidebar()" class="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-700 transition-colors" title="Show or hide sidebar">
+  <header class="xod-topbar h-14 border-b border-white/[0.06] bg-surface-900/75 backdrop-blur-xl px-3 sm:px-4 flex items-center justify-between gap-2 shrink-0 z-30 relative">
+    <div class="flex items-center gap-2 min-w-0">
+      <button onclick="toggleSidebar()" class="p-2 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-700 transition-colors shrink-0" title="Show or hide sidebar">
         <i data-lucide="panel-left" class="size-4"></i>
       </button>
-      <div class="xod-mascot xod-mascot--small" data-mood="idle" title="Hi, I'm Xod"></div>
-      <span class="xod-wordmark">Xod</span>
-      <!-- AGE-48: the running version at a glance, next to the name, so a
-           wrong old launch is obvious without opening Settings. Rendered
-           by js/updates.js (topPill) from the same /api/update state as
-           the Settings pill; the click goes to Settings, Updates. -->
-      <button id="xodVersionTop" onclick="if(window.XodUpdates) XodUpdates.openSettings()" class="hidden items-center gap-1.5 px-2 py-1 rounded-full border border-white/[0.08] text-[12px] text-zinc-300 hover:bg-surface-700 transition-colors" title="Version and updates"></button>
+      <div class="xod-mascot xod-mascot--small shrink-0" data-mood="idle" title="Hi, I'm Xod"></div>
+      <span class="xod-wordmark shrink-0">Xod</span>
+      <!-- AGE-48: the running version at a glance, next to the name on wide screens;
+           always visible inside Settings too. -->
+      <button id="xodVersionTop" onclick="if(window.XodUpdates) XodUpdates.openSettings()" class="hidden xl:inline-flex items-center gap-1.5 px-2 py-1 rounded-full border border-white/[0.08] text-[11.5px] text-zinc-300 hover:bg-surface-700 transition-colors whitespace-nowrap shrink-0" title="Version and updates"></button>
       <!-- Phase 1: the status line — face plus ONE human sentence,
            visible from every surface. -->
-      <div class="relative">
-        <button id="xodStatusBtn" onclick="toggleStatusDetail()" class="flex items-center gap-2 px-2.5 py-1.5 rounded-lg text-[13px] text-zinc-100 hover:bg-surface-700 transition-colors" title="How Xod is doing">
-          <span id="xodStatusDot" class="size-2 rounded-full bg-emerald-400"></span>
+      <div class="relative min-w-0">
+        <button id="xodStatusBtn" onclick="toggleStatusDetail()" class="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[12.5px] text-zinc-100 hover:bg-surface-700 transition-colors whitespace-nowrap max-w-[150px] sm:max-w-[210px] overflow-hidden" title="How Xod is doing">
+          <span id="xodStatusDot" class="size-2 rounded-full bg-emerald-400 shrink-0"></span>
           <span id="xodStatusText">All good.</span>
-          <i data-lucide="chevron-down" class="size-3 opacity-60"></i>
+          <i data-lucide="chevron-down" class="size-3 opacity-60 shrink-0 hidden sm:inline"></i>
         </button>
-        <div id="xodStatusPanel" class="hidden absolute left-0 top-full mt-1.5 w-80 max-h-[80vh] overflow-y-auto z-50 p-3 rounded-xl bg-surface-850 border border-white/[0.08] shadow-2xl text-[12px]">
+        <div id="xodStatusPanel" class="hidden absolute left-0 top-full mt-1.5 w-80 max-w-[calc(100vw-24px)] max-h-[80vh] overflow-y-auto z-50 p-3 rounded-xl bg-surface-850 border border-white/[0.08] shadow-2xl text-[12px]">
           <p id="xodStatusDetailLine" class="text-zinc-100 text-[13px]">All good.</p>
           <div class="mt-3 pt-3 border-t border-white/[0.05]">
             <div class="text-[10px] uppercase tracking-wider text-zinc-500">Brain</div>
@@ -192,29 +190,26 @@
       </div>
     </div>
 
-    <div class="flex items-center gap-2">
-
-      <!-- Control Center: AI Brain, Mac Permissions, MCPs & Smart Routing, Signed-in Chrome -->
-      <button id="btnControlCenter" onclick="openControlCenter()" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-zinc-200 bg-surface-700/70 hover:bg-surface-600 border border-white/[0.06] transition-colors" title="Control Center: check Mac permissions, MCP connections, Smart Tool Routing, and signed-in Chrome">
-        <i data-lucide="sliders-horizontal" class="size-3.5 text-cyan-400"></i>
-        <span class="hidden sm:inline">Control</span>
-        <span id="ccNavBadge" class="hidden px-1.5 py-0.2 rounded-full bg-amber-500 text-surface-950 text-[10px] font-bold"></span>
+    <!-- Top Bar Loaded Model Pill + VHS Tape Deck Popover -->
+    <div class="relative min-w-0" id="topBrainWrap">
+      <button id="topBrainBtn" onclick="toggleTopModelDeck(event)" class="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-surface-800/90 hover:bg-surface-700 border border-white/[0.08] text-[12px] transition-colors max-w-[200px] sm:max-w-[300px] whitespace-nowrap" title="Loaded model — click to switch or eject">
+        <span id="topBrainDot" class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
+        <span id="topBrainLabel" class="truncate text-zinc-200 font-medium">No model loaded</span>
+        <span id="topBrainRuntime" class="hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300 shrink-0"></span>
+        <i data-lucide="chevron-down" class="size-3 text-zinc-400 shrink-0"></i>
       </button>
+      <div id="topModelDeckPopover" class="hidden absolute left-1/2 -translate-x-1/2 top-full mt-2 w-[380px] max-w-[calc(100vw-24px)] max-h-[72vh] overflow-y-auto z-50 p-2.5 rounded-2xl bg-surface-900/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl text-[12px]"></div>
+    </div>
 
-      <!-- Quick Actions: Post & Web, Live Chrome Tabs, Launch Apps -->
-      <button id="btnQuickActions" onclick="openQuickActionsModal()" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-zinc-200 bg-surface-700/70 hover:bg-surface-600 border border-white/[0.06] transition-colors" title="Quick Actions: post to social sites, focus Chrome tabs, or launch apps">
-        <i data-lucide="zap" class="size-3.5 text-brand-400"></i>
-        <span class="hidden sm:inline">Quick Actions</span>
-      </button>
-
-      <!-- Call: double popup to Call Xod or Call connected Muse (e.g. Tree) -->
+    <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
+      <!-- Call: kept prominent on desktop, iPad, and mobile -->
       <div class="relative" id="callTargetWrap">
-        <button id="btnCallXod" onclick="window.toggleCallTargetMenu ? toggleCallTargetMenu(event) : (window.toggleJarvisVoice && toggleJarvisVoice())" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 transition-colors" title="Call Xod or your connected Muse">
+        <button id="btnCallXod" onclick="window.toggleCallTargetMenu ? toggleCallTargetMenu(event) : (window.toggleJarvisVoice && toggleJarvisVoice())" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 transition-colors whitespace-nowrap" title="Call Xod or your connected Muse">
           <i data-lucide="phone" class="size-3.5 text-emerald-400"></i>
-          <span class="hidden sm:inline">Call</span>
-          <i data-lucide="chevron-down" class="size-3 text-emerald-400/80 hidden sm:inline"></i>
+          <span>Call</span>
+          <i data-lucide="chevron-down" class="size-3 text-emerald-400/80"></i>
         </button>
-        <div id="callTargetMenu" class="hidden absolute right-0 mt-1.5 w-52 rounded-xl bg-surface-800/95 backdrop-blur-md border border-white/10 shadow-2xl p-1.5 z-50">
+        <div id="callTargetMenu" class="hidden absolute right-0 mt-1.5 w-56 rounded-xl bg-surface-800/95 backdrop-blur-md border border-white/10 shadow-2xl p-1.5 z-50">
           <button type="button" onclick="window.pickCallTarget && pickCallTarget('xod')" class="w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-left hover:bg-emerald-500/15 transition-colors">
             <span class="size-7 rounded-lg bg-emerald-500/20 border border-emerald-500/35 flex items-center justify-center shrink-0">
               <i data-lucide="phone-call" class="size-3.5 text-emerald-300"></i>
@@ -239,23 +234,9 @@
         </div>
       </div>
 
-      <!-- Voice Brief: speak a mission brief out loud via Agora ConvoAI (BYOK) -->
-      <button id="btnVoiceBrief" onclick="openVoiceBriefModal()" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-zinc-200 bg-surface-700/70 hover:bg-surface-600 border border-white/[0.06] transition-colors" title="Voice Brief: brief Xod out loud and capture a 5-section mission">
-        <span id="voiceBriefNavDot" class="hidden size-2 rounded-full bg-emerald-400 animate-pulse"></span>
-        <i data-lucide="mic" class="size-3.5 text-brand-400"></i>
-        <span class="hidden sm:inline">Voice Brief</span>
-      </button>
-
-      <!-- AI Cockpit: a live view of Xod at work, not a menu destination -->
-      <button onclick="openAutonomousCockpitModal()" class="p-2 rounded-lg text-zinc-300 bg-surface-700/70 hover:bg-surface-600 border border-white/[0.06] transition-colors" title="Cockpit: watch Xod browse and use your computer, or take over">
-        <i data-lucide="compass" class="size-3.5 text-emerald-400"></i>
-      </button>
-
-      <!-- Phase 2 (simplicity redesign): the five surfaces are the whole
-           primary navigation. The 21-item Tools menu that lived here is
-           gone; every item has its mapped home in Ask / Work / Library /
-           Family / Settings (see js/surfaces.js). -->
-      <nav id="surfaceNav" class="flex items-center gap-1 p-1 rounded-xl bg-surface-800/80 border border-white/[0.06]" aria-label="Surfaces">
+      <!-- Phase 2 (simplicity redesign): the five surfaces are the whole primary navigation.
+           On mobile (<768px) this docks cleanly to the bottom as a 5-tab bar. -->
+      <nav id="surfaceNav" class="flex items-center gap-0.5 sm:gap-1 p-1 rounded-xl bg-surface-800/80 border border-white/[0.06]" aria-label="Surfaces">
         <button data-surface="ask" onclick="goSurface('ask')" class="surface-nav-btn is-active" title="Ask: talk to Xod">
           <i data-lucide="message-circle" class="size-3.5"></i><span>Ask</span>
         </button>
@@ -274,6 +255,40 @@
           <i data-lucide="settings" class="size-3.5"></i><span>Settings</span>
         </button>
       </nav>
+
+      <!-- Compact More menu: tucks Control, Quick Actions, Voice Brief, and Cockpit cleanly out of the top bar -->
+      <div class="relative" id="topMoreWrap">
+        <button id="btnTopMore" onclick="(function(e){e.stopPropagation();const m=document.getElementById('topMoreMenu');if(m)m.classList.toggle('hidden');})(event)" class="p-2 rounded-lg text-zinc-300 bg-surface-800/80 hover:bg-surface-700 border border-white/[0.06] transition-colors relative" title="More tools (Control Center, Quick Actions, Voice Brief, Cockpit)">
+          <i data-lucide="ellipsis" class="size-4"></i>
+          <span id="voiceBriefNavDot" class="hidden absolute top-1 right-1 size-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+        </button>
+        <div id="topMoreMenu" class="hidden absolute right-0 mt-1.5 w-56 rounded-xl bg-surface-800/95 backdrop-blur-md border border-white/10 shadow-2xl p-1.5 z-50 space-y-0.5">
+          <button id="btnControlCenter" onclick="document.getElementById('topMoreMenu').classList.add('hidden');openControlCenter()" class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium text-zinc-200 hover:bg-surface-700 transition-colors text-left" title="Control Center: check Mac permissions, MCP connections, Smart Tool Routing, and signed-in Chrome">
+            <i data-lucide="sliders-horizontal" class="size-3.5 text-cyan-400 shrink-0"></i>
+            <span class="flex-1">Control Center</span>
+            <span id="ccNavBadge" class="hidden px-1.5 py-0.2 rounded-full bg-amber-500 text-surface-950 text-[10px] font-bold"></span>
+          </button>
+          <button id="btnQuickActions" onclick="document.getElementById('topMoreMenu').classList.add('hidden');openQuickActionsModal()" class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium text-zinc-200 hover:bg-surface-700 transition-colors text-left" title="Quick Actions: post to social sites, focus Chrome tabs, or launch apps">
+            <i data-lucide="zap" class="size-3.5 text-brand-400 shrink-0"></i>
+            <span class="flex-1">Quick Actions</span>
+          </button>
+          <button id="btnVoiceBrief" onclick="document.getElementById('topMoreMenu').classList.add('hidden');openVoiceBriefModal()" class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium text-zinc-200 hover:bg-surface-700 transition-colors text-left" title="Voice Brief: brief Xod out loud and capture a 5-section mission">
+            <i data-lucide="mic" class="size-3.5 text-brand-400 shrink-0"></i>
+            <span class="flex-1">Voice Brief</span>
+          </button>
+          <button onclick="document.getElementById('topMoreMenu').classList.add('hidden');openAutonomousCockpitModal()" class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium text-zinc-200 hover:bg-surface-700 transition-colors text-left" title="Cockpit: watch Xod browse and use your computer, or take over">
+            <i data-lucide="compass" class="size-3.5 text-emerald-400 shrink-0"></i>
+            <span class="flex-1">Live Cockpit</span>
+          </button>
+        </div>
+      </div>
+      <script>
+        document.addEventListener("click", (e) => {
+          const m = document.getElementById("topMoreMenu");
+          const w = document.getElementById("topMoreWrap");
+          if (m && !m.classList.contains("hidden") && w && !w.contains(e.target)) m.classList.add("hidden");
+        });
+      </script>
     </div>
   </header>
 
@@ -361,14 +376,14 @@
       <div class="flex-1 overflow-y-auto px-5 py-4 space-y-5">
         <section>
           <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Brain</p>
-          <p class="text-[12px] text-zinc-500 mt-1">Which model answers you. Default is Auto; the picker lives here now.</p>
+          <p class="text-[12px] text-zinc-500 mt-1">Click any model below to switch right away.</p>
           <div class="flex items-center gap-2 mt-2">
             <span id="headerStatusDot" class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
             <span id="headerStatusText" class="flex-1 min-w-0 truncate text-zinc-300">Connecting…</span>
-            <button id="modelSwitcherBtn" onclick="toggleModelSwitcher()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 shrink-0" title="The AI model answering your chats. Click to switch.">Switch…</button>
+            <button id="modelSwitcherBtn" onclick="toggleModelSwitcher()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 text-[11.5px] shrink-0" title="Show or hide the model list.">Switch</button>
           </div>
-          <div id="headerStatusProblem" class="hidden mt-1.5 text-[12px] leading-snug text-amber-200"></div>
           <div id="modelSwitcherPanel" class="hidden mt-2 w-full max-h-[50vh] overflow-y-auto p-2 rounded-xl bg-surface-900 border border-white/[0.08] text-[12px]"></div>
+          <div id="headerStatusProblem" class="hidden mt-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-[11.5px] leading-snug text-amber-200 max-h-24 overflow-y-auto"></div>
         </section>
         <section class="space-y-1">
           <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Xod</p>
@@ -482,56 +497,49 @@
 
   <!-- Workspace Container: Sidebar + Chat -->
   <div class="flex-1 flex overflow-hidden min-h-0">
-    <!-- Left Sidebar: Local Projects & Folders Workspace (Matching photo) -->
-    <aside id="sidebarSessions" class="w-72 border-r border-surface-700/60 bg-surface-850/95 backdrop-blur-md flex flex-col shrink-0 transition-all duration-200 z-20 min-h-0">
-      <!-- Top Action Bar: New Research & Quick Observability -->
-      <div class="p-3 border-b border-surface-700/40 space-y-2">
-        <button onclick="startNewSession()" class="w-full py-2 px-3 rounded-xl bg-brand-600 hover:bg-brand-500 active:bg-brand-700 text-white font-semibold text-[13px] transition-all flex items-center justify-center gap-2 shadow-md shadow-brand-600/20">
-          <i data-lucide="plus" class="size-4"></i>
-          <span>New chat</span>
-        </button>
-
-        <!-- Segmented Tab: Projects vs Computer Explorer -->
-        <div class="flex items-center p-0.5 bg-surface-900/90 rounded-xl border border-surface-700/60 mt-1">
-          <button id="sidebarTabProjects" onclick="switchSidebarTab('projects')" class="flex-1 py-1 px-2 rounded-lg text-[11px] font-semibold text-white bg-surface-750 shadow-sm transition-all flex items-center justify-center gap-1.5">
-            <i data-lucide="messages-square" class="size-3 text-brand-400"></i>
-            <span>Chats</span>
+    <!-- Left Sidebar: Clean Chats & Files -->
+    <aside id="sidebarSessions" class="w-64 border-r border-white/[0.06] bg-surface-900/90 backdrop-blur-md flex flex-col shrink-0 transition-all duration-200 z-20 min-h-0">
+      <div class="p-3 border-b border-white/[0.05] space-y-2">
+        <div class="flex items-center gap-1.5">
+          <button onclick="startNewSession()" class="flex-1 py-2 px-3 rounded-xl bg-brand-600 hover:bg-brand-500 active:bg-brand-700 text-white font-semibold text-[13px] transition-all flex items-center justify-center gap-1.5">
+            <i data-lucide="plus" class="size-4"></i>
+            <span>New chat</span>
           </button>
-          <button id="sidebarTabComputer" onclick="switchSidebarTab('computer')" class="flex-1 py-1 px-2 rounded-lg text-[11px] font-semibold text-zinc-400 hover:text-white transition-all flex items-center justify-center gap-1.5">
-            <i data-lucide="laptop" class="size-3 text-cyan-400"></i>
-            <span>Computer</span>
-          </button>
-        </div>
-
-        <!-- Search + new project -->
-        <div id="sidebarProjectsHeader" class="flex items-center gap-1.5 pt-1">
-          <div class="relative flex-1">
-            <i data-lucide="search" class="size-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2"></i>
-            <input type="text" id="sidebarProjectSearchInput" placeholder="Search chats & projects" autocomplete="off"
-              class="w-full bg-surface-900/80 border border-white/[0.06] rounded-lg pl-8 pr-2.5 py-1.5 text-[12px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-brand-500/60"
-              oninput="filterSidebarProjects()">
-          </div>
-          <button onclick="openCreateProjectModal()" class="p-1.5 rounded-lg text-zinc-400 hover:text-white hover:bg-surface-700 transition-colors" title="New project">
+          <button onclick="openCreateProjectModal()" class="p-2 rounded-xl text-zinc-400 hover:text-white bg-surface-800/80 hover:bg-surface-700 border border-white/[0.06] transition-colors" title="New project">
             <i data-lucide="folder-plus" class="size-4"></i>
           </button>
         </div>
 
-        <!-- Computer Explorer Header -->
-        <div id="sidebarComputerHeader" class="hidden flex items-center justify-between px-1 pt-1.5">
-          <div class="flex items-center gap-1.5 min-w-0">
-            <i data-lucide="hard-drive" class="size-3.5 text-cyan-400 shrink-0"></i>
-            <span id="sidebarComputerPathLabel" class="text-[11px] font-mono text-zinc-300 truncate" title="Current folder">~</span>
-          </div>
-          <div class="flex items-center gap-1">
-            <button onclick="navigateSidebarComputerUp()" class="p-1 rounded text-zinc-400 hover:text-white hover:bg-surface-700 transition-colors" title="Go up to parent folder">
-              <i data-lucide="corner-left-up" class="size-3.5"></i>
+        <!-- Clean 2-tab switch: Chats vs Files -->
+        <div class="flex items-center p-0.5 bg-surface-950/70 rounded-lg border border-white/[0.06]">
+          <button id="sidebarTabProjects" onclick="switchSidebarTab('projects')" class="flex-1 py-1 px-2 rounded-md text-[11.5px] font-medium text-white bg-surface-750 transition-all flex items-center justify-center gap-1.5">
+            <span>Chats</span>
+          </button>
+          <button id="sidebarTabComputer" onclick="switchSidebarTab('computer')" class="flex-1 py-1 px-2 rounded-md text-[11.5px] font-medium text-zinc-400 hover:text-white transition-all flex items-center justify-center gap-1.5">
+            <span>Files</span>
+          </button>
+        </div>
+
+        <!-- Minimal search -->
+        <div id="sidebarProjectsHeader" class="relative">
+          <i data-lucide="search" class="size-3.5 text-zinc-500 absolute left-2.5 top-1/2 -translate-y-1/2"></i>
+          <input type="text" id="sidebarProjectSearchInput" placeholder="Search…" autocomplete="off"
+            class="w-full bg-surface-950/60 border border-white/[0.06] rounded-lg pl-8 pr-2.5 py-1.5 text-[12px] text-white placeholder:text-zinc-500 focus:outline-none focus:border-brand-500/60"
+            oninput="filterSidebarProjects()">
+        </div>
+
+        <!-- Minimal Files Header -->
+        <div id="sidebarComputerHeader" class="hidden flex items-center justify-between px-1 pt-0.5">
+          <span id="sidebarComputerPathLabel" class="text-[11.5px] text-zinc-300 truncate font-medium" title="Current folder">~</span>
+          <div class="flex items-center gap-1 shrink-0">
+            <button onclick="navigateSidebarComputerUp()" class="p-1 rounded text-zinc-400 hover:text-white hover:bg-surface-700 transition-colors" title="Parent folder">
+              <i data-lucide="arrow-up" class="size-3.5"></i>
             </button>
-            <button onclick="openComputerFileManagerModal()" class="p-1 rounded text-cyan-400 hover:text-white hover:bg-surface-700 transition-colors" title="Open Full Studio">
+            <button onclick="openComputerFileManagerModal()" class="p-1 rounded text-zinc-400 hover:text-white hover:bg-surface-700 transition-colors" title="Full file browser">
               <i data-lucide="maximize-2" class="size-3.5"></i>
             </button>
           </div>
         </div>
-
       </div>
 
       <!-- Projects & Folders Tree List -->

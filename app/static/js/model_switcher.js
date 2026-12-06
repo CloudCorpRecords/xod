@@ -1,33 +1,139 @@
-// The model switcher at the top of the page: searchable across all cloud + local models, and one click to
-// use another one you have (Underkeel first, then online with a saved key, Ollama, LM Studio, built-in).
-// Switching is instant: it goes through /api/setup/choose, with no restart. Also says when macOS won't let
-// Xod read its saved keys.
+// The model switcher inside Settings → Brain: a VHS-style tape deck for local & cloud models.
+// Top deck slot clearly shows LOADED <model> (with Eject), NO MODEL LOADED, or LOADING <model>
+// with a live progress bar while swapping tapes. Below it: clean one-click model rows, grouped
+// by serving device (This computer · local, or any answering network device).
 let modelSwitcher = null;
 let modelSwitcherQuery = "";
+let modelSwitcherDevice = null;
+let modelSwitcherBusy = false;
+let modelSwitcherLoading = null; // { label, engine, stage, pct }
+let _switcherProgressTimer = null;
 
 const _EMBED_MODEL_RE = /(embed|nomic-embed|bge-|mxbai-embed|text-embedding)/i;
 
+function _syncSwitcherBtn() {
+  const p = document.getElementById("modelSwitcherPanel");
+  const btn = document.getElementById("modelSwitcherBtn");
+  if (btn && p) btn.textContent = p.classList.contains("hidden") ? "Switch" : "Hide";
+}
+
+function openModelSwitcherInline() {
+  const p = document.getElementById("modelSwitcherPanel");
+  if (!p) return;
+  p.classList.remove("hidden");
+  modelSwitcherQuery = "";
+  modelSwitcherDevice = null;
+  _syncSwitcherBtn();
+  loadModelSwitcher();
+}
+
 function toggleModelSwitcher() {
   const p = document.getElementById("modelSwitcherPanel");
+  if (!p) return;
   p.classList.toggle("hidden");
+  _syncSwitcherBtn();
   if (!p.classList.contains("hidden")) {
     modelSwitcherQuery = "";
+    modelSwitcherDevice = null;
     loadModelSwitcher();
   }
 }
+
+function _syncTopBrainPill(r) {
+  const dot = document.getElementById("topBrainDot");
+  const lbl = document.getElementById("topBrainLabel");
+  const rt = document.getElementById("topBrainRuntime");
+  if (!lbl) return;
+  if (modelSwitcherLoading) {
+    if (dot) dot.className = "size-2 rounded-full bg-brand-400 animate-pulse shrink-0";
+    lbl.textContent = `Loading: ${modelSwitcherLoading.label} (${modelSwitcherLoading.pct}%)`;
+    if (rt) { rt.textContent = modelSwitcherLoading.engine || ""; rt.classList.toggle("hidden", !rt.textContent); }
+    return;
+  }
+  if (!r) return;
+  const choices = r.choices || [];
+  const brain = r.brain || {};
+  const loadedRow = choices.find((c) => c.loaded && c.state === "answering")
+    || choices.find((c) => c.loaded)
+    || (brain.state === "ready" ? choices.find((c) => c.state === "answering") : null);
+  const loadedName = loadedRow
+    ? loadedRow.label
+    : (brain.loaded_model || (brain.state === "ready" ? brain.answering_model : "") || "");
+  if (loadedName) {
+    if (dot) dot.className = "size-2 rounded-full bg-emerald-400 shrink-0";
+    lbl.textContent = `Loaded: ${loadedName}`;
+    const rtText = loadedRow
+      ? (loadedRow.execution_path === "keel" ? "Keel" : (loadedRow.runtime_label || loadedRow.engine_label || loadedRow.group || ""))
+      : (brain.provider_label || brain.provider || "");
+    if (rt) {
+      rt.textContent = rtText;
+      rt.className = rtText === "Keel"
+        ? "hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 shrink-0"
+        : rtText === "MLX"
+          ? "hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 shrink-0"
+          : "hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300 shrink-0";
+      rt.classList.toggle("hidden", !rtText);
+    }
+  } else {
+    if (dot) dot.className = "size-2 rounded-full bg-zinc-500 shrink-0";
+    lbl.textContent = "No model loaded";
+    if (rt) { rt.textContent = ""; rt.classList.add("hidden"); }
+  }
+}
+
+function toggleTopModelDeck(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const pop = document.getElementById("topModelDeckPopover");
+  if (!pop) return;
+  const opening = pop.classList.contains("hidden");
+  pop.classList.toggle("hidden");
+  if (opening) {
+    modelSwitcherQuery = "";
+    modelSwitcherDevice = null;
+    loadModelSwitcher();
+  }
+}
+
 document.addEventListener("click", (e) => {
-  const p = document.getElementById("modelSwitcherPanel");
-  if (p && !p.classList.contains("hidden") && !e.target.closest("#modelSwitcherPanel, #modelSwitcherBtn, #statusBrainSwitchBtn")) p.classList.add("hidden");
+  const pop = document.getElementById("topModelDeckPopover");
+  const wrap = document.getElementById("topBrainWrap");
+  if (pop && !pop.classList.contains("hidden") && wrap && !wrap.contains(e.target)) {
+    pop.classList.add("hidden");
+  }
 });
 
+// Populate the top bar Loaded pill immediately on boot
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", () => { loadModelSwitcher(); });
+} else {
+  setTimeout(() => { loadModelSwitcher(); }, 150);
+}
+
 async function loadModelSwitcher() {
-  const p = document.getElementById("modelSwitcherPanel");
-  if (!modelSwitcher) p.innerHTML = `<div class="p-3 text-zinc-500">Looking for your models…</div>`;
+  const containers = [
+    document.getElementById("topModelDeckPopover"),
+    document.getElementById("modelSwitcherPanel"),
+  ].filter(Boolean);
+  if (!modelSwitcher) {
+    containers.forEach((p) => { if (!p.classList.contains("hidden")) p.innerHTML = `<div class="p-3 text-zinc-500">Checking loaded model…</div>`; });
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 12000);
   try {
-    modelSwitcher = await (await fetch("/api/models/quick")).json();
+    const res = await fetch("/api/models/quick", { signal: ctrl.signal });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    modelSwitcher = await res.json();
   } catch (e) {
-    p.innerHTML = `<div class="p-3 text-red-300">Couldn't reach Xod.</div>`;
+    if (!modelSwitcher) {
+      containers.forEach((p) => {
+        if (!p.classList.contains("hidden")) {
+          p.innerHTML = `<div class="p-3 text-red-300 flex items-center justify-between gap-2"><span>Couldn't load models.</span><button onclick="loadModelSwitcher()" class="px-2 py-0.5 rounded bg-white/10 text-white text-[11px]">Retry</button></div>`;
+        }
+      });
+    }
     return;
+  } finally {
+    clearTimeout(timer);
   }
   renderModelSwitcher();
 }
@@ -37,123 +143,347 @@ function filterModelSwitcher(val) {
   renderModelSwitcher(true);
 }
 
+function selectModelSwitcherDevice(devId) {
+  modelSwitcherDevice = devId || "this_computer";
+  renderModelSwitcher(false);
+}
+
+function _startDeckProgress(label, engine, hadLoaded) {
+  _stopDeckProgress();
+  modelSwitcherLoading = {
+    label,
+    engine,
+    stage: hadLoaded ? "Ejecting current model…" : `Loading ${label}…`,
+    pct: 12,
+  };
+  renderModelSwitcher(false);
+  const t0 = Date.now();
+  _switcherProgressTimer = setInterval(() => {
+    if (!modelSwitcherLoading) { _stopDeckProgress(); return; }
+    const sec = (Date.now() - t0) / 1000;
+    // Ease asymptotically toward 92% while the server finishes swapping weights.
+    const nextPct = Math.min(92, Math.round(12 + 80 * (1 - Math.exp(-sec / 4.5))));
+    let stage = modelSwitcherLoading.stage;
+    if (hadLoaded && sec < 1.2) stage = "Ejecting current model…";
+    else if (sec < 4.0) stage = `Loading ${label} into ${engine}…`;
+    else if (sec < 10.0) stage = `Allocating memory for ${label}…`;
+    else stage = `Still loading ${label} (${Math.round(sec)}s)…`;
+    modelSwitcherLoading.pct = nextPct;
+    modelSwitcherLoading.stage = stage;
+    const bar = document.getElementById("deckProgressBar");
+    const stg = document.getElementById("deckProgressStage");
+    const pctEl = document.getElementById("deckProgressPct");
+    if (bar) bar.style.width = `${nextPct}%`;
+    if (stg) stg.textContent = stage;
+    if (pctEl) pctEl.textContent = `${nextPct}%`;
+    _syncTopBrainPill(modelSwitcher);
+  }, 200);
+}
+
+function _finishDeckProgress(stageText) {
+  _stopDeckProgress();
+  if (modelSwitcherLoading) {
+    modelSwitcherLoading.pct = 100;
+    modelSwitcherLoading.stage = stageText || "Loaded!";
+    const bar = document.getElementById("deckProgressBar");
+    const stg = document.getElementById("deckProgressStage");
+    const pctEl = document.getElementById("deckProgressPct");
+    if (bar) bar.style.width = "100%";
+    if (stg) stg.textContent = modelSwitcherLoading.stage;
+    if (pctEl) pctEl.textContent = "100%";
+  }
+}
+
+function _stopDeckProgress() {
+  if (_switcherProgressTimer) {
+    clearInterval(_switcherProgressTimer);
+    _switcherProgressTimer = null;
+  }
+}
+
+function _renderDeckSlot(r) {
+  // 1. Actively switching / loading a tape
+  if (modelSwitcherLoading) {
+    const ld = modelSwitcherLoading;
+    return `
+      <div class="mb-2.5 p-2.5 rounded-lg bg-brand-500/10 border border-brand-400/25 space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="size-2 rounded-full bg-brand-400 animate-pulse shrink-0"></span>
+            <span class="text-[10px] uppercase tracking-wider font-semibold text-brand-300 shrink-0">Loading</span>
+            <span class="text-[12.5px] font-semibold text-white truncate" title="${escapeHtml(ld.label)}">${escapeHtml(ld.label)}</span>
+          </div>
+          <span id="deckProgressPct" class="text-[11px] font-mono text-brand-200 shrink-0">${ld.pct}%</span>
+        </div>
+        <div class="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+          <div id="deckProgressBar" class="h-full rounded-full bg-brand-400 transition-all duration-200" style="width:${ld.pct}%"></div>
+        </div>
+        <div id="deckProgressStage" class="text-[11px] text-zinc-400">${escapeHtml(ld.stage)}</div>
+      </div>`;
+  }
+
+  // 2. Find what is actually loaded / answering right now (never show LOADED when nothing is loaded)
+  const choices = r.choices || [];
+  const brain = r.brain || {};
+  const loadedRow = choices.find((c) => c.loaded && c.state === "answering")
+    || choices.find((c) => c.loaded)
+    || (brain.state === "ready" ? choices.find((c) => c.state === "answering") : null);
+  const loadedName = loadedRow
+    ? loadedRow.label
+    : (brain.loaded_model || (brain.state === "ready" ? brain.answering_model : "") || "");
+  const loadedProvider = loadedRow ? loadedRow.provider : (brain.provider || "");
+  const loadedEngine = loadedRow ? (loadedRow.engine_label || loadedRow.group) : (brain.provider_label || brain.provider || "");
+  const loadedDevice = loadedRow ? loadedRow.device_label : (brain.device || "");
+  const loadedSize = loadedRow && loadedRow.size_gb ? `${loadedRow.size_gb} GB` : "";
+  const isKeel = loadedRow && loadedRow.execution_path === "keel";
+
+  if (loadedName) {
+    const canEject = loadedProvider === "underkeel";
+    return `
+      <div class="mb-2.5 p-2.5 rounded-lg bg-emerald-500/[0.08] border border-emerald-400/25">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="size-2 rounded-full bg-emerald-400 shrink-0"></span>
+            <span class="text-[10px] uppercase tracking-wider font-semibold text-emerald-300 shrink-0">Loaded</span>
+            <span class="text-[13px] font-semibold text-white truncate" title="${escapeHtml(loadedName)}">${escapeHtml(loadedName)}</span>
+          </div>
+          ${canEject ? `<button onclick="ejectLoadedModel()" class="px-2 py-0.5 rounded bg-white/[0.06] hover:bg-red-500/20 text-[10.5px] text-zinc-300 hover:text-red-200 transition shrink-0" title="Unload model from memory">Eject</button>` : ""}
+        </div>
+        <div class="mt-1 pl-4 flex items-center gap-1.5 flex-wrap text-[11px] text-zinc-400">
+          <span>${escapeHtml(loadedEngine)}</span>
+          ${isKeel ? `<span class="px-1.5 py-0.2 rounded bg-violet-500/20 text-violet-300 text-[10px]">Keel</span>` : ""}
+          ${loadedDevice ? `<span>· ${escapeHtml(loadedDevice)}</span>` : ""}
+          ${loadedSize ? `<span>· ${escapeHtml(loadedSize)}</span>` : ""}
+        </div>
+      </div>`;
+  }
+
+  // 3. Empty deck — no model loaded
+  return `
+    <div class="mb-2.5 p-2.5 rounded-lg bg-white/[0.03] border border-white/[0.08]">
+      <div class="flex items-center gap-2">
+        <span class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
+        <span class="text-[11px] uppercase tracking-wider font-semibold text-zinc-400">No model loaded</span>
+      </div>
+      <div class="mt-1 pl-4 text-[11px] text-zinc-500">Pick a model below to load it into memory.</div>
+    </div>`;
+}
+
 function renderModelSwitcher(keepFocus = false) {
-  const p = document.getElementById("modelSwitcherPanel");
   const r = modelSwitcher;
-  if (!p || !r) return;
+  _syncTopBrainPill(r);
+  const targets = [
+    document.getElementById("topModelDeckPopover"),
+    document.getElementById("modelSwitcherPanel"),
+  ].filter((el) => el && !el.classList.contains("hidden"));
+  if (!targets.length || !r) return;
   const q = modelSwitcherQuery.trim().toLowerCase();
+  const devices = (r.serving_devices || []).filter((d) => d && d.online !== false);
+  const validDeviceIds = new Set(devices.map((d) => d.id));
+  const selectedDevice = (modelSwitcherDevice && validDeviceIds.has(modelSwitcherDevice))
+    ? modelSwitcherDevice
+    : (r.active_device && validDeviceIds.has(r.active_device) ? r.active_device : "this_computer");
   const groups = {};
   (r.choices || []).forEach((c, i) => {
     if (!c.current && _EMBED_MODEL_RE.test(String(c.model || c.label || ""))) return;
     if (q) {
-      const hay = `${c.label || ""} ${c.model || ""} ${c.provider || ""} ${c.group || ""} ${c.group === "Online" ? "cloud" : "local"} ${(c.engines || []).map((e) => `${e.engine} ${e.model}`).join(" ")}`.toLowerCase();
+      const hay = `${c.label || ""} ${c.model || ""} ${c.provider || ""} ${c.group || ""} ${c.device_label || ""} ${c.group === "Online" ? "cloud" : "local"} ${(c.engines || []).map((e) => `${e.engine} ${e.model}`).join(" ")}`.toLowerCase();
       if (!hay.includes(q)) return;
+    } else if (devices.length > 0) {
+      const cid = c.device_id || (c.group === "Online" ? "online" : "this_computer");
+      if (selectedDevice === "this_computer") {
+        if (cid !== "this_computer" && cid !== "online") return;
+      } else if (cid !== selectedDevice) {
+        return;
+      }
     }
     (groups[c.group] = groups[c.group] || []).push([c, i]);
   });
-  const isLocal = (g) => g === "Underkeel" || g === "Ollama" || g === "LM Studio" || g === "Built-in";
-  // One state vocabulary, computed by the backend from brain_state (the
-  // same source every headline renders): "answering chats" / "loaded" /
-  // "your pick" / "your pick · waiting for memory" (a load is genuinely in
-  // flight) / "your pick · needs memory freed" (the budget refused it
-  // outright; waiting will not change that, and the brain line names the
-  // memory to free). A non-answering pick is never called "in use" here.
-  const stateTag = (c) => c.state === "answering"
-    ? `<span class="text-[10px] text-brand-300">answering chats</span>`
+
+  // One state vocabulary, driven by backend brain_state
+  const stateBadge = (c) => c.state === "answering"
+    ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 shrink-0">Loaded</span>`
     : c.state === "loaded"
-      ? `<span class="text-[10px] text-zinc-500">loaded</span>`
+      ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-400 shrink-0">Loaded</span>`
       : c.state === "waiting"
-        ? `<span class="text-[10px] text-amber-300">your pick · waiting for memory</span>`
+        ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 shrink-0">Waiting</span>`
         : c.state === "blocked"
-          ? `<span class="text-[10px] text-amber-300">your pick · needs memory freed</span>`
+          ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 shrink-0">Needs memory</span>`
           : c.state === "pick"
-            ? `<span class="text-[10px] text-brand-300">your pick</span>`
-            : c.missing ? `<span class="text-[10px] text-amber-300">offline</span>` : "";
-  // A model that exists under more than one local engine gets ONE row
-  // with an engine strip: each engine is named, the serving one is lit,
-  // and clicking another engine serves the model from that engine (the
-  // choice sticks per model; Underkeel is the default).
+            ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-brand-500/15 text-brand-300 shrink-0">Your pick</span>`
+            : c.missing ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 shrink-0">Offline</span>` : "";
+
   const engineStrip = (c, i) => (c.engines && c.engines.length > 1) ? `
-    <div class="flex items-center gap-1 pl-6 pr-2 pb-1.5">
-      <span class="text-[10px] text-zinc-500">engine:</span>
+    <div class="flex items-center gap-1 pl-5 pr-2 pb-1.5">
+      <span class="text-[10px] text-zinc-500">via</span>
       ${c.engines.map((e, j) => `<button onclick="useEngineChoice(${i}, ${j})" class="text-[10px] px-1.5 py-0.5 rounded ${e.provider === c.provider ? "bg-brand-500/20 text-brand-200" : "bg-white/[0.04] text-zinc-400 hover:text-white"}" title="${escapeHtml(e.model)}">${escapeHtml(e.engine)}${e.loaded ? " · loaded" : ""}</button>`).join("")}
     </div>` : "";
-  const row = ([c, i]) => `
-    <div>
-    <button onclick="useModelChoice(${i})" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left ${c.state === "answering" ? "bg-brand-500/15 text-white" : "text-zinc-300 hover:bg-surface-700"}">
-      <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.state === "blocked" || c.missing ? "bg-amber-400" : "bg-transparent"}"></span>
-      <span class="flex-1 min-w-0 truncate" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
-      ${c.device_label === "online" ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-500/10 text-sky-300 shrink-0">${escapeHtml(c.engine_label || "Cloud")}</span>` : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 text-emerald-300 shrink-0">${escapeHtml(c.engine_label || c.group)}</span>`}
-      ${c.device_label ? `<span class="text-[10px] text-zinc-500 shrink-0">${escapeHtml(c.device_label)}</span>` : ""}
-      ${c.size_gb ? `<span class="text-[10px] text-zinc-500">${c.size_gb} GB</span>` : ""}
-      ${stateTag(c)}
-    </button>
-    ${engineStrip(c, i)}
+
+  // Two-line clean tape row: full model name on line 1 (never truncated to "Q."), metadata on line 2
+  const row = ([c, i]) => {
+    const isLoaded = c.state === "answering" || c.loaded;
+    const ukEngine = (c.engines || []).find((e) => e.provider === "underkeel");
+    const primaryEngine = ukEngine ? "Underkeel" : (c.engine_label || c.group);
+    const rtBadge = c.execution_path === "keel"
+      ? `<span class="px-1.5 py-0.2 rounded bg-violet-500/20 text-violet-300 text-[9.5px] font-medium">Keel</span>`
+      : c.runtime_label === "MLX"
+        ? `<span class="px-1.5 py-0.2 rounded bg-sky-500/20 text-sky-300 text-[9.5px] font-medium">MLX</span>`
+        : "";
+    const quantBadge = c.quant
+      ? `<span class="px-1 py-0.2 rounded bg-white/[0.06] text-zinc-400 text-[9.5px] font-mono">${escapeHtml(c.quant)}</span>`
+      : "";
+    const disabled = modelSwitcherBusy ? "opacity-60 pointer-events-none" : "";
+    return `
+    <div class="${disabled}">
+      <button onclick="useModelChoice(${i})" class="w-full px-2.5 py-2 rounded-lg text-left transition ${c.state === "answering" ? "bg-emerald-500/[0.08] border border-emerald-400/20 text-white" : "border border-transparent text-zinc-200 hover:bg-surface-700/80"}">
+        <div class="flex items-center gap-2">
+          <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.state === "blocked" || c.missing ? "bg-amber-400" : "bg-zinc-600"}"></span>
+          <span class="flex-1 min-w-0 truncate font-medium text-[12.5px]" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
+          ${c.size_gb ? `<span class="text-[10.5px] text-zinc-500 shrink-0">${c.size_gb} GB</span>` : ""}
+          ${stateBadge(c)}
+        </div>
+        <div class="mt-0.5 pl-3.5 flex items-center gap-1.5 flex-wrap text-[10.5px] text-zinc-500">
+          <span>${escapeHtml(primaryEngine)}</span>
+          ${rtBadge}
+          ${quantBadge}
+          ${c.device_label ? `<span>· ${escapeHtml(c.device_label)}</span>` : ""}
+          ${!c.missing ? `<span class="ml-auto text-zinc-600">${isLoaded && c.current ? "Click to reload" : "Click to load"}</span>` : ""}
+        </div>
+      </button>
+      ${engineStrip(c, i)}
     </div>`;
+  };
+
   const keys = r.keys && !r.keys.readable ? `
     <div class="m-1 mb-2 p-2 rounded-lg bg-amber-500/10 text-amber-200 space-y-1.5">
       <div>Your saved API keys are safe, but macOS isn't letting Xod read them right now.</div>
       <button onclick="retryKeychain()" class="px-2 py-1 rounded-md bg-amber-500/20 hover:bg-amber-500/30 text-amber-100">Try again</button>
       <span class="text-amber-300/80">then choose <b>Always Allow</b></span>
     </div>` : "";
-  const searchBox = `
-    <div class="p-1.5 pb-1 sticky top-0 bg-surface-800/95">
+
+  const totalChoices = (r.choices || []).filter((c) => c.current || !_EMBED_MODEL_RE.test(String(c.model || c.label || ""))).length;
+  const searchBox = (totalChoices > 6 || q) ? `
+    <div class="pb-1.5">
       <input id="modelSwitcherSearch" type="text" value="${escapeHtml(modelSwitcherQuery)}"
              oninput="filterModelSwitcher(this.value)"
-             placeholder="Search models (e.g. glm, gpt, qwen, local)…"
-             class="w-full bg-surface-900 border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-[12px] text-white placeholder-zinc-500 focus:outline-none focus:border-brand-500" />
-    </div>`;
+             placeholder="Filter models…"
+             class="w-full bg-surface-950/70 border border-white/[0.08] rounded-lg px-2.5 py-1.5 text-[12px] text-white placeholder-zinc-500 focus:outline-none focus:border-brand-500" />
+    </div>` : "";
+
+  const deviceStrip = devices.length > 1 ? `
+    <div class="pb-2 mb-1 flex items-center gap-1.5 flex-wrap border-b border-white/[0.05]">
+      <span class="text-[10px] uppercase tracking-wider text-zinc-500">Serve from</span>
+      ${devices.map((d) => {
+        const active = d.id === selectedDevice;
+        const sub = d.kind === "local" ? "local" : `${d.model_count || 0}`;
+        return `<button onclick="selectModelSwitcherDevice('${escapeHtml(d.id)}')" class="text-[11px] px-2 py-0.5 rounded-md transition ${active ? "bg-brand-500/20 text-brand-200 border border-brand-400/30" : "bg-white/[0.04] text-zinc-400 hover:text-white border border-transparent"}" title="${escapeHtml(d.detail || "")}">${escapeHtml(d.label)} <span class="text-[10px] opacity-70">· ${escapeHtml(sub)}</span></button>`;
+      }).join("")}
+    </div>` : "";
+
   const fixedOrder = ["In use", "Underkeel", "Online", "Ollama", "LM Studio", "Built-in"];
   const order = [...fixedOrder, ...Object.keys(groups).filter((g) => !fixedOrder.includes(g))];
   const body = order.filter((g) => groups[g]).map((g) => `
-    <div class="px-2 pt-2 pb-1 text-[10px] uppercase tracking-wider text-zinc-500">${g === "Online" ? "Cloud (your API keys)" : fixedOrder.includes(g) ? g + " (local)" : g + " (your network)"}</div>
-    ${groups[g].map(row).join("")}`).join("") || `<div class="p-3 text-[12px] text-zinc-500">No models match "${escapeHtml(modelSwitcherQuery)}".</div>`;
-  p.innerHTML = searchBox + keys + `<div class="max-h-72 overflow-y-auto">${body}</div>` + `
-    <div class="mt-2 pt-2 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-2 px-2 pb-1 text-[11.5px] text-zinc-400">
-      <button onclick="document.getElementById('modelSwitcherPanel').classList.add('hidden'); if(window.openModelsPanel) openModelsPanel();" class="text-brand-300 hover:text-brand-200 font-medium">All models &amp; Local AI →</button>
-      <button onclick="document.getElementById('modelSwitcherPanel').classList.add('hidden'); openSettingsModal()" class="hover:text-white">Keys &amp; providers</button>
+    <div class="px-1 pt-2 pb-1 text-[10px] uppercase tracking-wider text-zinc-500">${g === "Online" ? "Cloud (API keys)" : fixedOrder.includes(g) ? g : g + " (network)"}</div>
+    <div class="space-y-1">${groups[g].map(row).join("")}</div>`).join("") || `<div class="p-3 text-[12px] text-zinc-500">No models match "${escapeHtml(modelSwitcherQuery)}".</div>`;
+
+  const html = _renderDeckSlot(r) + deviceStrip + searchBox + keys + `<div class="max-h-64 overflow-y-auto space-y-1">${body}</div>` + `
+    <div class="mt-2 pt-2 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-2 px-1 pb-0.5 text-[11.5px] text-zinc-400">
+      <button onclick="document.getElementById('topModelDeckPopover')?.classList.add('hidden'); if(window.openModelsPanel) openModelsPanel();" class="text-brand-300 hover:text-brand-200 font-medium">All models &amp; Local AI →</button>
+      <button onclick="document.getElementById('topModelDeckPopover')?.classList.add('hidden'); openSettingsModal()" class="hover:text-white">Keys &amp; providers</button>
     </div>`;
+  targets.forEach((p) => { p.innerHTML = html; });
   if (keepFocus) {
-    const inp = document.getElementById("modelSwitcherSearch");
+    const inp = targets[0] && targets[0].querySelector("#modelSwitcherSearch");
     if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
   }
 }
 
+async function ejectLoadedModel() {
+  if (modelSwitcherBusy) return;
+  modelSwitcherBusy = true;
+  _startDeckProgress("Unloading…", "Underkeel", true);
+  if (modelSwitcherLoading) modelSwitcherLoading.stage = "Ejecting model from memory…";
+  try {
+    const res = await (await fetch("/api/underkeel/unload", { method: "POST" })).json();
+    _finishDeckProgress("Ejected — no model loaded");
+    showToast(res.message || "Model unloaded.");
+    if (typeof loadConfig === "function") await loadConfig(); else await updateLMStudioUI();
+    await new Promise((r) => setTimeout(r, 350));
+    modelSwitcherLoading = null;
+    await loadModelSwitcher();
+  } catch (e) {
+    _stopDeckProgress();
+    modelSwitcherLoading = null;
+    showToast("Couldn't unload model.");
+    renderModelSwitcher(false);
+  } finally {
+    modelSwitcherBusy = false;
+  }
+}
+
+async function _loadAndSwitch(provider, model, label, engineName, baseUrl) {
+  const hadLoaded = (modelSwitcher && modelSwitcher.choices || []).some((x) => x.state === "answering" || x.loaded);
+  modelSwitcherBusy = true;
+  _startDeckProgress(label, engineName || provider, hadLoaded);
+  try {
+    const res = await (await fetch("/api/setup/choose", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ provider, model, base_url: baseUrl || undefined }),
+    })).json();
+    if (!res.success) {
+      _stopDeckProgress();
+      modelSwitcherLoading = null;
+      showToast(res.error || "Couldn't switch.");
+      renderModelSwitcher(false);
+      return;
+    }
+    if (res.warning) {
+      _stopDeckProgress();
+      modelSwitcherLoading = null;
+      showToast(res.warning);
+    } else {
+      _finishDeckProgress(`Loaded ${label}`);
+      showToast((res.load && res.load.message) || `Loaded ${label}`);
+      await new Promise((r) => setTimeout(r, 350));
+      modelSwitcherLoading = null;
+    }
+    if (typeof loadConfig === "function") await loadConfig(); else await updateLMStudioUI();
+    await loadModelSwitcher();
+  } catch (e) {
+    _stopDeckProgress();
+    modelSwitcherLoading = null;
+    showToast("Couldn't switch model.");
+    renderModelSwitcher(false);
+  } finally {
+    modelSwitcherBusy = false;
+  }
+}
+
 async function useModelChoice(i) {
-  const c = modelSwitcher.choices[i];
-  if (c.current || c.missing) return;
-  const res = await (await fetch("/api/setup/choose", { method: "POST", headers: { "Content-Type": "application/json" },
-                                                        body: JSON.stringify({ provider: c.provider, model: c.model, base_url: c.base_url || undefined }) })).json();
-  if (!res.success) { showToast(res.error || "Couldn't switch."); return; }
-  // An Underkeel pick also loads the model (the server's own /api/models/load):
-  // the answer says which happened — loaded now, already loaded, or the stated
-  // reason it could not load (never a silent fallback later).
-  if (res.warning) showToast(res.warning);
-  else if (res.load && res.load.message) showToast(res.load.message);
-  else showToast(`Chats now use ${c.label}`);
-  document.getElementById("modelSwitcherPanel").classList.add("hidden");
-  modelSwitcher = null;
-  if (typeof loadConfig === "function") await loadConfig(); else await updateLMStudioUI();
+  if (modelSwitcherBusy) return;
+  const c = modelSwitcher && modelSwitcher.choices && modelSwitcher.choices[i];
+  if (!c || c.missing) return;
+  // Clicking the model name always prioritizes Underkeel when available;
+  // users can still click the other engine pill ("via LM Studio" / "via Ollama") to reload on that engine.
+  const uk = (c.engines || []).find((e) => e.provider === "underkeel");
+  const provider = uk ? "underkeel" : c.provider;
+  const model = uk ? uk.model : c.model;
+  const engineName = uk ? "Underkeel" : (c.engine_label || c.group || c.provider);
+  await _loadAndSwitch(provider, model, c.label, engineName, uk ? "" : c.base_url);
 }
 
 async function useEngineChoice(i, j) {
-  const c = modelSwitcher.choices[i];
-  const e = (c.engines || [])[j];
-  if (!e || (e.provider === c.provider && e.model === c.model)) return;
-  const res = await (await fetch("/api/setup/choose", { method: "POST", headers: { "Content-Type": "application/json" },
-                                                        body: JSON.stringify({ provider: e.provider, model: e.model }) })).json();
-  if (!res.success) { showToast(res.error || "Couldn't switch."); return; }
-  if (res.warning) showToast(res.warning);
-  else if (res.load && res.load.message) showToast(res.load.message);
-  else showToast(`${c.label} now served by ${e.engine}`);
-  document.getElementById("modelSwitcherPanel").classList.add("hidden");
-  modelSwitcher = null;
-  if (typeof loadConfig === "function") await loadConfig(); else await updateLMStudioUI();
+  if (modelSwitcherBusy) return;
+  const c = modelSwitcher && modelSwitcher.choices && modelSwitcher.choices[i];
+  const e = c && c.engines && c.engines[j];
+  if (!e) return;
+  await _loadAndSwitch(e.provider, e.model, c.label, e.engine || e.provider, "");
 }
 
 async function retryKeychain() {
-  const res = await (await fetch("/api/secrets/retry", { method: "POST" })).json();
-  showToast(res.readable ? "Your saved keys are back." : "macOS still says no. Open Keychain Access if no prompt appeared.");
-  if (res.readable && typeof loadConfig === "function") await loadConfig();
-  await loadModelSwitcher();
+  showToast("Asking macOS for your saved keys…");
+  const r = await (await fetch("/api/secrets/retry", { method: "POST" })).json();
+  if (r.readable) { showToast("Saved keys are back."); modelSwitcher = null; await loadModelSwitcher(); }
+  else showToast("Still waiting — choose Always Allow on the macOS prompt.");
 }

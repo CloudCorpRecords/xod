@@ -77,6 +77,29 @@ def _endpoint(provider: str, model: str, base_url: str = "") -> Dict[str, Any]:
     return info
 
 
+_THINK_CLOSED_RE = re.compile(r"<think\b[^>]*>(.*?)</think>", re.I | re.S)
+_THINK_OPEN_RE = re.compile(r"<think\b[^>]*>(.*)$", re.I | re.S)
+
+
+def _strip_think(raw: str) -> tuple[str, str]:
+    """Separates inline <think>...</think> blocks (closed or truncated) from the
+    visible answer so thinking models are scored on their final answer, not their
+    scratchpad."""
+    s = str(raw or "")
+    thoughts: List[str] = []
+    if "<think" not in s.lower():
+        return s.strip(), ""
+    def _take(m: re.Match) -> str:
+        t = (m.group(1) or "").strip()
+        if t:
+            thoughts.append(t)
+        return ""
+    cleaned = _THINK_CLOSED_RE.sub(_take, s)
+    if "<think" in cleaned.lower():
+        cleaned = _THINK_OPEN_RE.sub(_take, cleaned)
+    return cleaned.strip(), "\n".join(thoughts).strip()
+
+
 async def _ask(c: httpx.AsyncClient, info: Dict[str, Any], content: Any, tools=None, max_tokens: int = ROOM) -> Dict[str, Any]:
     from app.services.llm import _quiet_thinking, _apply_tools_effort, _tools_effort_rejected
     payload: Dict[str, Any] = {"model": info["model"], "messages": [{"role": "user", "content": content}],
@@ -100,9 +123,12 @@ async def _ask(c: httpx.AsyncClient, info: Dict[str, Any], content: Any, tools=N
         return {"error": f"{r.status_code}: {r.text[:200]}", "secs": secs}
     data = r.json()
     msg = ((data.get("choices") or [{}])[0].get("message") or {})
-    thought = msg.get("reasoning") or msg.get("reasoning_content") or ""
-    return {"text": (msg.get("content") or "").strip(), "calls": msg.get("tool_calls") or [], "usage": data.get("usage") or {},
-            "secs": secs, "only_thought": bool(thought) and not (msg.get("content") or "").strip() and not msg.get("tool_calls")}
+    raw_content = msg.get("content") or ""
+    text, inline_thought = _strip_think(raw_content)
+    thought = "\n".join(p for p in ((msg.get("reasoning") or msg.get("reasoning_content") or "").strip(), inline_thought) if p)
+    calls = msg.get("tool_calls") or []
+    return {"text": text, "calls": calls, "usage": data.get("usage") or {},
+            "secs": secs, "only_thought": bool(thought) and not text and not calls}
 
 
 def _said(r: Dict[str, Any]) -> str:
@@ -244,9 +270,13 @@ async def run(provider: str, model: str, base_url: str = "", sees: Optional[bool
             progress("Seeing")
             pic = _picture()
             if pic:
-                vs = await _ask(c, info, [{"type": "text", "text": "What number is written in this picture? Reply with just the number."},
-                                          {"type": "image_url", "image_url": {"url": pic}}])
-                seeing = {"ok": "47" in vs.get("text", ""), "detail": "Read 47 off the picture" if "47" in vs.get("text", "") else _said(vs)}
+                vision_content = [{"type": "text", "text": "What number is written in this picture? Reply with just the number."},
+                                  {"type": "image_url", "image_url": {"url": pic}}]
+                vs = await _ask(c, info, vision_content)
+                if vs.get("only_thought"):
+                    vs = await _ask(c, info, vision_content, max_tokens=ROOM * 2)
+                saw_47 = bool(re.search(r"\b47\b", vs.get("text", "")))
+                seeing = {"ok": saw_47, "detail": "Read 47 off the picture" if saw_47 else _said(vs)}
 
     speed_pts = min(WEIGHTS_SPEED, tps * WEIGHTS_SPEED / FULL_SPEED_TPS)
     total = round(sum(WEIGHTS[k] for k, v in checks.items() if v["ok"]) + speed_pts)

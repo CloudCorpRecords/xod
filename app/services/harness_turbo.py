@@ -25,7 +25,7 @@ _PARALLEL_SAFE_EXACT = {
     "fs_read_workspace_file", "fs_list_workspace",
 }
 
-LOCAL_PROVIDERS = {"xod", "lm_studio", "ollama", "local"}
+LOCAL_PROVIDERS = {"underkeel", "xod", "lm_studio", "ollama", "local"}
 LOCAL_MCP_TOOL_CAP = 6
 
 

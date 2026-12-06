@@ -260,30 +260,54 @@ def main():
 
     async def fake_status():
         return {"cloud_keys": [], "brain": {"provider": "underkeel", "answering_model": "phi4:mini", "state": "ready"},
-                "underkeel": {"models": ["phi4:mini"], "sizes": {"phi4:mini": 2.32}, "loaded": "phi4:mini", "online": True},
+                "underkeel": {"models": ["phi4:mini", "qwen3-moe:30b"], "sizes": {"phi4:mini": 2.32, "qwen3-moe:30b": 17.35},
+                              "loaded": "phi4:mini", "online": True, "execution_path": "keel"},
                 "ollama": {"models": [], "online": False},
                 "lm_studio": {"models": [], "loaded": None, "online": False},
                 "builtin": []}
 
     async def fake_discover():
-        return [{"provider": "local", "name": "Razer", "base_url": "http://razer.ts.net:11434/v1",
-                 "where": "your network", "online": True, "models": [{"id": "llama3.1"}]}]
+        return [
+            {"source_id": "razer1", "provider": "local", "name": "Razer", "base_url": "http://razer.ts.net:11434/v1",
+             "where": "your network", "online": True, "models": [{"id": "llama3.1"}]},
+            {"source_id": "sleep1", "provider": "local", "name": "SleepingPC", "base_url": "http://sleep.ts.net:11434/v1",
+             "where": "your network", "online": False, "models": [{"id": "mistral"}]},
+            {"source_id": "empty1", "provider": "local", "name": "EmptyPC", "base_url": "http://empty.ts.net:11434/v1",
+             "where": "your network", "online": True, "models": []},
+        ]
 
-    orig_p2, orig_m2 = settings.llm_provider, settings.llm_model
+    orig_p2, orig_m2, orig_u2 = settings.llm_provider, settings.llm_model, settings.llm_base_url
     try:
         setup_wizard.status, model_sources.discover = fake_status, fake_discover
-        settings.llm_provider, settings.llm_model = "underkeel", "phi4:mini"
+        settings.llm_provider, settings.llm_model, settings.llm_base_url = "underkeel", "phi4:mini", "http://127.0.0.1:11435/v1"
         q = asyncio.run(setup_wizard.quick())
         phi = next(c for c in q["choices"] if c["model"] == "phi4:mini")
         check("a local row names its engine and device",
               phi["engine_label"] == "Underkeel" and phi["device_label"] == "on this computer", str(phi))
+        q30 = next(c for c in q["choices"] if c["model"] == "qwen3-moe:30b")
+        check("loaded Underkeel model surfaces reported execution_path=keel, unloaded model never guesses",
+              phi.get("execution_path") == "keel" and q30.get("execution_path") is None,
+              f"phi={phi.get('execution_path')} q30={q30.get('execution_path')}")
         raz = next((c for c in q["choices"] if c["model"] == "llama3.1"), None)
         check("a serving network source joins the picker, device named",
               raz is not None and raz["provider"] == "local" and raz["device_label"] == "on Razer"
               and raz["base_url"] == "http://razer.ts.net:11434/v1", str(raz))
+        devs = q.get("serving_devices") or []
+        dev_labels = [d["label"] for d in devs]
+        check("serving_devices offers This computer (local) and answering Razer only",
+              dev_labels == ["This computer", "Razer"] and q.get("active_device") == "this_computer", str(devs))
+        check("offline or empty network devices are never offered in serving_devices or choices",
+              "SleepingPC" not in dev_labels and "EmptyPC" not in dev_labels
+              and not any(c.get("model") == "mistral" for c in q["choices"]), str(devs))
+        # When active pick is on Razer, active_device points to Razer
+        settings.llm_provider, settings.llm_model, settings.llm_base_url = "local", "llama3.1", "http://razer.ts.net:11434/v1"
+        q_raz = asyncio.run(setup_wizard.quick())
+        check("active_device tracks Razer when serving from Razer",
+              q_raz.get("active_device") == "source:razer1"
+              and any(d["id"] == "source:razer1" and d["active"] for d in q_raz["serving_devices"]), str(q_raz["serving_devices"]))
     finally:
         setup_wizard.status, model_sources.discover = orig_status_fn, orig_discover
-        settings.llm_provider, settings.llm_model = orig_p2, orig_m2
+        settings.llm_provider, settings.llm_model, settings.llm_base_url = orig_p2, orig_m2, orig_u2
 
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")

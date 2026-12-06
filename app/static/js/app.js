@@ -5143,6 +5143,8 @@ function handleResearchEvent(event, assistantBubble) {
     assistantBubble.finishReasoning();
     assistantBubble.appendContent(event.content);
   } else if (event.type === "error") {
+    if (_streamStatsTimer) { clearInterval(_streamStatsTimer); _streamStatsTimer = null; }
+    _streamStats = null;
     assistantBubble.finishReasoning();
     assistantBubble.setContent(`**Error:** ${event.content}`);
   } else if (event.type === "done") {
@@ -8749,88 +8751,56 @@ function renderSidebarComputerTree(data) {
     </div>
   `;
 
-  // Prominent AI Scope Action for this folder
+  // Minimal folder scope action
   const currentFolderName = data.current_path.split("/").filter(Boolean).pop() || "Folder";
   const isCurrentFolderScoped = activeWorkingScope && activeWorkingScope.path === data.current_path;
 
   if (isCurrentFolderScoped) {
     html += `
-      <div class="mb-2 p-2 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-between gap-2 shadow-sm">
-        <div class="flex items-center gap-1.5 min-w-0">
-          <span class="size-2 rounded-full bg-emerald-400 animate-pulse shrink-0"></span>
-          <span class="text-xs font-semibold text-emerald-300 truncate">AI Controlling ${escapeHtml(currentFolderName)}</span>
-        </div>
-        <button onclick="clearActiveWorkingScope()" class="text-[10px] px-2 py-0.5 rounded bg-surface-800 hover:bg-surface-700 text-zinc-300 shrink-0 font-medium transition-colors">Release</button>
+      <div class="mb-2 px-2 py-1.5 rounded-lg bg-emerald-500/10 border border-emerald-500/25 flex items-center justify-between gap-2">
+        <span class="text-[11.5px] text-emerald-300 truncate">Using ${escapeHtml(currentFolderName)}</span>
+        <button onclick="clearActiveWorkingScope()" class="text-[10.5px] text-zinc-400 hover:text-white shrink-0">Clear</button>
       </div>
     `;
   } else {
     html += `
       <div class="mb-2">
-        <button onclick="setActiveWorkingScopeFromComputer('${escapeHtml(data.current_path)}')" class="w-full py-1.5 px-2.5 rounded-xl bg-gradient-to-r from-cyan-600/20 to-brand-600/20 hover:from-cyan-600/30 hover:to-brand-600/30 border border-cyan-500/40 text-cyan-300 text-xs font-semibold flex items-center justify-between transition-all group shadow-sm">
-          <span class="flex items-center gap-1.5 truncate">
-            <i data-lucide="crosshair" class="size-3.5 text-cyan-400 shrink-0"></i>
-            <span class="truncate">Control "${escapeHtml(currentFolderName)}" with AI</span>
-          </span>
-          <span class="text-[10px] font-mono px-2 py-0.5 rounded bg-cyan-500/20 group-hover:bg-cyan-500/30 text-white shrink-0">Scope</span>
+        <button onclick="setActiveWorkingScopeFromComputer('${escapeHtml(data.current_path)}')" class="w-full py-1.5 px-2.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.06] text-zinc-300 hover:text-white text-[11.5px] font-medium flex items-center justify-between transition-colors">
+          <span class="truncate">Use "${escapeHtml(currentFolderName)}"</span>
+          <span class="text-[10px] text-zinc-500 shrink-0">Scope</span>
         </button>
       </div>
     `;
   }
 
-  // Up folder button if not root
-  if (data.parent_path) {
-    html += `
-      <div onclick="loadSidebarComputerDirectory('${escapeHtml(data.parent_path)}')" class="flex items-center gap-2 px-2 py-1 rounded-lg text-xs text-zinc-400 hover:text-white hover:bg-surface-800/60 cursor-pointer transition-colors">
-        <i data-lucide="corner-left-up" class="size-3.5 text-zinc-500"></i>
-        <span class="font-mono">.. (Parent folder)</span>
-      </div>
-    `;
-  }
-
-  // Folders list
+  // Folders list (calm, minimal: icon + name, subtle Use on hover)
   const folders = data.folders || [];
   for (const f of folders) {
     const isSubfolderScoped = activeWorkingScope && activeWorkingScope.path === f.path;
     html += `
-      <div class="group flex items-center justify-between px-2 py-1.5 rounded-lg text-xs ${isSubfolderScoped ? 'bg-emerald-500/10 border border-emerald-500/30 text-white font-semibold' : 'text-zinc-300 hover:text-white hover:bg-surface-800/60'} cursor-pointer transition-colors">
+      <div class="group flex items-center justify-between px-2 py-1.5 rounded-lg text-[12.5px] ${isSubfolderScoped ? 'bg-emerald-500/10 text-white font-medium' : 'text-zinc-300 hover:text-white hover:bg-white/[0.04]'} cursor-pointer transition-colors">
         <div onclick="loadSidebarComputerDirectory('${escapeHtml(f.path)}')" class="flex items-center gap-2 truncate flex-1 min-w-0 pr-1">
-          <i data-lucide="folder" class="size-3.5 ${isSubfolderScoped ? 'text-emerald-400' : 'text-amber-400/90'} shrink-0"></i>
+          <i data-lucide="folder" class="size-3.5 ${isSubfolderScoped ? 'text-emerald-400' : 'text-zinc-500'} shrink-0"></i>
           <span class="truncate" title="${escapeHtml(f.path)}">${escapeHtml(f.name)}</span>
         </div>
-        <div class="flex items-center gap-1 shrink-0">
-          ${isSubfolderScoped ? `<span class="text-[9px] font-mono px-1 rounded bg-emerald-500/20 text-emerald-400">Scoped</span>` : ''}
-          <span class="text-[10px] text-zinc-500 font-mono">${f.item_count || 0}</span>
-          <button onclick="event.stopPropagation(); setActiveWorkingScopeFromComputer('${escapeHtml(f.path)}')" class="opacity-0 group-hover:opacity-100 p-0.5 rounded text-zinc-400 hover:text-cyan-400 transition-opacity" title="Scope AI to this folder">
-            <i data-lucide="crosshair" class="size-3"></i>
-          </button>
-          <button onclick="event.stopPropagation(); openComputerFileManagerModal('${escapeHtml(f.path)}')" class="opacity-0 group-hover:opacity-100 p-0.5 rounded text-zinc-400 hover:text-cyan-400 transition-opacity" title="Open in Studio">
-            <i data-lucide="external-link" class="size-3"></i>
-          </button>
-        </div>
+        <button onclick="event.stopPropagation(); setActiveWorkingScopeFromComputer('${escapeHtml(f.path)}')" class="opacity-0 group-hover:opacity-100 text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 hover:text-white transition-opacity shrink-0" title="Use this folder">Use</button>
       </div>
     `;
   }
 
-  // Files list
+  // Files list (calm, minimal: icon + name, Attach on hover)
   const files = data.files || [];
   for (const f of files) {
-    const isMd = f.extension === ".md";
     const isCode = [".py", ".js", ".html", ".json", ".css"].includes(f.extension);
-    const iconColor = isMd ? "text-amber-400" : (isCode ? "text-cyan-400" : "text-zinc-400");
     const iconName = f.is_image ? "image" : (isCode ? "file-code" : "file-text");
 
     html += `
-      <div class="group flex items-center justify-between px-2 py-1 rounded-lg text-[11px] text-zinc-400 hover:text-white hover:bg-surface-800/40 cursor-pointer transition-colors">
-        <div onclick="openComputerFileManagerModal('${escapeHtml(data.current_path)}'); selectCfFile('${escapeHtml(f.path)}')" class="flex items-center gap-1.5 truncate flex-1 pr-1 min-w-0">
-          <i data-lucide="${iconName}" class="size-3 shrink-0 ${iconColor}"></i>
-          <span class="truncate font-mono" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+      <div class="group flex items-center justify-between px-2 py-1 rounded-lg text-[12px] text-zinc-400 hover:text-white hover:bg-white/[0.04] cursor-pointer transition-colors">
+        <div onclick="openComputerFileManagerModal('${escapeHtml(data.current_path)}'); selectCfFile('${escapeHtml(f.path)}')" class="flex items-center gap-2 truncate flex-1 pr-1 min-w-0">
+          <i data-lucide="${iconName}" class="size-3.5 shrink-0 text-zinc-500"></i>
+          <span class="truncate" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
         </div>
-        <div class="flex items-center gap-1 shrink-0">
-          <span class="text-[9px] font-mono text-zinc-500">${escapeHtml(f.size_formatted)}</span>
-          <button onclick="event.stopPropagation(); attachComputerFile('${escapeHtml(f.path)}')" class="opacity-0 group-hover:opacity-100 p-0.5 rounded text-zinc-400 hover:text-brand-400 transition-opacity" title="Attach to Chat">
-            <i data-lucide="paperclip" class="size-2.5"></i>
-          </button>
-        </div>
+        <button onclick="event.stopPropagation(); attachComputerFile('${escapeHtml(f.path)}')" class="opacity-0 group-hover:opacity-100 text-[10px] px-1.5 py-0.5 rounded bg-white/[0.06] text-zinc-300 hover:text-white transition-opacity shrink-0" title="Attach to chat">Attach</button>
       </div>
     `;
   }

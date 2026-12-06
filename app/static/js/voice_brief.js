@@ -315,6 +315,16 @@
       }
       return;
     }
+    // Always prefer Agora when configured so Call Xod uses Agora RTC/ConvoAI instead of
+    // silently falling back to the local laptop mic/tools path.
+    try {
+      const st = await (await fetch("/api/voice-brief/status")).json();
+      if (st && st.configured && typeof window.openVoiceBriefModal === "function") {
+        window.openVoiceBriefModal();
+        setTimeout(() => startVoiceBrief("call"), 220);
+        return;
+      }
+    } catch (_) {}
     if (typeof window.toggleJarvisVoice === "function") {
       window.toggleJarvisVoice();
     } else if (typeof window.openVoiceBriefModal === "function") {

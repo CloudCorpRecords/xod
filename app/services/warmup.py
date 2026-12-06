@@ -47,10 +47,10 @@ async def _warm(spoken: bool = False, delay: float = 0.0) -> None:
     asyncio.ensure_future(web_reader.warm())
     _dirty = False
     try:
+        # Prefill ONLY the router prompt: on single-slot KV-cache servers like Underkeel,
+        # sending a second prompt (such as UNDERSTAND_PROMPT) immediately evicts the
+        # router prompt from the KV cache, turning the next chat turn into a cold prefill.
         await llm_service.prefill(AgenticResearcher.router_messages("hi", [], spoken=spoken))
-        # The follow-up rewrite's instructions too (services/turn_quality.py): short, so both stay cached.
-        from app.services import turn_quality
-        await llm_service.prefill([{"role": "system", "content": turn_quality.UNDERSTAND_PROMPT}, {"role": "user", "content": "Conversation:"}])
     except Exception as e:
         logger.debug(f"warm-up skipped: {e}")
 
@@ -59,9 +59,9 @@ def warm(spoken: bool = False, after_answer: bool = False) -> Dict[str, Any]:
     """spoken: a conversation is starting, so warm the out-loud version of the router prompt. after_answer: an
     answer just finished; get ready for the next question while the person reads."""
     global _last, _task
-    from app.services.llm import llm_service
+    from app.services.llm import llm_service, LOCAL_PROVIDERS
     info = llm_service.get_endpoint_info()
-    if info.get("provider") not in ("lm_studio", "ollama", "xod", "local"):
+    if info.get("provider") not in LOCAL_PROVIDERS:
         return {"warmed": False, "reason": "not a local model"}
     now = time.time()
     if _task and not _task.done():

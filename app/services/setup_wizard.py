@@ -77,7 +77,9 @@ async def _underkeel() -> Dict[str, Any]:
         chat = [m["key"] for m in s.get("models", [])]
         loaded = (s.get("loaded_model") or {}).get("key")
         sizes = {m["key"]: m.get("size_gb") for m in s.get("models", [])}
-        return {"online": True, "models": chat, "loaded": loaded, "sizes": sizes}
+        quants = {m["key"]: m.get("quant") for m in s.get("models", []) if m.get("quant")}
+        return {"online": True, "models": chat, "loaded": loaded, "sizes": sizes,
+                "quants": quants, "execution_path": s.get("execution_path") or None}
     except Exception:
         return {"online": False, "models": [], "loaded": None}
 
@@ -282,6 +284,7 @@ async def _brain_state() -> Dict[str, Any]:
                                    + (note or f"Pick {model} again to load it."))
             else:
                 base["state"] = "not_loaded"
+                base["answering_model"] = None
                 base["headline"] = "Underkeel · nothing loaded"
                 note = _pick_block_note("underkeel", model)
                 base["problem"] = (f"{model} is your pick, but Underkeel has no model loaded. "
@@ -306,6 +309,7 @@ async def _brain_state() -> Dict[str, Any]:
                 base["problem"] = f"Your pick is {model}, but LM Studio has {loaded} loaded."
             else:
                 base["state"] = "not_loaded"
+                base["answering_model"] = None
                 base["headline"] = "LM Studio · nothing loaded"
                 base["problem"] = f"{model} is your pick, but LM Studio has no model loaded."
             return base
@@ -608,7 +612,8 @@ def _merge_engine_choices(choices: List[Dict[str, Any]]) -> List[Dict[str, Any]]
             seen_providers.add(m["provider"])
             engines.append({"provider": m["provider"], "model": m["model"], "engine": m["group"],
                             "loaded": bool(m.get("loaded")), "current": bool(m.get("current")),
-                            "state": m.get("state"), "size_gb": m.get("size_gb")})
+                            "state": m.get("state"), "size_gb": m.get("size_gb"),
+                            "execution_path": m.get("execution_path")})
         row["engines"] = engines
         out.append(row)
     return out
@@ -635,14 +640,20 @@ async def quick() -> Dict[str, Any]:
             device_label = extra.pop("device_label", None) or (
                 "on this computer" if provider in ("underkeel", "lm_studio", "ollama", "xod", "local")
                 else "online")
+            device_id = extra.pop("device_id", None) or (
+                "this_computer" if provider in ("underkeel", "lm_studio", "ollama", "xod", "local")
+                else "online")
         else:
             engine_label = extra.pop("engine_label", None) or (
                 PROVIDER_NAMES.get(provider, provider) if group == "Online" else group)
             device_label = extra.pop("device_label", None) or (
                 "online" if group == "Online" else "on this computer")
+            device_id = extra.pop("device_id", None) or (
+                "online" if group == "Online" else "this_computer")
         out.append({"group": group, "provider": provider, "model": model, "label": label,
                     "current": provider == cur_p and model == cur_m,
                     "engine_label": engine_label, "device_label": device_label,
+                    "device_id": device_id,
                     "base_url": extra.pop("base_url", ""), **extra})
 
     for p in s["cloud_keys"]:
@@ -655,34 +666,69 @@ async def quick() -> Dict[str, Any]:
             # missing / not available while it was working.
             add("Online", p, cur_m, f"{PROVIDER_NAMES.get(p, p)} · {str(cur_m).split('/')[-1]}")
     uk_sizes = s["underkeel"].get("sizes") or {}
+    uk_quants = s["underkeel"].get("quants") or {}
+    uk_exec_path = s["underkeel"].get("execution_path") or None
     for m in s["underkeel"]["models"]:
-        add("Underkeel", "underkeel", m, m, loaded=m == s["underkeel"].get("loaded"),
-            size_gb=uk_sizes.get(m))
+        is_loaded = m == s["underkeel"].get("loaded")
+        # Truthful execution path: ONLY attach when the Underkeel server's live
+        # /api/status actually reports it for the loaded model. Never guess "keel".
+        add("Underkeel", "underkeel", m, m, loaded=is_loaded,
+            size_gb=uk_sizes.get(m),
+            quant=uk_quants.get(m),
+            execution_path=(uk_exec_path if is_loaded else None),
+            runtime_label=("Keel" if (is_loaded and uk_exec_path == "keel")
+                           else ("CPU" if (is_loaded and uk_exec_path == "cpu") else "Underkeel")))
     for m in s["ollama"]["models"]:
-        add("Ollama", "ollama", m, m)
+        add("Ollama", "ollama", m, m, runtime_label="Ollama")
     for m in s["lm_studio"]["models"]:
-        add("LM Studio", "lm_studio", m, m.split("/")[-1], loaded=m == s["lm_studio"].get("loaded"))
+        add("LM Studio", "lm_studio", m, m.split("/")[-1], loaded=m == s["lm_studio"].get("loaded"),
+            runtime_label="LM Studio")
     for m in s["builtin"]:
         if m["downloaded"]:
-            add("Built-in", "xod", m["repo"], m.get("label") or m["repo"].split("/")[-1])
+            add("Built-in", "xod", m["repo"], m.get("label") or m["repo"].split("/")[-1],
+                runtime_label="MLX")
     # Servers you added yourself (model_sources): another device on your
     # network that is actually up and serving joins the picker under its
     # own name, with its address — choosing one serves inference FROM
-    # THAT DEVICE. One that isn't answering isn't offered (it still shows
-    # in AI models with its state). Staying on this computer is simply
-    # picking any of the engines above; nothing here is picked for you.
+    # THAT DEVICE. One that isn't answering is NEVER offered as available
+    # (it still shows in AI models with its state). Running purely local
+    # on this computer is always an equally valid, clearly labeled choice.
+    local_count = sum(1 for c in out if c.get("device_id") == "this_computer")
+    serving_devices: List[Dict[str, Any]] = [{
+        "id": "this_computer",
+        "label": "This computer",
+        "kind": "local",
+        "detail": "Purely local",
+        "online": True,
+        "model_count": local_count,
+        "active": False,
+    }]
     try:
         from app.services import model_sources
         for src in await model_sources.discover():
             if not src.get("online"):
                 continue
-            for m in src.get("models", []):
-                mid = m.get("id") or ""
-                if not mid:
-                    continue
+            valid_models = [m.get("id") or "" for m in src.get("models", []) if m.get("id")]
+            if not valid_models:
+                continue
+            is_net = src.get("where") == "your network"
+            dev_id = f"source:{src.get('source_id') or src['base_url']}" if is_net else "online"
+            if is_net:
+                serving_devices.append({
+                    "id": dev_id,
+                    "label": src["name"],
+                    "kind": "network",
+                    "detail": "On your network",
+                    "base_url": src["base_url"],
+                    "online": True,
+                    "model_count": len(valid_models),
+                    "active": False,
+                })
+            for mid in valid_models:
                 add(src["name"], src["provider"], mid, mid,
                     base_url=src["base_url"], engine_label=src["name"],
-                    device_label=(f"on {src['name']}" if src.get("where") == "your network"
+                    device_id=dev_id,
+                    device_label=(f"on {src['name']}" if is_net
                                   else (src.get("where") or "")),
                     current=(src["provider"] == cur_p and mid == cur_m
                              and src["base_url"] == (settings.llm_base_url or "")))
@@ -707,9 +753,22 @@ async def quick() -> Dict[str, Any]:
         pass
     _annotate_choice_states(out, s.get("brain") or {}, queued, blocked)
     out = _merge_engine_choices(out)
+    # Recompute local model count after engine merging so the badge reflects visible rows.
+    serving_devices[0]["model_count"] = sum(
+        1 for c in out if c.get("device_id") == "this_computer" and not c.get("missing")
+    )
+    cur_choice = next((c for c in out if c.get("current")), None)
+    known_dev_ids = {d["id"] for d in serving_devices}
+    active_device = (
+        cur_choice["device_id"]
+        if cur_choice and cur_choice.get("device_id") in known_dev_ids
+        else "this_computer"
+    )
+    for d in serving_devices:
+        d["active"] = d["id"] == active_device
     return {"choices": out, "brain": s.get("brain"), "keys": secret_store.health(), "lm_studio_online": s["lm_studio"]["online"],
             "ollama_online": s["ollama"]["online"], "underkeel_online": s["underkeel"]["online"],
-            "chosen_by": chosen_by()}
+            "chosen_by": chosen_by(), "serving_devices": serving_devices, "active_device": active_device}
 
 
 CHOSEN_BY_KEY = "model_chosen_by"

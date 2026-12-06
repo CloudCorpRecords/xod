@@ -338,12 +338,9 @@ def compact_line(manifest: Optional[Dict[str, Any]] = None) -> str:
     """One short line of the same facts for the fast-lane router prompt."""
     m = manifest or cached_manifest()
     keyed = [p["name"] for p in m["providers"] if p["keyed"]]
-    unkeyed = [p["name"] for p in m["providers"] if not p["keyed"]]
-    return (f"Your own setup, checked just now: web search is served by {m['search']['preferred_label']}; "
-            f"keys saved here: {', '.join(keyed) if keyed else 'none'}; "
-            f"no key saved: {', '.join(unkeyed) if unkeyed else 'none'}. "
-            "If the person asks what you can do, or whether you have a tool, a key, a provider or a device, "
-            "answer from these facts, never from a guess.")
+    return (f"Setup: web search is served by {m['search']['preferred_label']}; "
+            f"keys saved: {', '.join(keyed) if keyed else 'none'} (all others unkeyed). "
+            "Answer setup/key questions from these facts, never from a guess.")
 
 
 def grounding_rules(manifest: Optional[Dict[str, Any]] = None) -> str:

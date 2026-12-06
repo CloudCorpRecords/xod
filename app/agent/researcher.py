@@ -274,159 +274,6 @@ class AgenticResearcher:
         # -------------------------------------------------------------
         yield {"type": "status", "content": "Thinking…"}
 
-        system_prompt = self.system_prompt
-        try:
-            from app.services import user_memory
-            about = user_memory.core_note()
-            if about:
-                system_prompt += "\n\n" + about + user_memory.relevant_note(user_query or "")
-            recent_ctx = user_memory.recent_chats_note(exclude_session_id=session_id or "")
-            if recent_ctx:
-                system_prompt += recent_ctx
-            from app.services import remote_devices
-            hd_note = remote_devices.home_device_note()
-            if hd_note:
-                system_prompt += hd_note
-        except Exception:
-            pass
-        try:
-            from app.services.system_control import system_control_service
-            # ps and lsof run here: off the event loop, or every research turn (twelve at once under load) froze the
-            # whole server for up to 1.5 s (live, load test, 2026-11-04: a stall watchdog caught it here).
-            profile, telem = await asyncio.to_thread(
-                lambda: (system_control_service.get_computer_profile(), system_control_service.get_system_telemetry()))
-            current_cwd = active_workspace_path or profile.get("current_working_directory") or os.getcwd()
-            system_prompt += f"""
-
-[PERSISTENT COMPUTER HOST ENVIRONMENT]
-- Machine Host: {profile.get('host_os')} ({profile.get('arch')})
-- Computer ID: {profile.get('computer_id')}
-- Current Working Directory: {current_cwd}
-- RAM: {telem.get('memory', {}).get('used_gb')} GB used of {telem.get('memory', {}).get('total_gb')} GB
-- CPU 1m Load: {telem.get('cpu_load', {}).get('1m')}
-
-You have direct non-intrusive access to control this computer in the background:
-- `computer_run_command`: Run shell commands in the persistent working directory without focus stealing.
-- `computer_find_files`: Instantly search across the entire Mac via Spotlight (`mdfind`) for any file or folder.
-- `computer_manage_file`: Safely move, copy, make directories, or move files to macOS Trash (recoverable).
-- `computer_inspect_port`: Check which process and PID is listening on any port (3000, 8000, etc.).
-- `computer_kill_process`: Terminate any stuck process by PID.
-- `computer_clipboard`: Read or write the system clipboard (`pbpaste`/`pbcopy`).
-- `computer_start_job` / `computer_list_jobs` / `computer_stop_job`: Run and monitor background daemons.
-- `computer_wait_for`: Wait until a job finishes or prints something, a file appears, a port opens, or a URL responds.
-- `computer_check_job`: See a background job's status and the output since you last looked.
-- `computer_inspect_system`: What's running now: the programs using the most CPU and memory, RAM, disk space, CPU load, local IP address.
-- `computer_reveal_finder`: Reveal files or directories in Finder.
-- `browser_navigate`: Navigate to any URL live via Chrome CDP. Automatically returns top interactive elements with Set-of-Marks numeric tags (`[1]`, `[2]`), detected forms, headings, text snippet, and screenshot. You can act on numeric indices immediately!
-- `browser_smart_inspect`: Instant multimodal inspection returning Set-of-Marks tags, forms, headings, text, and screenshot in a single call.
-- `browser_dismiss_overlays`: Intelligently dismiss cookie banners, GDPR consent notices, newsletter modals, and blocking overlays.
-- `remote_device`: Access and operate on any of the user's other devices over Tailscale or SSH (`list`, `run`, `launch_gui`, `inspect`, `read_file`, `save`). Uses multiplexed SSH, hostname-first host keys, custom ports/jump hosts, route failover, and Windows interactive scheduled tasks (`launch_gui`) so remote desktop apps stay alive after SSH exits.
-
-[VERIFICATION & SAFETY DISCIPLINE]
-- Read back at the destination before claiming completion (e.g., verify Sent folder for ambiguous email sends instead of blindly resending duplicates; follow redirects to the final destination when checking outbound links).
-- Never ask the user to type passwords or bypass genuine human stops (payments, contracts/DocuSign, HR/payroll, government ID/face verification); prefer already signed-in browser sessions.
-- `browser_observe`: Scan visible interactive elements with numeric Set-of-Marks IDs (`[1]`, `[2]`, ...).
-- `browser_interact`: Deterministically click, type, hover, select, or check elements by numeric Set-of-Marks `index`, CSS `selector`, or `text_target`. Automatically re-indexes if DOM changed.
-- `browser_extract_data`: Stagehand-style structured data extraction primitive. Synthesizes clean structured JSON entities (lists, tables, pricing) from the page according to an extraction instruction.
-- `browser_fill_form`: Fill multi-field forms in a single batch turn by field label, placeholder, name, id, index, or type, handling text, selects, and checkboxes.
-- `browser_press_key`: Send key presses (Enter, Escape, Tab, ArrowDown, etc.) to the page or target element.
-- `browser_hover`: Hover over elements by index or selector to trigger dropdowns, tooltips, or hover menus.
-- `browser_set_visibility`: Toggle between silent background headless Chrome (`headless=True`) and visible native desktop Chrome on macOS (`headless=False`) so the user can observe live or solve CAPTCHAs.
-- `browser_snoop_network`: Capture intercepted background fetch/XHR API responses and JSON payloads directly from SPAs.
-- `browser_manage_cookies`: Inspect, set, or clear cookies via Chrome DevTools Protocol.
-- `browser_manage_tabs`: List open tabs, open a new tab, switch tabs by ID, or close tabs.
-- `browser_wait_for`: Poll until an element selector, body text, URL pattern, or network idle (>1s without API activity) is ready.
-- `browser_export_pdf`: Export the active page to a high-resolution PDF document saved to the workspace.
-- `browser_upload_file`: Attach local files to an <input type="file"> element via CDP without native OS file dialogues.
-- `browser_get_downloads`: Inspect files downloaded into the browser sandbox folder.
-- `browser_extract_ax_tree`: Extract the semantic Accessibility (AX) Tree hierarchy for structured reasoning on complex SPAs.
-- `browser_snapshot`: Capture a live visual screenshot of the current browser page, optionally with Set-of-Marks overlays (`overlay_som=True`) or full-page (`full_page=True`).
-- `scan_live_job_firehose`: Scan verified live requisitions across Ashby, Greenhouse, Lever, and job boards.
-- `media_download_youtube`: Downloads YouTube videos (MP4) or extracts audio songs (MP3 at 192kbps) directly into macOS ~/Downloads folder. Call this whenever the user asks to get, download, or rip a song, music, or video.
-
-[EMBODIED WEB ACTION & APPLICATION PRINCIPLES]
-You have FULL embodied agency with Chrome CDP access (port 9228) and host computer controls.
-STRICLY FORBIDDEN: NEVER output canned AI refusals ("As an AI, I cannot physically submit job applications on your behalf", "I cannot click buttons", or "I am only a ghostwriter").
-When asked to apply for jobs or interact with portals, navigate directly via `browser_navigate`, auto-dismiss popups via `browser_dismiss_overlays`, inspect elements, search local resume files with `computer_find_files`, and map form inputs with `browser_fill_form`.
-When asked to download or get a song or video from YouTube, call `media_download_youtube` with format_type='audio' (for songs/music) or 'video' (for videos).
-
-When the user asks in natural language to perform computer actions or browse the web, immediately translate their intent into the appropriate computer or browser tool. Explain findings clearly and format code/output cleanly.
-"""
-        except Exception:
-            pass
-        from app import platform_info
-        if platform_info.WINDOWS:
-            system_prompt = platform_info.localize(system_prompt) + "\n\n" + platform_info.SHELL_NOTE
-
-        # What this Xod has and does not have (services/capability_manifest.py): keyed providers,
-        # the search provider that actually serves, the registered tools, family and phones, the
-        # vault. Sessions answer questions about their own setup from this checked list.
-        try:
-            from app.services import capability_manifest
-            system_prompt += "\n\n" + capability_manifest.summary_text()
-        except Exception:
-            pass
-        if system_extra:
-            # Standing context for this run only, supplied by the caller (a
-            # queued task's framing and grounding rules, services/task_queue.py).
-            # It rides in the system prompt, never in the person's message:
-            # routing, the sentinel and delivery read that message as the
-            # person's own words.
-            system_prompt += "\n\n" + system_extra
-
-        if active_workspace_path:
-            system_prompt += f"""
-
-[ACTIVE CONTROLLED WORKSPACE SCOPE]
-The user is working inside and has focused the AI on this local workspace directory:
-Target Folder: {active_workspace_path}
-
-You have dedicated filesystem tools for this folder:
-- fs_list_workspace_files: Explore directory structure, subfolders, and files in this folder.
-- fs_read_workspace_file: Read source code, documentation (README), configs (package.json, pyproject.toml, requirements.txt), or notes.
-- fs_write_workspace_file: Create, edit, or write code, dossiers, architecture docs, or scripts into this folder.
-- fs_search_workspace: Search for keywords, class names, or symbols across all files in this folder.
-
-When the user asks to inspect, audit, explain, write, or refactor code/files in this project, use these tools autonomously to inspect the directory and produce accurate, real-world findings.
-"""
-
-        # Auto-Recall relevant long-term memories from persistent vector vault
-        try:
-            from app.services.memory_service import memory_service
-            from app.agent.prompts import format_memory_context
-
-            query_for_mem = user_query.strip()
-            if query_for_mem and len(query_for_mem) >= 3 and not self._is_conversational_greeting(query_for_mem):
-                recalled_memories = await memory_service.search_memories_async(query=query_for_mem, limit=3)
-                if recalled_memories:
-                    mem_block = format_memory_context(recalled_memories)
-                    if mem_block:
-                        system_prompt += f"\n\n{mem_block}\n"
-                        yield {
-                            "type": "evidence_update",
-                            "key": "long_term_memories",
-                            "data": {
-                                "recalled_count": len(recalled_memories),
-                                "memories": [
-                                    {
-                                        "id": m["id"],
-                                        "title": m["title"],
-                                        "category": m["category"],
-                                        "score": round(m.get("relevance_score", 0), 2)
-                                    }
-                                    for m in recalled_memories
-                                ]
-                            }
-                        }
-        except Exception as e:
-            logger.debug(f"Memory auto-recall skipped: {e}")
-
-        # Maintain true multi-turn conversation thread for native Thinking in Tools
-        conversation_thread: List[Dict[str, Any]] = [
-            {"role": "system", "content": system_prompt},
-            *messages
-        ]
-
         route_query = user_query
         if "\nYOUR STEP NOW" in (user_query or ""):
             _after_step = user_query.split("\nYOUR STEP NOW", 1)[1]
@@ -577,6 +424,147 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
         # STEP 1: NEURAL DELIBERATION & FIRST-PRINCIPLES DECISION
         # -------------------------------------------------------------
         yield {"type": "status", "content": "Planning…"}
+
+        # Build the full planner system_prompt and conversation_thread ONLY when
+        # a turn actually enters the planner (not on fast-lane or deterministic
+        # routes, which never use system_prompt or conversation_thread).
+        system_prompt = self.system_prompt
+        try:
+            from app.services import user_memory
+            about = user_memory.core_note()
+            if about:
+                system_prompt += "\n\n" + about + user_memory.relevant_note(user_query or "")
+            recent_ctx = user_memory.recent_chats_note(exclude_session_id="")
+            if recent_ctx:
+                system_prompt += recent_ctx
+            from app.services import remote_devices
+            hd_note = remote_devices.home_device_note()
+            if hd_note:
+                system_prompt += hd_note
+        except Exception:
+            pass
+        try:
+            from app.services.system_control import system_control_service
+            profile, telem = await asyncio.to_thread(
+                lambda: (system_control_service.get_computer_profile(), system_control_service.get_system_telemetry()))
+            current_cwd = active_workspace_path or profile.get("current_working_directory") or os.getcwd()
+            system_prompt += f"""
+
+[PERSISTENT COMPUTER HOST ENVIRONMENT]
+- Machine Host: {profile.get('host_os')} ({profile.get('arch')})
+- Computer ID: {profile.get('computer_id')}
+- Current Working Directory: {current_cwd}
+- RAM: {telem.get('memory', {}).get('used_gb')} GB used of {telem.get('memory', {}).get('total_gb')} GB
+- CPU 1m Load: {telem.get('cpu_load', {}).get('1m')}
+
+You have direct non-intrusive access to control this computer in the background:
+- `computer_run_command`: Run shell commands in the persistent working directory without focus stealing.
+- `computer_find_files`: Instantly search across the entire Mac via Spotlight (`mdfind`) for any file or folder.
+- `computer_manage_file`: Safely move, copy, make directories, or move files to macOS Trash (recoverable).
+- `computer_inspect_port`: Check which process and PID is listening on any port (3000, 8000, etc.).
+- `computer_kill_process`: Terminate any stuck process by PID.
+- `computer_clipboard`: Read or write the system clipboard (`pbpaste`/`pbcopy`).
+- `computer_start_job` / `computer_list_jobs` / `computer_stop_job`: Run and monitor background daemons.
+- `computer_wait_for`: Wait until a job finishes or prints something, a file appears, a port opens, or a URL responds.
+- `computer_check_job`: See a background job's status and the output since you last looked.
+- `computer_inspect_system`: What's running now: the programs using the most CPU and memory, RAM, disk space, CPU load, local IP address.
+- `computer_reveal_finder`: Reveal files or directories in Finder.
+- `browser_navigate`: Navigate to any URL live via Chrome CDP. Automatically returns top interactive elements with Set-of-Marks numeric tags (`[1]`, `[2]`), detected forms, headings, text snippet, and screenshot. You can act on numeric indices immediately!
+- `browser_smart_inspect`: Instant multimodal inspection returning Set-of-Marks tags, forms, headings, text, and screenshot in a single call.
+- `browser_dismiss_overlays`: Intelligently dismiss cookie banners, GDPR consent notices, newsletter modals, and blocking overlays.
+- `remote_device`: Access and operate on any of the user's other devices over Tailscale or SSH (`list`, `run`, `launch_gui`, `inspect`, `read_file`, `save`). Uses multiplexed SSH, hostname-first host keys, custom ports/jump hosts, route failover, and Windows interactive scheduled tasks (`launch_gui`) so remote desktop apps stay alive after SSH exits.
+
+[VERIFICATION & SAFETY DISCIPLINE]
+- Read back at the destination before claiming completion (e.g., verify Sent folder for ambiguous email sends instead of blindly resending duplicates; follow redirects to the final destination when checking outbound links).
+- Never ask the user to type passwords or bypass genuine human stops (payments, contracts/DocuSign, HR/payroll, government ID/face verification); prefer already signed-in browser sessions.
+- `browser_observe`: Scan visible interactive elements with numeric Set-of-Marks IDs (`[1]`, `[2]`, ...).
+- `browser_interact`: Deterministically click, type, hover, select, or check elements by numeric Set-of-Marks `index`, CSS `selector`, or `text_target`. Automatically re-indexes if DOM changed.
+- `browser_extract_data`: Stagehand-style structured data extraction primitive. Synthesizes clean structured JSON entities (lists, tables, pricing) from the page according to an extraction instruction.
+- `browser_fill_form`: Fill multi-field forms in a single batch turn by field label, placeholder, name, id, index, or type, handling text, selects, and checkboxes.
+- `browser_press_key`: Send key presses (Enter, Escape, Tab, ArrowDown, etc.) to the page or target element.
+- `browser_hover`: Hover over elements by index or selector to trigger dropdowns, tooltips, or hover menus.
+- `browser_set_visibility`: Toggle between silent background headless Chrome (`headless=True`) and visible native desktop Chrome on macOS (`headless=False`) so the user can observe live or solve CAPTCHAs.
+- `browser_snoop_network`: Capture intercepted background fetch/XHR API responses and JSON payloads directly from SPAs.
+- `browser_manage_cookies`: Inspect, set, or clear cookies via Chrome DevTools Protocol.
+- `browser_manage_tabs`: List open tabs, open a new tab, switch tabs by ID, or close tabs.
+- `browser_wait_for`: Poll until an element selector, body text, URL pattern, or network idle (>1s without API activity) is ready.
+- `browser_export_pdf`: Export the active page to a high-resolution PDF document saved to the workspace.
+- `browser_upload_file`: Attach local files to an <input type="file"> element via CDP without native OS file dialogues.
+- `browser_get_downloads`: Inspect files downloaded into the browser sandbox folder.
+- `browser_extract_ax_tree`: Extract the semantic Accessibility (AX) Tree hierarchy for structured reasoning on complex SPAs.
+- `browser_snapshot`: Capture a live visual screenshot of the current browser page, optionally with Set-of-Marks overlays (`overlay_som=True`) or full-page (`full_page=True`).
+- `scan_live_job_firehose`: Scan verified live requisitions across Ashby, Greenhouse, Lever, and job boards.
+- `media_download_youtube`: Downloads YouTube videos (MP4) or extracts audio songs (MP3 at 192kbps) directly into macOS ~/Downloads folder. Call this whenever the user asks to get, download, or rip a song, music, or video.
+
+[EMBODIED WEB ACTION & APPLICATION PRINCIPLES]
+You have FULL embodied agency with Chrome CDP access (port 9228) and host computer controls.
+STRICLY FORBIDDEN: NEVER output canned AI refusals ("As an AI, I cannot physically submit job applications on your behalf", "I cannot click buttons", or "I am only a ghostwriter").
+When asked to apply for jobs or interact with portals, navigate directly via `browser_navigate`, auto-dismiss popups via `browser_dismiss_overlays`, inspect elements, search local resume files with `computer_find_files`, and map form inputs with `browser_fill_form`.
+When asked to download or get a song or video from YouTube, call `media_download_youtube` with format_type='audio' (for songs/music) or 'video' (for videos).
+
+When the user asks in natural language to perform computer actions or browse the web, immediately translate their intent into the appropriate computer or browser tool. Explain findings clearly and format code/output cleanly.
+"""
+        except Exception:
+            pass
+        from app import platform_info
+        if platform_info.WINDOWS:
+            system_prompt = platform_info.localize(system_prompt) + "\n\n" + platform_info.SHELL_NOTE
+        try:
+            from app.services import capability_manifest
+            system_prompt += "\n\n" + capability_manifest.summary_text()
+        except Exception:
+            pass
+        if system_extra:
+            system_prompt += "\n\n" + system_extra
+        if active_workspace_path:
+            system_prompt += f"""
+
+[ACTIVE CONTROLLED WORKSPACE SCOPE]
+The user is working inside and has focused the AI on this local workspace directory:
+Target Folder: {active_workspace_path}
+
+You have dedicated filesystem tools for this folder:
+- fs_list_workspace_files: Explore directory structure, subfolders, and files in this folder.
+- fs_read_workspace_file: Read source code, documentation (README), configs (package.json, pyproject.toml, requirements.txt), or notes.
+- fs_write_workspace_file: Create, edit, or write code, dossiers, architecture docs, or scripts into this folder.
+- fs_search_workspace: Search for keywords, class names, or symbols across all files in this folder.
+
+When the user asks to inspect, audit, explain, write, or refactor code/files in this project, use these tools autonomously to inspect the directory and produce accurate, real-world findings.
+"""
+        try:
+            from app.services.memory_service import memory_service
+            from app.agent.prompts import format_memory_context
+
+            query_for_mem = user_query.strip()
+            if query_for_mem and len(query_for_mem) >= 3 and not self._is_conversational_greeting(query_for_mem):
+                recalled_memories = await memory_service.search_memories_async(query=query_for_mem, limit=3)
+                if recalled_memories:
+                    mem_block = format_memory_context(recalled_memories)
+                    if mem_block:
+                        system_prompt += f"\n\n{mem_block}\n"
+                        yield {
+                            "type": "evidence_update",
+                            "key": "long_term_memories",
+                            "data": {
+                                "recalled_count": len(recalled_memories),
+                                "memories": [
+                                    {
+                                        "id": m["id"],
+                                        "title": m["title"],
+                                        "category": m["category"],
+                                        "score": round(m.get("relevance_score", 0), 2)
+                                    }
+                                    for m in recalled_memories
+                                ]
+                            }
+                        }
+        except Exception as e:
+            logger.debug(f"Memory auto-recall skipped: {e}")
+
+        conversation_thread: List[Dict[str, Any]] = [
+            {"role": "system", "content": system_prompt},
+            *messages
+        ]
 
         prior_messages = messages[:-1] if len(messages) > 1 else []
         deliberation = None
@@ -1615,26 +1603,17 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                                r"site|url|https?|research|compare|reviews?|today'?s|current)\b", re.I)
 
     ROUTER_PROMPT = (
-        "You are Xod, a helpful assistant on the user's Mac. Decide how to answer the user's latest message, "
-        "and reply in exactly one of these three ways.\n\n"
-        "1. SEARCH when the answer depends on facts that change or that you may not know exactly: news, anything "
-        "'latest', 'current' or 'right now', prices and plans, comparing products or services, reviews and "
-        "recommendations, people, companies, sports, weather, events and dates. When in doubt, search. "
-        "Reply with one line only:\nSEARCH: <search query> | <optional second search query>\n\n"
-        "2. TOOLS when it needs the user's files, apps or accounts, operating a website, or making images or video. "
-        "Reply with the one word:\nTOOLS\n\n"
-        "3. Otherwise answer it yourself right away: directly and briefly (a few sentences), in Markdown. This "
-        "includes questions about your past chats and your own work when the message comes with notes from your "
-        "memory or your task list: answer from those notes (say when things happened), don't search the web. "
-        "A question about the user's own day, work, files, projects or devices, or about this computer (its apps, "
-        "what's installed or signed in, what's running), that came with no such notes is TOOLS: you can look, so "
-        "never search the web for it and never guess.\n\n"
+        "You are Xod on the user's Mac. Reply in exactly one of three ways:\n"
+        "1. SEARCH only when the answer needs live or external facts (news, prices, comparisons, sports, weather, people, companies, events). "
+        "Reply with one line only:\nSEARCH: <query> | <optional second query>\n"
+        "2. TOOLS only when it needs the user's files, apps, accounts, computer state, websites, or images/video "
+        "(or the user's own day/projects with no memory notes):\nTOOLS\n"
+        "3. Otherwise answer it yourself right away: directly and briefly (a few sentences), in Markdown. "
+        "Answer math, definitions, coding, writing, and questions with memory/task notes directly — never search.\n\n"
         "Examples:\n"
-        "User: Compare the pricing of Figma and Sketch\nSEARCH: Figma pricing plans | Sketch pricing plans\n"
-        "User: who won the Lakers game last night\nSEARCH: Lakers game result last night\n"
+        "User: Compare Figma and Sketch pricing\nSEARCH: Figma pricing | Sketch pricing\n"
         "User: tidy up my downloads folder\nTOOLS\n"
-        "User: explain recursion simply\nRecursion is when a function solves a problem by calling itself on a smaller "
-        "piece of it, until the piece is small enough to answer directly.")
+        "User: explain recursion simply\nRecursion is when a function calls itself on a smaller piece of a problem until it can answer directly.")
 
     # Clearly about facts that change: search without asking the model (small models answer these
     # from memory). Only for self-contained questions; "how much is it?" needs the conversation.
@@ -1661,6 +1640,16 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         r"^\s*(?:(?:now|also|and|then|ok(?:ay)?|please|can you|could you)[\s,]+)*(?:add|append|insert|delete|remove|rename|move|put|"
         r"change|edit|update|replace|undo|copy|paste|save|fix|clear|empty|sort)\b.{0,50}?\b(?:it|that|this|them|those|these|the (?:file|folder|"
         r"line|list|text|note|document|item|entry|row|column))\b", re.I | re.S)
+
+    # Fast prefix check: could the opening of an answer plausibly match _CLAIMS_DONE_RE?
+    # Only when it can do we buffer up to 90 chars before streaming; otherwise we stream immediately.
+    _MAYBE_CLAIMS_DONE_START_RE = re.compile(
+        r"^\W*(?:(?:ok(?:ay)?|done|sure|great|alright|all set)\W+)?"
+        r"(?:i(?:'ve|\s*(?:'ve|have|just|added|appended|created|made|deleted|removed|moved|saved|renamed|updated|"
+        r"written|wrote|copied|trashed|sent|scheduled|set|installed|uninstalled|opened|closed|changed|edited|"
+        r"inserted|organi[sz]ed|zipped|downloaded|put)\b)|it(?:'s|\s+has)\s+been\b|this\s+has\s+been\b|(?:the|your)\s+)",
+        re.I,
+    )
 
     ROUTER_PROMPT_SPOKEN = None   # set below: the same prompt, answering out loud
 
@@ -1720,12 +1709,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                    "data": {"memories": [{"when": r["when"], "title": r["title"], "kind": r["kind_label"], "session_id": r["session_id"]}
                                          for r in res]}}
         # Its own notebook: something it read up on by itself because it wasn't sure (services/curiosity.py).
-        try:
-            from app.services import curiosity
-            known = await asyncio.wait_for(curiosity.knowledge(query, k=2), 4)
-        except Exception as e:
-            logger.debug(f"notebook: {e}")
-            known = []
+        # Skip embedding lookup on greetings or trivial short queries (< 3 words) to avoid pre-answer latency.
+        known = []
+        if query and len(query.split()) >= 3:
+            try:
+                from app.services import curiosity
+                known = await asyncio.wait_for(curiosity.knowledge(query, k=2), 1.5)
+            except Exception as e:
+                logger.debug(f"notebook: {e}")
+                known = []
         if known:
             yield {"type": "tool_call", "name": "notebook_search", "args": {"query": query}, "id": "notebook"}
             yield {"type": "tool_result", "name": "notebook_search", "id": "notebook",
@@ -1793,9 +1785,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
     def _router_thinks() -> bool:
         try:
             from app.services.storage import get_setting
-            return get_setting("router_think", "on") != "off"
+            val = get_setting("router_think", "")
+            if val in ("on", "off"):
+                return val == "on"
+            # On local models, skipping router thinking avoids multi-second <think>
+            # stalls before the first visible token; cloud models keep thinking on.
+            from app.services.llm import llm_service, LOCAL_PROVIDERS
+            return llm_service.get_endpoint_info().get("provider") not in LOCAL_PROVIDERS
         except Exception:
-            return True
+            return False
 
     async def _stream_fast_lane(self, query: str, messages: List[Dict[str, Any]],
                                 evidence_board: EvidenceBoard) -> AsyncGenerator[Dict[str, Any], None]:
@@ -1836,7 +1834,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             async for ch in stream:
                 kind = ch.get("type")
                 if kind == "error":
-                    yield {"type": "_fast_declined"}
+                    # The model itself failed (memory budget refused, missing key, server off):
+                    # surface the error once and stop — declining to the planner would waste
+                    # seconds rebuilding the planner prompt only to hit the exact same error.
+                    yield ch
+                    yield {"type": "done"}
                     return
                 if kind != "content":
                     continue
@@ -1866,20 +1868,27 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 else:
                     answer += tok
                     held += tok
-                    # The opening waits until it can be checked: "I've added the line to your todo.txt" with no tool
-                    # run is a made-up action. Then the planner does it for real (nothing has been shown yet).
+                    # The opening waits only when it could plausibly be a made-up tool completion
+                    # ("I've added the line to your todo.txt"). Normal answers stream immediately
+                    # once the first ~16 chars (or first word) rule out an action claim.
                     if not shown:
-                        if len(answer) < 90:
+                        maybe_claim = bool(self._MAYBE_CLAIMS_DONE_START_RE.match(answer))
+                        if maybe_claim:
+                            if len(answer) < 90:
+                                continue
+                            if self._CLAIMS_DONE_RE.search(answer[:200]):
+                                mode = "tools"
+                                break
+                            shown = True
+                        elif len(answer) >= 16 or " " in answer or "\n" in answer:
+                            shown = True
+                        else:
                             continue
-                        if self._CLAIMS_DONE_RE.search(answer[:200]):
-                            mode = "tools"
-                            break
-                        shown = True
-                    # The last few characters wait a moment: small models sometimes end an answer with the word
+                    # The last 6 characters wait a moment: small models sometimes end an answer with the word
                     # "TOOLS" (the router's other choice), which must not reach the page.
-                    if len(held) > 8:
-                        yield {"type": "content", "content": held[:-8]}
-                        held = held[-8:]
+                    if len(held) > 6:
+                        yield {"type": "content", "content": held[:-6]}
+                        held = held[-6:]
         finally:
             await stream.aclose()
             if prefetch is not None and mode != "search" and not (mode is None and re.sub(r"^[\s*`#>_]+", "", head).upper().startswith("SEARCH")):
@@ -2152,6 +2161,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         r"cancel (?:my )?(?:subscription|order|account)|go to|open|navigate to|browse)\b",
         re.I,
     )
+
     # Browser missions need a concrete site; general research questions stay with web search.
     _WEB_CONTEXT_RE = re.compile(
         r"https?://|localhost(?::\d+)?|\b[a-z0-9-]+\.(?:com|io|ai|co|org|net|dev|app|shop|store)\b|"
@@ -2160,6 +2170,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         r"reddit|twitter|x\.com|facebook|instagram|youtube|github|airbnb|booking|expedia|craigslist|zillow|opentable)\b",
         re.I,
     )
+
     _DEPTH_RE = re.compile(r"\b(deep[- ]?dive|in[- ]depth|thorough(ly)?|think (it )?(through|carefully|hard)|step by step|detailed analysis)\b", re.I)
     _QUESTION_RE = re.compile(r"^\s*(how|what|why|when|should|is|are|does|do i|explain|tell me)\b", re.I)
     _CONFIRM_RE = re.compile(r"\b(submit it|send it|go ahead|yes|yep|approve[d]?|confirm(ed)?|do it|ship it)\b", re.I)
@@ -3311,12 +3322,11 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
         except Exception as e:
             logger.error(f"Deliberation error: {e}" + (f" (the model said: {model_error})" if model_error else ""))
             if model_error:
-                # The model itself failed (not running, not installed, missing API key...): yield an error event
-                # so task_queue and orchestrator record the failure instead of marking the step completed.
+                # The model itself failed (not running, not installed, missing API key, memory budget):
+                # yield the error event once and return; run_research_stream sees deliberation=None
+                # with deliberation_error set and finishes cleanly without duplicating the error text
+                # as a content chunk.
                 yield {"type": "error", "content": model_error}
-                yield {"type": "deliberation_complete", "deliberation": {
-                    "thought": "", "decision": "direct_answer", "plan_title": "", "plan_steps": [], "task_focus": "general",
-                    "is_swarm": False, "direct_response": model_error}}
                 return
             if self._LOCAL_ACTION_RE.search(query or ""):
                 # Something to do on this computer: searching the web for it would only describe how to do it.

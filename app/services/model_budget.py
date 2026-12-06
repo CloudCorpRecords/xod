@@ -213,6 +213,8 @@ class ModelBudgetRefused(RuntimeError):
                 who = (f"{blockers[0]['model']} is still loading"
                        if blockers else "Another load is still in progress")
                 msg += f" It is queued as waiting for memory while {who}."
+            elif "transient" in d:
+                msg += " Pick a smaller model, or free memory or raise the local memory cap in Settings → AI model."
             else:
                 msg += " It is queued as waiting for memory."
         super().__init__(msg)

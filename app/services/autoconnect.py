@@ -252,7 +252,12 @@ def rank(servers: List[Dict[str, Any]], budget_gb: float) -> List[Dict[str, Any]
         for m in s["models"]:
             size = m.get("size_gb") or 0
             fits = not size or size + 2.5 <= budget_gb
-            score = (m.get("tools") is not False) * 4 + fits * 2 + (s.get("loaded") == m["id"]) * 1
+            score = (
+                (m.get("tools") is not False) * 4
+                + fits * 2
+                + (s["provider"] == "underkeel" and fits) * 2
+                + (s.get("loaded") == m["id"]) * 1
+            )
             # A model tested on this computer (services/model_scores.py) ranks by its score among equals.
             measured = (tested.get(f"{s['provider']}:{m['id']}") or {}).get("score") or 0
             out.append({"provider": s["provider"], "server": s["name"], "base_url": s["base_url"], "model": m["id"],
@@ -279,6 +284,12 @@ async def _usable(provider: str, model: str, servers: List[Dict[str, Any]]) -> O
         from app.services.ollama_context import _same
         if not any(_same(model, {"name": m["id"]}) for m in s["models"]):
             return f"{model} isn't installed in Ollama"
+    elif provider == "underkeel":
+        from app.services.llm import underkeel_base_name
+        want = underkeel_base_name(model).lower()
+        have = {underkeel_base_name(m["id"]).lower() for m in s["models"]}
+        if have and want not in have:
+            return f"{model} isn't available in {s['name']}"
     elif model not in [m["id"] for m in s["models"]] and s["models"]:
         return f"{model} isn't available in {s['name']}"
     return None
@@ -365,7 +376,10 @@ async def check() -> Dict[str, Any]:
                          "Add a cloud API key in Settings → AI model, or turn on \"Allow local inference\" there.")
             if provider in ("ollama", "lm_studio", "local", "xod"):
                 problem = problem or "No model is connected yet"
-        elif problem or never_chosen:
+        elif problem or (never_chosen and problem is not None):
+            # Only auto-switch when the current pick actually has a problem (not when the
+            # default Underkeel/phi4:mini is already up and usable!). And never override
+            # a user's own pick (mine is False whenever chosen_by() == "you").
             best = next((r for r in ranked if r["tools"] is not False and r["fits"]), ranked[0] if ranked else None)
             if best and mine and (best["provider"], best["model"]) != (provider, model):
                 res = setup_wizard.choose(best["provider"], best["model"], best["base_url"], how="auto")

@@ -624,7 +624,7 @@ class LLMService:
         m = model or settings.llm_model
 
         if provider == "lm_studio":
-            base_url = settings.llm_base_url or "http://localhost:1234/v1"
+            base_url = settings.llm_base_url if settings.llm_provider == "lm_studio" and settings.llm_base_url else "http://localhost:1234/v1"
             api_key = "lm-studio"
             cand = model or settings.llm_model
             if not cand or cand.startswith("accounts/") or cand.startswith("gpt-") or cand.startswith("claude-") or "fireworks" in cand:
@@ -647,7 +647,7 @@ class LLMService:
             else:
                 m = cand
         elif provider == "ollama":
-            base_url = settings.llm_base_url or "http://localhost:11434/v1"
+            base_url = settings.llm_base_url if settings.llm_provider == "ollama" and settings.llm_base_url else "http://localhost:11434/v1"
             api_key = "ollama"
             m = model or settings.llm_model or "llama3.1"
         elif provider in ("local", "custom"):
@@ -942,6 +942,7 @@ class LLMService:
             return offline
         weight_gb = round((st.get("weight_bytes") or 0) / (1024 ** 3), 2) or None
         loaded = st.get("loaded_model")
+        exec_path = st.get("execution_path") or None
         models: List[Dict[str, Any]] = []
         if with_models:
             try:
@@ -949,13 +950,16 @@ class LLMService:
                     res = await client.get(f"{root_url}/api/models")
                     if res.status_code == 200:
                         for m in res.json().get("models", []):
+                            is_loaded = bool(m.get("loaded")) or m.get("name") == loaded
                             models.append({
                                 "key": m.get("name"),
                                 "display_name": m.get("name"),
                                 "type": "llm",
                                 "size_gb": round((m.get("size_bytes") or 0) / (1024 ** 3), 2),
-                                "is_loaded": bool(m.get("loaded")) or m.get("name") == loaded,
+                                "is_loaded": is_loaded,
                                 "context_length": m.get("ctx_len"),
+                                "quant": m.get("quant"),
+                                "execution_path": (m.get("execution_path") or (exec_path if is_loaded else None)),
                                 # The engine's list is a unified scan across
                                 # stores; keep which store each file lives in
                                 # (consumers must not mistake an Ollama file
@@ -969,11 +973,13 @@ class LLMService:
         loaded_model = next((m for m in models if m.get("key") == loaded_base), None)
         if loaded and loaded_model is None:
             loaded_model = {"key": loaded_base, "display_name": loaded_base, "type": "llm",
-                            "size_gb": weight_gb, "is_loaded": True, "context_length": st.get("max_ctx")}
+                            "size_gb": weight_gb, "is_loaded": True, "context_length": st.get("max_ctx"),
+                            "execution_path": exec_path}
             models.append(loaded_model)
         return {"online": True, "server_url": root_url, "loaded_model": loaded_model,
                 "models": models, "total_models": len(models), "weight_gb": weight_gb,
-                "max_ctx": st.get("max_ctx"), "tok_s": st.get("last_tok_s")}
+                "max_ctx": st.get("max_ctx"), "tok_s": st.get("last_tok_s"),
+                "execution_path": exec_path}
 
     async def underkeel_live_stats(self) -> Dict[str, Any]:
         """Live inference stats, straight from the serving engine's own
@@ -1003,6 +1009,7 @@ class LLMService:
             "available": True,
             "engine": st.get("engine"),
             "engine_version": st.get("version"),
+            "execution_path": st.get("execution_path") or None,
             "gpu": st.get("gpu_name") or st.get("gpu_backend"),
             "model": underkeel_base_name(loaded) if loaded else None,
             "loading_model": (underkeel_base_name(st["loading_model"])
@@ -1193,7 +1200,8 @@ class LLMService:
                     json={"model": model_key}
                 )
                 if res.status_code == 200:
-                    settings.llm_model = model_key
+                    if settings.llm_provider == "lm_studio":
+                        settings.llm_model = model_key
                     from app.services import model_budget
                     model_budget.model_budget.note_loaded(
                         "lm_studio", model_key,

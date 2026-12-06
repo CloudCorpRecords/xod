@@ -311,10 +311,13 @@
       if (p) p.kick({ y: -30, sy: 3 });
       XodMascot.glyph(W.body, "?", "is-ask");
       W.say(`<p class="xj-wish">${w.ask()}</p><div class="xj-wish-actions">${w.yes ? `<button data-w="yes" class="is-main">${w.yes}</button>` : ""}<button data-w="no">Not now</button></div>`, 0, true);
+      W.bubble.classList.add("is-interactive");
       W.bubble.onclick = (e) => {
         const b = e.target.closest("[data-w]");
         if (!b) return;
+        e.stopPropagation();
         W.bubble.onclick = null;
+        W.bubble.classList.remove("is-interactive");
         clearTimeout(wishTimer);
         if (b.dataset.w === "no") { W.say(pick(["Okay! Later.", "No worries.", "That's okay!"]), 1600); return done(1700); }
         grant(k);

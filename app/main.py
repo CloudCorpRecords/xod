@@ -2726,7 +2726,8 @@ async def chat_endpoint(request: ChatRequest):
         learn_wanted, learn_turn, local_model = False, None, True
         try:
             learn_wanted = user_memory.worth_a_look(said) or bool(user_memory.FORGET_ALL_RE.match(said))
-            local_model = llm_service.get_endpoint_info().get("provider") in ("lm_studio", "ollama", "xod", "local") and not route.endpoint
+            from app.services.llm import LOCAL_PROVIDERS as _LOCAL_PROVIDERS
+            local_model = llm_service.get_endpoint_info().get("provider") in _LOCAL_PROVIDERS and not route.endpoint
             if learn_wanted and not local_model:
                 learn_turn = user_memory.start_learning(said, via="phone" if request.source == "phone" else "")
         except Exception as e:
@@ -6538,8 +6539,13 @@ async def agora_custom_llm_endpoint(request: Request):
     call_target = agora_voice.get_call_target()
     is_muse_call = call_target.get("mode") == "muse"
     muse_name = call_target.get("muse_name") or "Muse"
+    cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    created = int(time.time())
+
     if is_muse_call and last_user:
-        # Relay spoken turn directly to the connected Muse (e.g. Tree) on the home computer
+        # Relay spoken turn directly to the connected Muse (e.g. Tree) on the home computer.
+        # Do NOT route through chat_endpoint / AgenticResearcher here: the Muse/home-computer
+        # wrapper tripped _FAST_EXCLUDE_RE and fell back into THIS laptop's local tools.
         asyncio.create_task(asyncio.to_thread(agora_voice.deliver_muse_voice_turn, last_user, muse_name))
         agora_voice.set_call_activity(
             state="thinking",
@@ -6548,19 +6554,49 @@ async def agora_custom_llm_endpoint(request: Request):
             user_text=last_user,
             reply_text="",
         )
-        turn_msgs = list(user_msgs[-14:])
-        turn_msgs[-1] = {
-            "role": "user",
-            "content": (
-                f"[LIVE VOICE CALL WITH {muse_name} — the user's connected Muse on their home computer. "
-                f"This spoken message was just delivered to {muse_name}'s inbox on the home computer. "
-                f"Respond in 1-2 short, warm, direct spoken sentences as {muse_name} confirming you got it "
-                f"or answering directly.]\n\n{last_user}"
-            ),
-        }
-    else:
-        agora_voice.set_call_activity(state="thinking", activity="Thinking…", tool="", user_text=last_user, reply_text="")
-        turn_msgs = user_msgs[-14:]
+        muse_msgs = [
+            {
+                "role": "system",
+                "content": (
+                    f"You are {muse_name}, the user's connected Muse on their home computer, on a live Agora voice call. "
+                    f"Their spoken message has just been delivered to {muse_name}'s inbox on the home computer. "
+                    f"Reply in 1-2 short, warm, direct spoken sentences (under 35 words, no markdown) confirming you got it "
+                    f"or answering conversationally. Never run laptop tools or claim you checked files on this laptop."
+                ),
+            },
+            *user_msgs[-8:],
+        ]
+        try:
+            res = await llm_service.chat_completion(
+                messages=muse_msgs,
+                temperature=0.3,
+                max_tokens=120,
+                think=False,
+                task="agora_muse",
+            )
+            raw_reply = (res.get("content") or "").strip() if isinstance(res, dict) else str(res or "").strip()
+        except Exception as e:
+            logger.warning("Agora Muse direct reply failed: %s", e)
+            raw_reply = ""
+        final_reply = raw_reply or f"Got it — I've sent that to {muse_name} on your home computer."
+        agora_voice.set_call_activity(state="speaking", activity="Speaking…", tool="tree_inbox", user_text=last_user, reply_text=final_reply)
+        _AGORA_INFLIGHT["active"] = False
+        if wants_stream:
+            async def _muse_sse():
+                yield f"data: {json.dumps({'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'xod-muse', 'choices': [{'index': 0, 'delta': {'role': 'assistant', 'content': final_reply}, 'finish_reason': None}]})}\n\n"
+                yield f"data: {json.dumps({'id': cid, 'object': 'chat.completion.chunk', 'created': created, 'model': 'xod-muse', 'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]})}\n\n"
+                yield "data: [DONE]\n\n"
+            return StreamingResponse(_muse_sse(), media_type="text/event-stream")
+        return JSONResponse({
+            "id": cid,
+            "object": "chat.completion",
+            "created": created,
+            "model": "xod-muse",
+            "choices": [{"index": 0, "message": {"role": "assistant", "content": final_reply}, "finish_reason": "stop"}],
+        })
+
+    agora_voice.set_call_activity(state="thinking", activity="Thinking…", tool="", user_text=last_user, reply_text="")
+    turn_msgs = user_msgs[-14:]
 
     # Keep the whole live phone call in one clean phone session with spoken=True so
     # researcher uses fast spoken routing + concise natural answers while retaining all tools.
@@ -6573,9 +6609,6 @@ async def agora_custom_llm_endpoint(request: Request):
             source="phone",
         )
     )
-
-    cid = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-    created = int(time.time())
 
     async def _iter_reply_pieces():
         err_text = ""
