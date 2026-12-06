@@ -176,6 +176,11 @@ def main():
     check("the floor names itself as the free-memory floor",
           "free-memory floor:" in joined and "would leave 2.0 GB free" in joined, joined)
 
+    neg = evaluate_budget(48, 9.7, 3.3, 15.2)
+    check("a shortfall is stated in positive terms",
+          len(neg["reasons"]) == 1 and "needs 5.5 GB more than this computer can spare" in neg["reasons"][0]
+          and "-5.5" not in neg["reasons"][0] and "leave -" not in neg["reasons"][0], str(neg["reasons"]))
+
     brain_m = {"provider": "underkeel", "answering_model": "phi4:mini", "state": "not_loaded",
                "model": "gpt-oss-20b-MXFP4"}
     choices = [
