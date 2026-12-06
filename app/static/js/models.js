@@ -29,7 +29,7 @@
     const chatRow = b
       ? `<button class="xm-role" style="width:100%;font:inherit;cursor:pointer;text-align:left" data-xm="role" data-job="chat"><b>Chat</b><span class="flex-1">${esc(b.answering_model || b.model)} <span class="text-zinc-500">· ${esc(b.provider_label)}</span></span><span class="text-zinc-500">›</span></button>`
         + (b.state === "not_loaded" && b.model && b.model !== b.answering_model
-          ? `<div class="xm-role"><b>Your pick</b><span>${esc(b.model)} <span class="text-amber-300">· not loaded</span></span></div>` : "")
+          ? `<button class="xm-role" style="width:100%;font:inherit;cursor:pointer;text-align:left" data-xm="role" data-job="chat"><b>Your pick</b><span class="flex-1">${esc(b.model)} <span class="text-amber-300">· not loaded</span></span><span class="text-zinc-500">›</span></button>` : "")
       : `<button class="xm-role" style="width:100%;font:inherit;cursor:pointer;text-align:left" data-xm="role" data-job="chat"><b>Chat</b><span class="flex-1">${esc(r.chat.model)} <span class="text-zinc-500">· ${esc(r.chat.server)}</span></span><span class="text-zinc-500">›</span></button>`;
     // Every role row is a door: it shows the current assignment AND opens
     // the picker scoped to that role (chat -> the model list below, seeing
