@@ -217,6 +217,90 @@ async def roles() -> Dict[str, Any]:
     }
 
 
+_MEMORY_SWITCH_NOTE = ("Installed, but switching means re-indexing everything Xod remembers — "
+                       "that re-index isn't built yet, so memory stays on nomic-embed-text.")
+
+
+async def role_choices(job: str) -> Dict[str, Any]:
+    """What sits behind one IN USE role row — the row is a door, and these
+    are its choices, each with its honest state (the same audit roles()
+    reports, one level deeper). Seeing: Ollama vision models that can
+    serve now, vision models installed where Xod can't route to them,
+    and the catalog models that aren't installed. Memory: the embedding
+    model that serves now, and the others that exist — with the re-index
+    truth stated, not hidden."""
+    from app.services import vision
+    if job == "seeing":
+        from app.services import ollama_hub
+        from app.services.storage import get_setting
+        helper = await vision.model()
+        rows: List[Dict[str, Any]] = []
+        installed_names = set()
+        try:
+            installed = await ollama_hub.installed()
+        except Exception:
+            installed = []
+        for m in installed:
+            if m.get("vision") and not m.get("embedding"):
+                installed_names.add(m["name"])
+                serving = m["name"] == helper
+                rows.append({"provider": "ollama", "model": m["name"], "label": m["name"],
+                             "state": "serving" if serving else "ready",
+                             "size_gb": m.get("size_gb"),
+                             "note": "Answers images now." if serving
+                                     else "Installed in Ollama — it can serve images now."})
+        for e in await _vision_elsewhere():
+            rows.append({"provider": "lm_studio" if e["where"] == "LM Studio" else "underkeel",
+                         "model": e["name"], "label": e["name"], "state": "unservable",
+                         "size_gb": None, "note": e["missing"] + "."})
+        for c in VISION_CATALOG:
+            if c["name"] not in installed_names:
+                rows.append({"provider": "ollama", "model": c["name"], "label": c["label"],
+                             "state": "not_installed", "size_gb": c["size_gb"], "note": c["blurb"]})
+        return {"job": "seeing", "rows": rows,
+                "seeing": await _seeing_state(await vision.main_sees(), helper,
+                                               get_setting(VISION_KEY, "") or None)}
+    if job == "memory":
+        from app.services import ollama_hub
+        from app.services.llm import llm_service
+        ollama_models, lms_models = [], []
+        try:
+            ollama_models = await ollama_hub.installed()
+        except Exception:
+            pass
+        try:
+            lms_models = (await llm_service.get_lmstudio_status()).get("models", [])
+        except Exception:
+            pass
+
+        def is_nomic(name: str) -> bool:
+            return "nomic-embed" in (name or "")
+
+        serving = None
+        if any(is_nomic(m["name"]) for m in ollama_models if m.get("embedding")):
+            serving = {"provider": "ollama", "model": "nomic-embed-text", "label": "nomic-embed-text",
+                       "state": "serving", "size_gb": None,
+                       "note": "Memory is indexed with this model, and search answers through it now (served by Ollama on this computer)."}
+        elif any(is_nomic(m.get("key") or "") for m in lms_models if m.get("type") in ("embedding", "embeddings")):
+            serving = {"provider": "lm_studio", "model": "nomic-embed-text", "label": "nomic-embed-text",
+                       "state": "serving", "size_gb": None,
+                       "note": "Memory is indexed with this model, and search answers through it now (served by LM Studio on this computer)."}
+        rows = [serving] if serving else [
+            {"provider": "", "model": "nomic-embed-text", "label": "nomic-embed-text",
+             "state": "missing", "size_gb": None,
+             "note": "Memory is indexed with this model, but it isn't installed in Ollama or LM Studio right now — memory search can't answer until it is back."}]
+        for m in ollama_models:
+            if m.get("embedding") and not is_nomic(m["name"]):
+                rows.append({"provider": "ollama", "model": m["name"], "label": m["name"],
+                             "state": "installed", "size_gb": m.get("size_gb"), "note": _MEMORY_SWITCH_NOTE})
+        for m in lms_models:
+            if m.get("type") in ("embedding", "embeddings") and not is_nomic(m.get("key") or ""):
+                rows.append({"provider": "lm_studio", "model": m["key"], "label": m["key"],
+                             "state": "installed", "size_gb": None, "note": _MEMORY_SWITCH_NOTE})
+        return {"job": "memory", "rows": rows}
+    return {"job": job, "rows": []}
+
+
 def use_for(job: str, provider: str, model: str, base_url: str = "") -> Dict[str, Any]:
     """Swaps the model for a job: "chat" (Xod's model for everything) or "seeing"."""
     if job == "chat":

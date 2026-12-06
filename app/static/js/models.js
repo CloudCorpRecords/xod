@@ -11,6 +11,7 @@
   const field = "w-full bg-surface-900 border border-surface-700 rounded-lg px-2.5 py-1.5 text-[13px] text-white focus:outline-none focus:border-brand-500";
   const DOT = { ok: "bg-emerald-400", limited: "bg-amber-400", off: "bg-zinc-500" };
   let data = null, caps = null, cat = null, found = null, tests = {}, pulls = {}, timer = null;
+  let openRole = null, roleChoices = null;
   let filterQuery = "", filterMode = "all";
 
   const badge = (on, yes, no, unknown) =>
@@ -26,18 +27,58 @@
     // answering model). The pick is a secondary line when it differs —
     // never the headline while something else is doing the answering.
     const chatRow = b
-      ? `<div class="xm-role"><b>Chat</b><span>${esc(b.answering_model || b.model)} <span class="text-zinc-500">· ${esc(b.provider_label)}</span></span></div>`
+      ? `<button class="xm-role" style="width:100%;font:inherit;cursor:pointer;text-align:left" data-xm="role" data-job="chat"><b>Chat</b><span class="flex-1">${esc(b.answering_model || b.model)} <span class="text-zinc-500">· ${esc(b.provider_label)}</span></span><span class="text-zinc-500">›</span></button>`
         + (b.state === "not_loaded" && b.model && b.model !== b.answering_model
           ? `<div class="xm-role"><b>Your pick</b><span>${esc(b.model)} <span class="text-amber-300">· not loaded</span></span></div>` : "")
-      : `<div class="xm-role"><b>Chat</b><span>${esc(r.chat.model)} <span class="text-zinc-500">· ${esc(r.chat.server)}</span></span></div>`;
+      : `<button class="xm-role" style="width:100%;font:inherit;cursor:pointer;text-align:left" data-xm="role" data-job="chat"><b>Chat</b><span class="flex-1">${esc(r.chat.model)} <span class="text-zinc-500">· ${esc(r.chat.server)}</span></span><span class="text-zinc-500">›</span></button>`;
+    // Every role row is a door: it shows the current assignment AND opens
+    // the picker scoped to that role (chat -> the model list below, seeing
+    // and memory -> their own choice lists, each row with its honest state).
     return `
       <section class="space-y-2">
         <h4 class="xm-h">In use</h4>
         ${chatRow}
         ${b && b.state !== "ready" && b.problem ? `<p class="text-[12px] text-amber-300">${esc(b.problem)}</p>` : ""}
-        <div class="xm-role"><b>Seeing</b><span>${esc(r.seeing.how)}</span></div>
-        <div class="xm-role"><b>Memory search</b><span>${esc(r.memory.model)} <span class="text-zinc-500" title="${esc(r.memory.why)}">· fixed</span></span></div>
+        <button class="xm-role" style="width:100%;font:inherit;cursor:pointer;text-align:left" data-xm="role" data-job="seeing"><b>Seeing</b><span class="flex-1">${esc(r.seeing.how)}</span><span class="text-zinc-500">›</span></button>
+        ${openRole === "seeing" ? rolePickerHtml("seeing") : ""}
+        <button class="xm-role" style="width:100%;font:inherit;cursor:pointer;text-align:left" data-xm="role" data-job="memory"><b>Memory search</b><span class="flex-1">${esc(r.memory.model)} <span class="text-zinc-500" title="${esc(r.memory.why)}">· fixed</span></span><span class="text-zinc-500">›</span></button>
+        ${openRole === "memory" ? rolePickerHtml("memory") : ""}
       </section>`;
+  }
+
+  const ROLE_CHIP = {
+    serving: `<span class="xm-badge xm-yes">answering now</span>`,
+    ready: `<span class="xm-badge">can serve now</span>`,
+    unservable: `<span class="xm-badge">installed · can't serve yet</span>`,
+    not_installed: `<span class="xm-badge">not installed</span>`,
+    installed: `<span class="xm-badge">installed</span>`,
+    missing: `<span class="xm-badge xm-no">not installed</span>`,
+  };
+
+  function rolePickerHtml(job) {
+    if (!roleChoices || roleChoices.job !== job)
+      return `<div class="pl-2 py-1"><p class="text-[12px] text-zinc-500">Looking…</p></div>`;
+    const rows = (roleChoices.rows || []).map((row) => {
+      const action = row.state === "ready" && job === "seeing"
+        ? `<button class="${quiet} shrink-0" data-xm="role-use" data-job="seeing" data-provider="${esc(row.provider)}" data-model="${esc(row.model)}">Use for seeing</button>`
+        : row.state === "not_installed"
+          ? `<button class="${quiet} shrink-0" data-xm="pull" data-name="${esc(row.model)}">Get</button>`
+          : "";
+      const p = pulls[row.model];
+      const progress = p && p.status === "downloading" ? `<p class="text-[12px] text-brand-300">Downloading ${Math.round(p.percent || 0)}%</p>` : "";
+      return `<div class="xm-cap">
+        <div class="min-w-0 flex-1"><p class="text-[13px] text-white">${esc(row.label)}${row.size_gb ? ` <span class="text-zinc-500">· ${row.size_gb} GB</span>` : ""}</p>
+        <p class="text-[12px] text-zinc-400">${esc(row.note || "")}</p>${progress}</div>
+        ${ROLE_CHIP[row.state] || ""}${action}
+      </div>`;
+    }).join("");
+    return `<div class="space-y-1.5 pl-2">${rows || `<p class="text-[12px] text-zinc-500">No choices found.</p>`}</div>`;
+  }
+
+  async function refreshRoleChoices() {
+    if (!openRole) return;
+    roleChoices = await api(`/api/models/role-choices?job=${encodeURIComponent(openRole)}`).catch(() => null);
+    render();
   }
 
   function works() {
@@ -249,6 +290,7 @@
     render();
     cat = await api("/api/models/catalog").catch(() => null);
     render();
+    if (openRole) refreshRoleChoices();
   }
 
   function watch() {
@@ -287,6 +329,30 @@
     if (a === "filter") {
       filterMode = el.dataset.mode || "all";
       return render();
+    }
+    if (a === "role") {
+      const job = el.dataset.job;
+      if (job === "chat") {
+        // The chat door is the switch-or-search list on this same page.
+        document.getElementById("xmList")?.scrollIntoView({ behavior: "smooth" });
+        const f = document.getElementById("xmFilter");
+        if (f) setTimeout(() => f.focus(), 350);
+        return;
+      }
+      openRole = openRole === job ? null : job;
+      roleChoices = null;
+      render();
+      if (openRole) refreshRoleChoices();
+      return;
+    }
+    if (a === "role-use") {
+      el.disabled = true;
+      const r = await api("/api/models/use", "POST", { job: el.dataset.job, provider: el.dataset.provider, model: el.dataset.model });
+      showToast(r.success ? `${el.dataset.model} is now used for ${el.dataset.job}` : r.error);
+      roleChoices = null;
+      await load();
+      if (openRole) refreshRoleChoices();
+      return;
     }
     if (a === "use") {
       el.disabled = true;

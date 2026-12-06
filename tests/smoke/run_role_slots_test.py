@@ -103,6 +103,52 @@ def main():
         r = asyncio.run(model_hub.roles())
         check("chat + memory slots still report", r["chat"]["model"] == "gpt-oss-20b-MXFP4"
               and r["memory"]["model"] == "nomic-embed-text", str(r))
+
+        # The role rows are doors: role_choices() is what sits behind them.
+        from app.services import ollama_hub
+        orig_installed = ollama_hub.installed
+
+        async def no_ollama():
+            return []
+
+        async def with_vision():
+            return [{"name": "qwen3-vl:4b", "vision": True, "embedding": False, "size_gb": 3.1}]
+
+        async def with_embeddings():
+            return [{"name": "mxbai-embed-large", "vision": False, "embedding": True, "size_gb": 0.7}]
+
+        try:
+            stub(None, None, [{"key": "gpt-oss-20b", "type": "llm"}], [{"key": "gpt-oss-20b-MXFP4"}])
+            ollama_hub.installed = no_ollama
+            c = asyncio.run(model_hub.role_choices("seeing"))
+            states = {row["model"]: row["state"] for row in c["rows"]}
+            check("seeing door on an empty machine: catalog offers, honestly not installed",
+                  states.get("qwen3-vl:4b") == "not_installed" and c["seeing"]["state"] == "none_installed", str(c))
+
+            ollama_hub.installed = with_vision
+            c = asyncio.run(model_hub.role_choices("seeing"))
+            row = next((x for x in c["rows"] if x["model"] == "qwen3-vl:4b"), {})
+            check("seeing door: an installed Ollama vision model can serve now",
+                  row.get("state") == "ready", str(c))
+
+            stub(None, "qwen3-vl:4b", [], [])
+            c = asyncio.run(model_hub.role_choices("seeing"))
+            row = next((x for x in c["rows"] if x["model"] == "qwen3-vl:4b"), {})
+            check("seeing door: the active helper reads as serving",
+                  row.get("state") == "serving", str(c))
+            stub(None, None, [], [])
+
+            ollama_hub.installed = with_embeddings
+            stub(None, None, [{"key": "text-embedding-nomic-embed-text-v1.5", "type": "embeddings"}], [])
+            c = asyncio.run(model_hub.role_choices("memory"))
+            by_model = {row["model"]: row for row in c["rows"]}
+            check("memory door: nomic serves via LM Studio, others carry the re-index truth",
+                  by_model["nomic-embed-text"]["state"] == "serving"
+                  and by_model["nomic-embed-text"]["provider"] == "lm_studio"
+                  and by_model["mxbai-embed-large"]["state"] == "installed"
+                  and "re-index" in by_model["mxbai-embed-large"]["note"], str(c))
+        finally:
+            ollama_hub.installed = orig_installed
     finally:
         (vision.main_sees, vision.model, llm_service.get_lmstudio_status,
          llm_service.get_underkeel_status, settings.llm_provider, settings.llm_model) = orig

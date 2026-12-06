@@ -1601,6 +1601,14 @@ async def models_catalog_endpoint():
     return await model_hub.catalog()
 
 
+@app.get("/api/models/role-choices")
+async def models_role_choices_endpoint(job: str = ""):
+    """The choices behind an IN USE role row (the row is a door): each role's
+    models with their honest states, from services/model_hub.role_choices."""
+    from app.services import model_hub
+    return await model_hub.role_choices(job)
+
+
 @app.get("/api/models/search")
 async def models_search_endpoint(q: str):
     from app.services import model_hub
