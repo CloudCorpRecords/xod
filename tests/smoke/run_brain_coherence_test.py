@@ -1,0 +1,137 @@
+"""
+Brain-state coherence (1.1.73): one answer to "which model answers chats",
+the Underkeel model list normalized, and provider errors in plain words.
+
+  - llm._normalize_underkeel_models: a split GGUF (Name-00001-of-00003, ...)
+    is ONE row under its base name, sizes summed across parts, the first part
+    kept as load_key; the same model listed by two of the engine's stores is
+    one row (size not doubled); the loaded model resolves by base name —
+    including when the engine names a part.
+  - setup_wizard.brain_state: pick == loaded -> ready; a different model
+    loaded -> not_loaded with answering_model = the loaded one and a problem
+    that says so; engine off -> offline. The mismatch case is the M4's live
+    state on 2026-12-05 (pick qwen3-moe:30b, phi4:mini loaded) that had the
+    header saying "AI offline", Settings saying "in use" and the switcher
+    showing both at once.
+  - model_scores._human_error: the raw provider refusal (the LM Studio 400
+    JSON seen on the M4's gpt-oss card) becomes a plain sentence.
+
+  ~/xod-light-venv/bin/python tests/smoke/run_brain_coherence_test.py
+"""
+import asyncio
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+TMP = Path(tempfile.mkdtemp(prefix="xod-brain-"))
+
+os.environ.setdefault("XOD_SPEECH", "off")
+os.environ.update({"XOD_DATA_DIR": str(TMP / "data"), "PYTHON_KEYRING_BACKEND": "tests.support.filekeyring.FileKeyring",
+                   "XOD_TEST_KEYRING_FILE": str(TMP / "keys.json"), "XOD_NO_UPDATE_CHECK": "1"})
+for k in ("LLM_PROVIDER", "LLM_MODEL", "LLM_BASE_URL", "ANTHROPIC_API_KEY", "OPENAI_API_KEY",
+          "GEMINI_API_KEY", "GROQ_API_KEY", "OPENROUTER_API_KEY", "FIREWORKS_API_KEY"):
+    os.environ.pop(k, None)
+(TMP / "data").mkdir(parents=True)
+sys.path.insert(0, str(ROOT))
+
+results = []
+
+
+def check(name, ok, detail=""):
+    results.append((name, ok))
+    print(f"  {'PASS' if ok else 'FAIL'} {name}" + (f"  {detail}" if detail and not ok else ""), flush=True)
+
+
+def main():
+    from app.services.llm import _normalize_underkeel_models, underkeel_base_name
+    from app.services.model_scores import _human_error
+
+    # ---- split-GGUF naming -------------------------------------------------
+    check("base name of a part", underkeel_base_name("Qwen4-35B-A3B-Q2_K-00002-of-00003") == "Qwen4-35B-A3B-Q2_K")
+    check("base name of a plain model", underkeel_base_name("qwen3-moe:30b") == "qwen3-moe:30b")
+    check("base name of nothing", underkeel_base_name("") == "" and underkeel_base_name(None) == "")
+
+    # ---- the engine's raw list, as the M4's server returned it ------------
+    def row(key, size, loaded=False, ctx=4096):
+        return {"key": key, "display_name": key, "type": "llm", "size_gb": size,
+                "is_loaded": loaded, "context_length": ctx}
+    raw = [
+        row("gpt-oss-20b-MXFP4", 11.28, ctx=131072),
+        row("phi4:mini", 2.32, loaded=True, ctx=131072),
+        row("qwen3-moe:30b", 17.35, ctx=32768),
+        row("qwen3-moe:30b", 17.35, ctx=32768),                      # second store, same model
+        row("Qwen4-35B-A3B-Q2_K-00001-of-00003", 0.01, ctx=1048576),
+        row("Qwen4-35B-A3B-Q2_K-00002-of-00003", 21.85),
+        row("Qwen4-35B-A3B-Q2_K-00003-of-00003", 4.09),
+    ]
+    out = _normalize_underkeel_models(raw, "phi4:mini")
+    keys = [m["key"] for m in out]
+    check("one row per model", keys == ["gpt-oss-20b-MXFP4", "phi4:mini", "qwen3-moe:30b", "Qwen4-35B-A3B-Q2_K"], str(keys))
+    q4 = next(m for m in out if m["key"] == "Qwen4-35B-A3B-Q2_K")
+    check("split sizes summed", abs(q4["size_gb"] - 25.95) < 0.01, str(q4["size_gb"]))
+    check("split parts counted", q4.get("parts") == 3)
+    check("split load_key is the first part", q4.get("load_key") == "Qwen4-35B-A3B-Q2_K-00001-of-00003")
+    check("split context is the real one", q4.get("context_length") == 1048576)
+    q3 = next(m for m in out if m["key"] == "qwen3-moe:30b")
+    check("duplicate size not doubled", q3["size_gb"] == 17.35, str(q3["size_gb"]))
+    check("loaded flag on the loaded model", next(m for m in out if m["key"] == "phi4:mini")["is_loaded"] is True)
+    out2 = _normalize_underkeel_models(raw, "Qwen4-35B-A3B-Q2_K-00002-of-00003")
+    check("loaded by a part name marks the group loaded",
+          next(m for m in out2 if m["key"] == "Qwen4-35B-A3B-Q2_K")["is_loaded"] is True)
+
+    # ---- provider errors in plain words ------------------------------------
+    raw_err = ('400: {"error": {"message": "Failed to load model \\"gpt-oss-20b\\". '
+               'Error: Engine protocol startup was aborted.", "type": "invalid_request_error", "param": "model"}')
+    check("load failure in plain words", _human_error(raw_err) == "The server couldn't load this model.", _human_error(raw_err))
+    check("missing model in plain words", _human_error("404: model 'x' not found") == "The server doesn't have this model.")
+    check("unreachable in plain words", _human_error("ConnectError: connection refused") == "Couldn't reach the server.")
+    check("opaque error in plain words", _human_error("weird") == "It didn't answer.")
+
+    # ---- brain_state ---------------------------------------------------------
+    from app.config import settings
+    from app.services import setup_wizard
+    from app.services.llm import llm_service
+
+    def stub(online, loaded_key):
+        async def fake(with_models=True):
+            return {"online": online, "server_url": "http://127.0.0.1:11435",
+                    "loaded_model": {"key": loaded_key} if loaded_key else None,
+                    "models": [], "total_models": 0, "weight_gb": None}
+        return fake
+
+    orig_status = llm_service.get_underkeel_status
+    orig_provider, orig_model = settings.llm_provider, settings.llm_model
+    try:
+        settings.llm_provider, settings.llm_model = "underkeel", "qwen3-moe:30b"
+
+        llm_service.get_underkeel_status = stub(True, "qwen3-moe:30b")
+        b = asyncio.run(setup_wizard.brain_state())
+        check("ready when pick is loaded", b["state"] == "ready" and b["answering_model"] == "qwen3-moe:30b"
+              and b["headline"] == "Underkeel · qwen3-moe:30b", str(b))
+
+        llm_service.get_underkeel_status = stub(True, "phi4:mini")   # the M4's live state, 2026-12-05
+        b = asyncio.run(setup_wizard.brain_state())
+        check("mismatch is not_loaded, answering is the loaded one",
+              b["state"] == "not_loaded" and b["answering_model"] == "phi4:mini"
+              and "phi4:mini" in (b["problem"] or "") and "qwen3-moe:30b" in (b["problem"] or ""), str(b))
+
+        llm_service.get_underkeel_status = stub(True, None)
+        b = asyncio.run(setup_wizard.brain_state())
+        check("nothing loaded is not_loaded", b["state"] == "not_loaded" and b["loaded_model"] is None, str(b))
+
+        llm_service.get_underkeel_status = stub(False, None)
+        b = asyncio.run(setup_wizard.brain_state())
+        check("engine off is offline", b["state"] == "offline" and b["online"] is False, str(b))
+    finally:
+        llm_service.get_underkeel_status = orig_status
+        settings.llm_provider, settings.llm_model = orig_provider, orig_model
+
+    failed = [n for n, ok in results if not ok]
+    print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

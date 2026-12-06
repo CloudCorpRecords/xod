@@ -3436,6 +3436,18 @@ async def get_lmstudio_status():
     elif info.get("provider") == "local":
         from app.services.autoconnect import local_status
         status = {**status, "active": await local_status(info["base_url"], info["model"])}
+    elif info.get("provider") == "underkeel":
+        # Underkeel answers through its own status, never LM Studio's: this is
+        # what the header renders, and without the branch an Underkeel brain
+        # fell through to LM Studio's (unqueried, offline) state and the header
+        # read "AI offline" while a model was picked and loaded. The state is
+        # setup_wizard.brain_state() — the same one every surface renders.
+        from app.services import setup_wizard
+        brain = await setup_wizard.brain_state()
+        status = {**status, "active": {"provider": "underkeel", "server": "Underkeel",
+                                       "model": brain.get("answering_model") or info.get("model"),
+                                       "ready": brain.get("state") == "ready",
+                                       "problem": brain.get("problem")}}
     elif info.get("provider") == "xod":
         # The built-in engine: ready when its model is on this computer (it starts on the first chat). LM Studio's state
         # isn't this one's, so it doesn't decide what the header says.

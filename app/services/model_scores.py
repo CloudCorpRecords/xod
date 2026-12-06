@@ -140,6 +140,25 @@ def _json_in(text: str) -> Any:
     return json.loads(m.group(0)) if m else None
 
 
+def _human_error(raw: str) -> str:
+    """A provider's refusal in plain words, for the model card. The raw text is
+    kept beside it (error_detail) behind the card's Details fold — a raw JSON
+    error blob in the card told the person nothing and looked broken."""
+    r = str(raw or "")
+    low = r.lower()
+    if "failed to load" in low or "load failed" in low or "startup was aborted" in low:
+        return "The server couldn't load this model."
+    if "not found" in low or r.startswith("404"):
+        return "The server doesn't have this model."
+    if r.startswith("400") or "invalid" in low:
+        return "The server refused the request."
+    if r.startswith(("500", "502", "503")) or "internal error" in low:
+        return "The server hit an error."
+    if "connect" in low or "unreachable" in low or "timed out" in low or "timeout" in low:
+        return "Couldn't reach the server."
+    return "It didn't answer."
+
+
 async def run(provider: str, model: str, base_url: str = "", sees: Optional[bool] = None,
               progress=lambda step: None) -> Dict[str, Any]:
     """Tests one model; returns (and keeps) the result."""
@@ -150,7 +169,8 @@ async def run(provider: str, model: str, base_url: str = "", sees: Optional[bool
         progress("Loading the model")
         warm = await _ask(c, info, "Say OK.", max_tokens=5)
         if warm.get("error"):
-            result = {"score": None, "error": f"It didn't answer: {warm['error']}", "at": time.time()}
+            raw = str(warm["error"])
+            result = {"score": None, "error": _human_error(raw), "error_detail": raw, "at": time.time()}
             _save(f"{provider}:{model}", result)
             return result
         load_s = round(warm["secs"], 1)

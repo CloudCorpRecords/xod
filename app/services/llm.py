@@ -109,6 +109,61 @@ ENDS_WITH_DONE = ("ollama", "lm_studio", "underkeel")   # local servers that alw
 PROVIDER_NAMES = {"underkeel": "Underkeel", "ollama": "Ollama", "lm_studio": "LM Studio", "xod": "The built-in model", "local": "The local model server", "openai": "OpenAI",
                   "gemini": "Gemini", "groq": "Groq", "openrouter": "OpenRouter", "fireworks": "Fireworks", "anthropic": "Claude",
                   "custom": "Your model server"}
+
+# A split GGUF is ONE model stored as several files ("Name-00001-of-00003",
+# "Name-00002-of-00003", ...). Underkeel's catalog lists every file, so the raw
+# list shows each part as if it were a model of its own — and the same model
+# again when two of the engine's stores hold a copy. Every Xod surface reads
+# the normalized list instead: parts grouped under the model's name (the first
+# part kept as load_key, the name the engine itself loads by), duplicates
+# merged, sizes summed across parts. One naming everywhere: a split model is
+# its base name, picked or loaded.
+_UK_SHARD_RE = re.compile(r"^(?P<base>.+)-(?P<idx>\d{5})-of-(?P<total>\d{5})$")
+
+
+def underkeel_base_name(name: str) -> str:
+    """The model a name belongs to: a split-GGUF part maps to its base name."""
+    m = _UK_SHARD_RE.match(name or "")
+    return m.group("base") if m else (name or "")
+
+
+def _normalize_underkeel_models(models: List[Dict[str, Any]], loaded: Optional[str]) -> List[Dict[str, Any]]:
+    """Groups split GGUFs and merges duplicates in the engine's raw model list."""
+    out: List[Dict[str, Any]] = []
+    by_key: Dict[str, Dict[str, Any]] = {}
+    loaded_base = underkeel_base_name(loaded) if loaded else None
+    for m in models:
+        raw_key = m.get("key") or ""
+        key = underkeel_base_name(raw_key)
+        if not key:
+            continue
+        shard = _UK_SHARD_RE.match(raw_key)
+        row = by_key.get(key)
+        if row is None:
+            row = dict(m)
+            row["key"] = key
+            row["display_name"] = key
+            row["is_loaded"] = bool(m.get("is_loaded")) or key == loaded_base
+            if shard:
+                row["parts"] = int(shard.group("total"))
+                row["load_key"] = raw_key
+            by_key[key] = row
+            out.append(row)
+            continue
+        # A later part of a split model, or a second copy of one already
+        # listed: fold it into the one row. Parts add their size; a duplicate
+        # copy does not (it is the same bytes in another store).
+        if shard:
+            if m.get("size_gb"):
+                row["size_gb"] = round((row.get("size_gb") or 0) + m["size_gb"], 2)
+            if int(shard.group("idx")) == 1:
+                row["load_key"] = raw_key
+        row["is_loaded"] = bool(row.get("is_loaded")) or bool(m.get("is_loaded")) or key == loaded_base
+        if m.get("context_length") and (not row.get("context_length") or m["context_length"] > row["context_length"]):
+            row["context_length"] = m["context_length"]
+    return out
+
+
 CLOUD_THINK_HEADROOM = 2048      # tokens a cloud reasoning model may spend thinking before the answer even starts
 _no_effort: set = set()          # (provider, model) that rejected reasoning_effort
 
@@ -904,9 +959,11 @@ class LLMService:
                             })
             except Exception as e:
                 logger.debug(f"Underkeel model list error: {e}")
-        loaded_model = next((m for m in models if m.get("key") == loaded), None)
+        models = _normalize_underkeel_models(models, loaded)
+        loaded_base = underkeel_base_name(loaded) if loaded else None
+        loaded_model = next((m for m in models if m.get("key") == loaded_base), None)
         if loaded and loaded_model is None:
-            loaded_model = {"key": loaded, "display_name": loaded, "type": "llm",
+            loaded_model = {"key": loaded_base, "display_name": loaded_base, "type": "llm",
                             "size_gb": weight_gb, "is_loaded": True, "context_length": st.get("max_ctx")}
             models.append(loaded_model)
         return {"online": True, "server_url": root_url, "loaded_model": loaded_model,
@@ -925,6 +982,7 @@ class LLMService:
         turned off. Returns the LM Studio load shape ({success, message, ...});
         a budget refusal also carries the broker's decision, so the chat path
         can raise it verbatim instead of rerouting."""
+        model_key = underkeel_base_name(model_key)   # a split GGUF is picked by its model's name
         # Cloud-first policy (R11): with local inference OFF, nothing loads a
         # local model — not even an explicit load request.
         from app.services import inference_policy
@@ -948,7 +1006,7 @@ class LLMService:
             except RuntimeError as e:
                 return {"success": False, "message": str(e)}
             loaded = (st or {}).get("loaded_model")
-            if loaded and str(loaded).lower() == model_key.lower():
+            if loaded and underkeel_base_name(str(loaded)).lower() == model_key.lower():
                 gb = round((st.get("weight_bytes") or 0) / (1024 ** 3), 2) or None
                 model_budget.model_budget.note_loaded("underkeel", model_key, gb, "underkeel_load")
                 return {"success": True, "message": f"Successfully loaded {model_key}!"}
@@ -975,9 +1033,11 @@ class LLMService:
                     "queued": decision.get("queued"), "decision": decision,
                     "message": str(model_budget.ModelBudgetRefused(decision))}
         root_url = self.get_underkeel_native_base()
+        # The engine loads a split GGUF by its first part's name; Xod names the model.
+        post_key = (row or {}).get("load_key") or model_key
         try:
             async with httpx.AsyncClient(timeout=300.0) as client:
-                res = await client.post(f"{root_url}/api/models/load", json={"model": model_key})
+                res = await client.post(f"{root_url}/api/models/load", json={"model": post_key})
             if res.status_code != 200:
                 try:
                     err = res.json().get("error") or res.text

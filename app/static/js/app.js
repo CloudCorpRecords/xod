@@ -562,7 +562,7 @@ async function updateLMStudioUI() {
       if (pulseDot) pulseDot.className = `size-2 rounded-full ${data.active.ready ? "bg-emerald-400" : "bg-amber-400"}`;
       setHeaderStatus(data.active.ready ? "ok" : "warn", data.active.ready ? `${who} · ${data.active.model}`
                       : data.active.keys_locked ? "Saved keys locked" : `${who} key missing`);
-    } else if (data.active && ["ollama", "local"].includes(data.active.provider)) {
+    } else if (data.active && ["ollama", "local", "underkeel"].includes(data.active.provider)) {
       const a = data.active;
       const who = a.server || "Ollama";
       llmText.textContent = `AI model: ${a.model} (${who})`;

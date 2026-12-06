@@ -25,6 +25,7 @@
       <section class="space-y-2">
         <h4 class="xm-h">In use</h4>
         <div class="xm-role"><b>Chat</b><span>${esc(r.chat.model)} <span class="text-zinc-500">· ${esc(r.chat.server)}</span></span></div>
+        ${data.brain && data.brain.state !== "ready" && data.brain.problem ? `<p class="text-[12px] text-amber-300">${esc(data.brain.problem)}</p>` : ""}
         <div class="xm-role"><b>Seeing</b><span>${esc(r.seeing.how)}</span></div>
         <div class="xm-role"><b>Memory search</b><span>${esc(r.memory.model)} <span class="text-zinc-500" title="${esc(r.memory.why)}">· fixed</span></span></div>
       </section>`;
@@ -49,7 +50,8 @@
     if (t && t.status === "running") return `<p class="text-[12px] text-brand-300">Testing: ${esc(t.step || "…")}</p>`;
     const s = (t && t.result) || m.score;
     if (!s) return "";
-    if (s.error) return `<p class="text-[12px] text-red-300">${esc(s.error)}</p>`;
+    if (s.error) return `<p class="text-[12px] text-red-300">${esc(s.error)}</p>` +
+      (s.error_detail ? `<details class="text-[12px] text-zinc-500"><summary class="cursor-pointer">Details</summary><p class="mt-1 font-mono text-[11px] break-words">${esc(s.error_detail)}</p></details>` : "");
     const rows = Object.entries(s.checks || {}).map(([k, v]) => `<li>${v.ok ? "✓" : "✗"} ${esc(k.replace("_", " "))}: ${esc(v.detail)}</li>`).join("");
     return `<details class="text-[12px] text-zinc-400"><summary class="cursor-pointer"><b class="text-white">${s.score}/100</b> on this computer ·
       ${s.speed_tps} words/s${s.seeing ? ` · sees: ${s.seeing.ok ? "yes" : "no"}` : ""}</summary>
@@ -235,6 +237,18 @@
     }
     if (a === "use") {
       el.disabled = true;
+      if (el.dataset.job === "chat") {
+        // The one switching door: the same endpoint the switcher uses, so a
+        // pick here loads an Underkeel model exactly like a pick there (the
+        // /api/models/use path saved the pick without loading it, and the two
+        // doors disagreed about what "in use" meant).
+        const r = await api("/api/setup/choose", "POST", { provider: m.provider, model: m.model });
+        if (!r.success) showToast(r.error || "Couldn't switch.");
+        else if (r.warning) showToast(r.warning);
+        else if (r.load && r.load.message) showToast(r.load.message);
+        else showToast(`${m.model} is now used for chat`);
+        return load();
+      }
       const r = await api("/api/models/use", "POST", { job: el.dataset.job, provider: m.provider, model: m.model, base_url: m.base_url });
       showToast(r.success ? `${m.model} is now used for ${el.dataset.job}` : r.error);
       return load();

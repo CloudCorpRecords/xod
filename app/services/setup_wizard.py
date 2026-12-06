@@ -112,6 +112,7 @@ async def status() -> Dict[str, Any]:
         "show_on_start": not is_complete() and not _has_chats(),
         "mac": mac,
         "current": {"provider": settings.llm_provider, "model": settings.llm_model},
+        "brain": await brain_state(),
         "underkeel": uk, "lm_studio": lm, "ollama": ol,
         "builtin": builtin, "recommended": rec["repo"],
         "cloud_keys": cloud,
@@ -135,6 +136,119 @@ def key_choice(provider: str) -> Dict[str, str]:
     from app.services.model_hub import CLOUD_DEFAULTS
     model = CLOUD_DEFAULTS[provider]
     return {"provider": provider, "model": model, "label": f"{PROVIDER_NAMES.get(provider, provider)}: {model.split('/')[-1]}"}
+
+
+async def brain_state() -> Dict[str, Any]:
+    """The one answer to "which model answers chats, and is it ready?" — computed
+    once, here, and rendered identically by the header, Settings and the AI
+    models page. Before this, each surface worked it out from a different
+    provider's status and they disagreed: the header took LM Studio's word for
+    an Underkeel brain and said "AI offline" while a model was picked and
+    another was loaded. Fields: the pick (provider, model), what the provider
+    actually holds (loaded_model), what answers chats (answering_model), and a
+    state — ready, not_loaded, offline, no_key, none — with a plain headline
+    and, when it isn't ready, the problem in plain words."""
+    from app.config import settings
+    from app.services.llm import CLOUD_PROVIDERS, PROVIDER_NAMES, llm_service
+    provider = settings.llm_provider or ""
+    model = settings.llm_model or ""
+    label = PROVIDER_NAMES.get(provider, provider or "No model")
+    base: Dict[str, Any] = {"provider": provider, "provider_label": label, "model": model,
+                            "loaded_model": None, "answering_model": model, "online": False,
+                            "state": "none", "headline": "No model picked", "problem": None}
+    if not provider or not model:
+        return base
+    try:
+        if provider in CLOUD_PROVIDERS:
+            ready = llm_service._tier_key_ready(provider)
+            base["online"] = True
+            base["state"] = "ready" if ready else "no_key"
+            base["headline"] = (f"{label} · {model.split('/')[-1]}" if ready
+                                else f"{label} key missing")
+            base["problem"] = None if ready else f"Add your {label} API key in Settings → Keys & providers."
+            return base
+        if provider == "underkeel":
+            st = await llm_service.get_underkeel_status(with_models=False)
+            loaded = (st.get("loaded_model") or {}).get("key")
+            base["loaded_model"] = loaded
+            if not st.get("online"):
+                base["state"] = "offline"
+                base["headline"] = "Underkeel is off"
+                base["problem"] = "Underkeel isn't running on this computer."
+                return base
+            base["online"] = True
+            if loaded and loaded.lower() == model.lower():
+                base["state"] = "ready"
+                base["headline"] = f"Underkeel · {model}"
+            elif loaded:
+                base["state"] = "not_loaded"
+                base["answering_model"] = loaded
+                base["headline"] = f"Underkeel · {loaded} loaded"
+                base["problem"] = (f"Your pick is {model}, but Underkeel has {loaded} loaded — "
+                                   f"chats are answered by {loaded}. Pick {model} again to load it.")
+            else:
+                base["state"] = "not_loaded"
+                base["headline"] = "Underkeel · nothing loaded"
+                base["problem"] = f"{model} is your pick, but Underkeel has no model loaded. Pick it to load it."
+            return base
+        if provider == "lm_studio":
+            st = await llm_service.get_lmstudio_status()
+            loaded = (st.get("loaded_model") or {}).get("key")
+            base["loaded_model"] = loaded
+            base["online"] = bool(st.get("online"))
+            if not base["online"]:
+                base["state"] = "offline"
+                base["headline"] = "LM Studio is off"
+                base["problem"] = "LM Studio isn't running on this computer."
+            elif loaded and loaded.lower() == model.lower():
+                base["state"] = "ready"
+                base["headline"] = f"LM Studio · {model}"
+            elif loaded:
+                base["state"] = "not_loaded"
+                base["answering_model"] = loaded
+                base["headline"] = f"LM Studio · {loaded} loaded"
+                base["problem"] = f"Your pick is {model}, but LM Studio has {loaded} loaded."
+            else:
+                base["state"] = "not_loaded"
+                base["headline"] = "LM Studio · nothing loaded"
+                base["problem"] = f"{model} is your pick, but LM Studio has no model loaded."
+            return base
+        if provider == "ollama":
+            ol = await _ollama()
+            base["online"] = bool(ol.get("online"))
+            if not base["online"]:
+                base["state"] = "offline"
+                base["headline"] = "Ollama is off"
+                base["problem"] = "Ollama isn't running on this computer."
+            elif model in ol.get("models", []):
+                base["state"] = "ready"
+                base["headline"] = f"Ollama · {model}"
+            else:
+                base["state"] = "not_loaded"
+                base["headline"] = f"Ollama · {model} not downloaded"
+                base["problem"] = f"{model} isn't in Ollama's library on this computer."
+            return base
+        if provider == "xod":
+            from app.services.local_engine import is_downloaded
+            base["online"] = True
+            if is_downloaded(model):
+                base["state"] = "ready"
+                base["headline"] = f"Built-in · {model.split('/')[-1]}"
+            else:
+                base["state"] = "not_loaded"
+                base["headline"] = "Built-in model not downloaded"
+                base["problem"] = "The built-in model isn't downloaded yet (Settings → AI models)."
+            return base
+        # local / custom servers: the same probe the header route uses.
+        from app.services.autoconnect import local_status
+        a = await local_status(settings.llm_base_url, model)
+        base["online"] = bool(a.get("ready"))
+        base["state"] = "ready" if a.get("ready") else "offline"
+        base["headline"] = f"{label} · {model}" if a.get("ready") else (a.get("problem") or f"{label} isn't answering")
+        base["problem"] = a.get("problem")
+        return base
+    except Exception:
+        return base
 
 
 def prefer_key(respect_saved: bool = False) -> Dict[str, Any]:
@@ -323,7 +437,7 @@ async def quick() -> Dict[str, Any]:
             add("Built-in", "xod", m["repo"], m.get("label") or m["repo"].split("/")[-1])
     if not any(c["current"] for c in out):     # in use but not offered above (its key or server is missing): still shown
         add("In use", cur_p, cur_m, f"{PROVIDER_NAMES.get(cur_p, cur_p)} · {str(cur_m).split('/')[-1]}", missing=True)
-    return {"choices": out, "keys": secret_store.health(), "lm_studio_online": s["lm_studio"]["online"],
+    return {"choices": out, "brain": s.get("brain"), "keys": secret_store.health(), "lm_studio_online": s["lm_studio"]["online"],
             "ollama_online": s["ollama"]["online"], "underkeel_online": s["underkeel"]["online"],
             "chosen_by": chosen_by()}
 

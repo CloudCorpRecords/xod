@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.73
+
+Settings told the truth about the brain, and the Grok Bot presser lands its presses:
+
+- **One brain state, everywhere (`app/services/setup_wizard.py`, `app/main.py`, `app/services/model_hub.py`, `app/static/js/app.js`, `app/static/js/models.js`)**: which model answers chats is now computed once (`brain_state()`: the pick, what the provider actually has loaded, what answers, and a plain headline/problem) and rendered identically by the header, Settings and the AI models page. Before, the header took LM Studio's status for an Underkeel brain — there was no Underkeel branch — and read "AI offline" while a model was picked and another was loaded; the three surfaces each said something different.
+- **The model list is the models (`app/services/llm.py`)**: Underkeel's catalog lists every file, so a split GGUF showed as three pickable "models" (one of them 0.01 GB) and a model held in two stores showed twice. The list Xod reads is normalized: split parts grouped under the model's name with sizes summed (picking it loads it by its first part's name), duplicates merged.
+- **Errors in plain words (`app/services/model_scores.py`, `app/services/model_hub.py`, `app/static/js/models.js`)**: a failed model test showed the provider's raw JSON error in the card. It now shows a plain sentence ("The server couldn't load this model.") with the raw text behind a Details fold — including for scores saved before this release.
+- **One switching door (`app/static/js/models.js`)**: "Use for chat" on the AI models page went through a second path that saved the pick without loading it, so it disagreed with the switcher. It now goes through the same `/api/setup/choose` as the switcher — a pick loads the model the same way from either surface.
+- **Grok Bot presser (`partner/grokbot_ax.py`, `partner/partner_ax.py`)**: the Grok Bot app accepts AXPress (returns 0) but never delivers it to its handlers — three gated presses on a live card changed nothing. Presses now go through a real mouse click at the button's center (the bridge learned to decode AXValue geometry so a press can be aimed by point); buttons without readable geometry keep the AXPress path.
+
 ## 1.1.71
 
 Fix for Muse's own background approval cards stacking up unapproved (2026-12-04):

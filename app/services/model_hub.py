@@ -68,7 +68,7 @@ def key(provider: str, model: str) -> str:
 
 async def all_models() -> Dict[str, Any]:
     from app.config import settings
-    from app.services import autoconnect, machine, model_scores, model_sources, ollama_hub, vision
+    from app.services import autoconnect, machine, model_scores, model_sources, ollama_hub, setup_wizard, vision
     pc = await asyncio.to_thread(machine.profile)
     budget = pc["ai_memory_gb"]
     servers, added = await asyncio.gather(autoconnect.discover(), model_sources.discover())
@@ -121,10 +121,20 @@ async def all_models() -> Dict[str, Any]:
         size = r.get("size_gb")
         r["fits"] = None if not size or r["where"] != "this computer" else size + 2.5 <= budget
         r["score"] = scores.get(key(r["provider"], r["model"]))
+        sc = r.get("score")
+        if sc and sc.get("error") and not sc.get("error_detail"):
+            # A score saved before errors were humanized carries the raw
+            # provider text in "error": split it now, so the card shows the
+            # plain sentence with the raw text behind its Details fold.
+            raw = str(sc["error"])
+            if raw.startswith("It didn't answer: "):
+                raw = raw[len("It didn't answer: "):]
+            r["score"] = {**sc, "error": model_scores._human_error(raw), "error_detail": raw}
         r["in_use"] = [j for j, on in (("chat", r["provider"] == settings.llm_provider and _same(r["model"], settings.llm_model)),
                                        ("seeing", r["provider"] == "ollama" and r["model"] == seeing)) if on]
     out.sort(key=lambda r: (not r["in_use"], r["where"] != "this computer", -((r["score"] or {}).get("score") or 0), r["model"]))
-    return {"models": out, "roles": await roles(), "machine": {"gpu": pc.get("gpu"), "ai_memory_gb": budget, "runs_on": pc.get("runs_on")},
+    return {"models": out, "roles": await roles(), "brain": await setup_wizard.brain_state(),
+            "machine": {"gpu": pc.get("gpu"), "ai_memory_gb": budget, "runs_on": pc.get("runs_on")},
             "sources": model_sources.listing()}
 
 
