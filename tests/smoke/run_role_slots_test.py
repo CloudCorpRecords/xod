@@ -138,6 +138,17 @@ def main():
                   row.get("state") == "serving", str(c))
             stub(None, None, [], [])
 
+            # The engine's unified scan lists the Ollama VL model too (with
+            # source "ollama"): it must NOT be flagged unservable — it is
+            # the one serving.
+            stub(None, "qwen3-vl:4b", [], [{"key": "qwen3-vl:4b", "source": "ollama"}])
+            ollama_hub.installed = with_vision
+            c = asyncio.run(model_hub.role_choices("seeing"))
+            vl_rows = [x for x in c["rows"] if x["model"] == "qwen3-vl:4b"]
+            check("the serving VL model is not also flagged unservable",
+                  len(vl_rows) == 1 and vl_rows[0]["state"] == "serving", str(c))
+            stub(None, None, [], [])
+
             ollama_hub.installed = with_embeddings
             stub(None, None, [{"key": "text-embedding-nomic-embed-text-v1.5", "type": "embeddings"}], [])
             c = asyncio.run(model_hub.role_choices("memory"))

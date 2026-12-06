@@ -956,6 +956,11 @@ class LLMService:
                                 "size_gb": round((m.get("size_bytes") or 0) / (1024 ** 3), 2),
                                 "is_loaded": bool(m.get("loaded")) or m.get("name") == loaded,
                                 "context_length": m.get("ctx_len"),
+                                # The engine's list is a unified scan across
+                                # stores; keep which store each file lives in
+                                # (consumers must not mistake an Ollama file
+                                # for an Underkeel-store model).
+                                "source": m.get("source"),
                             })
             except Exception as e:
                 logger.debug(f"Underkeel model list error: {e}")

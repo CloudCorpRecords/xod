@@ -169,9 +169,25 @@ async def _vision_elsewhere() -> List[Dict[str, str]]:
     try:
         from app.services.llm import llm_service
         st = await llm_service.get_underkeel_status(with_models=True)
+        # The engine's model list is a unified scan across stores (each
+        # entry carries its source): an Ollama-sourced VL model in that
+        # list is the SERVABLE one, not an "elsewhere" — flagging it would
+        # call the very model that answers images unservable. Skip any
+        # entry whose source is another store, and any name Ollama has
+        # installed.
+        ollama_names = set()
+        try:
+            from app.services import ollama_hub
+            ollama_names = {m["name"] for m in await ollama_hub.installed()}
+        except Exception:
+            pass
         for m in st.get("models", []):
-            if _VL_NAME.search(m.get("key") or ""):
-                found.append({"name": m["key"], "where": "Underkeel",
+            key = m.get("key") or ""
+            source = (m.get("source") or "underkeel").lower()
+            if source not in ("underkeel", "") or key in ollama_names:
+                continue
+            if _VL_NAME.search(key):
+                found.append({"name": key, "where": "Underkeel",
                               "missing": "Underkeel can't take image input, so it can't serve a model's vision"})
     except Exception:
         pass
