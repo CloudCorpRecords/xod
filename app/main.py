@@ -4559,6 +4559,14 @@ async def unload_underkeel_model():
     """Unloads the model resident in the Underkeel server (the server keeps running)."""
     return await llm_service.unload_underkeel_model()
 
+@app.get("/api/inference/stats")
+async def inference_stats():
+    """Live inference stats from the serving engine's own status report.
+    The AI models panel polls this while it is open, so someone testing a
+    local model reads its real numbers (decode speed, prefill, context,
+    memory) in Xod instead of digging through server logs."""
+    return await llm_service.underkeel_live_stats()
+
 class AuditRequest(BaseModel):
     target: str
 

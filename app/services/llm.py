@@ -970,6 +970,57 @@ class LLMService:
                 "models": models, "total_models": len(models), "weight_gb": weight_gb,
                 "max_ctx": st.get("max_ctx"), "tok_s": st.get("last_tok_s")}
 
+    async def underkeel_live_stats(self) -> Dict[str, Any]:
+        """Live inference stats, straight from the serving engine's own
+        /api/status — the one source of truth for these numbers. Every value
+        here is something the Underkeel server itself reports; anything it
+        does not report is absent, never estimated. (Time-to-first-token,
+        load time and per-run token totals are not in the server's status:
+        the chat UI measures TTFT and tokens live from the reply stream
+        instead, and the stats surface says so.)"""
+        root_url = self.get_underkeel_native_base()
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                res = await client.get(f"{root_url}/api/status")
+                if res.status_code != 200:
+                    return {"available": False,
+                            "reason": "The Underkeel server is not answering."}
+                st = res.json()
+        except Exception:
+            return {"available": False,
+                    "reason": "The Underkeel server is not answering."}
+        if st.get("engine") != "underkeel":
+            return {"available": False,
+                    "reason": "The server on this port is not Underkeel."}
+        loaded = st.get("loaded_model") or ""
+        ctx_pos, ctx_max = st.get("kv_pos"), st.get("max_ctx")
+        return {
+            "available": True,
+            "engine": st.get("engine"),
+            "engine_version": st.get("version"),
+            "gpu": st.get("gpu_name") or st.get("gpu_backend"),
+            "model": underkeel_base_name(loaded) if loaded else None,
+            "loading_model": (underkeel_base_name(st["loading_model"])
+                              if st.get("loading_model") else None),
+            "arch": st.get("arch"),
+            "quant": st.get("quant"),
+            "weights_gb": (round(st["weight_bytes"] / (1024 ** 3), 2)
+                           if st.get("weight_bytes") else None),
+            "kv_format": st.get("kv_fmt"),
+            "context_pos": ctx_pos,
+            "context_max": ctx_max,
+            "context_pct": (round(100.0 * ctx_pos / ctx_max, 1)
+                            if ctx_pos is not None and ctx_max else None),
+            "last_decode_tok_s": (round(st["last_tok_s"], 1)
+                                  if st.get("last_tok_s") else None),
+            "last_prefill_ms": (round(st["last_prefill_ms"])
+                                if st.get("last_prefill_ms") else None),
+            "busy": bool(st.get("busy")),
+            "prefix_hits": st.get("prefix_hits"),
+            "kv_shifts": st.get("kv_shifts"),
+            "not_reported": ["time to first token", "model load time",
+                             "per-run token totals"],
+        }
 
     async def load_underkeel_model(self, model_key: str) -> Dict[str, Any]:
         """Loads a model into the Underkeel server through the server's own

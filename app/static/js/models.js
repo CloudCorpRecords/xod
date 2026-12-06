@@ -161,6 +161,47 @@
     });
   }
 
+  function inferenceStats() {
+    return `
+      <section class="space-y-1.5" id="xmInference">
+        <h4 class="xm-h">Inference · live from the engine</h4>
+        <div id="xmInferenceBody"><p class="text-[12px] text-zinc-500">Reading the serving engine's own status…</p></div>
+      </section>`;
+  }
+
+  let infTimer = null;
+  function infRow(k, v) {
+    if (v === null || v === undefined || v === "") return "";
+    return `<div class="flex items-center justify-between gap-2 text-[12px]"><span class="text-zinc-400">${k}</span><span class="text-white font-mono">${esc(String(v))}</span></div>`;
+  }
+  function renderInference(s) {
+    const bodyEl = document.getElementById("xmInferenceBody");
+    if (!bodyEl) return;
+    if (!s || !s.available) {
+      bodyEl.innerHTML = `<p class="text-[12px] text-zinc-500">${esc((s && s.reason) || "The inference engine is not answering.")} Live stats appear here when Underkeel is serving.</p>`;
+      return;
+    }
+    bodyEl.innerHTML =
+      infRow("Engine", `${s.engine} ${s.engine_version || ""} · ${s.gpu || ""}`) +
+      infRow("Serving", s.loading_model ? `loading ${s.loading_model}…` : (s.model || "nothing loaded")) +
+      (s.model ? infRow("Model", `${s.model}${s.arch ? " · " + s.arch : ""}${s.quant ? " · " + s.quant : ""}`) : "") +
+      infRow("Decode (last run)", s.last_decode_tok_s != null ? `${s.last_decode_tok_s} tok/s` : null) +
+      infRow("Prefill (last run)", s.last_prefill_ms != null ? `${s.last_prefill_ms} ms` : null) +
+      infRow("Context", s.context_pos != null ? `${s.context_pos} / ${s.context_max} tokens (${s.context_pct}%) · KV ${s.kv_format || ""}` : null) +
+      infRow("Weights in memory", s.weights_gb ? `${s.weights_gb} GB` : null) +
+      infRow("Status", s.busy ? "generating now" : "idle") +
+      `<p class="text-[11px] text-zinc-500">Straight from the Underkeel server's own status, refreshed every second. It does not report ${(s.not_reported || []).join(", ")} — those are measured live in chat from the reply stream instead.</p>`;
+  }
+  function watchInference() {
+    if (infTimer) return;
+    const tick = async () => {
+      if (!document.getElementById("xmInferenceBody")) { clearInterval(infTimer); infTimer = null; return; }
+      try { renderInference(await api("/api/inference/stats")); } catch (e) { /* keep the last good numbers */ }
+    };
+    tick();
+    infTimer = setInterval(tick, 1000);
+  }
+
   function render() {
     const body = document.getElementById("modelsBody");
     if (!body) return;
@@ -178,7 +219,8 @@
         </div>
         ${shown.map(modelCard).join("") || `<p class="text-[12px] text-zinc-500">No models match your filter.</p>`}
       </section>`;
-    body.innerHTML = inUse() + hybridSummary() + listSection + getMore() + servers() + works();
+    body.innerHTML = inUse() + inferenceStats() + hybridSummary() + listSection + getMore() + servers() + works();
+    watchInference();
     const inp = document.getElementById("xmFilter");
     if (inp) {
       inp.oninput = (e) => {

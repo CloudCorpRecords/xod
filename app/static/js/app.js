@@ -3463,6 +3463,7 @@ async function handleChatSubmit(e) {
     }).then(r => (r.ok ? r.json() : null)).then(d => {
       if (d) { try { localStorage.setItem("xod_last_estimate", JSON.stringify(d)); } catch (e) {} }
     }).catch(() => {});
+    startStreamStats();
     const res = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -3503,6 +3504,7 @@ async function handleChatSubmit(e) {
           try {
             const event = JSON.parse(line.substring(6));
             handleResearchEvent(event, assistantBubble);
+            trackStreamEvent(event);
           } catch (jsonErr) {
             console.warn("Could not parse SSE event:", line, jsonErr);
           }
@@ -3519,6 +3521,7 @@ async function handleChatSubmit(e) {
   } finally {
     isStreaming = false;
     updateLiveStatusBar(false);
+    finishStreamStats(assistantBubble);
     // Record assistant's final content to conversation history
     if (assistantBubble.fullContent) {
       conversationHistory.push({ role: "assistant", content: assistantBubble.fullContent });
@@ -3533,6 +3536,61 @@ function stopResearch() {
   }
   isStreaming = false;
   updateLiveStatusBar(false);
+}
+
+// ── Live stream stats, measured from this chat's own reply stream ──────────
+// Content events are counted as they arrive and timestamped: TTFT is the
+// moment the first content lands, tok/s is tokens over the generating
+// window, elapsed is wall time since send. Real measurement of the stream
+// itself — nothing is estimated, and nothing is back-filled after the run.
+let _streamStats = null;
+let _streamStatsTimer = null;
+
+function _fmtStreamStats() {
+  const s = _streamStats;
+  if (!s || !s.firstTokenAt) return "";
+  const end = s.endAt || performance.now();
+  const genSec = (end - s.firstTokenAt) / 1000;
+  const elapsed = (end - s.startAt) / 1000;
+  const tps = genSec > 0 ? s.tokens / genSec : 0;
+  const ttft = (s.firstTokenAt - s.startAt) / 1000;
+  return `${s.tokens} tokens · ${tps.toFixed(1)} tok/s · first token ${ttft.toFixed(2)}s · ${elapsed.toFixed(1)}s`;
+}
+
+function startStreamStats() {
+  _streamStats = { startAt: performance.now(), firstTokenAt: null, tokens: 0, endAt: null };
+  if (_streamStatsTimer) clearInterval(_streamStatsTimer);
+  _streamStatsTimer = setInterval(() => {
+    if (_streamStats && _streamStats.firstTokenAt && !_streamStats.endAt) {
+      const text = _fmtStreamStats();
+      if (text) updateLiveStatusBar(true, "Generating · " + text);
+    }
+  }, 250);
+}
+
+function trackStreamEvent(event) {
+  if (!_streamStats || event.type !== "content" || !event.content) return;
+  if (!_streamStats.firstTokenAt) _streamStats.firstTokenAt = performance.now();
+  _streamStats.tokens += 1;
+  const text = _fmtStreamStats();
+  if (text) updateLiveStatusBar(true, "Generating · " + text);
+}
+
+function finishStreamStats(assistantBubble) {
+  if (_streamStatsTimer) { clearInterval(_streamStatsTimer); _streamStatsTimer = null; }
+  const s = _streamStats;
+  if (!s) return;
+  s.endAt = performance.now();
+  const text = _fmtStreamStats();
+  _streamStats = null;
+  if (!text || !assistantBubble || !assistantBubble.wrapper) return;
+  const host = assistantBubble.wrapper.querySelector(".flex-1");
+  if (!host || host.querySelector(".xu-stream-stats")) return;
+  const p = document.createElement("p");
+  p.className = "xu-stream-stats";
+  p.style.cssText = "font-size:11px;color:#a1a1aa;margin-top:6px";
+  p.textContent = "⚡ " + text + " — measured live from this reply's stream";
+  host.appendChild(p);
 }
 
 function updateLiveStatusBar(show, text = "") {
