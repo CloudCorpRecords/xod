@@ -73,6 +73,13 @@ for (const name of fs.readdirSync(sp)) {
   const d = path.join(sp, name, "tests");
   if (fs.existsSync(d) && fs.lstatSync(d).isDirectory()) fs.rmSync(d, { recursive: true, force: true });
 }
+// The published mlx-whisper wheel carries a stray build/ tree (upstream build output,
+// nested three deep); it is not a package (no __init__.py) and its deep .pyc paths
+// break codesign. Drop it in that junk shape only; a real build package has __init__.py.
+const buildJunk = path.join(sp, "build");
+if (fs.existsSync(buildJunk) && !fs.existsSync(path.join(buildJunk, "__init__.py"))) {
+  fs.rmSync(buildJunk, { recursive: true, force: true });
+}
 // Enforce sys.dont_write_bytecode inside the bundled stdlib itself (runs even under -I / -E or stripped env),
 // then precompile all bytecode with -f + unchecked-hash so no timestamp-based .pyc from pip remains inside the signed app.
 fs.writeFileSync(path.join(libIn(OUT), "sitecustomize.py"), "import sys\nsys.dont_write_bytecode = True\n");
