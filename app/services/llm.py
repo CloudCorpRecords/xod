@@ -1117,11 +1117,18 @@ class LLMService:
         # projected total across all engines must fit, or this load does not
         # happen and the refusal says why. Underkeel holds one resident model,
         # so the one this load evicts stops counting against the projection.
+        # The pick is priced at the model's REAL size — the on-disk GGUF size
+        # the server's own list reports (its resident weight_bytes matches it
+        # once loaded) — never the generic file+35% estimate: that estimate
+        # priced Qwen4-35B-A3B-Q4_K_M at 41.4 GB against a real 30.63 GB
+        # resident and refused a load the machine demonstrably holds. The
+        # gate judges Underkeel picks on the free-memory floor with these
+        # real numbers (model_budget's Underkeel judgment).
         row = next((m for m in status.get("models", [])
                     if (m.get("key") or "").lower() == model_key.lower()), None)
-        est = model_budget.estimate_gb(row["size_gb"]) if row and row.get("size_gb") \
+        est = row["size_gb"] if row and row.get("size_gb") \
             else underkeel_engine._estimate_gb(model_key)
-        replace_gb = (model_budget.estimate_gb(loaded["size_gb"])
+        replace_gb = (loaded["size_gb"]
                       if loaded.get("key") and loaded.get("size_gb") else None)
         decision = await model_budget.model_budget.check_load(
             "underkeel", model_key, est, "underkeel_load", replace_gb=replace_gb)
@@ -1348,7 +1355,10 @@ class LLMService:
                 return None
             full = await self.get_underkeel_status()
             row = next((m for m in full.get("models", []) if m.get("key") == model), None)
-            est = model_budget.estimate_gb(row["size_gb"]) if row and row.get("size_gb") else 7.0
+            # Real size, as in load_underkeel_model: the generic estimate
+            # inflates a big GGUF past the free floor the gate judges
+            # Underkeel picks on (a 30.64 GB file -> 41.4 GB estimated).
+            est = row["size_gb"] if row and row.get("size_gb") else 7.0
         decision = await model_budget.model_budget.check_load(engine, model, est, "chat")
         if decision["allowed"]:
             return None

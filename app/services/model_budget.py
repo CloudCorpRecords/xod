@@ -60,6 +60,26 @@ What lives here:
   load fit. "Waiting for memory" is claimed only when a load is genuinely in
   flight, and the refusal names that load as the blocker.
 
+  The Underkeel judgment (1.1.86): the cap is the wrong instrument for the
+  Underkeel server. It is a single-residency server — a load is a swap, it
+  holds exactly one model, and it reports that model's real footprint itself
+  (weight_bytes) — yet on 2026-12-06 a cold pick of Qwen4-35B-A3B-Q4_K_M on a
+  48 GB Mac was refused: the load path priced it with the generic estimate
+  (the 30.64 GB file + the 35% context allowance = 41.4 GB) against the
+  19.2 GB cap, a cap NO 30 GB model can ever pass, while the machine's real
+  constraint — the free-memory floor — was never the binding question. The
+  server then held the model (30.63 GB by its own weight_bytes) all evening
+  with the machine healthy. So an Underkeel pick is priced at the model's
+  REAL size (the server-reported weight when known, else the on-disk GGUF
+  size — see llm.load_underkeel_model) and judged on the floor alone: the
+  after-swap resident total must leave at least the floor of the machine's
+  RAM outside local models. Other engines' residents still count against
+  it, a pick that would breach the floor is still refused with the real
+  numbers named, and a second pick while an Underkeel load is still landing
+  waits (the server loads serially). The 40% cap and the available-memory
+  floor keep their standing semantics for the built-in engine, LM Studio
+  and Ollama — multi-residency risk is what the cap exists for.
+
 Estimates: a model's footprint is estimated as its file size plus a context
 allowance (35% of file size, at least 0.5 GB, for the KV cache and runtime overhead).
 Calibrated on the incident itself: the qwen's 4.7 GB file was observed resident at
@@ -147,13 +167,26 @@ def resolve_8gb_catalog_tension(total_gb: float, available_gb: float, model: str
 def evaluate_budget(total_gb: float, available_gb: float, resident_gb: float,
                     new_gb: float, replace_gb: float = 0.0,
                     budget_frac: float = BUDGET_FRAC,
-                    free_floor_frac: float = FREE_FLOOR_FRAC) -> Dict[str, Any]:
+                    free_floor_frac: float = FREE_FLOOR_FRAC,
+                    enforce_cap: bool = True,
+                    floor_basis: str = "available") -> Dict[str, Any]:
     """The budget math, pure. replace_gb is the footprint the load path itself frees
     first (the built-in engine stops its old model before starting a new one; an LM
-    Studio load unloads the currently loaded model first; Ollama replaces nothing)."""
+    Studio load unloads the currently loaded model first; Ollama replaces nothing).
+
+    enforce_cap=False drops the 40%-of-RAM cap check (the free floor still
+    applies); floor_basis="total" judges the floor on the machine's RAM
+    itself — total minus the after-load resident total — instead of on the
+    momentary available counter. Both exist for the Underkeel judgment (see
+    ModelBudget._judge): a single-residency server's pick is a swap into a
+    server that holds exactly one model, priced at the model's real size,
+    and the binding question is whether the machine keeps its free floor
+    outside local models — not whether one big model fits a cap written
+    for several engines sharing a machine."""
     budget_gb = total_gb * budget_frac
     projected_gb = resident_gb - replace_gb + new_gb
-    free_after_gb = available_gb - new_gb
+    free_after_gb = (total_gb - projected_gb) if floor_basis == "total" \
+        else (available_gb - new_gb)
     free_floor_gb = total_gb * free_floor_frac
     # Two DIFFERENT checks, and each reason names its own check, so wherever
     # either one surfaces (a refusal, the queue, the brain line) it cannot be
@@ -161,7 +194,7 @@ def evaluate_budget(total_gb: float, available_gb: float, resident_gb: float,
     # what local models may hold together; the free-memory floor is a FLOOR
     # under what must stay free for the rest of the computer.
     reasons = []
-    if projected_gb > budget_gb:
+    if enforce_cap and projected_gb > budget_gb:
         reasons.append(
             f"memory budget: local models would hold {projected_gb:.1f} GB, over the "
             f"{budget_gb:.1f} GB cap ({budget_frac * 100:.0f}% of {total_gb:.0f} GB RAM)")
@@ -415,7 +448,7 @@ class ModelBudget:
         # live residents), the unloads that would make the pick fit, and
         # whether the wait is a genuine one (a load in flight, named in
         # blocked_by) or a standing block that only freeing memory resolves.
-        for k in ("residents", "suggested_unloads", "swap", "transient", "blocked_by"):
+        for k in ("residents", "suggested_unloads", "swap", "transient", "blocked_by", "judged_by"):
             if k in decision:
                 row[k] = decision[k]
         rows.append(row)
@@ -572,14 +605,33 @@ class ModelBudget:
             out.append({"engine": eng, "model": mod})
         return out
 
+    def _judge(self, engine: str, total_gb: float, available_gb: float,
+               resident_gb: float, new_gb: float, rep: float) -> Dict[str, Any]:
+        """The one judgment, per engine kind. Underkeel is a single-residency
+        server — a load there is a swap, the server holds exactly one model,
+        and it reports that model's real footprint itself — so its picks are
+        judged on the free-memory floor against the machine's RAM after the
+        swap, with no 40% cap: the 2026-12-06 Qwen4 refusal (a 30.6 GB model
+        priced at an estimated 41.4 GB against a 19.2 GB cap on a 48 GB
+        machine whose server then held the model all evening) proved the
+        cap is the wrong instrument for this engine. Every other engine
+        keeps the standing cap + floor judgment, unchanged."""
+        if engine == "underkeel":
+            return evaluate_budget(total_gb, available_gb, resident_gb, new_gb, rep,
+                                   self._budget_frac, self._free_floor_frac,
+                                   enforce_cap=False, floor_basis="total")
+        return evaluate_budget(total_gb, available_gb, resident_gb, new_gb, rep,
+                               self._budget_frac, self._free_floor_frac)
+
     def _suggested_unloads(self, engine: str, model: str, est_gb: float,
                            rep: float, machine: Dict[str, float]) -> List[Dict[str, Any]]:
         """The concrete unloads that would make a refused load fit: residents
         beyond the ones the load's own swap already frees, largest first,
-        accumulated until the after-unload state passes BOTH checks. The
-        search prices an unload physically — a freed model raises the
-        machine's available memory as well as lowering the resident total —
-        which is exactly the state a fresh check sees after the unload.
+        accumulated until the after-unload state passes the same judgment
+        the gate itself applies to this engine. The search prices an unload
+        physically — a freed model raises the machine's available memory as
+        well as lowering the resident total — which is exactly the state a
+        fresh check sees after the unload.
         Empty when no set of unloads makes it fit (the pick alone is over)."""
         swapped = {(e["engine"], e["model"]) for e in self._swap_entries(engine, model)}
         cands = [r for r in self._resident_rows()
@@ -590,9 +642,9 @@ class ModelBudget:
         for r in cands:
             chosen.append(r)
             freed = round(freed + r["gb"], 2)
-            verdict = evaluate_budget(machine["total_gb"], machine["available_gb"] + freed,
-                                      self.resident_gb(), est_gb, rep + freed,
-                                      self._budget_frac, self._free_floor_frac)
+            verdict = self._judge(engine, machine["total_gb"],
+                                  machine["available_gb"] + freed,
+                                  self.resident_gb(), est_gb, rep + freed)
             if verdict["allowed"]:
                 return chosen
         return []
@@ -625,8 +677,24 @@ class ModelBudget:
             rep = replace_gb
         tension = resolve_8gb_catalog_tension(m["total_gb"], m["available_gb"], model, est_gb)
         effective_est = tension["adjusted_est_gb"] if engine == "builtin" else est_gb
-        verdict = evaluate_budget(m["total_gb"], m["available_gb"], self.resident_gb(),
-                                   effective_est, rep, self._budget_frac, self._free_floor_frac)
+        verdict = self._judge(engine, m["total_gb"], m["available_gb"],
+                              self.resident_gb(), effective_est, rep)
+        if engine == "underkeel" and verdict["allowed"]:
+            # The Underkeel server loads serially: while one of its loads
+            # is still landing, a second pick cannot start. That refusal is
+            # a genuine wait — the only one this gate raises without a
+            # memory reason — and it names the load it waits on. A stale
+            # pending entry (older than the confirm window) is not a load
+            # in flight and blocks nothing.
+            now = time.time()
+            inflight = [{"engine": k.split("|", 1)[0], "model": k.split("|", 1)[1]}
+                        for k, at in self._pending.items()
+                        if k != key and k.startswith("underkeel|")
+                        and now - at < PENDING_CONFIRM_SEC]
+            if inflight:
+                verdict = {**verdict, "allowed": False, "reasons": [
+                    f"{inflight[0]['model']} is still loading in Underkeel; "
+                    f"a second load waits for the first to land"]}
         residents = self._resident_rows()
         unmanaged_residents = [
             {"engine": e["engine"], "model": e["model"], "gb": e["gb"]}
@@ -635,6 +703,7 @@ class ModelBudget:
         ]
         decision = {"allowed": verdict["allowed"], "engine": engine, "model": model,
                     "est_gb": effective_est, "source": source, "route": "load", "queued": False,
+                    "judged_by": "free_floor" if engine == "underkeel" else "cap_and_floor",
                     "bounded_kv_tokens": tension.get("bounded_kv_tokens"),
                     "steered_model": tension.get("steered_model"),
                     "residents": residents,
@@ -706,11 +775,11 @@ class ModelBudget:
                     "reasons": []}
         m = self._machine_fn()
         rep = self._replace_gb(engine, model)
-        verdict = evaluate_budget(m["total_gb"], m["available_gb"], self.resident_gb(),
-                                   est_gb, rep,
-                                   self._budget_frac, self._free_floor_frac)
+        verdict = self._judge(engine, m["total_gb"], m["available_gb"],
+                              self.resident_gb(), est_gb, rep)
         decision = {"allowed": verdict["allowed"], "engine": engine, "model": model,
                     "est_gb": est_gb, "source": source,
+                    "judged_by": "free_floor" if engine == "underkeel" else "cap_and_floor",
                     "route": "load" if verdict["allowed"] else "queue",
                     "queued": not verdict["allowed"], "reasons": verdict["reasons"],
                     "residents": self._resident_rows(),

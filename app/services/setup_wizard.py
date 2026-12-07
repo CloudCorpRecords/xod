@@ -249,6 +249,7 @@ async def _brain_state() -> Dict[str, Any]:
     label = PROVIDER_NAMES.get(provider, provider or "No model")
     base: Dict[str, Any] = {"provider": provider, "provider_label": label, "model": model,
                             "loaded_model": None, "answering_model": model, "online": False,
+                            "execution_path": None,
                             "state": "none", "headline": "No model picked", "problem": None}
     if not provider or not model:
         return base
@@ -265,6 +266,13 @@ async def _brain_state() -> Dict[str, Any]:
             st = await llm_service.get_underkeel_status(with_models=False)
             loaded = (st.get("loaded_model") or {}).get("key")
             base["loaded_model"] = loaded
+            # The Keel label, truthfully: only the serving server's own live
+            # /api/status names the loaded model's execution path, and the
+            # segment appears only when it says "keel" — never guessed from
+            # the model, the engine, or a stale record.
+            exec_path = st.get("execution_path") if loaded else None
+            base["execution_path"] = exec_path
+            keel = " · Keel" if exec_path == "keel" else ""
             if not st.get("online"):
                 base["state"] = "offline"
                 base["headline"] = "Underkeel is off"
@@ -273,11 +281,11 @@ async def _brain_state() -> Dict[str, Any]:
             base["online"] = True
             if loaded and loaded.lower() == model.lower():
                 base["state"] = "ready"
-                base["headline"] = f"Underkeel · {model}"
+                base["headline"] = f"Underkeel{keel} · {model}"
             elif loaded:
                 base["state"] = "not_loaded"
                 base["answering_model"] = loaded
-                base["headline"] = f"Underkeel · {loaded} loaded"
+                base["headline"] = f"Underkeel{keel} · {loaded} loaded"
                 note = _pick_block_note("underkeel", model)
                 base["problem"] = (f"Your pick is {model}, but Underkeel has {loaded} loaded — "
                                    f"chats are answered by {loaded}. "

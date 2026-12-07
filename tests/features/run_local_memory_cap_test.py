@@ -30,9 +30,18 @@ because the gate does not exist there; with FIX C every part passes.
      2026-12-06 M4 refusal replayed: gpt-oss alone resident in Underkeel, a
      qwen3-moe pick in the same engine); a pick too big even after the swap
      refuses with every counted resident named and the concrete unload that
-     would make it fit; stale ledger records lose to the engines' live
-     status at decision time; and the one honest "waiting for memory" is a
-     refusal behind a load genuinely in flight, with the blocker named
+     would make it fit (exercised under LM Studio since 1.1.86: it keeps
+     the cap judgment, while an Underkeel pick is floor-judged — section J);
+     stale ledger records lose to the engines' live status at decision time;
+     and the one honest "waiting for memory" is a refusal behind a load
+     genuinely in flight, with the blocker named
+  J  the Underkeel judgment (1.1.86): the second 2026-12-06 refusal replayed
+     at the gate — a 48 GB machine, an EMPTY Underkeel server, the Qwen4
+     cold pick at its real 30.63 GB — allowed under the free-floor judgment
+     though it can never pass the 19.2 GB cap; a pick that would breach the
+     floor refused with the floor's real numbers; other engines' residents
+     still count against an Underkeel pick; and LM Studio keeps the cap
+     judgment for the very same pick
 
 The engines are fakes: an in-memory "world" the observer reads and the unloder
 edits, on a fake 16 GB machine - the incident's machine. No real model loads.
@@ -342,18 +351,22 @@ async def amain():
     # Too big even after the swap: another engine's resident keeps the
     # after-swap total over the cap. The refusal names every resident it
     # counted and the concrete unload that would make the pick fit — and
-    # once that unload happens, the same pick is allowed.
+    # once that unload happens, the same pick is allowed. Since 1.1.86
+    # this is exercised under LM Studio, which keeps the cap judgment;
+    # an Underkeel pick in this same shape is floor-judged instead and
+    # fits (27.35 GB leaves 20.65 GB of a 48 GB machine outside local
+    # models) — that judgment is section J's subject.
     w9, m9 = World(), {"total_gb": 48.0, "available_gb": 30.0}
-    w9.engines["underkeel"] = {"gpt-oss-20b-MXFP4": 12.1}
+    w9.engines["lm_studio"] = {"gpt-oss-20b-MXFP4": 12.1}
     w9.engines["ollama"] = {"big-ollama": 10.0}
-    w9.answering = {"provider": "underkeel", "model": "gpt-oss-20b-MXFP4"}
+    w9.answering = {"provider": "lm_studio", "model": "gpt-oss-20b-MXFP4"}
     b9 = make_budget(w9, m9, name="swap-blocked")
-    d = await b9.check_load("underkeel", "qwen3-moe:30b", 17.35, "test")
+    d = await b9.check_load("lm_studio", "qwen3-moe:30b", 17.35, "test")
     q9 = b9._queue_read()
     report("I a pick too big even after the swap refuses with its residents named",
            not d["allowed"] and d["projected_gb"] == 27.35
            and {(r["engine"], r["model"], r["gb"]) for r in d["residents"]}
-               == {("underkeel", "gpt-oss-20b-MXFP4", 12.1), ("ollama", "big-ollama", 10.0)}
+               == {("lm_studio", "gpt-oss-20b-MXFP4", 12.1), ("ollama", "big-ollama", 10.0)}
            and [(u["engine"], u["model"]) for u in d["suggested_unloads"]] == [("ollama", "big-ollama")]
            and d["transient"] is False
            and len(q9) == 1 and q9[0]["suggested_unloads"] == d["suggested_unloads"]
@@ -361,7 +374,7 @@ async def amain():
            f"suggested={d.get('suggested_unloads')}")
     row9 = q9[0] if q9 else {}
     w9.engines["ollama"].pop("big-ollama")
-    d = await b9.check_load("underkeel", "qwen3-moe:30b", 17.35, "test")
+    d = await b9.check_load("lm_studio", "qwen3-moe:30b", 17.35, "test")
     report("I after the named unload, the same pick is allowed",
            d["allowed"] and d["projected_gb"] == 17.35,
            f"projected={d.get('projected_gb')}")
@@ -410,7 +423,7 @@ async def amain():
     saved_bs = MB.budget_status
     try:
         MB.budget_status = lambda: {"queue": [row9]}
-        note = setup_wizard._pick_block_note("underkeel", "qwen3-moe:30b")
+        note = setup_wizard._pick_block_note("lm_studio", "qwen3-moe:30b")
         report("I the brain note for a standing refusal names residents and the unload",
                bool(note) and "gpt-oss-20b-MXFP4" in note and "big-ollama" in note
                and "Unloading" in note and "waiting for memory" not in note, str(note))
@@ -439,6 +452,68 @@ async def amain():
         set(), {("underkeel", "qwen3-moe:30b")})
     report("I a standing-refused pick is 'blocked', not 'waiting'",
            choices[0]["state"] == "blocked", str(choices))
+
+    # ---------------------------------------------------------------- J: the Underkeel judgment (1.1.86)
+    # The second 2026-12-06 refusal, replayed at the gate: a 48 GB machine,
+    # an EMPTY Underkeel server, 41.16 GB available. The cold pick of
+    # Qwen4-35B-A3B-Q4_K_M was refused because the load path priced it with
+    # the generic estimate — the 30.64 GB file plus the 35% context
+    # allowance = 41.4 GB — against the 19.2 GB cap, a cap no 30 GB model
+    # can ever pass. The server then held the model all evening at its real
+    # 30.63 GB (its own weight_bytes) with the machine healthy. Underkeel
+    # is a single-residency server: priced at the real size and judged on
+    # the free-memory floor against the machine's RAM after the swap, the
+    # pick is allowed — 48 - 30.63 = 17.37 GB stays outside local models,
+    # above the 12 GB floor.
+    report("J the generic estimate is what inflated the pick (30.64 GB file -> 41.36 GB)",
+           MB.estimate_gb(30.64) == 41.36, f"est={MB.estimate_gb(30.64)}")
+    w12, m12 = World(), {"total_gb": 48.0, "available_gb": 41.16}
+    w12.engines["underkeel"] = {}
+    b12 = make_budget(w12, m12, name="uk-floor")
+    d = await b12.check_load("underkeel", "Qwen4-35B-A3B-Q4_K_M", 30.63, "test")
+    report("J the Qwen4 cold pick on an empty server is allowed under the floor judgment",
+           d["allowed"] and d["projected_gb"] == 30.63 and d["projected_gb"] > d["budget_gb"]
+           and d["free_after_gb"] == 17.37 and d["judged_by"] == "free_floor"
+           and not d["queued"] and b12._queue_read() == [],
+           f"projected={d.get('projected_gb')} free_after={d.get('free_after_gb')}")
+
+    # A genuinely impossible pick: 37 GB into a 48 GB machine leaves
+    # 11.0 GB outside local models, under the 12 GB floor. Refused on the
+    # floor alone, with the real numbers named — and no unload can fix a
+    # pick that does not fit an empty machine.
+    w13, m13 = World(), {"total_gb": 48.0, "available_gb": 44.0}
+    w13.engines["underkeel"] = {}
+    b13 = make_budget(w13, m13, name="uk-impossible")
+    d = await b13.check_load("underkeel", "too-big-37b", 37.0, "test")
+    report("J a pick that would breach the free floor is refused with real numbers",
+           not d["allowed"] and d["free_after_gb"] == 11.0 and d["free_floor_gb"] == 12.0
+           and any("floor" in r for r in d["reasons"])
+           and not any("budget" in r for r in d["reasons"])
+           and d["suggested_unloads"] == [] and d["transient"] is False,
+           f"{d['reasons']}")
+
+    # Other engines' residents still count against an Underkeel pick:
+    # Ollama holding 20 GB plus a 20 GB Underkeel pick leaves 8 GB —
+    # refused, and the refusal names the unload that would make it fit.
+    w14, m14 = World(), {"total_gb": 48.0, "available_gb": 26.0}
+    w14.engines["underkeel"] = {}
+    w14.engines["ollama"] = {"big-ollama": 20.0}
+    b14 = make_budget(w14, m14, name="uk-crowded")
+    d = await b14.check_load("underkeel", "big-pick", 20.0, "test")
+    report("J an Underkeel pick crowded out by another engine refuses, naming the unload",
+           not d["allowed"] and d["free_after_gb"] == 8.0
+           and [(u["engine"], u["model"]) for u in d["suggested_unloads"]] == [("ollama", "big-ollama")],
+           f"suggested={d.get('suggested_unloads')}")
+
+    # And the cap still binds the engines that keep it: the very same
+    # 30.63 GB pick under LM Studio on the same machine is refused on the
+    # cap — the budget was not weakened, it was aimed.
+    w15, m15 = World(), {"total_gb": 48.0, "available_gb": 41.16}
+    b15 = make_budget(w15, m15, name="lms-cap-kept")
+    d = await b15.check_load("lm_studio", "Qwen4-35B-A3B-Q4_K_M", 30.63, "test")
+    report("J LM Studio keeps the cap judgment for the same pick",
+           not d["allowed"] and any("budget" in r for r in d["reasons"])
+           and d["judged_by"] == "cap_and_floor", f"{d['reasons']}")
 
 
 def main():
