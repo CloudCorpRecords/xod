@@ -179,7 +179,7 @@ async def main():
     # ---- what works, and why not
     rep = await capabilities.report()
     check("the report: this model calls tools", item(rep, "tools")["status"] == "ok")
-    check("…sees through the vision model (limited, and says how)", item(rep, "vision")["status"] == "limited" and "eyes:4b" in item(rep, "vision")["why"])
+    check("…sees through the vision helper (automatic, and says how)", item(rep, "vision")["status"] == "ok" and "eyes:4b" in item(rep, "vision")["why"])
     use("ollama", "notools:1b")
     rep2 = await capabilities.report()
     t = item(rep2, "tools")
