@@ -2747,6 +2747,7 @@ async def chat_endpoint(request: ChatRequest):
 
         try:
             # A long chat goes in as a stored checkpoint plus its recent turns (services/memory_layers.py).
+            # Checkpoint refresh runs in the background so live turns are never stalled waiting on a summary.
             from app.services import memory_layers
             chat_messages = await memory_layers.checkpointed(session_id, request.messages)
             # Then it is fitted to a token budget (services/longform_context.py): the full history is
@@ -7315,6 +7316,25 @@ async def preview_file_text(root: str, path: str):
     return {"path": path, "text": p.read_text(errors="replace")[:400000]}
 
 
+class PreviewFileSaveRequest(BaseModel):
+    root: str
+    path: str
+    text: str
+
+
+@app.post("/api/preview/file")
+async def preview_file_save(req: PreviewFileSaveRequest):
+    """Save an edited text file inside a registered preview project folder."""
+    from app.services import previews
+    p = previews.resolve(req.root, req.path)
+    if not p or p.suffix.lower() not in previews.TEXT_EXT:
+        raise HTTPException(status_code=404, detail="Not found")
+    if len(req.text) > 500000:
+        raise HTTPException(status_code=413, detail="File too large")
+    p.write_text(req.text, encoding="utf-8")
+    return {"ok": True, "path": req.path, "bytes": p.stat().st_size}
+
+
 class PreviewStorageRequest(BaseModel):
     root: str
     data: Dict[str, Any]
@@ -7509,3 +7529,226 @@ async def jobs_apply(req: JobsApplyRequest):
     if not chosen:
         return {"ok": False, "error": "Those jobs aren't in the last search any more. Search again."}
     return {"ok": True, "tasks": await job_lane.apply(chosen)}
+
+
+# ---------------------------------------------------------------------------
+# Live System Resource Monitor & Xod Task Manager APIs
+# ---------------------------------------------------------------------------
+_PROTECTED_PROCESS_NAMES = frozenset({
+    "kernel_task", "launchd", "windowserver", "loginwindow", "systemuiserver",
+    "coreaudiod", "bluetoothd", "mds", "mds_stores", "opendirectoryd",
+})
+
+
+def _sample_system_resources(sort_by: str = "cpu", limit: int = 12) -> Dict[str, Any]:
+    import psutil
+    import subprocess
+
+    vm = psutil.virtual_memory()
+    cpu_pct = round(psutil.cpu_percent(interval=0.12), 1)
+    cores = psutil.cpu_count(logical=True) or 1
+    try:
+        load1, load5, load15 = os.getloadavg()
+        load_avg = [round(load1, 2), round(load5, 2), round(load15, 2)]
+    except Exception:
+        load_avg = []
+
+    my_pid = os.getpid()
+    procs: List[Dict[str, Any]] = []
+    try:
+        sort_flag = "-m" if sort_by == "ram" else "-r"
+        out = subprocess.check_output(
+            ["ps", "-A", sort_flag, "-o", "pid=,%cpu=,rss=,comm="],
+            text=True,
+            timeout=2.0,
+        )
+        for line in out.splitlines():
+            parts = line.strip().split(None, 3)
+            if len(parts) < 4:
+                continue
+            try:
+                pid = int(parts[0])
+                pcpu = float(parts[1])
+                rss_kb = int(parts[2])
+            except ValueError:
+                continue
+            comm_raw = parts[3].strip()
+            name = os.path.basename(comm_raw) or comm_raw
+            low = name.lower()
+            ram_mb = round(rss_kb / 1024.0, 1)
+            if pid <= 1:
+                continue
+            if any(k in low for k in ("underkeel", "ollama", "llama", "mlx", "lm studio", "lms")):
+                cat = "ai"
+            elif pid == my_pid or "xod" in comm_raw.lower():
+                cat = "xod"
+            else:
+                cat = "app"
+            protected = (pid == my_pid) or (low in _PROTECTED_PROCESS_NAMES)
+            procs.append({
+                "pid": pid,
+                "name": name,
+                "cpu_percent": round(pcpu, 1),
+                "ram_mb": ram_mb,
+                "ram_gb": round(ram_mb / 1024.0, 2),
+                "category": cat,
+                "can_stop": not protected,
+            })
+            if len(procs) >= limit:
+                break
+    except Exception as e:
+        logger.debug(f"ps sample failed: {e}")
+
+    return {
+        "cpu_percent": cpu_pct,
+        "cpu_cores": cores,
+        "load_avg": load_avg,
+        "ram_used_gb": round((vm.total - vm.available) / (1024 ** 3), 1),
+        "ram_total_gb": round(vm.total / (1024 ** 3), 1),
+        "ram_percent": round(vm.percent, 1),
+        "processes": procs,
+    }
+
+
+@app.get("/api/system/resources")
+async def get_system_resources(sort: str = "cpu"):
+    """Live CPU, RAM, active local AI engines, and top processes for Xod's Task Manager."""
+    sort_by = "ram" if sort == "ram" else "cpu"
+    sys_task = asyncio.to_thread(_sample_system_resources, sort_by, 14)
+
+    async def _probe_engines() -> List[Dict[str, Any]]:
+        engines: List[Dict[str, Any]] = []
+        async with httpx.AsyncClient(timeout=1.2) as client:
+            # 1. Underkeel
+            try:
+                uk_root = llm_service.get_underkeel_native_base()
+                r = await client.get(f"{uk_root}/api/status")
+                if r.status_code == 200:
+                    st = r.json()
+                    if st.get("engine") == "underkeel":
+                        engines.append({
+                            "id": "underkeel",
+                            "name": "Underkeel",
+                            "online": True,
+                            "loaded_model": st.get("loaded_model"),
+                            "busy": bool(st.get("busy")),
+                            "execution_path": st.get("execution_path") or None,
+                            "size_gb": round((st.get("weight_bytes") or 0) / (1024 ** 3), 1) or None,
+                            "tok_s": round(st.get("last_tok_s") or 0, 1) or None,
+                            "can_eject": bool(st.get("loaded_model")),
+                        })
+            except Exception:
+                pass
+            # 2. Ollama
+            try:
+                r = await client.get("http://127.0.0.1:11434/api/ps")
+                if r.status_code == 200:
+                    loaded = r.json().get("models") or []
+                    if loaded:
+                        for m in loaded:
+                            sz = round((m.get("size_vram") or m.get("size") or 0) / (1024 ** 3), 1) or None
+                            engines.append({
+                                "id": "ollama",
+                                "name": "Ollama",
+                                "online": True,
+                                "loaded_model": m.get("name") or m.get("model"),
+                                "busy": False,
+                                "execution_path": "ollama",
+                                "size_gb": sz,
+                                "tok_s": None,
+                                "can_eject": True,
+                            })
+                    else:
+                        engines.append({
+                            "id": "ollama",
+                            "name": "Ollama",
+                            "online": True,
+                            "loaded_model": None,
+                            "busy": False,
+                            "execution_path": None,
+                            "size_gb": None,
+                            "tok_s": None,
+                            "can_eject": False,
+                        })
+            except Exception:
+                pass
+            # 3. LM Studio
+            try:
+                r = await client.get("http://127.0.0.1:1234/api/v1/models")
+                if r.status_code == 200:
+                    data = r.json()
+                    loaded = [m for m in (data.get("models") or []) if m.get("loaded_instances")]
+                    if loaded:
+                        for m in loaded:
+                            engines.append({
+                                "id": "lm_studio",
+                                "name": "LM Studio",
+                                "online": True,
+                                "loaded_model": m.get("key") or m.get("display_name"),
+                                "busy": False,
+                                "execution_path": "lm_studio",
+                                "size_gb": round((m.get("size_bytes") or 0) / (1024 ** 3), 1) or None,
+                                "tok_s": None,
+                                "can_eject": False,
+                            })
+            except Exception:
+                pass
+        return engines
+
+    sys_info, ai_engines = await asyncio.gather(sys_task, _probe_engines())
+    sys_info["ai_engines"] = ai_engines
+    return sys_info
+
+
+class SystemKillRequest(BaseModel):
+    pid: int
+    force: bool = False
+
+
+@app.post("/api/system/kill")
+async def system_kill_process(req: SystemKillRequest):
+    """Stop or force-quit a runaway process from Xod's Task Manager."""
+    import signal
+    import psutil
+
+    pid = int(req.pid)
+    if pid <= 1 or pid == os.getpid():
+        return {"ok": False, "error": "Protected system or Xod process cannot be stopped."}
+    try:
+        proc = psutil.Process(pid)
+        name = proc.name()
+        if name.lower() in _PROTECTED_PROCESS_NAMES:
+            return {"ok": False, "error": f"{name} is a protected macOS process."}
+        os.kill(pid, signal.SIGKILL if req.force else signal.SIGTERM)
+        return {"ok": True, "pid": pid, "name": name, "signal": "SIGKILL" if req.force else "SIGTERM"}
+    except psutil.NoSuchProcess:
+        return {"ok": True, "pid": pid, "already_gone": True}
+    except PermissionError:
+        return {"ok": False, "error": "Permission denied by macOS for this process."}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+class SystemEjectRequest(BaseModel):
+    engine: str
+    model: Optional[str] = None
+
+
+@app.post("/api/system/eject")
+async def system_eject_model(req: SystemEjectRequest):
+    """Eject a loaded model from Underkeel or Ollama right from the Resource Monitor."""
+    eng = (req.engine or "").lower()
+    if eng == "underkeel":
+        res = await llm_service.unload_underkeel_model()
+        return {"ok": bool(res.get("ok")), "detail": res}
+    if eng == "ollama" and req.model:
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                r = await client.post(
+                    "http://127.0.0.1:11434/api/generate",
+                    json={"model": req.model, "keep_alive": 0},
+                )
+                return {"ok": r.status_code == 200}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+    return {"ok": False, "error": f"Unsupported eject target: {req.engine}"}

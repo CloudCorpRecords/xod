@@ -162,43 +162,56 @@
       <button id="xodVersionTop" onclick="if(window.XodUpdates) XodUpdates.openSettings()" class="hidden xl:inline-flex items-center gap-1.5 px-2 py-1 rounded-full border border-white/[0.08] text-[11.5px] text-zinc-300 hover:bg-surface-700 transition-colors whitespace-nowrap shrink-0" title="Version and updates"></button>
       <!-- Phase 1: the status line — face plus ONE human sentence,
            visible from every surface. -->
-      <div class="relative min-w-0">
-        <button id="xodStatusBtn" onclick="toggleStatusDetail()" class="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[12.5px] text-zinc-100 hover:bg-surface-700 transition-colors whitespace-nowrap max-w-[150px] sm:max-w-[210px] overflow-hidden" title="How Xod is doing">
+      <div class="relative shrink-0">
+        <button id="xodStatusBtn" onclick="toggleStatusDetail()" class="flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-[12px] text-zinc-100 hover:bg-surface-700 transition-colors whitespace-nowrap overflow-hidden" title="How Xod is doing">
           <span id="xodStatusDot" class="size-2 rounded-full bg-emerald-400 shrink-0"></span>
-          <span id="xodStatusText">All good.</span>
-          <i data-lucide="chevron-down" class="size-3 opacity-60 shrink-0 hidden sm:inline"></i>
+          <span id="xodStatusText" class="hidden 2xl:inline truncate max-w-[120px]">All good.</span>
+          <i data-lucide="chevron-down" class="size-3 opacity-60 shrink-0 hidden 2xl:inline"></i>
         </button>
-        <div id="xodStatusPanel" class="hidden absolute left-0 top-full mt-1.5 w-80 max-w-[calc(100vw-24px)] max-h-[80vh] overflow-y-auto z-50 p-3 rounded-xl bg-surface-850 border border-white/[0.08] shadow-2xl text-[12px]">
-          <p id="xodStatusDetailLine" class="text-zinc-100 text-[13px]">All good.</p>
-          <div class="mt-3 pt-3 border-t border-white/[0.05]">
-            <div class="text-[10px] uppercase tracking-wider text-zinc-500">Brain</div>
-            <div class="flex items-center gap-2 mt-1.5">
-              <span id="statusBrainMirror" class="flex-1 min-w-0 truncate text-zinc-300">…</span>
-              <button id="statusBrainSwitchBtn" onclick="toggleStatusDetail();goSurface('settings');if(document.getElementById('modelSwitcherPanel').classList.contains('hidden'))toggleModelSwitcher()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 shrink-0" title="Switch the model answering your chats.">Switch model</button>
+        <div id="xodStatusPanel" class="hidden absolute left-0 top-full mt-1.5 w-72 max-w-[calc(100vw-24px)] max-h-[80vh] overflow-y-auto z-50 p-3 rounded-xl bg-surface-850 border border-white/[0.08] shadow-2xl text-[12px]">
+          <p id="xodStatusDetailLine" class="text-zinc-100 text-[12.5px] leading-snug">All good.</p>
+          <div class="mt-2.5 pt-2.5 border-t border-white/[0.06]">
+            <div class="flex items-center justify-between gap-2">
+              <div class="min-w-0">
+                <div class="text-[10px] uppercase tracking-wider text-zinc-500">Model</div>
+                <span id="statusBrainMirror" class="block truncate text-zinc-300 text-[12px] mt-0.5">…</span>
+              </div>
+              <button id="statusBrainSwitchBtn" onclick="toggleStatusDetail();if(window.toggleTopModelDeck){toggleTopModelDeck();}else{goSurface('settings');}" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-100 text-[11.5px] font-medium shrink-0" title="Switch or load a model">Switch</button>
             </div>
-            <div id="statusBrainProblem" class="hidden mt-1.5 text-[12px] leading-snug text-amber-200"></div>
+            <div id="statusBrainProblem" class="hidden mt-1.5 text-[11.5px] leading-snug text-amber-200"></div>
           </div>
-          <div class="mt-3 pt-3 border-t border-white/[0.05]">
-            <div class="text-[10px] uppercase tracking-wider text-zinc-500">On this computer</div>
-            <button id="localServersBtn" onclick="toggleLocalServers()" class="mt-1.5 flex items-center gap-1.5 whitespace-nowrap px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 transition-colors" title="Model servers on this computer">
+          <div class="mt-2.5 pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-2">
+            <span class="text-[10px] uppercase tracking-wider text-zinc-500">Local engines</span>
+            <button id="localServersBtn" onclick="toggleLocalServers()" class="flex items-center gap-1.5 whitespace-nowrap px-2 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-200 text-[11.5px] transition-colors" title="Model servers on this computer">
               <i data-lucide="cpu" class="size-3.5" id="localServersIcon"></i>
               <span id="localServersText">Local: …</span>
             </button>
-            <div id="localServersPanel" class="hidden mt-2 w-full p-3 rounded-xl bg-surface-900 border border-white/[0.08] text-[12px]"></div>
           </div>
+          <div id="localServersPanel" class="hidden mt-2 w-full p-2.5 rounded-xl bg-surface-900 border border-white/[0.08] text-[12px]"></div>
         </div>
       </div>
     </div>
 
-    <!-- Top Bar Loaded Model Pill + VHS Tape Deck Popover -->
-    <div class="relative min-w-0" id="topBrainWrap">
-      <button id="topBrainBtn" onclick="toggleTopModelDeck(event)" class="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3 py-1.5 rounded-xl bg-surface-800/90 hover:bg-surface-700 border border-white/[0.08] text-[12px] transition-colors max-w-[200px] sm:max-w-[300px] whitespace-nowrap" title="Loaded model — click to switch or eject">
-        <span id="topBrainDot" class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
-        <span id="topBrainLabel" class="truncate text-zinc-200 font-medium">No model loaded</span>
-        <span id="topBrainRuntime" class="hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300 shrink-0"></span>
-        <i data-lucide="chevron-down" class="size-3 text-zinc-400 shrink-0"></i>
-      </button>
-      <div id="topModelDeckPopover" class="hidden absolute left-1/2 -translate-x-1/2 top-full mt-2 w-[380px] max-w-[calc(100vw-24px)] max-h-[72vh] overflow-y-auto z-50 p-2.5 rounded-2xl bg-surface-900/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl text-[12px]"></div>
+    <!-- Top Bar Loaded Model Pill + Live Resource Monitor Pill -->
+    <div class="flex items-center gap-1.5 min-w-0 shrink">
+      <div class="relative min-w-0 shrink" id="topBrainWrap">
+        <button id="topBrainBtn" onclick="toggleTopModelDeck(event)" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-surface-800/90 hover:bg-surface-700 border border-white/[0.08] text-[12px] transition-colors max-w-[165px] sm:max-w-[230px] overflow-hidden whitespace-nowrap" title="Loaded model — click to switch or eject">
+          <span id="topBrainDot" class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
+          <span id="topBrainLabel" class="truncate text-zinc-200 font-medium">Checking…</span>
+          <span id="topBrainRuntime" class="hidden lg:inline-block text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300 shrink-0"></span>
+          <i data-lucide="chevron-down" class="size-3 text-zinc-400 shrink-0"></i>
+        </button>
+        <div id="topModelDeckPopover" class="hidden absolute left-1/2 -translate-x-1/2 top-full mt-2 w-[380px] max-w-[calc(100vw-24px)] max-h-[72vh] overflow-y-auto z-50 p-2.5 rounded-2xl bg-surface-900/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl text-[12px]"></div>
+      </div>
+
+      <!-- Live System Resource Monitor & Xod Task Manager Pill -->
+      <div class="relative shrink-0" id="topResourceWrap">
+        <button id="topResourceBtn" onclick="window.XodResources && XodResources.toggle(event)" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-surface-800/90 hover:bg-surface-700 border border-white/[0.08] text-[11.5px] font-mono text-zinc-300 transition-colors whitespace-nowrap" title="Computer resources & Task Manager — click to inspect or stop processes">
+          <span id="topResourceDot" class="size-2 rounded-full bg-emerald-400 shrink-0"></span>
+          <span id="topResourceText">CPU —</span>
+        </button>
+        <div id="topResourcePopover" class="hidden absolute left-1/2 -translate-x-1/2 top-full mt-2 w-[420px] max-w-[calc(100vw-24px)] max-h-[76vh] overflow-y-auto z-50 p-3 rounded-2xl bg-surface-900/95 backdrop-blur-xl border border-white/[0.1] shadow-2xl text-[12px]"></div>
+      </div>
     </div>
 
     <div class="flex items-center gap-1.5 sm:gap-2 shrink-0">
@@ -276,6 +289,10 @@
             <i data-lucide="mic" class="size-3.5 text-brand-400 shrink-0"></i>
             <span class="flex-1">Voice Brief</span>
           </button>
+          <button onclick="document.getElementById('topMoreMenu').classList.add('hidden'); if(window.XodPreview && XodPreview.openWorkbench) XodPreview.openWorkbench();" class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium text-zinc-200 hover:bg-surface-700 transition-colors text-left" title="Open the coding preview workbench for websites, local servers, or projects">
+            <i data-lucide="code-2" class="size-3.5 text-brand-400 shrink-0"></i>
+            <span class="flex-1">Coding Preview</span>
+          </button>
           <button onclick="document.getElementById('topMoreMenu').classList.add('hidden');openAutonomousCockpitModal()" class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[12px] font-medium text-zinc-200 hover:bg-surface-700 transition-colors text-left" title="Cockpit: watch Xod browse and use your computer, or take over">
             <i data-lucide="compass" class="size-3.5 text-emerald-400 shrink-0"></i>
             <span class="flex-1">Live Cockpit</span>
@@ -320,6 +337,11 @@
         </section>
         <section class="space-y-1">
           <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Your stuff</p>
+        <button class="surface-row" onclick="closeLibraryPanel();if(window.openModelsPanel)openModelsPanel();">
+          <i data-lucide="cpu" class="size-4 text-amber-400 shrink-0"></i>
+          <span class="flex-1 min-w-0"><span class="block text-zinc-100">AI Models</span><span class="block text-[12px] text-zinc-500">Browse, download &amp; manage local models (Underkeel, Ollama, LM Studio).</span></span>
+          <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
+        </button>
         <button class="surface-row" onclick="closeLibraryPanel();openComputerFileManagerModal()">
           <i data-lucide="hard-drive" class="size-4 text-cyan-400 shrink-0"></i>
           <span class="flex-1 min-w-0"><span class="block text-zinc-100">Files</span><span class="block text-[12px] text-zinc-500">Browse files on this computer.</span></span>
@@ -373,73 +395,81 @@
           <i data-lucide="x" class="size-4"></i>
         </button>
       </header>
-      <div class="flex-1 overflow-y-auto px-5 py-4 space-y-5">
-        <section>
-          <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Brain</p>
-          <p class="text-[12px] text-zinc-500 mt-1">Click any model below to switch right away.</p>
-          <div class="flex items-center gap-2 mt-2">
+      <div class="flex-1 overflow-y-auto px-5 py-3.5 space-y-4">
+        <section class="p-3 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+          <div class="flex items-center justify-between gap-2">
+            <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Brain</p>
+            <button id="modelSwitcherBtn" onclick="toggleModelSwitcher()" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-200 text-[11px] font-medium shrink-0" title="Show or hide the model list.">Switch</button>
+          </div>
+          <div class="flex items-center gap-2 mt-1.5">
             <span id="headerStatusDot" class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
-            <span id="headerStatusText" class="flex-1 min-w-0 truncate text-zinc-300">Connecting…</span>
-            <button id="modelSwitcherBtn" onclick="toggleModelSwitcher()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 text-[11.5px] shrink-0" title="Show or hide the model list.">Switch</button>
+            <span id="headerStatusText" class="flex-1 min-w-0 truncate text-zinc-200 text-[12.5px]">Connecting…</span>
           </div>
           <div id="modelSwitcherPanel" class="hidden mt-2 w-full max-h-[50vh] overflow-y-auto p-2 rounded-xl bg-surface-900 border border-white/[0.08] text-[12px]"></div>
           <div id="headerStatusProblem" class="hidden mt-2 p-2 rounded-lg bg-amber-500/10 border border-amber-500/20 text-[11.5px] leading-snug text-amber-200 max-h-24 overflow-y-auto"></div>
         </section>
         <section class="space-y-1">
-          <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Xod</p>
-        <button class="surface-row" onclick="closeSettingsPanel();openCompanionPicker()">
-          <i data-lucide="palette" class="size-4 text-pink-300 shrink-0"></i>
-          <span class="flex-1 min-w-0"><span class="block text-zinc-100">Look</span><span class="block text-[12px] text-zinc-500">Moon, cat, ghost, robot and more.</span></span>
-          <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
-        </button>
-          <button class="surface-row" onclick="closeSettingsPanel();var b=document.getElementById('chatSpeakBtn'); if(b) b.click();">
-            <i data-lucide="volume-2" class="size-4 text-sky-300 shrink-0"></i>
-            <span class="flex-1 min-w-0"><span class="block text-zinc-100">Voice</span><span class="block text-[12px] text-zinc-500">Spoken replies and voice options.</span></span>
-            <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
-          </button>
+          <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold px-1">Appearance &amp; Voice</p>
+          <div class="rounded-xl bg-white/[0.025] border border-white/[0.06] divide-y divide-white/[0.05] overflow-hidden">
+            <button class="surface-row !rounded-none !py-2.5 !px-3" onclick="closeSettingsPanel();openCompanionPicker()">
+              <i data-lucide="palette" class="size-4 text-pink-300 shrink-0"></i>
+              <span class="flex-1 min-w-0"><span class="block text-zinc-100 text-[13px]">Look</span><span class="block text-[11.5px] text-zinc-500">Moon, cat, ghost, robot and more.</span></span>
+              <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
+            </button>
+            <button class="surface-row !rounded-none !py-2.5 !px-3" onclick="closeSettingsPanel();var b=document.getElementById('chatSpeakBtn'); if(b) b.click();">
+              <i data-lucide="volume-2" class="size-4 text-sky-300 shrink-0"></i>
+              <span class="flex-1 min-w-0"><span class="block text-zinc-100 text-[13px]">Voice</span><span class="block text-[11.5px] text-zinc-500">Spoken replies and voice options.</span></span>
+              <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
+            </button>
+          </div>
         </section>
-        <section class="space-y-1">
-          <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Connections</p>
-        <button class="surface-row" onclick="closeSettingsPanel();openMcpPanel()">
-          <i data-lucide="blocks" class="size-4 text-brand-400 shrink-0"></i>
-          <span class="flex-1 min-w-0"><span class="block text-zinc-100">Connected apps</span><span class="block text-[12px] text-zinc-500">What Xod may use: MCP tools in, Xod out.</span></span>
-          <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
-        </button>
-          <button onclick="closeSettingsPanel();openLMStudioModal()" class="conn-row" id="btnLMStudioStatus">
-            <span class="size-2 rounded-full bg-emerald-400" id="lmStudioPulseDot"></span>
-            <span id="llmStatusText" class="truncate">AI model</span>
-          </button>
-          <button id="btnTrustMRRStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="conn-row" data-pack="startup-intel">
-            <i data-lucide="shield-check" class="size-3.5 text-zinc-500" id="trustmrrStatusIcon"></i>
-            <span id="trustmrrStatusText" class="truncate">Checking…</span>
-          </button>
-          <button id="btnYouStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="conn-row">
-            <i data-lucide="search" class="size-3.5 text-zinc-500" id="youStatusIcon"></i>
-            <span id="youStatusText" class="truncate">Web search</span>
-          </button>
-          <button id="btnTavilyStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="conn-row">
-            <i data-lucide="sparkles" class="size-3.5 text-zinc-500" id="tavilyStatusIcon"></i>
-            <span id="tavilyStatusText" class="truncate">Tavily AI</span>
-          </button>
-          <button id="btnYoutubeStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="conn-row">
-            <i data-lucide="video" class="size-3.5 text-zinc-500" id="youtubeStatusIcon"></i>
-            <span id="youtubeStatusText" class="truncate">YouTube Intel</span>
-          </button>
-        <button class="surface-row" onclick="closeSettingsPanel();openSettingsTab('search')">
-          <i data-lucide="key-round" class="size-4 text-zinc-300 shrink-0"></i>
-          <span class="flex-1 min-w-0"><span class="block text-zinc-100">Keys &amp; providers</span><span class="block text-[12px] text-zinc-500">API keys and provider setup.</span></span>
-          <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
-        </button>
+        <section class="space-y-2">
+          <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold px-1">Connections</p>
+          <div class="rounded-xl bg-white/[0.025] border border-white/[0.06] divide-y divide-white/[0.05] overflow-hidden">
+            <button class="surface-row !rounded-none !py-2.5 !px-3" onclick="closeSettingsPanel();openMcpPanel()">
+              <i data-lucide="blocks" class="size-4 text-brand-400 shrink-0"></i>
+              <span class="flex-1 min-w-0"><span class="block text-zinc-100 text-[13px]">Connected apps</span><span class="block text-[11.5px] text-zinc-500">MCP tools and external apps.</span></span>
+              <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
+            </button>
+            <button class="surface-row !rounded-none !py-2.5 !px-3" onclick="closeSettingsPanel();openSettingsTab('search')">
+              <i data-lucide="key-round" class="size-4 text-zinc-300 shrink-0"></i>
+              <span class="flex-1 min-w-0"><span class="block text-zinc-100 text-[13px]">Keys &amp; providers</span><span class="block text-[11.5px] text-zinc-500">API keys, web search, and cloud models.</span></span>
+              <i data-lucide="chevron-right" class="size-4 text-zinc-600 shrink-0"></i>
+            </button>
+          </div>
+          <!-- Compact 2-column live status pills (no vertical sprawl) -->
+          <div class="grid grid-cols-2 gap-1.5">
+            <button onclick="closeSettingsPanel();openLMStudioModal()" class="col-span-2 flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11.5px] text-zinc-300 transition-colors text-left" id="btnLMStudioStatus">
+              <span class="size-2 rounded-full bg-emerald-400 shrink-0" id="lmStudioPulseDot"></span>
+              <span id="llmStatusText" class="truncate">AI model</span>
+            </button>
+            <button id="btnYouStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11.5px] text-zinc-400 transition-colors text-left">
+              <i data-lucide="search" class="size-3 text-zinc-500 shrink-0" id="youStatusIcon"></i>
+              <span id="youStatusText" class="truncate">Web search</span>
+            </button>
+            <button id="btnTavilyStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11.5px] text-zinc-400 transition-colors text-left">
+              <i data-lucide="sparkles" class="size-3 text-zinc-500 shrink-0" id="tavilyStatusIcon"></i>
+              <span id="tavilyStatusText" class="truncate">Tavily</span>
+            </button>
+            <button id="btnYoutubeStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11.5px] text-zinc-400 transition-colors text-left">
+              <i data-lucide="video" class="size-3 text-zinc-500 shrink-0" id="youtubeStatusIcon"></i>
+              <span id="youtubeStatusText" class="truncate">YouTube</span>
+            </button>
+            <button id="btnTrustMRRStatus" onclick="closeSettingsPanel();openSettingsTab('search')" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/[0.03] hover:bg-white/[0.06] border border-white/[0.06] text-[11.5px] text-zinc-400 transition-colors text-left" data-pack="startup-intel">
+              <i data-lucide="shield-check" class="size-3 text-zinc-500 shrink-0" id="trustmrrStatusIcon"></i>
+              <span id="trustmrrStatusText" class="truncate">Revenue</span>
+            </button>
+          </div>
         </section>
-        <section id="updatesSection">
-          <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Fleet &amp; Updates</p>
-          <!-- Phase 5: one plain line, plus direct Fleet & Update controls -->
-          <p id="updatesPolicyLine" class="text-[13px] text-zinc-200 mt-1">Automatic</p>
-          <!-- Xod's version and updates (js/updates.js); moved here from the sidebar footer in Phase 2 -->
+        <section id="updatesSection" class="p-3 rounded-xl bg-white/[0.025] border border-white/[0.06]">
+          <div class="flex items-center justify-between gap-2">
+            <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Fleet &amp; Updates</p>
+            <p id="updatesPolicyLine" class="text-[11.5px] text-zinc-400">Automatic</p>
+          </div>
           <div id="xodVersion" class="xv mt-2"></div>
-          <div class="mt-2 flex flex-wrap gap-2">
-            <button class="task-btn" onclick="if(window.XodUpdates) XodUpdates.check()">Check for updates</button>
-            <button class="task-btn" onclick="closeSettingsPanel();if(window.openFamilyPanel) openFamilyPanel()">Manage fleet &amp; devices</button>
+          <div class="mt-2.5 flex flex-wrap gap-1.5">
+            <button class="task-btn !text-[11.5px]" onclick="if(window.XodUpdates) XodUpdates.check()">Check for updates</button>
+            <button class="task-btn !text-[11.5px]" onclick="closeSettingsPanel();if(window.openFamilyPanel) openFamilyPanel()">Manage fleet</button>
           </div>
           <details class="mt-2">
             <summary class="text-[12px] text-zinc-400 cursor-pointer">Update settings</summary>
@@ -947,88 +977,91 @@
 
 
 
-        <!-- Inner Reactive Input Form -->
-        <form id="chatForm" onsubmit="handleChatSubmit(event)" ondragover="handleChatDragOver(event)" ondragleave="handleChatDragLeave(event)" ondrop="handleChatDrop(event)" class="command-deck rounded-xl p-1.5 flex items-center gap-1 relative transition-all">
+        <!-- Inner Reactive Input Form: 2-row layout so the text input ALWAYS has full width even when Preview + Sidebar are open -->
+        <form id="chatForm" onsubmit="handleChatSubmit(event)" ondragover="handleChatDragOver(event)" ondragleave="handleChatDragLeave(event)" ondrop="handleChatDrop(event)" class="command-deck rounded-xl p-2 flex flex-col gap-1.5 relative transition-all">
           <input type="file" id="imageUploadInput" accept="image/*" class="hidden" onchange="handleImageSelected(event)" />
           <input type="file" id="docUploadInput" accept=".pdf,.doc,.docx,.txt,.md,.markdown,.csv,.tsv,.json,.xml,.yaml,.yml,.py,.js,.jsx,.ts,.tsx,.html,.css,.sql,.sh,.bash,.zsh,.env,.log,.toml,.ini,.rtf" class="hidden" onchange="handleDocSelected(event)" />
-          <button
-            type="button"
-            onclick="document.getElementById('imageUploadInput').click()"
-            class="tactile-press size-9 rounded-xl text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0 ml-0.5"
-            title="Attach image or paste screenshot (Cmd+V)"
-          >
-            <i data-lucide="image" class="size-4"></i>
-          </button>
-          <button
-            type="button"
-            onclick="document.getElementById('docUploadInput').click()"
-            class="tactile-press size-9 rounded-xl text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0"
-            title="Attach document or file from computer (PDF, Word, CSV, Code, Text)"
-          >
-            <i data-lucide="paperclip" class="size-4"></i>
-          </button>
           <textarea
             id="chatInput"
             rows="1"
             placeholder="Ask anything…"
-            class="w-full bg-transparent px-3 py-2 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none resize-none max-h-36 overflow-y-auto"
+            class="w-full bg-transparent px-2 py-1.5 text-sm text-zinc-100 placeholder-zinc-500 focus:outline-none resize-none max-h-36 overflow-y-auto"
             onkeydown="handleKeyDown(event)"
           ></textarea>
 
-          <div class="flex items-center gap-2 pr-1 shrink-0">
-            <!-- Simple mode picker -->
-            <div class="relative hidden sm:block">
-              <select id="personaSelect" onchange="setPersona(this.value)" title="How should Xod focus?"
-                class="appearance-none bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] rounded-lg pl-2.5 pr-7 py-1.5 text-[12px] text-zinc-300 focus:outline-none cursor-pointer transition-colors">
-                <option value="ultimate_researcher">General</option>
-                <option value="competitor_teardown">Competitors</option>
-                <option value="acquisition_hunter">Buying a business</option>
-                <option value="tech_scout">Website tech</option>
-                <option value="talent_hunter">People & contacts</option>
-              </select>
-              <i data-lucide="chevron-down" class="size-3 text-zinc-500 absolute right-2 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+          <div class="flex items-center justify-between gap-1.5">
+            <div class="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onclick="document.getElementById('imageUploadInput').click()"
+                class="tactile-press size-8 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0"
+                title="Attach image or paste screenshot (Cmd+V)"
+              >
+                <i data-lucide="image" class="size-4"></i>
+              </button>
+              <button
+                type="button"
+                onclick="document.getElementById('docUploadInput').click()"
+                class="tactile-press size-8 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors shrink-0"
+                title="Attach document or file from computer (PDF, Word, CSV, Code, Text)"
+              >
+                <i data-lucide="paperclip" class="size-4"></i>
+              </button>
+              <!-- Simple mode picker -->
+              <div class="relative hidden sm:block ml-0.5">
+                <select id="personaSelect" onchange="setPersona(this.value)" title="How should Xod focus?"
+                  class="appearance-none bg-white/[0.04] hover:bg-white/[0.08] border border-white/[0.08] rounded-lg pl-2.5 pr-6 py-1 text-[11.5px] text-zinc-300 focus:outline-none cursor-pointer transition-colors">
+                  <option value="ultimate_researcher">General</option>
+                  <option value="competitor_teardown">Competitors</option>
+                  <option value="acquisition_hunter">Buying a business</option>
+                  <option value="tech_scout">Website tech</option>
+                  <option value="talent_hunter">People & contacts</option>
+                </select>
+                <i data-lucide="chevron-down" class="size-3 text-zinc-500 absolute right-1.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+              </div>
             </div>
 
-            <!-- Hand off: run what is typed as a job, through the one composer routing (work.js) -->
-            <button
-              type="button"
-              onclick="handOffFromComposer()"
-              class="tactile-press size-9 rounded-xl text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors"
-              title="Hand this off: Xod does it in the background and lets you know"
-            >
-              <i data-lucide="send-to-back" class="size-4"></i>
-            </button>
+            <div class="flex items-center gap-1 shrink-0">
+              <!-- Hand off: run what is typed as a job, through the one composer routing (work.js) -->
+              <button
+                type="button"
+                onclick="handOffFromComposer()"
+                class="tactile-press size-8 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+                title="Hand this off: Xod does it in the background and lets you know"
+              >
+                <i data-lucide="send-to-back" class="size-4"></i>
+              </button>
 
-            <!-- Hands-Free Mic Button -->
-            <button
-              type="button"
-              id="chatMicBtn"
-              onclick="toggleJarvisVoice()"
-              class="tactile-press size-9 rounded-xl text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors"
-              title="Talk with Xod: a hands-free conversation (Option+Space)"
-            >
-              <i data-lucide="mic" class="size-4" id="chatMicIcon"></i>
-            </button>
+              <!-- Hands-Free Mic Button -->
+              <button
+                type="button"
+                id="chatMicBtn"
+                onclick="toggleJarvisVoice()"
+                class="tactile-press size-8 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+                title="Talk with Xod: a hands-free conversation (Option+Space)"
+              >
+                <i data-lucide="mic" class="size-4" id="chatMicIcon"></i>
+              </button>
 
-            <!-- Spoken replies (speech.js) -->
-            <button
-              type="button"
-              id="chatSpeakBtn"
-              class="speak-btn tactile-press size-9 rounded-xl text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors"
-              title="Voice options"
-              aria-label="Voice options"
-            >
-              <i data-lucide="volume-2" class="size-4 speak-icon"></i>
-              <span class="speak-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-            </button>
+              <!-- Spoken replies (speech.js) -->
+              <button
+                type="button"
+                id="chatSpeakBtn"
+                class="speak-btn tactile-press size-8 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+                title="Voice options"
+                aria-label="Voice options"
+              >
+                <i data-lucide="volume-2" class="size-4 speak-icon"></i>
+                <span class="speak-bars" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+              </button>
 
-            <!-- Luminous Send Button -->
-            <button
-              type="submit"
-              id="sendButton"
-              class="tactile-press size-9 rounded-xl bg-gradient-to-tr from-brand-600 via-indigo-600 to-purple-600 hover:from-brand-500 hover:to-purple-500 text-white flex items-center justify-center transition-all disabled:opacity-30 disabled:cursor-not-allowed shadow-md shadow-brand-600/30"
-              title="Send research objective (Enter)"
-            >
+              <!-- Luminous Send Button -->
+              <button
+                type="submit"
+                id="sendButton"
+                class="tactile-press size-8 rounded-lg bg-gradient-to-tr from-brand-600 via-indigo-600 to-purple-600 hover:from-brand-500 hover:to-purple-500 text-white flex items-center justify-center transition-all disabled:opacity-30 disabled:cursor-not-allowed shadow-md shadow-brand-600/30 ml-0.5"
+                title="Send research objective (Enter)"
+              >
               <i data-lucide="arrow-up" class="size-4"></i>
             </button>
           </div>
@@ -2589,24 +2622,21 @@
       <!-- Modal Header -->
       <div class="px-6 py-3.5 border-b border-surface-700/60 bg-surface-900/80 flex items-center justify-between shrink-0">
         <div class="flex items-center gap-3">
-          <div class="size-9 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center shadow-lg shadow-purple-500/10">
-            <i data-lucide="orbit" class="size-4 text-purple-400 animate-spin-slow"></i>
+          <div class="size-9 rounded-xl bg-purple-500/10 border border-purple-500/30 flex items-center justify-center">
+            <i data-lucide="orbit" class="size-4 text-purple-400"></i>
           </div>
           <div>
-            <div class="flex items-center gap-2">
-              <h3 class="font-bold text-base text-white tracking-tight">Project map</h3>
-              <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-purple-500/15 text-purple-300 border border-purple-500/30">Next-Gen Graph</span>
-            </div>
-            <p class="text-xs text-zinc-400">High-dimensional interlinks, disk folder telemetry & cross-project intelligence (Way better than Neo4j)</p>
+            <h3 class="font-bold text-base text-white tracking-tight">Project Map</h3>
+            <p class="text-xs text-zinc-400">A visual map of your projects, files, and how they connect.</p>
           </div>
         </div>
 
-        <!-- Telemetry Stats Pills -->
+        <!-- Summary Pills -->
         <div class="flex items-center gap-2">
-          <span id="obsBadgeNodes" class="hidden sm:inline-flex px-2.5 py-1 rounded-lg bg-surface-800 text-[11px] font-mono font-semibold text-emerald-400 border border-surface-700">0 Nodes</span>
-          <span id="obsBadgeEdges" class="hidden sm:inline-flex px-2.5 py-1 rounded-lg bg-surface-800 text-[11px] font-mono font-semibold text-cyan-400 border border-surface-700">0 Edges</span>
-          <span id="obsBadgeDisk" class="hidden md:inline-flex px-2.5 py-1 rounded-lg bg-surface-800 text-[11px] font-mono font-semibold text-amber-400 border border-surface-700">0 KB Disk</span>
-          <button onclick="closeObservabilityModal()" class="text-zinc-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-surface-800 ml-2">
+          <span id="obsBadgeNodes" class="hidden sm:inline-flex px-2.5 py-1 rounded-lg bg-surface-800 text-[11px] font-mono text-zinc-200 border border-surface-700">0 Items</span>
+          <span id="obsBadgeEdges" class="hidden sm:inline-flex px-2.5 py-1 rounded-lg bg-surface-800 text-[11px] font-mono text-zinc-300 border border-surface-700">0 Connections</span>
+          <span id="obsBadgeDisk" class="hidden md:inline-flex px-2.5 py-1 rounded-lg bg-surface-800 text-[11px] font-mono text-zinc-400 border border-surface-700">0 KB</span>
+          <button onclick="closeObservabilityModal()" class="text-zinc-400 hover:text-white transition-colors p-1.5 rounded-lg hover:bg-surface-800 ml-1" title="Close">
             <i data-lucide="x" class="size-5"></i>
           </button>
         </div>
@@ -2617,82 +2647,80 @@
         <div class="flex items-center gap-1.5">
           <button onclick="switchObsTab('canvas')" id="obs-tab-btn-canvas" class="obs-tab px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all bg-purple-500/20 text-purple-300 border border-purple-500/40 shadow-sm">
             <i data-lucide="network" class="size-3.5"></i>
-            <span>Living Knowledge Canvas</span>
+            <span>Map</span>
           </button>
           <button onclick="switchObsTab('matrix')" id="obs-tab-btn-matrix" class="obs-tab px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all text-zinc-400 hover:text-zinc-200 border border-transparent">
             <i data-lucide="bar-chart-2" class="size-3.5"></i>
-            <span>Observability Matrix</span>
+            <span>Overview</span>
           </button>
           <button onclick="switchObsTab('files')" id="obs-tab-btn-files" class="obs-tab px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all text-zinc-400 hover:text-zinc-200 border border-transparent">
             <i data-lucide="folder-tree" class="size-3.5"></i>
-            <span>Local Files & Dossiers</span>
+            <span>Files</span>
           </button>
           <button onclick="switchObsTab('search')" id="obs-tab-btn-search" class="obs-tab px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-2 transition-all text-zinc-400 hover:text-zinc-200 border border-transparent">
             <i data-lucide="search" class="size-3.5"></i>
-            <span>Global Search</span>
+            <span>Search</span>
           </button>
         </div>
 
-        <button onclick="fetchObservabilityData(true)" class="text-xs text-zinc-400 hover:text-white px-2.5 py-1 rounded bg-surface-800 border border-surface-700 flex items-center gap-1 transition-colors">
-          <i data-lucide="refresh-cw" class="size-3"></i> <span>Refresh Telemetry</span>
+        <button onclick="fetchObservabilityData(true)" class="text-xs text-zinc-300 hover:text-white px-2.5 py-1 rounded-lg bg-surface-800 border border-surface-700 flex items-center gap-1.5 transition-colors">
+          <i data-lucide="refresh-cw" class="size-3"></i> <span>Refresh</span>
         </button>
       </div>
 
       <!-- Modal Body (Panels) -->
       <div class="flex-1 overflow-hidden relative flex flex-col p-4 sm:p-5" id="observabilityModalBody">
 
-        <!-- ========================================== -->
-        <!-- TAB 1: LIVING KNOWLEDGE CANVAS -->
-        <!-- ========================================== -->
+        <!-- TAB 1: MAP -->
         <div id="obsPanelCanvas" class="flex-1 flex flex-col overflow-hidden space-y-3">
-          <!-- Canvas Top Controls Bar -->
+          <!-- Map Top Controls Bar -->
           <div class="flex flex-wrap items-center justify-between gap-2.5 px-1 shrink-0 text-xs">
-            <!-- Node search & filter -->
-            <div class="flex items-center gap-2 flex-1 max-w-sm relative">
+            <!-- Search & highlight -->
+            <div class="flex items-center gap-2 flex-1 max-w-xs relative">
               <i data-lucide="search" class="size-3.5 text-zinc-500 absolute left-2.5 top-2"></i>
               <input
                 type="text"
                 id="canvasFilterInput"
-                placeholder="Highlight node (e.g. Next.js, Supabase, xod)..."
-                class="w-full bg-surface-900 border border-surface-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-purple-500 font-mono"
+                placeholder="Find a project or file…"
+                class="w-full bg-surface-900 border border-surface-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:border-purple-500"
                 oninput="filterCanvasNodes()"
               >
             </div>
 
-            <!-- Entity type toggles -->
-            <div class="flex items-center gap-2 text-[11px] text-zinc-400 flex-wrap">
-              <span class="text-zinc-500">Filters:</span>
+            <!-- Item filters -->
+            <div class="flex items-center gap-3 text-[11.5px] text-zinc-400 flex-wrap">
+              <span class="text-zinc-500">Show:</span>
               <label class="flex items-center gap-1 cursor-pointer hover:text-white">
                 <input type="checkbox" id="filterTypeProject" checked onchange="updateCanvasFilters()" class="accent-purple-500">
-                <span class="text-purple-400 font-semibold">Projects</span>
-              </label>
-              <label class="flex items-center gap-1 cursor-pointer hover:text-white">
-                <input type="checkbox" id="filterTypeStartup" checked onchange="updateCanvasFilters()" class="accent-emerald-500">
-                <span class="text-emerald-400 font-semibold">Startups</span>
-              </label>
-              <label class="flex items-center gap-1 cursor-pointer hover:text-white">
-                <input type="checkbox" id="filterTypeTech" checked onchange="updateCanvasFilters()" class="accent-cyan-500">
-                <span class="text-cyan-400 font-semibold">Tech Stacks</span>
+                <span class="text-purple-300 font-medium">Projects</span>
               </label>
               <label class="flex items-center gap-1 cursor-pointer hover:text-white">
                 <input type="checkbox" id="filterTypeFile" checked onchange="updateCanvasFilters()" class="accent-amber-500">
-                <span class="text-amber-400 font-semibold">Dossier Files</span>
+                <span class="text-amber-300 font-medium">Files</span>
+              </label>
+              <label class="flex items-center gap-1 cursor-pointer hover:text-white">
+                <input type="checkbox" id="filterTypeStartup" checked onchange="updateCanvasFilters()" class="accent-emerald-500">
+                <span class="text-emerald-300 font-medium">Research</span>
+              </label>
+              <label class="flex items-center gap-1 cursor-pointer hover:text-white">
+                <input type="checkbox" id="filterTypeTech" checked onchange="updateCanvasFilters()" class="accent-cyan-500">
+                <span class="text-cyan-300 font-medium">Tech</span>
               </label>
             </div>
 
-            <!-- Physics & View Buttons -->
+            <!-- View Buttons -->
             <div class="flex items-center gap-1.5">
-              <button onclick="zoomCanvas(1.2)" class="px-2 py-1 rounded-lg bg-surface-800 text-zinc-300 hover:text-white border border-surface-700 text-[11px] transition-colors flex items-center gap-1" title="Zoom In (+)">
-                <i data-lucide="zoom-in" class="size-3"></i> <span>Zoom +</span>
+              <button onclick="zoomCanvas(1.2)" class="px-2 py-1 rounded-lg bg-surface-800 text-zinc-300 hover:text-white border border-surface-700 text-[11px] transition-colors flex items-center gap-1" title="Zoom in">
+                <i data-lucide="zoom-in" class="size-3"></i>
               </button>
-              <button onclick="zoomCanvas(0.8)" class="px-2 py-1 rounded-lg bg-surface-800 text-zinc-300 hover:text-white border border-surface-700 text-[11px] transition-colors flex items-center gap-1" title="Zoom Out (-)">
-                <i data-lucide="zoom-out" class="size-3"></i> <span>Zoom -</span>
+              <button onclick="zoomCanvas(0.8)" class="px-2 py-1 rounded-lg bg-surface-800 text-zinc-300 hover:text-white border border-surface-700 text-[11px] transition-colors flex items-center gap-1" title="Zoom out">
+                <i data-lucide="zoom-out" class="size-3"></i>
               </button>
               <button onclick="toggleCanvasPhysics()" id="btnTogglePhysics" class="px-2.5 py-1 rounded-lg bg-surface-800 text-zinc-300 hover:text-white border border-surface-700 text-[11px] transition-colors flex items-center gap-1">
-                <i data-lucide="pause" class="size-3" id="iconPhysicsToggle"></i> <span>Pause Physics</span>
+                <i data-lucide="pause" class="size-3" id="iconPhysicsToggle"></i> <span>Freeze</span>
               </button>
-              <button onclick="resetCanvasView()" class="px-2.5 py-1 rounded-lg bg-surface-800 text-zinc-300 hover:text-white border border-surface-700 text-[11px] transition-colors flex items-center gap-1" title="Reset Zoom & Pan to Fit">
-                <i data-lucide="maximize" class="size-3"></i> <span>Fit & Center</span>
+              <button onclick="resetCanvasView()" class="px-2.5 py-1 rounded-lg bg-surface-800 text-zinc-300 hover:text-white border border-surface-700 text-[11px] transition-colors flex items-center gap-1" title="Center map">
+                <i data-lucide="maximize" class="size-3"></i> <span>Center</span>
               </button>
             </div>
           </div>
@@ -2702,24 +2730,25 @@
             <canvas id="observabilityCanvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
 
             <!-- Floating Legend Overlay -->
-            <div class="absolute bottom-3 left-3 bg-surface-900/85 backdrop-blur-md border border-surface-700/60 rounded-xl p-2.5 text-[10px] space-y-1 shadow-lg pointer-events-none">
-              <div class="font-bold text-zinc-400 uppercase tracking-wider mb-1">Knowledge Legend</div>
-              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-purple-500"></span><span class="text-zinc-300">Local Project Folders</span></div>
-              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-emerald-500"></span><span class="text-zinc-300">Researched Startups</span></div>
-              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-cyan-500"></span><span class="text-zinc-300">Technology Stacks</span></div>
-              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-amber-500"></span><span class="text-zinc-300">Dossiers & Files on Disk</span></div>
+            <div class="absolute bottom-3 left-3 bg-surface-900/85 backdrop-blur-md border border-surface-700/60 rounded-xl p-2.5 text-[11px] space-y-1 shadow-lg pointer-events-none">
+              <div class="font-semibold text-zinc-300 mb-1">Legend</div>
+              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-purple-500"></span><span class="text-zinc-300">Projects</span></div>
+              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-amber-500"></span><span class="text-zinc-300">Files</span></div>
+              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-emerald-500"></span><span class="text-zinc-300">Research</span></div>
+              <div class="flex items-center gap-2"><span class="size-2 rounded-full bg-cyan-500"></span><span class="text-zinc-300">Tech</span></div>
+              <div class="pt-1 mt-1 border-t border-white/[0.06] text-[10px] text-zinc-500">Click any item to inspect · Drag to move</div>
             </div>
 
             <!-- Floating Canvas Tooltip -->
             <div id="canvasTooltip" class="hidden absolute pointer-events-none bg-surface-800/95 border border-surface-600 rounded-lg px-2.5 py-1.5 text-xs text-white shadow-xl z-20 transition-opacity"></div>
 
-            <!-- Slide-out Node Telemetry Inspector Drawer -->
+            <!-- Slide-out Item Inspector Drawer -->
             <div id="nodeInspectorDrawer" class="hidden absolute top-0 right-0 bottom-0 w-80 bg-surface-900/95 backdrop-blur-xl border-l border-surface-700/80 shadow-2xl z-30 flex flex-col transition-all">
               <!-- Drawer Header -->
               <div class="p-4 border-b border-surface-700 flex items-center justify-between bg-surface-850/60">
                 <div class="flex items-center gap-2">
                   <span id="drawerCategoryPill" class="px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider bg-purple-500/20 text-purple-300 border border-purple-500/40">Project</span>
-                  <span class="text-xs text-zinc-400 font-mono">Node Inspector</span>
+                  <span class="text-xs text-zinc-400">Details</span>
                 </div>
                 <button onclick="closeNodeInspectorDrawer()" class="text-zinc-400 hover:text-white p-1 rounded hover:bg-surface-800">
                   <i data-lucide="x" class="size-4"></i>
@@ -2734,53 +2763,51 @@
           </div>
         </div>
 
-        <!-- ========================================== -->
-        <!-- TAB 2: OBSERVABILITY MATRIX -->
-        <!-- ========================================== -->
+        <!-- TAB 2: OVERVIEW -->
         <div id="obsPanelMatrix" class="hidden flex-1 overflow-y-auto space-y-5">
           <!-- Top 4 Metrics Cards -->
           <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div class="p-4 rounded-xl bg-surface-900 border border-surface-700">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Physical Projects</span>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Projects</span>
               <div class="text-2xl font-black text-white font-mono mt-1" id="matrixTotalProjects">0</div>
-              <span class="text-[11px] text-zinc-400">Folders in Xod's projects folder</span>
+              <span class="text-[11px] text-zinc-400">Folders in your projects</span>
             </div>
             <div class="p-4 rounded-xl bg-surface-900 border border-surface-700">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Files & Dossiers</span>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Files</span>
               <div class="text-2xl font-black text-amber-400 font-mono mt-1" id="matrixTotalFiles">0</div>
-              <span class="text-[11px] text-zinc-400">Markdown & JSON assets</span>
+              <span class="text-[11px] text-zinc-400">Code, notes &amp; docs</span>
             </div>
             <div class="p-4 rounded-xl bg-surface-900 border border-surface-700">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Total Entities Linked</span>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Connected Items</span>
               <div class="text-2xl font-black text-emerald-400 font-mono mt-1" id="matrixTotalEntities">0</div>
-              <span class="text-[11px] text-zinc-400">Startups, Stacks & People</span>
+              <span class="text-[11px] text-zinc-400">Research, tools &amp; topics</span>
             </div>
             <div class="p-4 rounded-xl bg-surface-900 border border-surface-700">
-              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Storage Footprint</span>
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 block">Disk Size</span>
               <div class="text-2xl font-black text-purple-400 font-mono mt-1" id="matrixTotalDisk">0 KB</div>
-              <span class="text-[11px] text-zinc-400">Local computer storage</span>
+              <span class="text-[11px] text-zinc-400">Saved on this Mac</span>
             </div>
           </div>
 
-          <!-- Tech Stack Frequency Breakdown -->
+          <!-- Tech Breakdown -->
           <div class="p-5 rounded-xl bg-surface-900 border border-surface-700 space-y-3">
             <div class="flex items-center justify-between">
               <div class="flex items-center gap-2">
                 <i data-lucide="cpu" class="size-4 text-cyan-400"></i>
-                <h4 class="text-xs font-bold text-white uppercase tracking-wider">Top Tech Stacks Across All Projects</h4>
+                <h4 class="text-xs font-bold text-white uppercase tracking-wider">Tools &amp; Tech Used</h4>
               </div>
-              <span class="text-[11px] text-zinc-400">Cross-project adoption telemetry</span>
+              <span class="text-[11px] text-zinc-400">Across your projects</span>
             </div>
             <div id="matrixTechFrequencyList" class="space-y-2">
               <!-- Populated via JS -->
             </div>
           </div>
 
-          <!-- Projects Health Table -->
+          <!-- Projects Table -->
           <div class="bg-surface-900 border border-surface-700 rounded-xl overflow-hidden">
             <div class="px-4 py-3 border-b border-surface-700 bg-surface-850/60 flex items-center justify-between">
-              <h5 class="text-xs font-bold text-white uppercase tracking-wider">Local Projects Storage Registry</h5>
-              <span class="text-[11px] text-zinc-400">Filesystem Synchronized</span>
+              <h5 class="text-xs font-bold text-white uppercase tracking-wider">Your Projects</h5>
+              <span class="text-[11px] text-zinc-400">Synced with disk</span>
             </div>
             <div class="overflow-x-auto">
               <table class="w-full text-left text-xs">
@@ -2868,10 +2895,10 @@
       <div class="px-6 py-2.5 border-t border-surface-700/60 bg-surface-900/60 flex items-center justify-between text-xs text-zinc-400 shrink-0">
         <span class="flex items-center gap-1.5">
           <span class="size-2 rounded-full bg-emerald-400 animate-pulse"></span>
-          <span>Physical Computer Storage: <code class="text-purple-300 font-mono">~/Library/Application Support/Xod/projects</code></span>
+          <span>Saved in <code class="text-purple-300 font-mono">~/Library/Application Support/Xod/projects</code></span>
         </span>
         <button onclick="closeObservabilityModal()" class="px-4 py-1.5 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-200 transition-colors font-medium">
-          Close Canvas
+          Close
         </button>
       </div>
     </div>
@@ -4876,6 +4903,7 @@
   <script src="/static/js/scorecard.js?v=moonlit75"></script>
   <script src="/static/js/abilities.js?v=moonlit75"></script>
   <script src="/static/js/model_switcher.js?v=moonlit76"></script>
+  <script src="/static/js/resources.js?v=1"></script>
   <script src="/static/js/onepassword.js?v=moonlit76"></script>
   <script src="/static/js/surfaces.js?v=moonlit78"></script>
   <script src="/static/js/settings.js?v=moonlit81"></script>

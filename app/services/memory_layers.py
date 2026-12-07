@@ -183,11 +183,30 @@ async def _summarize(older: List[Dict[str, Any]], prior: str) -> str:
 
 
 summarizer = _summarize
+_refreshing_sessions: set = set()
+
+
+async def _refresh_checkpoint_bg(session_id: str, slice_msgs: List[Dict[str, Any]], prev_summary: str, upto: int) -> None:
+    try:
+        summary = await summarizer(slice_msgs, prev_summary)
+        if summary:
+            with _conn() as c:
+                c.execute(
+                    "INSERT INTO chat_checkpoints (session_id, upto, summary, updated_at) VALUES (?,?,?,?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET upto = ?, summary = ?, updated_at = ?",
+                    (session_id, upto, summary, time.time(), upto, summary, time.time()),
+                )
+            log(f"chat checkpoint at message {upto}", kind="checkpoint", lane=f"chat:{session_id}")
+    except Exception as e:
+        logger.warning(f"background checkpoint failed: {e}")
+    finally:
+        _refreshing_sessions.discard(session_id)
 
 
 async def checkpointed(session_id: Optional[str], messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Long chat: older turns become a stored checkpoint (refreshed as the chat grows), and the
-    model gets the checkpoint plus the recent turns. Short chat: unchanged."""
+    """Long chat: older turns become a stored checkpoint (refreshed in the background as the chat
+    grows so live turns are never stalled for 30s waiting on a summary), and the model gets the
+    checkpoint plus the recent turns. Short chat: unchanged."""
     if not session_id or len(messages) <= CHECKPOINT_AFTER:
         return messages
     cut = len(messages) - KEEP_RECENT
@@ -195,20 +214,14 @@ async def checkpointed(session_id: Optional[str], messages: List[Dict[str, Any]]
     with _conn() as c:
         row = c.execute("SELECT * FROM chat_checkpoints WHERE session_id = ?", (session_id,)).fetchone()
     summary, upto = (row["summary"], row["upto"]) if row else ("", 0)
-    if upto < cut:
+    if upto < cut and session_id not in _refreshing_sessions:
+        _refreshing_sessions.add(session_id)
         try:
-            summary = await summarizer(messages[upto:cut], summary)
-            upto = cut
-            with _conn() as c:
-                c.execute("INSERT INTO chat_checkpoints (session_id, upto, summary, updated_at) VALUES (?,?,?,?) "
-                          "ON CONFLICT(session_id) DO UPDATE SET upto = ?, summary = ?, updated_at = ?",
-                          (session_id, upto, summary, time.time(), upto, summary, time.time()))
-            log(f"chat checkpoint at message {upto}", kind="checkpoint", lane=f"chat:{session_id}")
-        except Exception as e:
-            logger.warning(f"checkpoint failed, sending the full history: {e}")
-            return messages
+            asyncio.create_task(_refresh_checkpoint_bg(session_id, list(messages[upto:cut]), summary, cut))
+        except RuntimeError:
+            _refreshing_sessions.discard(session_id)
     if not summary:
-        return messages
+        return messages[-KEEP_RECENT:]
     head = {"role": "user", "content": f"(Checkpoint of the earlier conversation, for context:)\n{summary}"}
     ack = {"role": "assistant", "content": "Understood; continuing from that checkpoint."}
     return [head, ack] + messages[upto:]

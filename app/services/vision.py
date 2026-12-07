@@ -39,7 +39,7 @@ async def main_sees() -> Optional[bool]:
     provider, model = info.get("provider"), info.get("model") or ""
     if provider in ("openai", "anthropic", "gemini", "openrouter", "fireworks", "groq"):
         return None
-    if provider == "xod":           # the built-in engine is mlx_lm.server, which reads text only
+    if provider in ("xod", "underkeel"):   # mlx_lm.server and Underkeel serve text-only GGUFs: route images through Ollama vision helper
         return False
     try:
         async with httpx.AsyncClient(timeout=4) as c:
@@ -85,16 +85,40 @@ async def needed() -> bool:
     return (await main_sees()) is False
 
 
-def _b64(image: str) -> Optional[str]:
+def _b64(image: str, max_side: int = 1024) -> Optional[str]:
+    raw_bytes: Optional[bytes] = None
     if image.startswith("data:"):
-        return image.split(",", 1)[1] if "," in image else None
-    if image.startswith(("http://", "https://")):
+        b64_part = image.split(",", 1)[1] if "," in image else None
+        if not b64_part:
+            return None
+        try:
+            raw_bytes = base64.b64decode(b64_part)
+        except Exception:
+            return b64_part
+    elif image.startswith(("http://", "https://")):
         return None
+    else:
+        try:
+            with open(os.path.expanduser(image), "rb") as f:
+                raw_bytes = f.read()
+        except OSError:
+            return None
+    # Downscale huge Retina screenshots / phone photos to <=1024px so local VLMs
+    # encode them in ~2-3s instead of 35s+ and don't exhaust context/predict budgets.
     try:
-        with open(os.path.expanduser(image), "rb") as f:
-            return base64.b64encode(f.read()).decode()
-    except OSError:
-        return None
+        import io
+        from PIL import Image
+        im = Image.open(io.BytesIO(raw_bytes))
+        if max(im.size) > max_side:
+            im.thumbnail((max_side, max_side))
+            if im.mode not in ("RGB", "L"):
+                im = im.convert("RGB")
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            return base64.b64encode(buf.getvalue()).decode()
+    except Exception:
+        pass
+    return base64.b64encode(raw_bytes).decode()
 
 
 async def describe(image: str, focus: str = "", timeout: float = 120) -> Optional[str]:
@@ -108,14 +132,17 @@ async def describe(image: str, focus: str = "", timeout: float = 120) -> Optiona
               "pop-ups, cookie banners, captchas. Don't guess about what isn't visible.")
     if focus:
         prompt += f"\nWhat matters most here: {focus[:500]}"
-    body = {"model": vm, "stream": False, "keep_alive": "10m",
-            "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 600},
+    body = {"model": vm, "stream": False, "keep_alive": "2m", "think": False,
+            "options": {"temperature": 0.1, "num_ctx": 8192, "num_predict": 1400},
             "messages": [{"role": "user", "content": prompt, "images": [data]}]}
     try:
         async with httpx.AsyncClient(timeout=timeout) as c:
             # FIX C gate (services/model_budget.py): if the seeing model is not
-            # resident, this request would LOAD it into Ollama. Over budget the
-            # look simply does not happen; vision already fails soft with None.
+            # resident, this request would LOAD it into Ollama. When a large
+            # single-slot Underkeel model (e.g. Qwen4 30 GB on a 48 GB Mac) is
+            # resident, a small vision helper (3 GB) can still fit safely above
+            # the machine's free-memory floor (leaving >= floor_gb free) — check
+            # the free-memory floor when the only blocker is the multi-engine cap.
             try:
                 from app.services import model_budget
                 ps = (await c.get(f"{_root()}/api/ps")).json().get("models", [])
@@ -128,9 +155,17 @@ async def describe(image: str, focus: str = "", timeout: float = 120) -> Optiona
                     est = model_budget.estimate_gb(size / 1024 ** 3) if size else 3.5
                     decision = await model_budget.model_budget.check_load("ollama", vm, est, "vision")
                     if not decision["allowed"]:
-                        logger.info(f"vision model {vm} not loaded: the memory budget refused "
-                                    f"({'; '.join(decision['reasons'])})")
-                        return None
+                        # Allow small transient vision helper if free RAM stays above floor
+                        # (e.g. Qwen4 30 GB in Underkeel + qwen3-vl:4b 3.3 GB on 48 GB Mac).
+                        free_after = decision.get("free_after_gb") or 0
+                        floor_gb = decision.get("free_floor_gb") or 0
+                        only_cap = all("free-memory floor" not in r for r in (decision.get("reasons") or []))
+                        if not (only_cap and floor_gb > 0 and free_after >= floor_gb):
+                            logger.info(f"vision model {vm} not loaded: the memory budget refused "
+                                        f"({'; '.join(decision['reasons'])})")
+                            return None
+                        logger.info(f"vision helper {vm} ({est:.1f} GB) allowed above free-memory floor "
+                                    f"({free_after:.1f} GB free >= {floor_gb:.1f} GB floor)")
             except Exception as e:
                 logger.debug(f"vision budget gate skipped: {e}")
             r = await c.post(f"{_root()}/api/chat", json=body)
@@ -143,7 +178,14 @@ async def describe(image: str, focus: str = "", timeout: float = 120) -> Optiona
             if r.status_code >= 400:
                 logger.warning(f"vision model {vm}: {r.status_code} {r.text[:300]}")
                 return None
-            text = ((r.json().get("message") or {}).get("content") or "").strip()
+            msg = r.json().get("message") or {}
+            text = (msg.get("content") or "").strip()
+            text = re.sub(r"<think\b[^>]*>.*?</think>", "", text, flags=re.I | re.S).strip()
+            if "<think" in text.lower():
+                text = re.sub(r"<think\b[^>]*>.*$", "", text, flags=re.I | re.S).strip()
+            if not text and msg.get("thinking"):
+                # Thinking VLMs occasionally spend their budget inside `thinking` with empty `content`.
+                text = str(msg.get("thinking") or "").strip()[:1200]
             return text or None
     except Exception as e:
         logger.warning(f"vision model {vm}: {e}")

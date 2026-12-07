@@ -3716,14 +3716,15 @@ function updateLiveStatusBar(show, text = "") {
   const missionStatus = document.getElementById("islandMissionStatus");
 
   if (show) {
-    if (bar) bar.classList.remove("hidden");
+    // Keep legacy #liveStatusBar hidden so we never show a second duplicate "Thinking..." line
+    // beneath #islandMissionBar; #islandMissionBar is the single bottom status + Cancel bar.
     if (txt) txt.textContent = text;
     if (btn) btn.disabled = true;
 
     if (island) island.setAttribute("data-island-state", "executing");
     if (idleBar) idleBar.classList.add("hidden");
     if (missionBar) missionBar.classList.remove("hidden");
-    if (missionStatus) missionStatus.textContent = text || "Thinking…";
+    if (missionStatus) missionStatus.textContent = text || "Working…";
     if (!missionTimerInterval) startMissionTimer();
   } else {
     if (bar) bar.classList.add("hidden");
@@ -3737,6 +3738,29 @@ function updateLiveStatusBar(show, text = "") {
 }
 
 function appendUserMessage(text, imageBase64 = null) {
+  // Handle multimodal user messages reloaded from SQLite history (stored as JSON array)
+  if (!imageBase64) {
+    let parts = null;
+    if (Array.isArray(text)) {
+      parts = text;
+    } else if (typeof text === "string" && text.trim().startsWith("[{\"type\"")) {
+      try {
+        const parsed = JSON.parse(text);
+        if (Array.isArray(parsed)) parts = parsed;
+      } catch {}
+    }
+    if (parts) {
+      const texts = [];
+      for (const p of parts) {
+        if (!p || typeof p !== "object") continue;
+        if (p.type === "text" && p.text) texts.push(String(p.text));
+        else if (p.type === "image_url" && p.image_url && p.image_url.url && !imageBase64) {
+          imageBase64 = p.image_url.url;
+        }
+      }
+      text = texts.join("\n").trim();
+    }
+  }
   const container = chatRenderSink || document.getElementById("chatMessages");
   const div = document.createElement("div");
   div.className = "flex justify-end gap-3 message-bubble-animate max-w-4xl mx-auto w-full";
@@ -4087,18 +4111,25 @@ function createAssistantMessageContainer() {
         </details>
       </div>
 
-      <!-- Live Tool Execution Pills -->
-      <div class="tools-container flex flex-wrap gap-2.5"></div>
+      <!-- Collapsible Live Work Log (clean step-by-step feed: Analyzed, Ran, Edited...) -->
+      <details class="xod-work-log" open>
+        <summary class="xod-work-summary">
+          <span class="xod-work-dot"></span>
+          <span class="xod-work-title">Working…</span>
+          <span class="xod-work-chevron">▾</span>
+        </summary>
+        <div class="xod-work-group-sub hidden"></div>
+        <div class="xod-work-steps"></div>
+      </details>
+
+      <!-- Live Tool Execution Pills (kept for compatibility, hidden when work log renders steps) -->
+      <div class="tools-container hidden flex flex-wrap gap-2.5"></div>
 
       <!-- Live Due Diligence Scorecard Box -->
       <div class="scorecard-box"></div>
 
       <!-- Main Synthesis Content -->
-      <div class="prose-custom min-w-0">
-        <span class="inline-flex items-center gap-2 text-zinc-400 text-xs animate-pulse font-mono">
-          <span class="size-2 rounded-full bg-brand-400 animate-ping"></span> Working on it…
-        </span>
-      </div>
+      <div class="prose-custom min-w-0"></div>
 
       <!-- Action Footer -->
       <div class="action-footer hidden flex items-center gap-2 pt-2.5 border-t border-white/[0.08] text-xs text-zinc-400">
@@ -4164,6 +4195,119 @@ function createAssistantMessageContainer() {
   const toolEvents = [];
   const eventsLog = [];
 
+  const workLogEl = wrapper.querySelector(".xod-work-log");
+  const workTitleEl = wrapper.querySelector(".xod-work-title");
+  const workSubEl = wrapper.querySelector(".xod-work-group-sub");
+  const workStepsEl = wrapper.querySelector(".xod-work-steps");
+  const workStartedAt = Date.now();
+  const workCounts = { read: 0, run: 0, edit: 0, search: 0 };
+  let workDone = false;
+  let lastStatusLine = "";
+  let currentWorkLabel = "Working";
+  let activeStepRow = null;
+
+  const _fmtDur = (ms) => {
+    const s = Math.max(1, Math.round(ms / 1000));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60), rem = s % 60;
+    return rem ? `${m}m ${rem}s` : `${m}m`;
+  };
+  const _fmtStepDur = (ms) => {
+    if (ms < 1000) return `${Math.max(0.1, ms / 1000).toFixed(1)}s`;
+    if (ms < 60000) return `${(ms / 1000).toFixed(1)}s`;
+    const s = Math.round(ms / 1000);
+    return `${Math.floor(s / 60)}m ${s % 60}s`;
+  };
+  const _refreshWorkHeader = () => {
+    if (!workTitleEl || workDone) return;
+    const elapsed = _fmtDur(Date.now() - workStartedAt);
+    workTitleEl.textContent = `${currentWorkLabel} · ${elapsed}`;
+  };
+  const _workTimer = setInterval(() => {
+    if (workDone) { clearInterval(_workTimer); return; }
+    _refreshWorkHeader();
+    if (activeStepRow && activeStepRow.dataset.startedAt) {
+      const durEl = activeStepRow.querySelector(".xod-ws-dur");
+      if (durEl) durEl.textContent = _fmtStepDur(Date.now() - Number(activeStepRow.dataset.startedAt));
+    }
+  }, 500);
+
+  const _filePill = (filepath) => {
+    const base = String(filepath || "").split("/").pop() || String(filepath || "");
+    const ext = (base.split(".").pop() || "").toLowerCase();
+    const map = {
+      js: ["JS", "text-amber-300"], mjs: ["JS", "text-amber-300"], ts: ["TS", "text-sky-300"],
+      tsx: ["TSX", "text-sky-300"], jsx: ["JSX", "text-sky-300"], py: ["PY", "text-emerald-300"],
+      html: ["</>", "text-orange-300"], css: ["{}", "text-indigo-300"], json: ["{}", "text-zinc-300"],
+      md: ["MD", "text-zinc-300"], rs: ["RS", "text-orange-300"],
+    };
+    const [tag, cls] = map[ext] || ["FILE", "text-zinc-400"];
+    return `<span class="xod-ws-badge ${cls}">${tag}</span><span class="xod-ws-file">${escapeHtml(base)}</span>`;
+  };
+
+  const _updateWorkSub = () => {
+    if (!workSubEl) return;
+    const parts = [];
+    if (workCounts.read) parts.push(workCounts.read === 1 ? "explored file" : "explored files");
+    if (workCounts.search) parts.push("searched");
+    if (workCounts.run) parts.push(workCounts.run === 1 ? "ran command" : "ran commands");
+    if (workCounts.edit) parts.push(workCounts.edit === 1 ? "edited file" : "edited files");
+    if (!parts.length) return;
+    const text = parts.join(", ");
+    workSubEl.textContent = text.charAt(0).toUpperCase() + text.slice(1);
+    workSubEl.classList.remove("hidden");
+  };
+
+  const _completeStepRow = (row, ok = true, outcome = "") => {
+    if (!row || row.dataset.finished === "1") return;
+    row.dataset.finished = "1";
+    row.classList.remove("is-active");
+    row.classList.add(ok ? "is-done" : "is-fail");
+    const iconEl = row.querySelector(".xod-ws-icon");
+    if (iconEl) {
+      iconEl.classList.remove("is-active");
+      iconEl.classList.add(ok ? "is-done" : "is-fail");
+      iconEl.textContent = ok ? "✓" : "✕";
+    }
+    const durEl = row.querySelector(".xod-ws-dur");
+    if (durEl && row.dataset.startedAt) {
+      durEl.textContent = _fmtStepDur(Date.now() - Number(row.dataset.startedAt));
+    }
+    if (outcome) {
+      const outEl = row.querySelector(".xod-ws-out");
+      if (outEl) {
+        outEl.textContent = String(outcome).slice(0, 80);
+        outEl.classList.remove("hidden");
+      }
+    }
+    if (activeStepRow === row) activeStepRow = null;
+  };
+
+  const _addWorkStep = (html, { stepId = "", kind = "status", key = "", label = "" } = {}) => {
+    if (!workStepsEl) return null;
+    // Complete any previous active status row before adding the next step
+    if (activeStepRow && activeStepRow.dataset.kind === "status") {
+      _completeStepRow(activeStepRow, true);
+    }
+    const row = document.createElement("div");
+    row.className = "xod-work-step is-active";
+    row.dataset.kind = kind;
+    row.dataset.startedAt = String(Date.now());
+    if (stepId) row.dataset.stepId = stepId;
+    if (key) row.dataset.stepKey = key;
+    row.innerHTML = `<span class="xod-ws-icon is-active" aria-hidden="true"></span><span class="xod-ws-body">${html}</span><span class="xod-ws-out hidden"></span><span class="xod-ws-dur">0.0s</span>`;
+    workStepsEl.appendChild(row);
+    activeStepRow = row;
+    if (label) {
+      currentWorkLabel = label;
+      _refreshWorkHeader();
+      const missionStatus = document.getElementById("islandMissionStatus");
+      if (missionStatus) missionStatus.textContent = label;
+    }
+    container.scrollTop = container.scrollHeight;
+    return row;
+  };
+
   const assistantBubble = {
     id: msgId,
     wrapper,
@@ -4172,6 +4316,118 @@ function createAssistantMessageContainer() {
     toolEvents,
     eventsLog,
     totalReasoningMs,
+    noteWorkStatus(text) {
+      const clean = String(text || "").trim().replace(/^•\s*/, "");
+      if (!clean || clean === lastStatusLine) return;
+      // Skip generic redundant "Thinking..." noise if we already have steps
+      if (/^thinking\.{0,3}$/i.test(clean) && workStepsEl && workStepsEl.children.length > 0) return;
+      lastStatusLine = clean;
+      const prefixKey = clean.split("…")[0].split("...")[0].trim().toLowerCase();
+      // If this is a live progress tick for the same action (e.g. "Writing main.js… 42 lines" -> "120 lines"), update in place
+      if (activeStepRow && activeStepRow.dataset.kind === "status" && activeStepRow.dataset.stepKey === prefixKey && prefixKey.length > 3) {
+        const bodyEl = activeStepRow.querySelector(".xod-ws-body");
+        if (bodyEl) bodyEl.innerHTML = `<span class="xod-ws-verb">${escapeHtml(clean)}</span>`;
+        currentWorkLabel = clean.replace(/\.{3}$|…$/, "");
+        _refreshWorkHeader();
+        const missionStatus = document.getElementById("islandMissionStatus");
+        if (missionStatus) missionStatus.textContent = clean;
+        return;
+      }
+      const shortLabel = clean.replace(/\.{3}$|…$/, "");
+      _addWorkStep(`<span class="xod-ws-verb">${escapeHtml(clean)}</span>`, {
+        kind: "status",
+        key: prefixKey,
+        label: shortLabel,
+      });
+    },
+    noteWorkTool(name, args, id) {
+      const n = String(name || "");
+      const a = args || {};
+      const fp = a.filepath || a.path || a.file_path || "";
+      const base = fp ? String(fp).split("/").pop() : "";
+      if (/(write_file|edit_file|create_file)/i.test(n)) {
+        workCounts.edit++;
+        const lines = typeof a.content === "string" && !/^\(\d+ lines\)$/.test(a.content) ? a.content.split("\n").length : 0;
+        const rawLines = typeof a.content === "string" && /^\(\d+ lines\)$/.test(a.content) ? a.content.replace(/[()]/g, "") : "";
+        const diff = lines ? `<span class="xod-ws-add">+${lines}</span>` : (rawLines ? `<span class="xod-ws-add">${escapeHtml(rawLines)}</span>` : "");
+        _addWorkStep(`<span class="xod-ws-verb">Edited</span> ${_filePill(fp)} ${diff}`, {
+          stepId: id, kind: "tool", label: base ? `Editing ${base}` : "Editing file",
+        });
+      } else if (/(read_file|inspect|directory_tree|list_dir|find_files|locate_files|search_workspace)/i.test(n)) {
+        workCounts.read++;
+        const target = fp ? _filePill(fp) : `<span class="xod-ws-detail">${escapeHtml(String(a.query || a.pattern || a.directory || "").slice(0, 60))}</span>`;
+        _addWorkStep(`<span class="xod-ws-verb">Analyzed</span> ${target}`, {
+          stepId: id, kind: "tool", label: base ? `Reading ${base}` : "Reading workspace",
+        });
+      } else if (/(preview_check)/i.test(n)) {
+        workCounts.run++;
+        _addWorkStep(`<span class="xod-ws-verb">Checked preview</span> <span class="xod-ws-detail">${escapeHtml(String(a.url || "").slice(0, 56))}</span>`, {
+          stepId: id, kind: "tool", label: "Checking preview for errors",
+        });
+      } else if (/(run_command|terminal|shell|exec)/i.test(n)) {
+        workCounts.run++;
+        const cmd = String(a.command || a.cmd || "").slice(0, 64);
+        _addWorkStep(`<span class="xod-ws-verb">Ran</span> <span class="xod-ws-detail">${escapeHtml(cmd)}</span>`, {
+          stepId: id, kind: "tool", label: `Running ${cmd.slice(0, 32)}`,
+        });
+      } else if (/(search|web|tavily|you_|memory_search|notebook)/i.test(n)) {
+        workCounts.search++;
+        const q = String(a.query || a.q || "").slice(0, 64);
+        _addWorkStep(`<span class="xod-ws-verb">Searched</span> <span class="xod-ws-detail">${escapeHtml(q)}</span>`, {
+          stepId: id, kind: "tool", label: q ? `Searching "${q.slice(0, 28)}"` : "Searching web",
+        });
+      } else if (/(browser_)/i.test(n)) {
+        workCounts.run++;
+        const label = n.replace(/^browser_/, "").replace(/_/g, " ");
+        const target = String(a.url || a.selector || a.text_target || "").slice(0, 56);
+        _addWorkStep(`<span class="xod-ws-verb">Browser ${escapeHtml(label)}</span> <span class="xod-ws-detail">${escapeHtml(target)}</span>`, {
+          stepId: id, kind: "tool", label: `Browser: ${label}`,
+        });
+      } else {
+        workCounts.run++;
+        const pretty = n.replace(/_/g, " ");
+        _addWorkStep(`<span class="xod-ws-verb">Ran</span> <span class="xod-ws-detail">${escapeHtml(pretty)}</span>`, {
+          stepId: id, kind: "tool", label: `Running ${pretty}`,
+        });
+      }
+      _updateWorkSub();
+    },
+    noteWorkToolResult(name, summary, data, id) {
+      if (!workStepsEl) return;
+      let row = id ? workStepsEl.querySelector(`.xod-work-step[data-step-id="${CSS.escape(String(id))}"]`) : null;
+      if (!row && activeStepRow && activeStepRow.dataset.kind === "tool") row = activeStepRow;
+      if (!row) return;
+      const failed = Boolean(data && (data.ok === false || data.error));
+      let out = "";
+      if (typeof summary === "string" && summary.trim()) {
+        out = summary.trim();
+      } else if (data && data.error) {
+        out = String(data.error);
+      }
+      _completeStepRow(row, !failed, out);
+    },
+    finishWorkLog() {
+      if (workDone) return;
+      workDone = true;
+      clearInterval(_workTimer);
+      if (!workLogEl) return;
+      if (workStepsEl) {
+        workStepsEl.querySelectorAll(".xod-work-step.is-active").forEach((r) => _completeStepRow(r, true));
+      }
+      const stepCount = workStepsEl ? workStepsEl.children.length : 0;
+      const hasRealTools = (workCounts.read + workCounts.run + workCounts.edit + workCounts.search) > 0;
+      if (!hasRealTools && stepCount <= 1) {
+        // Simple direct chat turn with no tools: hide the work log completely
+        workLogEl.classList.add("hidden");
+        return;
+      }
+      if (workTitleEl) {
+        const dur = _fmtDur(Date.now() - workStartedAt);
+        workTitleEl.textContent = stepCount > 1 ? `Worked for ${dur} · ${stepCount} steps` : `Worked for ${dur}`;
+      }
+      workLogEl.classList.add("is-done");
+      workLogEl.removeAttribute("open");
+    },
 
     setSwarmPlan(title, conductor, subagents) {
       if (!swarmDeck) return;
@@ -5093,18 +5349,21 @@ function handleResearchEvent(event, assistantBubble) {
     assistantBubble.setScorecard(event.scorecard, event.entity);
   } else if (event.type === "status") {
     updateLiveStatusBar(true, event.content);
+    if (assistantBubble.noteWorkStatus) assistantBubble.noteWorkStatus(event.content);
     if (window.XodPreview) XodPreview.onStatus(event.content);
   } else if (event.type === "reasoning") {
     assistantBubble.appendReasoning(event.content);
   } else if (event.type === "tool_call") {
     assistantBubble.finishReasoning();
     assistantBubble.addToolCall(event.name, event.args, event.id);
+    if (assistantBubble.noteWorkTool) assistantBubble.noteWorkTool(event.name, event.args, event.id);
     if (window.XodActionStrip) XodActionStrip.onToolCall(assistantBubble, event.name, event.args);
   } else if (event.type === "tool_stream") {
     if (assistantBubble && assistantBubble.appendToolStream) {
       assistantBubble.appendToolStream(event.name, event.stream_type, event.text, event.id);
     }
   } else if (event.type === "build_started") {
+    if (assistantBubble.noteWorkStatus && event.title) assistantBubble.noteWorkStatus(`Building ${event.title}…`);
     if (window.XodPreview) XodPreview.onBuildStarted(event);
   } else if (event.type === "jobs") {
     if (window.XodJobs) XodJobs.attach(event, assistantBubble.wrapper);
@@ -5117,9 +5376,11 @@ function handleResearchEvent(event, assistantBubble) {
   } else if (event.type === "launch_app") {
     if (window.XodPreview) XodPreview.onLaunch(event);
   } else if (event.type === "build_done") {
+    if (assistantBubble.noteWorkStatus && event.title) assistantBubble.noteWorkStatus(`Updated ${event.title}`);
     if (window.XodPreview) XodPreview.onBuildDone(event, assistantBubble);
   } else if (event.type === "tool_result") {
     assistantBubble.updateToolResult(event.name, event.summary, event.data, event.id);
+    if (assistantBubble.noteWorkToolResult) assistantBubble.noteWorkToolResult(event.name, event.summary, event.data, event.id);
     if (window.XodActionStrip) XodActionStrip.onToolResult(assistantBubble, event.name, event.summary, event.data);
     if (window.XodPreview) XodPreview.onToolResult(event);
     if (event.data && event.data.needs_approval && window.renderMcpApproval) window.renderMcpApproval(event.data);
@@ -5146,9 +5407,11 @@ function handleResearchEvent(event, assistantBubble) {
     if (_streamStatsTimer) { clearInterval(_streamStatsTimer); _streamStatsTimer = null; }
     _streamStats = null;
     assistantBubble.finishReasoning();
+    if (assistantBubble.finishWorkLog) assistantBubble.finishWorkLog();
     assistantBubble.setContent(`**Error:** ${event.content}`);
   } else if (event.type === "done") {
     assistantBubble.finishReasoning();
+    if (assistantBubble.finishWorkLog) assistantBubble.finishWorkLog();
     if (window.XodActionStrip) XodActionStrip.onDone(assistantBubble);
     updateLiveStatusBar(false);
     loadSessions();
@@ -6949,9 +7212,9 @@ async function fetchObservabilityData(force = false) {
     const bNodes = document.getElementById("obsBadgeNodes");
     const bEdges = document.getElementById("obsBadgeEdges");
     const bDisk = document.getElementById("obsBadgeDisk");
-    if (bNodes) bNodes.textContent = `${sum.total_nodes || 0} Nodes`;
-    if (bEdges) bEdges.textContent = `${sum.total_edges || 0} Interlinks`;
-    if (bDisk) bDisk.textContent = `${sum.total_disk_formatted || '0 KB'} Disk`;
+    if (bNodes) bNodes.textContent = `${sum.total_nodes || 0} Items`;
+    if (bEdges) bEdges.textContent = `${sum.total_edges || 0} Connections`;
+    if (bDisk) bDisk.textContent = `${sum.total_disk_formatted || '0 KB'}`;
 
     if (force) {
       initObservabilityCanvas();

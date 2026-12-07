@@ -5,11 +5,145 @@
 let modelSwitcher = null;
 let modelSwitcherQuery = "";
 let modelSwitcherDevice = null;
+let modelSwitcherFilter = "chat"; // "chat" | "all" | "fast" | "vision" | "cloud"
 let modelSwitcherBusy = false;
 let modelSwitcherLoading = null; // { label, engine, stage, pct }
 let _switcherProgressTimer = null;
 
 const _EMBED_MODEL_RE = /(embed|nomic-embed|bge-|mxbai-embed|text-embedding)/i;
+const _VISION_HELPER_RE = /(qwen\d*\.?\d*-?vl.*:[1-8]b|qwen\d*\.?\d*-?vl-[1-8]b|llava|moondream|minicpm-v|bakllava|granite-vision|pixtral.*small)/i;
+
+function _classifyModel(c) {
+  const name = String(c.model || c.label || c.repo || "");
+  const low = name.toLowerCase();
+  const sz = Number(c.size_gb || 0);
+  const isCloud = c.group === "Online" || c.where === "online";
+  const isEmbed = _EMBED_MODEL_RE.test(low);
+  const isVisionHelper = !isCloud && (_VISION_HELPER_RE.test(low) || (Boolean(c.vision || c.sees) && sz > 0 && sz <= 5.5));
+  const hasVision = isCloud || isVisionHelper || Boolean(c.vision || c.sees) || /(\bvl\b|-vl|vision|pixtral|gpt-4o|gpt-5|claude-3|claude-4|gemini)/i.test(low);
+
+  if (isEmbed) {
+    return {
+      cats: ["embed"],
+      isVisionHelper: false,
+      badge: "Memory / Search",
+      badgeCls: "bg-zinc-500/15 text-zinc-400 border-zinc-500/30",
+      hint: "Background text-embedding model for search — not for chat",
+    };
+  }
+  if (isCloud) {
+    return {
+      cats: ["cloud", "chat", "vision"],
+      isVisionHelper: false,
+      badge: "Cloud",
+      badgeCls: "bg-indigo-500/15 text-indigo-300 border-indigo-500/30",
+      hint: "Runs in the cloud — chat, coding & native image reading",
+    };
+  }
+  if (isVisionHelper) {
+    return {
+      cats: ["vision"],
+      isVisionHelper: true,
+      badge: "Auto Vision",
+      badgeCls: "bg-amber-500/15 text-amber-300 border-amber-500/30",
+      hint: "Used automatically when you drop screenshots — no need to pick for chat",
+    };
+  }
+  if (/qwen4.*35b.*q4/i.test(low)) {
+    return {
+      cats: ["chat"],
+      isVisionHelper: false,
+      badge: "Best Overall",
+      badgeCls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+      hint: "Sharpest local brain for coding, planning & everyday work",
+    };
+  }
+  if (/qwen4.*35b.*q2/i.test(low)) {
+    return {
+      cats: ["chat"],
+      isVisionHelper: false,
+      badge: "Lighter 35B",
+      badgeCls: "bg-sky-500/15 text-sky-300 border-sky-500/30",
+      hint: "Smaller Q2 version — uses less RAM, slightly lower precision",
+    };
+  }
+  if (/(qwen3.*30b|qwen3-moe)/i.test(low)) {
+    return {
+      cats: ["chat"],
+      isVisionHelper: false,
+      badge: "Coding & Chat",
+      badgeCls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+      hint: "Fast 30B MoE all-rounder for coding & general work",
+    };
+  }
+  if (/(gpt-oss-20b|deepseek-r1|qwq|\bo[134]\b|reasoning)/i.test(low)) {
+    return {
+      cats: ["chat"],
+      isVisionHelper: false,
+      badge: "Reasoning",
+      badgeCls: "bg-violet-500/15 text-violet-300 border-violet-500/30",
+      hint: "Step-by-step reasoning model for complex analysis & problem solving",
+    };
+  }
+  if (/(coder|codestral|deepseek-coder|qwen.*coder|starcoder|devstral)/i.test(low)) {
+    return {
+      cats: ["chat"],
+      isVisionHelper: false,
+      badge: "Coding",
+      badgeCls: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
+      hint: "Specialized for writing, reviewing, and debugging code",
+    };
+  }
+  if (/(phi4:mini|phi-4-mini|llama.*[1-4]b|qwen.*[0-4]\.?[0-9]?b|gemma.*[1-4]b|tiny|mini\b)/i.test(low) || (sz > 0 && sz <= 4.5)) {
+    return {
+      cats: ["chat", "fast"],
+      isVisionHelper: false,
+      badge: "Ultra Fast",
+      badgeCls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
+      hint: "Lightweight model — instant replies for quick questions",
+    };
+  }
+  if (hasVision) {
+    return {
+      cats: ["chat", "vision"],
+      isVisionHelper: false,
+      badge: "Chat + Vision",
+      badgeCls: "bg-brand-500/15 text-brand-300 border-brand-500/30",
+      hint: "Handles chat, coding & reads images directly",
+    };
+  }
+  if (/(70b|72b|65b|120b|405b)/i.test(low) || sz >= 36) {
+    return {
+      cats: ["chat"],
+      isVisionHelper: false,
+      badge: "Heavyweight",
+      badgeCls: "bg-violet-500/15 text-violet-300 border-violet-500/30",
+      hint: "Large high-capability model — best for deep work (needs lots of RAM)",
+    };
+  }
+  if (/(7b|8b|9b)/i.test(low) || (sz > 0 && sz <= 9)) {
+    return {
+      cats: ["chat", "fast"],
+      isVisionHelper: false,
+      badge: "Fast",
+      badgeCls: "bg-cyan-500/15 text-cyan-300 border-cyan-500/30",
+      hint: "Quick everyday chat with low memory use",
+    };
+  }
+  return {
+    cats: ["chat"],
+    isVisionHelper: false,
+    badge: "Chat & Code",
+    badgeCls: "bg-white/[0.07] text-zinc-300 border-white/[0.1]",
+    hint: "General-purpose local model for chat, writing, and coding",
+  };
+}
+window.XodClassifyModel = _classifyModel;
+
+function selectModelSwitcherFilter(f) {
+  modelSwitcherFilter = f || "chat";
+  renderModelSwitcher(false);
+}
 
 function _syncSwitcherBtn() {
   const p = document.getElementById("modelSwitcherPanel");
@@ -130,6 +264,8 @@ async function loadModelSwitcher() {
           p.innerHTML = `<div class="p-3 text-red-300 flex items-center justify-between gap-2"><span>Couldn't load models.</span><button onclick="loadModelSwitcher()" class="px-2 py-0.5 rounded bg-white/10 text-white text-[11px]">Retry</button></div>`;
         }
       });
+      // If Underkeel was busy on boot, retry automatically in 5s so the top bar pill updates
+      setTimeout(() => { if (!modelSwitcher) loadModelSwitcher(); }, 5000);
     }
     return;
   } finally {
@@ -255,6 +391,7 @@ function _renderDeckSlot(r) {
           ${loadedDevice ? `<span>· ${escapeHtml(loadedDevice)}</span>` : ""}
           ${loadedSize ? `<span>· ${escapeHtml(loadedSize)}</span>` : ""}
         </div>
+        ${_VISION_HELPER_RE.test(String(loadedName)) ? `<div class="mt-1.5 pl-4 text-[10.5px] text-amber-200/90 leading-snug">Tip: this is a small vision helper. Pick a Chat &amp; Code model below — Xod reads screenshots automatically.</div>` : ""}
       </div>`;
   }
 
@@ -284,20 +421,29 @@ function renderModelSwitcher(keepFocus = false) {
     ? modelSwitcherDevice
     : (r.active_device && validDeviceIds.has(r.active_device) ? r.active_device : "this_computer");
   const groups = {};
+  const allEligible = (r.choices || []).filter((c) => c.current || !_EMBED_MODEL_RE.test(String(c.model || c.label || "")));
+  const hasCloud = allEligible.some((c) => c.group === "Online");
+  const hasFast = allEligible.some((c) => _classifyModel(c).cats.includes("fast"));
+  const hasVision = allEligible.some((c) => _classifyModel(c).cats.includes("vision"));
+
   (r.choices || []).forEach((c, i) => {
     if (!c.current && _EMBED_MODEL_RE.test(String(c.model || c.label || ""))) return;
+    const meta = _classifyModel(c);
     if (q) {
-      const hay = `${c.label || ""} ${c.model || ""} ${c.provider || ""} ${c.group || ""} ${c.device_label || ""} ${c.group === "Online" ? "cloud" : "local"} ${(c.engines || []).map((e) => `${e.engine} ${e.model}`).join(" ")}`.toLowerCase();
+      const hay = `${c.label || ""} ${c.model || ""} ${c.provider || ""} ${c.group || ""} ${c.device_label || ""} ${meta.badge} ${meta.hint} ${c.group === "Online" ? "cloud" : "local"} ${(c.engines || []).map((e) => `${e.engine} ${e.model}`).join(" ")}`.toLowerCase();
       if (!hay.includes(q)) return;
-    } else if (devices.length > 0) {
-      const cid = c.device_id || (c.group === "Online" ? "online" : "this_computer");
-      if (selectedDevice === "this_computer") {
-        if (cid !== "this_computer" && cid !== "online") return;
-      } else if (cid !== selectedDevice) {
-        return;
+    } else {
+      if (modelSwitcherFilter !== "all" && !meta.cats.includes(modelSwitcherFilter)) return;
+      if (devices.length > 0) {
+        const cid = c.device_id || (c.group === "Online" ? "online" : "this_computer");
+        if (selectedDevice === "this_computer") {
+          if (cid !== "this_computer" && cid !== "online") return;
+        } else if (cid !== selectedDevice) {
+          return;
+        }
       }
     }
-    (groups[c.group] = groups[c.group] || []).push([c, i]);
+    (groups[c.group] = groups[c.group] || []).push([c, i, meta]);
   });
 
   // One state vocabulary, driven by backend brain_state
@@ -319,8 +465,9 @@ function renderModelSwitcher(keepFocus = false) {
       ${c.engines.map((e, j) => `<button onclick="useEngineChoice(${i}, ${j})" class="text-[10px] px-1.5 py-0.5 rounded ${e.provider === c.provider ? "bg-brand-500/20 text-brand-200" : "bg-white/[0.04] text-zinc-400 hover:text-white"}" title="${escapeHtml(e.model)}">${escapeHtml(e.engine)}${e.loaded ? " · loaded" : ""}</button>`).join("")}
     </div>` : "";
 
-  // Two-line clean tape row: full model name on line 1 (never truncated to "Q."), metadata on line 2
-  const row = ([c, i]) => {
+  // Clean model row with plain-English role badge + 1-line "what it's for" description
+  const row = ([c, i, meta]) => {
+    const m = meta || _classifyModel(c);
     const isLoaded = c.state === "answering" || c.loaded;
     const ukEngine = (c.engines || []).find((e) => e.provider === "underkeel");
     const primaryEngine = ukEngine ? "Underkeel" : (c.engine_label || c.group);
@@ -332,22 +479,25 @@ function renderModelSwitcher(keepFocus = false) {
     const quantBadge = c.quant
       ? `<span class="px-1 py-0.2 rounded bg-white/[0.06] text-zinc-400 text-[9.5px] font-mono">${escapeHtml(c.quant)}</span>`
       : "";
+    const roleBadge = `<span class="px-1.5 py-0.2 rounded border text-[9.5px] font-medium shrink-0 ${m.badgeCls}">${escapeHtml(m.badge)}</span>`;
     const disabled = modelSwitcherBusy ? "opacity-60 pointer-events-none" : "";
     return `
     <div class="${disabled}">
       <button onclick="useModelChoice(${i})" class="w-full px-2.5 py-2 rounded-lg text-left transition ${c.state === "answering" ? "bg-emerald-500/[0.08] border border-emerald-400/20 text-white" : "border border-transparent text-zinc-200 hover:bg-surface-700/80"}">
-        <div class="flex items-center gap-2">
+        <div class="flex items-center gap-1.5">
           <span class="size-1.5 rounded-full shrink-0 ${c.state === "answering" ? "bg-emerald-400" : c.state === "waiting" || c.state === "blocked" || c.missing ? "bg-amber-400" : "bg-zinc-600"}"></span>
           <span class="flex-1 min-w-0 truncate font-medium text-[12.5px]" title="${escapeHtml(c.model)}">${escapeHtml(c.label)}</span>
-          ${c.size_gb ? `<span class="text-[10.5px] text-zinc-500 shrink-0">${c.size_gb} GB</span>` : ""}
+          ${roleBadge}
           ${stateBadge(c)}
         </div>
-        <div class="mt-0.5 pl-3.5 flex items-center gap-1.5 flex-wrap text-[10.5px] text-zinc-500">
+        <div class="mt-0.5 pl-3 text-[11px] text-zinc-400 leading-snug">${escapeHtml(m.hint)}</div>
+        <div class="mt-0.5 pl-3 flex items-center gap-1.5 flex-wrap text-[10px] text-zinc-500">
           <span>${escapeHtml(primaryEngine)}</span>
           ${rtBadge}
           ${quantBadge}
+          ${c.size_gb ? `<span>· ${c.size_gb} GB</span>` : ""}
           ${c.device_label ? `<span>· ${escapeHtml(c.device_label)}</span>` : ""}
-          ${!c.missing ? `<span class="ml-auto text-zinc-600">${isLoaded && c.current ? "Click to reload" : "Click to load"}</span>` : ""}
+          ${!c.missing ? `<span class="ml-auto text-zinc-600">${isLoaded && c.current ? "Reload" : "Load"}</span>` : ""}
         </div>
       </button>
       ${engineStrip(c, i)}
@@ -386,7 +536,23 @@ function renderModelSwitcher(keepFocus = false) {
     <div class="px-1 pt-2 pb-1 text-[10px] uppercase tracking-wider text-zinc-500">${g === "Online" ? "Cloud (API keys)" : fixedOrder.includes(g) ? g : g + " (network)"}</div>
     <div class="space-y-1">${groups[g].map(row).join("")}</div>`).join("") || `<div class="p-3 text-[12px] text-zinc-500">No models match "${escapeHtml(modelSwitcherQuery)}".</div>`;
 
-  const html = _renderDeckSlot(r) + deviceStrip + searchBox + keys + `<div class="max-h-64 overflow-y-auto space-y-1">${body}</div>` + `
+  const filterChips = [
+    ["chat", "Chat & Code"],
+    ...(hasFast ? [["fast", "Fast"]] : []),
+    ...(hasVision ? [["vision", "Vision"]] : []),
+    ...(hasCloud ? [["cloud", "Cloud"]] : []),
+    ["all", "All"],
+  ];
+  const filterBar = `
+    <div class="pb-1.5 flex items-center gap-1 flex-wrap">
+      ${filterChips.map(([id, lbl]) => {
+        const on = !q && modelSwitcherFilter === id;
+        return `<button type="button" onclick="selectModelSwitcherFilter('${id}')" class="text-[10.5px] px-2 py-0.5 rounded-md border transition ${on ? "bg-brand-500/20 text-brand-200 border-brand-400/35 font-medium" : "bg-white/[0.03] text-zinc-400 hover:text-zinc-200 border-white/[0.06]"}">${lbl}</button>`;
+      }).join("")}
+    </div>
+    <div class="pb-1.5 px-0.5 text-[10.5px] text-zinc-500">Screenshots &amp; images are read automatically — just pick your main brain below.</div>`;
+
+  const html = _renderDeckSlot(r) + deviceStrip + searchBox + filterBar + keys + `<div class="max-h-64 overflow-y-auto space-y-1">${body}</div>` + `
     <div class="mt-2 pt-2 border-t border-white/[0.05] flex flex-wrap items-center justify-between gap-2 px-1 pb-0.5 text-[11.5px] text-zinc-400">
       <button onclick="document.getElementById('topModelDeckPopover')?.classList.add('hidden'); if(window.openModelsPanel) openModelsPanel();" class="text-brand-300 hover:text-brand-200 font-medium">All models &amp; Local AI →</button>
       <button onclick="document.getElementById('topModelDeckPopover')?.classList.add('hidden'); openSettingsModal()" class="hover:text-white">Keys &amp; providers</button>

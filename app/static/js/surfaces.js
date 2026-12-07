@@ -192,9 +192,11 @@
     // it wraps on its own line and never ellipsizes.
     const prob = $("statusBrainProblem");
     if (prob && src) {
-      const p = src.dataset.problem || "";
-      prob.textContent = p;
-      prob.classList.toggle("hidden", !p);
+      const p = (src.dataset.problem || "").trim();
+      const detail = $("xodStatusDetailLine");
+      const sameAsTop = detail && detail.textContent.trim() === p;
+      prob.textContent = sameAsTop ? "" : p;
+      prob.classList.toggle("hidden", !p || sameAsTop);
     }
   }
   window.__xodSyncBrainMirror = syncBrainMirror;

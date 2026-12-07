@@ -12,7 +12,12 @@
   const DOT = { ok: "bg-emerald-400", limited: "bg-amber-400", off: "bg-zinc-500" };
   let data = null, caps = null, cat = null, found = null, tests = {}, pulls = {}, timer = null;
   let openRole = null, roleChoices = null;
-  let filterQuery = "", filterMode = "all";
+  let filterQuery = "", filterMode = "chat";
+  const _classify = (m) => (window.XodClassifyModel ? window.XodClassifyModel(m) : {
+    cats: ["chat"], isVisionHelper: false, badge: "Chat & Code",
+    badgeCls: "bg-white/[0.07] text-zinc-300 border-white/[0.1]",
+    hint: "General-purpose model for chat and coding",
+  });
 
   const badge = (on, yes, no, unknown) =>
     on === true ? `<span class="xm-badge xm-yes">${yes}</span>` : on === false ? (no ? `<span class="xm-badge xm-no">${no}</span>` : "")
@@ -110,23 +115,29 @@
 
   function modelCard(m) {
     const using = m.in_use || [];
+    const meta = _classify(m);
+    const rolePill = `<span class="px-1.5 py-0.5 rounded border text-[10px] font-medium shrink-0 ${meta.badgeCls}">${esc(meta.badge)}</span>`;
     return `
       <div class="xm-model ${using.length ? "xm-using" : ""}">
         <div class="flex items-start justify-between gap-2">
           <div class="min-w-0">
-            <p class="text-[13px] text-white font-mono truncate" title="${esc(m.model)}">${esc(m.model)}</p>
-            <p class="text-[11px] text-zinc-500">${esc(m.server)} · ${esc(m.where)}${m.size_gb ? ` · ${gb(m.size_gb)}` : ""}${m.fits === false ? ` · <span class="text-amber-300">too big for the GPU</span>` : ""}${m.online === false ? ` · <span class="text-red-300">not answering</span>` : ""}</p>
+            <div class="flex items-center gap-1.5 flex-wrap">
+              <p class="text-[13px] text-white font-mono truncate" title="${esc(m.model)}">${esc(m.model)}</p>
+              ${rolePill}
+            </div>
+            <p class="text-[11.5px] text-zinc-300/90 mt-0.5">${esc(meta.hint)}</p>
+            <p class="text-[11px] text-zinc-500 mt-0.5">${esc(m.server)} · ${esc(m.where)}${m.size_gb ? ` · ${gb(m.size_gb)}` : ""}${m.fits === false ? ` · <span class="text-amber-300">too big for the GPU</span>` : ""}${m.online === false ? ` · <span class="text-red-300">not answering</span>` : ""}</p>
           </div>
           ${using.length ? `<span class="xm-badge xm-yes shrink-0">${using.join(", ")}</span>` : ""}
         </div>
         <div class="flex flex-wrap gap-1 mt-1.5">
-          ${badge(m.tools, "calls tools", "no tools", "tools: untested")}${badge(m.vision, "sees", "")}${badge(m.thinking, "thinks", "")}
+          ${badge(m.tools, "calls tools", "no tools", "tools: untested")}${badge(m.vision, "reads images", "")}${badge(m.thinking, "thinks", "")}
           ${m.context ? `<span class="xm-badge">${Math.round(m.context / 1024)}k context</span>` : ""}
         </div>
         ${scoreBlock(m)}
         <div class="flex flex-wrap gap-1.5 mt-2">
-          ${using.includes("chat") ? "" : `<button class="${quiet}" data-xm="use" data-job="chat" data-i="${data.models.indexOf(m)}">Use for chat</button>`}
-          ${m.vision && m.provider === "ollama" && !using.includes("seeing") ? `<button class="${quiet}" data-xm="use" data-job="seeing" data-i="${data.models.indexOf(m)}">Use for seeing</button>` : ""}
+          ${using.includes("chat") || meta.isVisionHelper ? "" : `<button class="${quiet}" data-xm="use" data-job="chat" data-i="${data.models.indexOf(m)}">Use for chat</button>`}
+          ${meta.isVisionHelper ? `<span class="text-[11px] text-amber-300/80 self-center">Automatic screenshot helper</span>` : ""}
           ${m.where === "online" ? "" : `<button class="${quiet}" data-xm="test" data-i="${data.models.indexOf(m)}">${m.score ? "Test again" : "Test it"}</button>`}
         </div>
       </div>`;
@@ -159,9 +170,15 @@
           <p class="text-[12px] text-zinc-500">Or search Hugging Face (GGUF models; Ollama downloads them):</p>
           <div class="flex gap-1.5"><input id="xmSearch" class="${field}" placeholder="e.g. qwen, llama, mistral, phi" value="${esc(found?.q || "")}">
             <button class="${quiet}" data-xm="search">Search</button></div>
-          ${found ? (found.error ? `<p class="text-[12px] text-red-300">${esc(found.error)}</p>` : found.results.map((r) => `
-            <div class="xm-get"><div class="min-w-0 flex-1"><p class="text-[13px] text-white font-mono truncate">${esc(r.repo)}</p>
-              <p class="text-[11px] text-zinc-500">${r.downloads.toLocaleString()} downloads${r.sees ? " · sees" : ""}</p></div>${pullButton(r.pull)}</div>`).join("")) : ""}
+          ${found ? (found.error ? `<p class="text-[12px] text-red-300">${esc(found.error)}</p>` : found.results.map((r) => {
+            const hm = _classify({ model: r.repo, vision: r.sees });
+            return `
+            <div class="xm-get"><div class="min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 flex-wrap"><p class="text-[13px] text-white font-mono truncate">${esc(r.repo)}</p>
+                <span class="px-1.5 py-0.5 rounded border text-[9.5px] font-medium ${hm.badgeCls}">${esc(hm.badge)}</span></div>
+              <p class="text-[11px] text-zinc-400">${esc(hm.hint)}</p>
+              <p class="text-[10.5px] text-zinc-500">${r.downloads.toLocaleString()} downloads${r.sees ? " · reads images" : ""}</p></div>${pullButton(r.pull)}</div>`;
+          }).join("")) : ""}
         </div>
       </section>`;
   }
@@ -199,12 +216,15 @@
   function filteredModels() {
     const q = filterQuery.trim().toLowerCase();
     return (data.models || []).filter((m) => {
+      const meta = _classify(m);
+      if (filterMode === "chat" && !meta.cats.includes("chat")) return false;
+      if (filterMode === "fast" && !meta.cats.includes("fast")) return false;
       if (filterMode === "local" && m.where === "online") return false;
       if (filterMode === "cloud" && m.where !== "online") return false;
-      if (filterMode === "vision" && !m.vision) return false;
+      if (filterMode === "vision" && !(m.vision || meta.cats.includes("vision"))) return false;
       if (filterMode === "tools" && !m.tools) return false;
       if (q) {
-        const hay = `${m.model || ""} ${m.server || ""} ${m.provider || ""} ${m.where || ""}`.toLowerCase();
+        const hay = `${m.model || ""} ${m.server || ""} ${m.provider || ""} ${m.where || ""} ${meta.badge} ${meta.hint}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -267,8 +287,9 @@
           <input id="xmFilter" class="${field}" style="flex:1;min-width:180px" placeholder="Search by model or provider (e.g. glm, gpt, qwen, ollama)…" value="${esc(filterQuery)}">
         </div>
         <div class="flex flex-wrap gap-1.5">
-          ${pill("all", "All")}${pill("local", "Local ($0)")}${pill("cloud", "Cloud")}${pill("vision", "Vision")}${pill("tools", "Calls tools")}
+          ${pill("chat", "Chat & Code")}${pill("fast", "Fast")}${pill("vision", "Vision")}${pill("local", "Local ($0)")}${pill("cloud", "Cloud")}${pill("all", "All")}
         </div>
+        <p class="text-[11px] text-zinc-500">Images &amp; screenshots are handled automatically — pick any Chat &amp; Code model as your main brain.</p>
         ${shown.map(modelCard).join("") || `<p class="text-[12px] text-zinc-500">No models match your filter.</p>`}
       </section>`;
     body.innerHTML = inUse() + inferenceStats() + hybridSummary() + listSection + getMore() + servers() + works();

@@ -14,14 +14,59 @@
     return "";
   }
 
-  window.retryWithStrongerModel = () => {
+  window.retryWithStrongerModel = async () => {
     const text = lastUserText();
     if (!text || isStreaming) return;
-    window.__nextRoute = "cloud";
-    const input = document.getElementById("chatInput");
-    input.value = text;
-    document.getElementById("chatForm").requestSubmit();
-    setTimeout(() => { window.__nextRoute = null; }, 500);
+    try {
+      // 1. If a cloud model is configured, escalate to cloud
+      const rInfo = await api("/api/routing");
+      if (rInfo && rInfo.cloud_available) {
+        window.__nextRoute = "cloud";
+        const input = document.getElementById("chatInput");
+        input.value = text;
+        document.getElementById("chatForm").requestSubmit();
+        setTimeout(() => { window.__nextRoute = null; }, 500);
+        return;
+      }
+      // 2. Otherwise, automatically step up to the strongest local Chat & Code model on this Mac
+      const quick = await api("/api/models/quick");
+      const curModel = String((quick.brain && quick.brain.answering_model) || quick.current_model || "").toLowerCase();
+      const curChoice = (quick.choices || []).find((c) => c.current || String(c.model || "").toLowerCase() === curModel);
+      const curSize = Number((curChoice && curChoice.size_gb) || 0);
+      const classify = window.XodClassifyModel || (() => ({ cats: ["chat"], isVisionHelper: false }));
+      const candidates = (quick.choices || [])
+        .filter((c) => !c.missing && c.group !== "Online" && c.state !== "blocked")
+        .filter((c) => {
+          const m = classify(c);
+          return m.cats.includes("chat") && !m.isVisionHelper;
+        })
+        .filter((c) => String(c.model || "").toLowerCase() !== curModel)
+        .sort((a, b) => Number(b.size_gb || 0) - Number(a.size_gb || 0));
+
+      const stronger = candidates.find((c) => Number(c.size_gb || 0) > curSize) || candidates[0];
+      if (stronger) {
+        if (window.showToast) showToast(`Switching to stronger local model: ${stronger.label}…`);
+        const uk = (stronger.engines || []).find((e) => e.provider === "underkeel");
+        const provider = uk ? uk.provider : stronger.provider;
+        const model = uk ? uk.model : stronger.model;
+        const base_url = uk ? (uk.base_url || stronger.base_url) : stronger.base_url;
+        const res = await api("/api/setup/choose", "POST", { provider, model, base_url });
+        if (res && res.ok !== false && !res.error) {
+          if (window.refreshTopBrainPill) window.refreshTopBrainPill();
+          const input = document.getElementById("chatInput");
+          input.value = text;
+          document.getElementById("chatForm").requestSubmit();
+          return;
+        }
+        if (window.showToast) showToast(res?.error || `Couldn't load ${stronger.label}`, "error");
+        return;
+      }
+      // 3. Already on the strongest local model and no cloud key set
+      if (window.showToast) showToast("You're already on your strongest local model. Add a cloud API key in Settings to go stronger.");
+      if (window.openSettingsTab) openSettingsTab("search");
+    } catch (e) {
+      if (window.showToast) showToast("Couldn't switch to a stronger model right now.", "error");
+    }
   };
 
   window.renderRouteEvent = (ev) => {

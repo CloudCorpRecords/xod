@@ -1330,3 +1330,38 @@ header button[id^="btn"] {
   padding-bottom: 5px;
   border-radius: 8px;
 }
+
+/* Coding Preview Workbench enhancements: compact 2-row header, overflow menu, Tablet viewport, inline editor */
+.pv-more-wrap { position: relative; }
+.pv-more-menu { position: absolute; right: 0; top: calc(100% + 6px); width: 205px; padding: 6px; border-radius: 12px; background: rgba(18, 22, 38, 0.98); border: 1px solid rgba(255, 255, 255, 0.1); box-shadow: 0 18px 40px rgba(0, 0, 0, 0.65); z-index: 50; display: flex; flex-direction: column; gap: 2px; }
+.pv-more-menu.hidden { display: none; }
+.pv-more-row { display: flex; align-items: center; justify-content: space-between; padding: 4px 6px 6px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); margin-bottom: 2px; }
+.pv-more-lbl { font-size: 11px; color: #a1a1aa; }
+.pv-more-item { width: 100%; display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-radius: 8px; font-size: 12px; color: #d4d4d8; text-align: left; }
+.pv-more-item:hover { background: rgba(255, 255, 255, 0.07); color: #fff; }
+.pv-vp-group { display: inline-flex; align-items: center; gap: 1px; padding: 2px; border-radius: 7px; background: rgba(255, 255, 255, 0.05); }
+.pv-vp-group button { padding: 4px 6px; border-radius: 5px; color: #a1a1aa; }
+.pv-vp-group button.on { background: rgba(242, 178, 74, 0.2); color: #f2b24a; }
+.pv-subbar { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0 0.6rem; border-bottom: 1px solid rgba(255, 250, 240, 0.06); }
+.pv-subbar .pv-tabs { border-bottom: 0; padding: 0; shrink: 0; }
+.pv-urlbar { display: flex; align-items: center; gap: 0.35rem; padding: 0.25rem 0.55rem; margin: 0.3rem 0; border-radius: 8px; background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.06); flex: 1; max-width: 210px; min-width: 90px; }
+.pv-urlbar:focus-within { border-color: rgba(242, 178, 74, 0.45); max-width: 280px; }
+.pv-urlbar input { flex: 1; min-width: 0; background: transparent; border: 0; color: #e4e4e7; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; outline: none; }
+.pv-urlbar input::placeholder { color: #71717a; }
+.pv-tablet .pv-frame-wrap { padding: 16px 0; }
+.pv-tablet .pv-frame-wrap iframe { width: 768px; max-width: 96%; border-radius: 18px; box-shadow: 0 0 0 8px #1c2036, 0 30px 60px -20px #000; }
+.pv-welcome { display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 2rem; gap: 0.6rem; max-width: 340px; margin: auto; }
+.pv-welcome-title { font-size: 14px; font-weight: 600; color: #fff; margin: 0; }
+.pv-welcome-sub { font-size: 12px; color: #a1a1aa; margin: 0; line-height: 1.45; }
+.pv-quick-links { display: flex; flex-wrap: wrap; justify-content: center; gap: 0.4rem; margin-top: 0.5rem; }
+.pv-quick-links button { padding: 0.3rem 0.65rem; border-radius: 8px; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: rgba(255, 255, 255, 0.06); color: #d4d4d8; border: 1px solid rgba(255, 255, 255, 0.08); }
+.pv-quick-links button:hover { background: rgba(242, 178, 74, 0.16); color: #fff; border-color: rgba(242, 178, 74, 0.35); }
+.pv-editor-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; }
+.pv-code-bar { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; padding: 0.35rem 0.6rem; border-bottom: 1px solid rgba(255, 250, 240, 0.06); background: rgba(12, 15, 31, 0.8); }
+.pv-code-name { font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: #d4d4d8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pv-code-acts { display: flex; gap: 4px; shrink: 0; }
+.pv-code-acts button { padding: 2px 8px; border-radius: 6px; font-size: 11px; background: rgba(255, 255, 255, 0.06); color: #d4d4d8; }
+.pv-code-acts button:hover { background: rgba(255, 255, 255, 0.12); color: #fff; }
+.pv-code-acts .pv-save-btn { background: rgba(16, 185, 129, 0.22); color: #6ee7b7; font-weight: 600; }
+.pv-editor-col .pv-code { flex: 1; overflow: auto; }
+.pv-textarea { flex: 1; width: 100%; resize: none; border: 0; outline: none; padding: 0.75rem; background: #0a0d1a; color: #e4e4e7; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5; tab-size: 2; }

@@ -330,6 +330,8 @@ def _quiet_thinking(payload: Dict[str, Any], info: Dict[str, Any], think: Option
         payload["reasoning_effort"] = "none"
     elif p in ("xod", "local", "underkeel"):     # mlx_lm.server, llama.cpp, Underkeel and most other servers read the chat template's switch
         payload["chat_template_kwargs"] = {"enable_thinking": False}
+        if p == "underkeel":
+            payload["thinking"] = False
     elif p in CLOUD_PROVIDERS:
         if p == "fireworks" and (p, info["model"]) not in _no_effort:
             payload["reasoning_effort"] = "low"
@@ -577,6 +579,26 @@ def reconcile_tool_transcript(messages: List[Dict[str, Any]]) -> List[Dict[str, 
             out.append(m)
             i += 1
     return out
+
+
+def _is_repetition_loop(tail: str) -> bool:
+    """Detects degenerate token repetition loops like '1 1 1 1 1 1...' or 'the the the...'."""
+    if len(tail) < 64:
+        return False
+    s = tail[-96:]
+    # Check 1..12 char repeating units covering at least 48 consecutive chars
+    for unit_len in range(1, 13):
+        unit = s[-unit_len:]
+        if not unit.strip():
+            continue
+        repeats = 0
+        pos = len(s)
+        while pos >= unit_len and s[pos - unit_len:pos] == unit:
+            repeats += 1
+            pos -= unit_len
+        if repeats >= 14 and (repeats * unit_len) >= 48:
+            return True
+    return False
 
 
 class LLMService:
@@ -943,31 +965,43 @@ class LLMService:
         weight_gb = round((st.get("weight_bytes") or 0) / (1024 ** 3), 2) or None
         loaded = st.get("loaded_model")
         exec_path = st.get("execution_path") or None
+        is_busy = bool(st.get("busy"))
+        cached_models = getattr(self, "_underkeel_models_cache", None) or []
         models: List[Dict[str, Any]] = []
         if with_models:
-            try:
-                async with httpx.AsyncClient(timeout=20.0) as client:
-                    res = await client.get(f"{root_url}/api/models")
-                    if res.status_code == 200:
-                        for m in res.json().get("models", []):
-                            is_loaded = bool(m.get("loaded")) or m.get("name") == loaded
-                            models.append({
-                                "key": m.get("name"),
-                                "display_name": m.get("name"),
-                                "type": "llm",
-                                "size_gb": round((m.get("size_bytes") or 0) / (1024 ** 3), 2),
-                                "is_loaded": is_loaded,
-                                "context_length": m.get("ctx_len"),
-                                "quant": m.get("quant"),
-                                "execution_path": (m.get("execution_path") or (exec_path if is_loaded else None)),
-                                # The engine's list is a unified scan across
-                                # stores; keep which store each file lives in
-                                # (consumers must not mistake an Ollama file
-                                # for an Underkeel-store model).
-                                "source": m.get("source"),
-                            })
-            except Exception as e:
-                logger.debug(f"Underkeel model list error: {e}")
+            if is_busy and cached_models:
+                # /api/models blocks while Underkeel is actively generating; reuse the last
+                # known model list and refresh its loaded flag from live /api/status.
+                models = [dict(m, is_loaded=(m.get("key") == loaded or m.get("display_name") == loaded)) for m in cached_models]
+            else:
+                try:
+                    # Keep timeout short when busy so the top bar never hangs on "Checking..."
+                    async with httpx.AsyncClient(timeout=1.5 if is_busy else 3.0) as client:
+                        res = await client.get(f"{root_url}/api/models")
+                        if res.status_code == 200:
+                            for m in res.json().get("models", []):
+                                is_loaded = bool(m.get("loaded")) or m.get("name") == loaded
+                                models.append({
+                                    "key": m.get("name"),
+                                    "display_name": m.get("name"),
+                                    "type": "llm",
+                                    "size_gb": round((m.get("size_bytes") or 0) / (1024 ** 3), 2),
+                                    "is_loaded": is_loaded,
+                                    "context_length": m.get("ctx_len"),
+                                    "quant": m.get("quant"),
+                                    "execution_path": (m.get("execution_path") or (exec_path if is_loaded else None)),
+                                    # The engine's list is a unified scan across
+                                    # stores; keep which store each file lives in
+                                    # (consumers must not mistake an Ollama file
+                                    # for an Underkeel-store model).
+                                    "source": m.get("source"),
+                                })
+                            if models:
+                                self._underkeel_models_cache = [dict(m) for m in models]
+                except Exception as e:
+                    logger.debug(f"Underkeel model list error: {e}")
+                    if cached_models:
+                        models = [dict(m, is_loaded=(m.get("key") == loaded or m.get("display_name") == loaded)) for m in cached_models]
         models = _normalize_underkeel_models(models, loaded)
         loaded_base = underkeel_base_name(loaded) if loaded else None
         loaded_model = next((m for m in models if m.get("key") == loaded_base), None)
@@ -979,7 +1013,7 @@ class LLMService:
         return {"online": True, "server_url": root_url, "loaded_model": loaded_model,
                 "models": models, "total_models": len(models), "weight_gb": weight_gb,
                 "max_ctx": st.get("max_ctx"), "tok_s": st.get("last_tok_s"),
-                "execution_path": exec_path}
+                "execution_path": exec_path, "busy": is_busy}
 
     async def underkeel_live_stats(self) -> Dict[str, Any]:
         """Live inference stats, straight from the serving engine's own
@@ -1820,6 +1854,10 @@ class LLMService:
                                    or plain_error(info, response.status_code, err_body.decode('utf-8', 'ignore'))}
                             return
 
+                        in_think_tag = False
+                        think_buf = ""
+                        loop_tail = ""
+                        loop_tripped = False
                         async for line in _lines(response, info):
                             if not line:
                                 continue
@@ -1847,13 +1885,61 @@ class LLMService:
                                     if delta.get("reasoning_content"):
                                         reasoned += len(delta["reasoning_content"])
                                         yield {"type": "reasoning", "content": delta["reasoning_content"]}
-                                    # Final content tokens
+                                    # Final content tokens (split inline <think>...</think> out of visible content)
                                     if delta.get("content"):
                                         c_tok = delta["content"]
                                         if "<|tool_call" in c_tok or "<tool_call" in c_tok:
                                             continue
-                                        streamed.append(c_tok)
-                                        yield {"type": "content", "content": c_tok}
+                                        think_buf += c_tok
+                                        while think_buf:
+                                            if in_think_tag:
+                                                end_idx = think_buf.find("</think>")
+                                                if end_idx != -1:
+                                                    r_part = think_buf[:end_idx]
+                                                    if r_part:
+                                                        reasoned += len(r_part)
+                                                        if think is not False:
+                                                            yield {"type": "reasoning", "content": r_part}
+                                                    think_buf = think_buf[end_idx + 8:].lstrip("\n")
+                                                    in_think_tag = False
+                                                    continue
+                                                # Hold back up to 8 chars in case </think> is split across chunks
+                                                if len(think_buf) > 8:
+                                                    r_part = think_buf[:-8]
+                                                    think_buf = think_buf[-8:]
+                                                    reasoned += len(r_part)
+                                                    if think is not False:
+                                                        yield {"type": "reasoning", "content": r_part}
+                                                break
+                                            else:
+                                                start_idx = think_buf.find("<think>")
+                                                if start_idx != -1:
+                                                    vis = think_buf[:start_idx]
+                                                    if vis:
+                                                        streamed.append(vis)
+                                                        yield {"type": "content", "content": vis}
+                                                    think_buf = think_buf[start_idx + 7:]
+                                                    in_think_tag = True
+                                                    continue
+                                                # Hold back up to 7 chars if buffer ends with a partial '<think>' prefix
+                                                hold = 0
+                                                for k in range(1, min(7, len(think_buf)) + 1):
+                                                    if "<think>".startswith(think_buf[-k:]):
+                                                        hold = k
+                                                emit = think_buf[:-hold] if hold else think_buf
+                                                think_buf = think_buf[-hold:] if hold else ""
+                                                if emit:
+                                                    streamed.append(emit)
+                                                    loop_tail = (loop_tail + emit)[-128:]
+                                                    if _is_repetition_loop(loop_tail):
+                                                        loop_tripped = True
+                                                        logger.warning(f"Repetition loop detected on {info['model']}; aborting stream.")
+                                                        yield {"type": "error", "content": f"Stopped: `{info['model']}` got stuck in a repetition loop. Try switching to a larger model in the top bar."}
+                                                        break
+                                                    yield {"type": "content", "content": emit}
+                                                break
+                                    if loop_tripped:
+                                        break
                                     if choice.get("finish_reason") == "length":
                                         logger.warning(f"LLM stream hit max_tokens={max_tokens}; output was cut off.")
                                 except Exception:
@@ -1861,6 +1947,11 @@ class LLMService:
                         else:
                             if info["provider"] in ENDS_WITH_DONE:   # no [DONE]: the server went away mid-answer
                                 raise httpx.RemoteProtocolError("the stream ended without [DONE]")
+                        if loop_tripped:
+                            return
+                        if think_buf and not in_think_tag:
+                            streamed.append(think_buf)
+                            yield {"type": "content", "content": think_buf}
                     from app.services import llm_routing
                     llm_routing.record(info["provider"], info["model"], _usage,
                                        prompt_chars=len(json.dumps(messages)), completion_chars=sum(len(x) for x in streamed) + reasoned,

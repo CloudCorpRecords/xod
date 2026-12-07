@@ -395,16 +395,21 @@ class Builder:
         url = previews.url_for(app_dir)
         result: Dict[str, Any] = {}
         for attempt in range(rounds + 1):
-            yield {"type": "status", "content": "Running it to check for errors…" if attempt == 0 else "Running it again…"}
+            yield {"type": "status", "content": "Testing UI & checking for errors…" if attempt == 0 else "Re-testing UI after fix…"}
             self.n += 1
             cid = f"build_{self.n}"
             yield {"type": "tool_call", "name": "preview_check", "args": {"url": url}, "id": cid}
-            result = await previews.check(url)
-            problems = result.get("errors", []) + [f"Couldn't load {f}" for f in result.get("failed", [])]
+            result = await previews.check(url, visual_request=request)
+            problems = (
+                result.get("errors", [])
+                + [f"Couldn't load {f}" for f in result.get("failed", [])]
+                + result.get("visual_issues", [])
+            )
             if result.get("blank"):
                 problems.append("The page is blank: nothing visible was drawn.")
-            summary = ("Ran it: no errors" if result.get("ok") else
-                       f"Ran it: {len(problems)} problem{'s' if len(problems) != 1 else ''}" if problems else
+            qa_tag = " + visual QA" if result.get("visual_qa_ran") else ""
+            summary = (f"Tested UI{qa_tag}: looks good, no errors" if result.get("ok") else
+                       f"Tested UI{qa_tag}: {len(problems)} issue{'s' if len(problems) != 1 else ''} found" if problems else
                        f"Ran it: {(result.get('note') or 'no errors, but the check was cut short').rstrip('.')}") \
                 if result.get("ran") else (result.get("note") or "Couldn't run it")
             yield {"type": "tool_result", "name": "preview_check", "id": cid, "summary": summary, "data": result}

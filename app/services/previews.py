@@ -238,9 +238,10 @@ def _chrome() -> Optional[str]:
     return next((p for p in CHROME_BINARIES if p and os.path.exists(p)), None)
 
 
-async def check(url: str, seconds: float = 3.0, keys: bool = True) -> Dict[str, Any]:
-    """Opens the page in a throwaway headless Chrome, presses a few keys like a player would, and
-    reports uncaught errors, console errors, files that failed to load, and a blank page."""
+async def check(url: str, seconds: float = 3.0, keys: bool = True, visual_request: Optional[str] = None) -> Dict[str, Any]:
+    """Opens the page in a throwaway headless Chrome, interacts with visible buttons & keys like a
+    real user, checks uncaught/console/network errors and blank rendering, and (when visual_request
+    is provided) captures a live GUI screenshot and inspects it via the automatic vision helper."""
     import websockets
     chrome = _chrome()
     if not chrome:
@@ -256,6 +257,7 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True) -> Dict[str, 
     logs: List[str] = []
     failed: List[str] = []
     urls: Dict[str, str] = {}
+    screenshot_b64: Optional[str] = None
     try:
         port_file = Path(prof) / "DevToolsActivePort"
         for _ in range(100):
@@ -280,7 +282,9 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True) -> Dict[str, 
                 await send(m)
             await send("Page.navigate", {"url": full})
             blank_id = None
-            end = time.time() + seconds + 4
+            shot_id = None
+            blank_val = False
+            end = time.time() + seconds + 6
             pressed = False
             loaded_at = None
             while time.time() < end:
@@ -292,9 +296,15 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True) -> Dict[str, 
                     msg = json.loads(raw)
                     meth, p = msg.get("method"), msg.get("params") or {}
                     if blank_id is not None and msg.get("id") == blank_id:
-                        blank = (msg.get("result", {}).get("result", {}) or {}).get("value")
-                        return {"ran": True, "ok": not _dedupe(errors) and not failed and not blank, "errors": _dedupe(errors)[:12],
-                                "failed": _dedupe(failed)[:12], "blank": bool(blank), "logs": _dedupe(logs)[:12]}
+                        blank_val = bool((msg.get("result", {}).get("result", {}) or {}).get("value"))
+                        if visual_request and not blank_val and not _dedupe(errors) and not failed:
+                            shot_id = await send("Page.captureScreenshot", {"format": "png"})
+                            blank_id = None
+                            continue
+                        break
+                    if shot_id is not None and msg.get("id") == shot_id:
+                        screenshot_b64 = (msg.get("result") or {}).get("data")
+                        break
                     if meth == "Network.requestWillBeSent":
                         urls[p.get("requestId")] = p.get("request", {}).get("url", "")
                     elif meth == "Runtime.exceptionThrown":
@@ -323,21 +333,56 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True) -> Dict[str, 
                     elif meth == "Page.loadEventFired":
                         loaded_at = time.time()
                 if loaded_at and not pressed and keys and time.time() - loaded_at > 0.8:
-                    pressed = True     # play a little: arrow keys, space, a click in the middle
-                    for k, code in (("ArrowRight", 39), ("ArrowUp", 38), (" ", 32), ("w", 87)):
+                    pressed = True     # click any visible Start/Play CTA + exercise arrows, space & canvas click
+                    await send("Runtime.evaluate", {"expression":
+                        "(() => { const btn = [...document.querySelectorAll('button,[role=button]')].find(b => /play|start|begin|new/i.test(b.innerText || '') && b.offsetParent !== null); if (btn) btn.click(); })()"})
+                    for k, code in (("ArrowRight", 39), ("ArrowLeft", 37), ("ArrowUp", 38), (" ", 32), ("w", 87)):
                         for t in ("keyDown", "keyUp"):
                             await send("Input.dispatchKeyEvent", {"type": t, "key": k, "windowsVirtualKeyCode": code,
                                                                   "code": "Space" if k == " " else ("Key" + k.upper() if len(k) == 1 else k)})
                     for t in ("mousePressed", "mouseReleased"):
                         await send("Input.dispatchMouseEvent", {"type": t, "x": 512, "y": 350, "button": "left", "clickCount": 1})
-                if loaded_at and blank_id is None and time.time() - loaded_at > seconds:
+                if loaded_at and blank_id is None and shot_id is None and time.time() - loaded_at > seconds:
                     blank_id = await send("Runtime.evaluate", {"returnByValue": True, "expression":
                         "(() => { const b = document.body; if (!b) return true; const vis = [...b.querySelectorAll('canvas,svg,img,video,button,input,h1,h2,p,div')]"
                         ".some(e => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 20; });"
                         " return !vis && b.innerText.trim().length < 3; })()"})
-            return {"ran": True, "ok": not _dedupe(errors) and not failed and loaded_at is not None, "errors": _dedupe(errors)[:12],
-                    "failed": _dedupe(failed)[:12], "blank": False, "logs": _dedupe(logs)[:12],
-                    "note": None if loaded_at else "The page didn't finish loading."}
+
+            visual_issues: List[str] = []
+            if screenshot_b64 and visual_request:
+                try:
+                    from app.services import vision
+                    qa_prompt = (
+                        f"You are a strict UI QA tester inspecting a live screenshot of an app built for: {visual_request[:200]}\n"
+                        "Check for real visual or functional bugs: stuck loading screen, empty/blank game board with no active pieces, "
+                        "broken layout, overlapping/clipped text, or missing main UI.\n"
+                        "If the UI looks properly rendered and working, reply ONLY: LOOKS GOOD\n"
+                        "Otherwise list 1-3 short, concrete visual bugs (one per line)."
+                    )
+                    qa_reply = await asyncio.wait_for(
+                        vision.describe(qa_prompt, [f"data:image/png;base64,{screenshot_b64}"]),
+                        timeout=20.0,
+                    )
+                    if qa_reply and "LOOKS GOOD" not in qa_reply.upper():
+                        for ln in qa_reply.splitlines():
+                            clean = ln.strip().lstrip("-•*0123456789.) ").strip()
+                            if len(clean) >= 8:
+                                visual_issues.append(f"Visual QA: {clean[:180]}")
+                            if len(visual_issues) >= 3:
+                                break
+                except Exception as e:
+                    logger.debug(f"visual QA skipped: {e}")
+
+            dedup_err = _dedupe(errors)[:12]
+            dedup_fail = _dedupe(failed)[:12]
+            ok = not dedup_err and not dedup_fail and not blank_val and not visual_issues and loaded_at is not None
+            return {
+                "ran": True, "ok": ok, "errors": dedup_err, "failed": dedup_fail,
+                "blank": bool(blank_val), "visual_issues": visual_issues,
+                "visual_qa_ran": bool(screenshot_b64 and visual_request),
+                "logs": _dedupe(logs)[:12],
+                "note": None if loaded_at else "The page didn't finish loading.",
+            }
     except Exception as e:
         logger.warning(f"preview check failed: {e}")
         return {"ran": False, "ok": True, "errors": [], "note": f"Couldn't run the check: {e}"}

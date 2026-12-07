@@ -50,6 +50,20 @@ def estimate_tokens(text: str) -> int:
 def _content_text(content: Any) -> str:
     if isinstance(content, str):
         return content
+    if isinstance(content, list):
+        # Never count base64 image_url bytes as text tokens or compact away attached images.
+        parts = []
+        for p in content:
+            if isinstance(p, dict):
+                if p.get("type") == "text":
+                    parts.append(str(p.get("text") or ""))
+                elif p.get("type") == "image_url":
+                    parts.append("[attached image]")
+                else:
+                    parts.append(str(p.get("text") or p.get("type") or ""))
+            else:
+                parts.append(str(p))
+        return "\n".join(x for x in parts if x)
     try:
         return json.dumps(content, ensure_ascii=False)
     except (TypeError, ValueError):
@@ -251,13 +265,9 @@ async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
     middle = rest[:len(rest) - len(tail)]
     if not middle:
         return messages
-    try:
-        summary = (await summarizer(middle, "")).strip()
-    except Exception as e:
-        logger.warning(f"longform summarizer failed, using digest: {e}")
-        summary = ""
-    if not summary:
-        summary = _digest(middle, budget_tokens)
+    # Instant extractive digest (0 ms): never stall a live user turn 15-30s waiting on a
+    # synchronous LLM summarization call before the first token can even start.
+    summary = _digest(middle, budget_tokens)
     note = {"role": "user", "content": "(Earlier conversation compacted to fit; the full text is "
             f"kept in long-form context and can be recalled.)\n{summary}"}
     ack = {"role": "assistant", "content": "Understood; continuing from that summary."}

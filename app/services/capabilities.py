@@ -66,6 +66,21 @@ async def _chat_model() -> Dict[str, Any]:
                                 context=x.get("max_context_length"))
         except Exception:
             pass
+    elif p == "underkeel":
+        from app.services.llm import llm_service
+        low = (m or "").lower()
+        tool_ready = any(k in low for k in (
+            "qwen", "phi4", "phi-4", "gpt-oss", "llama3", "llama-3", "mistral",
+            "mixtral", "gemma", "deepseek", "glm", "command-r", "devstral", "codestral",
+        ))
+        thinks = any(k in low for k in ("qwen3", "qwen4", "r1", "qwq", "gpt-oss", "thinking"))
+        ctx = None
+        try:
+            st = await llm_service.get_underkeel_status(with_models=False)
+            ctx = st.get("max_ctx")
+        except Exception:
+            pass
+        info.update(tools=tool_ready, vision=False, thinking=thinks, context=ctx)
     elif p == "xod":
         info.update(tools=True, vision=False)
     return info
@@ -103,15 +118,14 @@ async def report() -> Dict[str, Any]:
     sees = chat["vision"] if chat["vision"] is not None else await vision.main_sees()
     helper = await vision.model() if not sees else None
     if sees:
-        items.append(_item("vision", "Seeing (pictures, web pages)", "ok", f"{chat['model']} sees images itself."))
+        items.append(_item("vision", "Seeing (pictures, web pages)", "ok", f"{chat['model']} sees images directly."))
     elif helper:
-        items.append(_item("vision", "Seeing (pictures, web pages)", "limited",
-                           f"{chat['model']} reads text only; {helper} looks instead and describes pictures and browser screenshots to it. "
-                           "Fine detail can be lost in the description, and it's a little slower."))
+        items.append(_item("vision", "Seeing (pictures, web pages)", "ok",
+                           f"Automatic — {helper} reads attached screenshots and web previews for {chat['model']} automatically."))
     else:
         items.append(_item("vision", "Seeing (pictures, web pages)", "off",
-                           f"{chat['model']} reads text only and there's no vision model, so attached pictures can't be read and the browser works "
-                           "from the page's text alone.", {"label": "Get a vision model", "action": "get_vision"}))
+                           f"{chat['model']} reads text only and there's no vision helper installed yet, so attached pictures can't be read.",
+                           {"label": "Get a vision model", "action": "get_vision"}))
 
     # The computer.
     browser = _browser()
@@ -207,7 +221,7 @@ async def report() -> Dict[str, Any]:
                            f"With your permission, hard steps can go to {', '.join(c.title() for c in cloud)}." if cloud else
                            "No cloud key saved: everything stays on this computer.", None if cloud else {"label": "Add a key", "action": "keys"}))
     if chat["tools"] is not False and browser:
-        items.append(_item("build", "Building apps and games", "ok", "Writes, runs and tests them here, with a live preview."))
+        items.append(_item("build", "Building apps and games", "ok", "Builds, runs in a live preview, visually inspects the UI, and auto-fixes errors."))
     else:
         items.append(_item("build", "Building apps and games", "limited",
                            "Works best with a model that calls tools and a browser to test in; " +

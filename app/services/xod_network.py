@@ -147,27 +147,50 @@ def _seen() -> Dict[str, Any]:
         return {}
 
 
-async def _probe(ip: str) -> Optional[Dict[str, Any]]:
+_PEER_FAILURES: Dict[str, int] = {}
+_PEER_COOLDOWN_UNTIL: Dict[str, float] = {}
+_FIND_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None}
+FIND_CACHE_TTL_SEC = 8.0
+PEER_COOLDOWN_SEC = 30.0
+
+
+async def _probe(ip: str, *, force: bool = False) -> Optional[Dict[str, Any]]:
     import httpx
+    now = time.time()
+    if not force and _PEER_COOLDOWN_UNTIL.get(ip, 0.0) > now:
+        return None
     try:
         async with httpx.AsyncClient(timeout=PROBE_SEC) as c:
             r = await c.get(f"http://{ip}:{BEACON_PORT}/.well-known/xod")
         d = r.json() if r.status_code == 200 else {}
-        return d if d.get("service") == "xod" else None
+        if d.get("service") == "xod":
+            _PEER_FAILURES.pop(ip, None)
+            _PEER_COOLDOWN_UNTIL.pop(ip, None)
+            return d
+        return None
     except (httpx.HTTPError, ValueError):
+        fails = _PEER_FAILURES.get(ip, 0) + 1
+        _PEER_FAILURES[ip] = fails
+        if fails >= 2:
+            _PEER_COOLDOWN_UNTIL[ip] = now + PEER_COOLDOWN_SEC
         return None
 
 
-async def find() -> Dict[str, Any]:
+async def find(force: bool = False) -> Dict[str, Any]:
     """{signed_in, me, xods: [{name, host, ip, os, online, same_account, last_seen}], others}: the Xods on the tailnet,
     asked now when online; ones seen before that are offline now are listed as offline."""
+    now = time.time()
+    if not force and _FIND_CACHE["data"] is not None and (now - _FIND_CACHE["ts"]) < FIND_CACHE_TTL_SEC:
+        return _FIND_CACHE["data"]
     st = await asyncio.to_thread(_status_json)
     me = st.get("Self") or {}
     if not cli() or st.get("BackendState") != "Running":
-        return {"signed_in": False, "xods": [], "others": 0}
+        res = {"signed_in": False, "xods": [], "others": 0}
+        _FIND_CACHE.update(ts=now, data=res)
+        return res
     peers = [p for p in (st.get("Peer") or {}).values() if _ipv4(p)]
     online = [p for p in peers if p.get("Online")]
-    answers = await asyncio.gather(*[_probe(_ipv4(p)) for p in online])
+    answers = await asyncio.gather(*[_probe(_ipv4(p), force=force) for p in online])
     seen, now = _seen(), time.time()
     xods = []
     for p, a in zip(online, answers):
@@ -185,8 +208,10 @@ async def find() -> Dict[str, Any]:
                          "online": False, "same_account": p.get("UserID") == me.get("UserID"), "last_seen": seen[host]})
     from app.services.storage import set_setting
     set_setting(SEEN_SETTING, json.dumps(seen))
-    return {"signed_in": True, "me": (me.get("DNSName") or "").rstrip(".").split(".")[0], "xods": xods,
-            "others": len(peers) - len(xods), "findable": beacon_running()}
+    res = {"signed_in": True, "me": (me.get("DNSName") or "").rstrip(".").split(".")[0], "xods": xods,
+           "others": len(peers) - len(xods), "findable": beacon_running()}
+    _FIND_CACHE.update(ts=now, data=res)
+    return res
 
 
 async def _target(machine: str) -> Dict[str, Any]:
@@ -210,11 +235,33 @@ async def _target(machine: str) -> Dict[str, Any]:
 
 async def _call(method: str, ip: str, path: str, body: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     import httpx
-    try:
-        async with httpx.AsyncClient(timeout=15) as c:
-            r = await c.request(method, f"http://{ip}:{BEACON_PORT}{path}", json=body)
-    except httpx.HTTPError as e:
-        raise NetworkError(f"Couldn't reach it: {e}")
+    import secrets
+    req_id = secrets.token_hex(6)
+    headers = {"X-Xod-Request-Id": req_id}
+    attempts = 2 if method.upper() == "GET" else 1
+    last_err: Optional[Exception] = None
+    r = None
+    for attempt in range(attempts):
+        try:
+            async with httpx.AsyncClient(timeout=15) as c:
+                r = await c.request(method, f"http://{ip}:{BEACON_PORT}{path}", json=body, headers=headers)
+            _PEER_FAILURES.pop(ip, None)
+            _PEER_COOLDOWN_UNTIL.pop(ip, None)
+            break
+        except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as e:
+            last_err = e
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.35)
+                continue
+            fails = _PEER_FAILURES.get(ip, 0) + 1
+            _PEER_FAILURES[ip] = fails
+            if fails >= 2:
+                _PEER_COOLDOWN_UNTIL[ip] = time.time() + PEER_COOLDOWN_SEC
+            raise NetworkError(f"Couldn't reach peer {ip} ({req_id}): {e}")
+        except httpx.HTTPError as e:
+            raise NetworkError(f"Couldn't reach peer {ip} ({req_id}): {e}")
+    if r is None:
+        raise NetworkError(f"Couldn't reach peer {ip} ({req_id}): {last_err}")
     try:
         d = r.json()
     except ValueError:

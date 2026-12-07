@@ -231,21 +231,34 @@ class AgenticResearcher:
         # A chat model that can't see: the picture becomes words before anything else (routing, planning, the answer),
         # from a small vision model (services/vision.py). Planned blind, "who is this invoice from?" went to the browser.
         if attached_image_urls:
+            yield {"type": "status", "content": "Inspecting attached image…"}
             try:
                 from app.services import vision
                 blind = await vision.needed()
             except Exception:
                 blind = False
             if blind:
-                yield {"type": "status", "content": "Looking at the image…"}
+                vm_name = None
+                try:
+                    vm_name = await vision.model()
+                except Exception:
+                    pass
+                yield {"type": "status", "content": f"Looking at image with {vm_name}…" if vm_name else "Looking at the image…"}
                 described = await vision.as_text(user_query, attached_image_urls)
                 if not described:
-                    yield {"type": "content", "content": (
-                        "Your chat model reads text only, so I can't look at images with it, and there's no vision model on "
-                        "this computer yet. Xod downloads a small one by itself when there's room on the disk; or pick a model "
-                        "that can see in Tools → Setup & AI model.")}
+                    if vm_name:
+                        yield {"type": "content", "content": (
+                            f"Your chat model reads text only, so I asked the vision helper (`{vm_name}` in Ollama) "
+                            "to look at the image, but it didn't return a description (it may have timed out or been "
+                            "blocked by memory). Try sending the image again or check Ollama.")}
+                    else:
+                        yield {"type": "content", "content": (
+                            "Your chat model reads text only, so I can't look at images with it, and there's no vision model on "
+                            "this computer yet. Xod downloads a small one by itself when there's room on the disk; or pick a model "
+                            "that can see in Settings → Brain.")}
                     yield {"type": "done"}
                     return
+                yield {"type": "status", "content": "Read image attachment"}
                 user_query, attached_image_urls = described, []
                 messages = [*messages[:-1], {"role": "user", "content": described}]
 
@@ -597,23 +610,34 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                 # completed when the model call itself failed or timed out.
                 yield {"type": "done"}
                 return
-            deliberation = {
-                "thought": "Directly evaluating user request and deploying intelligence research.",
-                "decision": "execute_plan",
-                "direct_response": "",
-                "plan_title": f"Investigation: {user_query[:40]}",
-                "plan_steps": [
-                    {
-                        "id": 1,
-                        "title": f"Execute Deep Web & Intelligence Search on '{user_query[:40]}'",
-                        "tools": ["web_search"],
-                        "tool_args": [{"query": user_query}],
-                        "status": "pending"
-                    }
-                ],
-                "task_focus": "research",
-                "is_swarm": False
-            }
+            if self._should_fallback_to_web_search(user_query):
+                deliberation = {
+                    "thought": "Directly evaluating user request and deploying web search.",
+                    "decision": "execute_plan",
+                    "direct_response": "",
+                    "plan_title": f"Research: {user_query[:40]}",
+                    "plan_steps": [
+                        {
+                            "id": 1,
+                            "title": f"Search the web for '{user_query[:40]}'",
+                            "tools": ["web_search"],
+                            "tool_args": [{"query": user_query}],
+                            "status": "pending"
+                        }
+                    ],
+                    "task_focus": "research",
+                    "is_swarm": False
+                }
+            else:
+                deliberation = {
+                    "thought": "Answering directly without unnecessary web search.",
+                    "decision": "direct_answer",
+                    "direct_response": "",
+                    "plan_title": "",
+                    "plan_steps": [],
+                    "task_focus": "general",
+                    "is_swarm": False
+                }
 
         # Multi-step web tasks (apply, sign up, fill a form...) run as one closed browser loop
         # instead of a fixed plan, so the agent can react to what each page shows.
@@ -740,11 +764,19 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                 tool_args_list = step.get("tool_args", [])
                 executed_calls = []
                 executed_results = []
+                fail_counts = getattr(evidence_board, "_tool_fail_counts", None)
+                if fail_counts is None:
+                    fail_counts = {}
+                    evidence_board._tool_fail_counts = fail_counts
 
                 for idx, fn_name in enumerate(tools):
                     args = tool_args_list[idx] if idx < len(tool_args_list) else {}
                     args = self._fill_placeholders(fn_name, args)   # show the real values in the UI too
                     call_id = f"call_{step['id']}_{idx}"
+                    try:
+                        sig = f"{fn_name}:{json.dumps(args, sort_keys=True, default=str)[:300]}"
+                    except Exception:
+                        sig = fn_name
 
                     yield {
                         "type": "tool_call",
@@ -753,13 +785,23 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                         "id": call_id
                     }
 
-                    result, shown = None, False
-                    origin = {"kind": "planner", **self._planner_example} if self._planner_example else None
-                    async for ev in self._run_tool_healing(fn_name, args, call_id, user_query, active_workspace_path, origin):
-                        if ev["type"] == "_final":
-                            fn_name, args, result, shown = ev["tool"], ev["args"], ev["result"], ev["shown"]
-                        else:
-                            yield ev
+                    if fail_counts.get(sig, 0) >= 2:
+                        result = {
+                            "ok": False,
+                            "error": f"Skipped repeating {fn_name}: this exact call already failed twice in this turn.",
+                            "circuit_breaker": True,
+                        }
+                        shown = False
+                    else:
+                        result, shown = None, False
+                        origin = {"kind": "planner", **self._planner_example} if self._planner_example else None
+                        async for ev in self._run_tool_healing(fn_name, args, call_id, user_query, active_workspace_path, origin):
+                            if ev["type"] == "_final":
+                                fn_name, args, result, shown = ev["tool"], ev["args"], ev["result"], ev["shown"]
+                            else:
+                                yield ev
+                        if isinstance(result, dict) and (result.get("error") or result.get("ok") is False):
+                            fail_counts[sig] = fail_counts.get(sig, 0) + 1
 
                     evidence_board.update_from_tool(fn_name, args, result)
                     summary = self._format_summary(result)
@@ -1603,17 +1645,47 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                                r"site|url|https?|research|compare|reviews?|today'?s|current)\b", re.I)
 
     ROUTER_PROMPT = (
-        "You are Xod on the user's Mac. Reply in exactly one of three ways:\n"
+        "You are Xod on the user's Mac. Review the message quickly and reply in exactly one of four ways:\n"
         "1. SEARCH only when the answer needs live or external facts (news, prices, comparisons, sports, weather, people, companies, events). "
         "Reply with one line only:\nSEARCH: <query> | <optional second query>\n"
         "2. TOOLS only when it needs the user's files, apps, accounts, computer state, websites, or images/video "
         "(or the user's own day/projects with no memory notes):\nTOOLS\n"
-        "3. Otherwise answer it yourself right away: directly and briefly (a few sentences), in Markdown. "
-        "Answer math, definitions, coding, writing, and questions with memory/task notes directly — never search.\n\n"
+        "3. THINK only when the request is genuinely complicated and needs deep step-by-step reasoning "
+        "(hard debugging, system architecture, complex math/proofs, multi-constraint planning):\nTHINK\n"
+        "4. Otherwise answer it yourself right away: directly and briefly, in Markdown. "
+        "Answer greetings, casual chat, simple questions, definitions, and quick writing directly — never search or overthink.\n\n"
         "Examples:\n"
+        "User: hi\nHey! What can I help you with?\n"
         "User: Compare Figma and Sketch pricing\nSEARCH: Figma pricing | Sketch pricing\n"
         "User: tidy up my downloads folder\nTOOLS\n"
+        "User: design a fault-tolerant distributed lock with lease renewal edge cases\nTHINK\n"
         "User: explain recursion simply\nRecursion is when a function calls itself on a smaller piece of a problem until it can answer directly.")
+
+    # Pure greetings / acknowledgements / chitchat: answer directly without the
+    # TOOLS/SEARCH router prompt so small local models never misroute "hi" to web search.
+    _TRIVIAL_CHAT_RE = re.compile(
+        r"^\s*(?:hi+|hey+|hello+|yo+|sup|howdy|heya|hiya|greetings|"
+        r"good\s+(?:morning|afternoon|evening|night)|gm|gn|"
+        r"thanks?(?:\s+you)?|thx|ty|appreciate\s+it|"
+        r"ok(?:ay)?|k|cool|nice|great|awesome|got\s+it|sounds\s+good|bet|word|alright|"
+        r"how\s+are\s+you(?:\s+doing)?|what'?s\s+up|wassup|how'?s\s+it\s+going|"
+        r"bye|goodbye|see\s+ya|later|cya|lol|lmao|haha+)\s*[!?.~,\s]*$",
+        re.I,
+    )
+
+    @classmethod
+    def _should_fallback_to_web_search(cls, query: str) -> bool:
+        """Only fall back to web_search on planner parse failure when the query
+        genuinely looks like an external/web lookup — never for 'hi' or chitchat."""
+        q = (query or "").strip()
+        if not q or cls._TRIVIAL_CHAT_RE.match(q) or cls._LOCAL_ACTION_RE.search(q):
+            return False
+        words = q.split()
+        if len(words) < 3:
+            return False
+        if cls._WEB_WORDS_RE.search(q) or cls._FRESH_RE.search(q):
+            return True
+        return q.endswith("?") and len(words) >= 4
 
     # Clearly about facts that change: search without asking the model (small models answer these
     # from memory). Only for self-contained questions; "how much is it?" needs the conversation.
@@ -1797,8 +1869,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
 
     async def _stream_fast_lane(self, query: str, messages: List[Dict[str, Any]],
                                 evidence_board: EvidenceBoard) -> AsyncGenerator[Dict[str, Any], None]:
-        """Yields chat events, or a single {"type": "_fast_declined"} (before anything visible)
-        when the planner should take this one."""
+        """Adaptive fast lane: reviews the request without thinking first; if straightforward,
+        streams the answer immediately; if the model outputs THINK, automatically escalates
+        into full thinking mode; if SEARCH/TOOLS, routes accordingly."""
         head, mode, line, answer, held, shown = "", None, "", "", "", False
         has_history = any(m.get("role") == "assistant" for m in messages[:-1])
         # A follow-up rewritten as a standalone request stands on its own: it can be searched directly.
@@ -1851,6 +1924,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     up = norm.upper()
                     if up.startswith("SEARCH"):
                         mode, line = "search", norm
+                    elif up.startswith("THINK") and (len(up) == 5 or up[5] in " \t\r\n:."):
+                        mode = "think"
+                        break
                     elif up.startswith("TOOLS") or norm.startswith(("{", "[")):
                         mode = "tools"
                         break
@@ -1894,16 +1970,58 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if prefetch is not None and mode != "search" and not (mode is None and re.sub(r"^[\s*`#>_]+", "", head).upper().startswith("SEARCH")):
                 prefetch.cancel()
 
-        if mode is None:      # a very short reply
+        if mode is None:      # a very short reply (or a thinking model exhausted its budget inside <think>)
             norm = re.sub(r"^[\s*`#>_]+", "", head).strip()
-            if not norm or norm.upper().startswith("TOOLS"):
+            if not norm:
+                # Never escalate a blank/think-exhausted fast-lane turn into the much heavier Planner
+                # (which makes small thinking models even slower or degenerate). Give a clean direct
+                # answer attempt with a tiny prompt instead.
+                direct_msgs = [
+                    {"role": "system", "content": "You are Xod on the user's Mac. Answer briefly and directly in plain text."},
+                    {"role": "user", "content": query},
+                ]
+                got_any = False
+                async for ch in llm_service.stream_chat_completion(
+                    messages=direct_msgs, temperature=0.3, max_tokens=512, think=False, task="chat"
+                ):
+                    if ch.get("type") == "content" and ch.get("content"):
+                        got_any = True
+                        yield ch
+                    elif ch.get("type") == "error":
+                        got_any = True
+                        yield ch
+                if not got_any:
+                    yield {"type": "error", "content": "The active model spent its whole budget thinking without producing a reply. Try switching to a larger chat model (like Qwen4-35B) in the top bar."}
+                yield {"type": "done"}
+                return
+            if norm.upper().startswith("TOOLS"):
                 yield {"type": "_fast_declined"}
                 return
-            if norm.upper().startswith("SEARCH"):
+            if norm.upper() == "THINK" or norm.upper().startswith("THINK\n") or norm.upper().startswith("THINK:"):
+                mode = "think"
+            elif norm.upper().startswith("SEARCH"):
                 mode, line = "search", norm
             else:
                 yield {"type": "content", "content": norm}
                 mode = "answer"
+        if mode == "think":
+            # Adaptive thinking escalation: the fast no-think review judged this request
+            # needs deeper reasoning, so automatically switch into full thinking mode.
+            yield {"type": "status", "content": "Thinking deeper…"}
+            deep_msgs = [
+                {"role": "system", "content": (
+                    f"You are Xod on the user's Mac. Today is {self._today()}. "
+                    "This task requires careful reasoning. Think through it thoroughly and give a clear, structured Markdown answer."
+                )},
+                *[m for m in messages[-8:] if m.get("role") in ("user", "assistant")],
+            ]
+            async for ch in llm_service.stream_chat_completion(
+                messages=deep_msgs, temperature=0.3, max_tokens=4096, think=True, task="deep_answer"
+            ):
+                if ch.get("type") in ("reasoning", "content", "error"):
+                    yield ch
+            yield {"type": "done"}
+            return
         if mode in ("tools", "search"):
             # The stream was stopped as soon as the decision was clear, so the server never recorded it: record the
             # decision here (training data for the router, labelled later by how the turn went).
@@ -3338,17 +3456,31 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
                     "direct_response": (f"I couldn't work out the steps for that just now, so I haven't done anything.{why} "
                                         "Please ask again; if it keeps happening, a bigger model (Settings) usually plans these better.")}}
                 return
+            if not self._should_fallback_to_web_search(query):
+                yield {
+                    "type": "deliberation_complete",
+                    "deliberation": {
+                        "thought": "Answering directly without unnecessary web search.",
+                        "decision": "direct_answer",
+                        "direct_response": "",
+                        "plan_title": "",
+                        "plan_steps": [],
+                        "task_focus": "general",
+                        "is_swarm": False
+                    }
+                }
+                return
             yield {
                 "type": "deliberation_complete",
                 "deliberation": {
-                    "thought": "Directly evaluating user request and deploying intelligence research.",
+                    "thought": "Directly evaluating user request and deploying web search.",
                     "decision": "execute_plan",
                     "direct_response": "",
-                    "plan_title": f"Investigation: {query[:40]}",
+                    "plan_title": f"Research: {query[:40]}",
                     "plan_steps": [
                         {
                             "id": 1,
-                            "title": f"Execute Deep Web & Intelligence Search on '{query[:40]}'",
+                            "title": f"Search the web for '{query[:40]}'",
                             "tools": ["web_search"],
                             "tool_args": [{"query": query}],
                             "status": "pending"
@@ -3488,8 +3620,8 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
 
 
 AgenticResearcher.ROUTER_PROMPT_SPOKEN = AgenticResearcher.ROUTER_PROMPT.replace(
-    "3. Otherwise answer it yourself right away: directly and briefly (a few sentences), in Markdown.",
-    "3. Otherwise answer it yourself right away as a live voice call: 1 to 2 short, warm, conversational sentences "
+    "4. Otherwise answer it yourself right away: directly and briefly, in Markdown.",
+    "4. Otherwise answer it yourself right away as a live voice call: 1 to 2 short, warm, conversational sentences "
     "(under 35 words total) so the user can easily interject. Never list all your features or give a monologue, "
     "and use no lists, headings, or markdown.")
 assert AgenticResearcher.ROUTER_PROMPT_SPOKEN != AgenticResearcher.ROUTER_PROMPT
