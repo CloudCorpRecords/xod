@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.87
+
+- **Vision routing through the helper (`app/services/vision.py`, `app/services/capabilities.py`)**: when the chat model runs on Underkeel, image-seeing now routes automatically through the Ollama vision helper instead of reporting the model as unable to see: attached screenshots and web previews are read by the helper, and the capability report says so. Images are downscaled to 1024px JPEG before the helper sees them, the helper's prediction budget is raised, and the helper is allowed above the free-memory floor when Underkeel holds a large model. The misleading no-vision-model message in the researcher is fixed.
+- **Budget errors and stream stats (`app/services/model_budget.py`, `app/agent/researcher.py`, `app/static/js/app.js`)**: a duplicate budget error is removed, the bogus stream statistics are corrected, and a standing refusal no longer wears waiting-for-memory wording.
+- **Pairs with Underkeel 0.4.2**: the engine release carrying the Gemma KV format fix (a q8_0 request no longer silently runs as F32, and the server status reports the format actually in use) and the Qwen4 prefill fast path. The engine version Xod shows is the serving server's own; update the Underkeel install alongside Xod.
+- Longform context, memory layers, network, previews, and static UI updates from the same session. Built in Antigravity's M4 session from the 2026-12-07 Xod brief and recovered after that session ended (its usage credits ran out); the full battery passes on this tree, with the local-models suite's five failures reproducing identically on the pristine 1.1.85 base (pre-existing, not this change).
+
 ## 1.1.86
 
 - **Cold-pick budget fix.** Picking a large model on the Underkeel engine is now judged by the machine's free-memory floor with the model's real size, not by an inflated estimate against the multi-engine cap. The old estimate added a 35% context allowance on top of the file size (a 30.6 GB model was priced at 41.4 GB) and the 40%-of-RAM cap could never pass a Qwen4-class model even on an empty server; the Underkeel server loads one model at a time (a load is a swap), so the floor is the binding constraint. Refusals still fire for loads that would breach the floor, and they name real numbers. Other engines keep the existing cap semantics.
