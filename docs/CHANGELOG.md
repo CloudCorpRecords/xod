@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.86
+
+- **Cold-pick budget fix.** Picking a large model on the Underkeel engine is now judged by the machine's free-memory floor with the model's real size, not by an inflated estimate against the multi-engine cap. The old estimate added a 35% context allowance on top of the file size (a 30.6 GB model was priced at 41.4 GB) and the 40%-of-RAM cap could never pass a Qwen4-class model even on an empty server; the Underkeel server loads one model at a time (a load is a swap), so the floor is the binding constraint. Refusals still fire for loads that would breach the floor, and they name real numbers. Other engines keep the existing cap semantics.
+- **Keel label.** When the serving Underkeel server reports its execution path as Keel, the BRAIN headline and the model row say so ("Underkeel · Keel · phi4:mini · on this computer"). The label comes only from the server's live status — models that are not serving on the Keel path never show it.
+- Design note for choosing a serving device across the fleet (docs/STUDIO-DEVICE-CHOICE-NOTE.md); no behavior change.
+
 ## 1.1.85
 
 - **Thinking models are scored on their answer (`app/services/model_scores.py`)**: the model score harness read a thinking model's raw output, so models that reason in `<think>` blocks (qwen3-vl:4b was the proven case — it answered a real image correctly through the serving path while its seeing check read failed) were scored on their reasoning trace instead of their answer. Scores now strip closed and truncated think blocks before parsing, so a model is judged on the answer it gives.
