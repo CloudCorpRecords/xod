@@ -122,12 +122,15 @@ def _estimate_gb(model: str) -> float:
     """The footprint to gate a start on, before the server exists to ask: the model's
     real file size when it can be found on disk (phi4:mini is 2.5 GB — a blind guess
     would overstate it past a small Mac's whole budget and refuse a start that fits),
-    else LM Studio's unknown-size fallback. reconcile() corrects the ledger with the
-    server's own weight_bytes once it answers."""
-    from app.services import model_budget
+    else LM Studio's unknown-size fallback. The file size IS the price: the server's
+    resident footprint for a GGUF is its weights (its own weight_bytes matches the
+    file size once loaded), so the generic file+35% estimate is never added on top —
+    it priced a 30.64 GB Qwen4 file at 41.4 GB and refused a load the machine holds.
+    reconcile() corrects the ledger with the server's own weight_bytes once it
+    answers."""
     gb = _model_file_gb(model)
     if gb:
-        return model_budget.estimate_gb(gb)
+        return round(gb, 2)
     return 7.0
 
 
