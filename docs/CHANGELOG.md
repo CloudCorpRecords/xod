@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.88
+
+- **One Underkeel server, adopted not duplicated (`app/services/underkeel_engine.py`, `app/main.py`)**: Xod could start a second copy of the Underkeel engine next to one that was already running; on the M1 two supervisors ended up fighting over port 11435 and the spare instances produced garbage output. Now Xod probes for a healthy running server first and adopts it, logging the adoption once with the server's port, version, and model. A cross-process lock in the data directory means only one starter ever spawns a server and everyone else adopts it, and a live child of Xod's own is waited on instead of being started over. Adoption refuses a server from a different major version family with an honest error instead of silently using it. On shutdown, Xod stops only a server it spawned itself and leaves an adopted server running.
+
 ## 1.1.87
 
 - **Vision routing through the helper (`app/services/vision.py`, `app/services/capabilities.py`)**: when the chat model runs on Underkeel, image-seeing now routes automatically through the Ollama vision helper instead of reporting the model as unable to see: attached screenshots and web previews are read by the helper, and the capability report says so. Images are downscaled to 1024px JPEG before the helper sees them, the helper's prediction budget is raised, and the helper is allowed above the free-memory floor when Underkeel holds a large model. The misleading no-vision-model message in the researcher is fixed.
