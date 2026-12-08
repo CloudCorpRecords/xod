@@ -7,12 +7,20 @@ size). Xod's relationship to it, in order:
 
   1. ADOPT: a server already answering on Underkeel's port — started by the
      person, or by the standalone managed Underkeel service — is used as it is.
-     Xod never starts a second one on the same port, and never kills a server
-     it didn't start (stopping one only unloads its model).
+     Adoption is recorded (the engine's status says the answering server is an
+     external instance) and logged. Xod never starts a second one on the same
+     port, and never kills a server it didn't start (stopping one only unloads
+     its model).
   2. START: nothing answering and Xod needs it (Underkeel is the chosen
      provider): start it from the configured binary (the "underkeel_path"
      setting, XOD_UNDERKEEL_PATH, or the usual install places) with the chosen
-     model, under the memory budget, and wait until it answers.
+     model, under the memory budget, and wait until it answers. The start
+     decision is serialized twice over: an in-process lock, and an OS file
+     lock (DATA_DIR/underkeel-spawn.lock) that every Xod backend process on
+     the machine contends for, so a double launch, a restart that overlaps
+     the old backend, or two backends at once still start exactly one server.
+     A child Xod already started is never started over: while it is alive,
+     ensure_running() waits for it to answer instead of spawning another.
   3. KEEP: while Underkeel is Xod's engine, watch it. A server that dies is
      started again — the chat path and autoconnect's check both come through
      ensure_running().
@@ -20,7 +28,9 @@ size). Xod's relationship to it, in order:
      sticks: the "underkeel_off" setting records it, and nothing starts the
      server again until the person picks Underkeel again
      (services/setup_wizard.py's choose() clears it). Turning it off never
-     strands Xod: every other provider keeps working exactly as before.
+     strands Xod: every other provider keeps working exactly as before. And
+     when the backend itself shuts down (app/main.py's shutdown hook), it
+     stops only a server it started; an adopted one is left running.
 
 What the server holds is the loaded model's weights (its /api/status reports
 weight_bytes); a server Xod started also has a process family whose RSS is the
@@ -30,11 +40,13 @@ RAM budget sees Underkeel like the other engines.
 import asyncio
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
 from urllib.parse import urlparse
 
 import httpx
@@ -51,6 +63,83 @@ DEFAULT_BASE = "http://127.0.0.1:11435/v1"
 # The server's own log, for the same reason as the built-in engine's: a pipe nobody
 # reads fills up and freezes the process mid-task.
 SERVER_LOG = DATA_DIR / "underkeel.log"
+
+# The cross-process start lock: every Xod backend on this machine takes it before
+# starting an Underkeel, so exactly one of them ever does (see _spawn_guard).
+SPAWN_LOCK = DATA_DIR / "underkeel-spawn.lock"
+
+
+def _version_family(version: Any) -> Optional[str]:
+    """The family a version string belongs to: its major number ("0.4.2" -> "0").
+    None when there is no usable version string."""
+    if not version:
+        return None
+    head = str(version).strip().split(".", 1)[0]
+    return head or None
+
+
+_BINARY_FAMILY: Any = ...  # ... = not looked up yet; None = looked up, unknown
+
+
+def _binary_family() -> Optional[str]:
+    """The version family of the Underkeel binary Xod would start, looked up once.
+    None when there is no binary or it won't say: adoption then goes by name alone."""
+    global _BINARY_FAMILY
+    if _BINARY_FAMILY is ...:
+        _BINARY_FAMILY = None
+        binary = binary_path()
+        if binary:
+            try:
+                out = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
+                m = re.search(r"\d+\.\d+(?:\.\d+)?", out.stdout or "")
+                if m:
+                    _BINARY_FAMILY = _version_family(m.group(0))
+            except Exception:
+                pass
+    return _BINARY_FAMILY
+
+
+def _adoptable(st: Dict[str, Any]) -> bool:
+    """A probed status worth adopting: Underkeel by name (probe() already checks)
+    and, when both the answering server and the binary Xod would start report a
+    version, from the same family. A different family's server on the port is
+    never silently used, and never a reason to start a second one on top of it."""
+    fam = _version_family(st.get("version"))
+    if fam is None:
+        return True
+    bfam = _binary_family()
+    return bfam is None or fam == bfam
+
+
+@contextmanager
+def _spawn_guard() -> Iterator[bool]:
+    """One starter at a time, across every Xod backend process on this machine:
+    an OS file lock on SPAWN_LOCK, the same idiom as services/run_checkpoint.py's
+    lease(). Yields False instead of waiting when another backend already holds
+    it — that backend is starting the server this one wanted, and the caller
+    probes for it instead. The lock releases when the handle closes, so a
+    crashed backend never wedges it."""
+    SPAWN_LOCK.parent.mkdir(parents=True, exist_ok=True)
+    handle = SPAWN_LOCK.open("a+b")
+    try:
+        locked = False
+        try:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                handle.write(b"1")
+                handle.flush()
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        except OSError:
+            locked = False
+        yield locked
+    finally:
+        handle.close()
 
 
 def native_base() -> str:
@@ -96,7 +185,6 @@ def _model_file_gb(model: str) -> Optional[float]:
     ones its /api/models lists). Its ids are names for the files — phi4:mini for the
     Phi-4-mini GGUF — so the match is on the name with separators removed. None
     when no file matches."""
-    import re
     raw = Path(model).stem if "/" in (model or "") else (model or "")
     want = re.sub(r"[^a-z0-9]", "", raw.lower())
     if not want:
@@ -152,6 +240,8 @@ class UnderkeelEngine:
         self.last_error: Optional[str] = None
         self.restarts = 0                        # times a server that died was started again
         self.last_used: Optional[float] = None
+        self.adopted = False                     # the answering server is external: not Xod's to stop
+        self.adopted_version: Optional[str] = None
         self._lock: Optional[asyncio.Lock] = None
 
     # ------------------------------------------------------------ finding it
@@ -194,6 +284,53 @@ class UnderkeelEngine:
             self._lock = asyncio.Lock()
         return self._lock
 
+    def _note_answering(self, st: Dict[str, Any]) -> Dict[str, Any]:
+        """Record who the answering server belongs to. Ours (this process started
+        it) is supervision as before; anyone else's is an adopted external
+        instance: used as it is, never started over, never stopped by Xod. The
+        adoption is logged once, when it is first noticed."""
+        if self.ours_running():
+            self.adopted = False
+        else:
+            if not self.adopted:
+                logger.info(f"Underkeel adopted on port {_port()} (external instance, version "
+                            f"{st.get('version') or 'unknown'}, model "
+                            f"{st.get('loaded_model') or 'none loaded'}): Xod did not start "
+                            "it and will not stop it")
+            self.adopted = True
+            self.adopted_version = st.get("version") or self.adopted_version
+        self.model = st.get("loaded_model") or self.model
+        return st
+
+    def _checked(self, st: Dict[str, Any]) -> Dict[str, Any]:
+        """An answering server, adopted if it may be: a different version family
+        is an honest refusal, never a reason to start a second one on its port."""
+        if not self.ours_running() and not _adoptable(st):
+            raise RuntimeError(f"An Underkeel from a different version family "
+                               f"({st.get('version')}) is already serving on port {_port()}. "
+                               "Xod won't use it, and won't start a second one on the same "
+                               "port: stop it, or point Xod at the matching Underkeel.")
+        return self._note_answering(st)
+
+    async def _wait_for_ours(self, timeout: float = 60) -> Optional[Dict[str, Any]]:
+        """Our own server process is alive but has not answered a probe yet (still
+        loading, or the machine is busy). Wait for it: starting a second one over
+        it is how duplicate servers pile up. Returns its status, or None when the
+        process died while waiting (the caller then makes a fresh start decision).
+        Raises when it stays alive but silent past the timeout."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            st = await self.probe(timeout=3.0)
+            if st is not None:
+                return self._note_answering(st)
+            if not self.ours_running():
+                self.restarts += 1          # ours died: the next start is a restart
+                self.proc = None
+                return None
+            await asyncio.sleep(1)
+        raise RuntimeError("Underkeel (started by Xod) is running but not answering; "
+                           "Xod won't start a second one over it.")
+
     async def ensure_running(self, model: Optional[str] = None) -> Dict[str, Any]:
         """Underkeel answering, starting it if it isn't (and it wasn't turned off).
         Returns its status. Raises RuntimeError with the honest reason when it can't."""
@@ -202,78 +339,106 @@ class UnderkeelEngine:
             raise RuntimeError(OFF_MESSAGE)
         st = await self.probe()
         if st is not None:
-            self.model = st.get("loaded_model") or self.model
-            return st                       # adopted: already there, whoever started it
+            return self._checked(st)       # adopted: already there, whoever started it
         async with self._lk():
-            st = await self.probe()
-            if st is not None:
-                self.model = st.get("loaded_model") or self.model
-                return st
-            # A managed service may be mid-restart: one more look before starting our own.
-            await asyncio.sleep(1.0)
-            st = await self.probe()
-            if st is not None:
-                self.model = st.get("loaded_model") or self.model
-                return st
-            binary = binary_path()
-            if not binary:
-                raise RuntimeError("Underkeel isn't running, and Xod couldn't find the Underkeel program "
-                                   "to start it. Start Underkeel yourself, or set its path in the "
-                                   "\"underkeel_path\" setting.")
-            if self.proc is not None and self.proc.poll() is not None:
-                self.restarts += 1          # ours died: this start is a restart
-                self.proc = None
-            if model:
-                # The load this start performs goes through the same budget gate as every
-                # other engine's (services/model_budget.py), before anything starts. A
-                # refusal raises ModelBudgetRefused: no partial start, no silent failure.
-                from app.services import model_budget
-                await model_budget.model_budget.require_load("underkeel", model, _estimate_gb(model), "underkeel_engine")
-            cmd = [binary, "serve", "--port", str(_port())]
-            if model:
-                cmd += ["--model", model]
-            SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
-            with open(SERVER_LOG, "wb") as log:     # the child keeps its own handle; a fresh log each start
-                self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log,
-                                             cwd=str(Path.home()))
-            self.model = model
-            deadline = time.time() + 240
-            while time.time() < deadline:
-                st = await self.probe(timeout=3.0)
+            while True:
+                if self.ours_running():
+                    st = await self._wait_for_ours()
+                    if st is not None:
+                        return st
+                    continue                # ours died while waiting: fresh decision below
+                st = await self.probe()
                 if st is not None:
-                    self.started_at = time.time()
-                    self.last_error = None
-                    self.model = st.get("loaded_model") or model
-                    logger.info(f"Underkeel serving on port {_port()} (started by Xod)")
-                    if self.model:
-                        try:
-                            from app.services import model_budget
-                            gb = self.family_rss_gb()
-                            if gb is None and st.get("weight_bytes"):
-                                gb = round(st["weight_bytes"] / 1024 ** 3, 2)
-                            model_budget.model_budget.note_loaded("underkeel", self.model, gb, "underkeel_engine")
-                        except Exception:
-                            pass
-                    return st
-                if self.proc is not None and self.proc.poll() is not None:
-                    # Our child is gone. Had another Underkeel answered in the meantime, the
-                    # probe above would have adopted it; nothing answering means it failed.
-                    self.last_error = _log_tail() or f"exit code {self.proc.returncode}"
-                    self.proc = None
-                    if model:
+                    return self._checked(st)
+                # A managed service may be mid-restart: one more look before starting our own.
+                await asyncio.sleep(1.0)
+                st = await self.probe()
+                if st is not None:
+                    return self._checked(st)
+                # Another Xod backend on this machine may be starting the server
+                # right now. The spawn lock serializes that decision across
+                # processes: whoever holds it starts (or has started) the one
+                # server; everyone else probes for it and adopts it.
+                deadline = time.time() + 240
+                while True:
+                    with _spawn_guard() as locked:
+                        if locked:
+                            return await self._start_locked(model)
+                    st = await self.probe(timeout=3.0)
+                    if st is not None:
+                        return self._checked(st)
+                    if time.time() > deadline:
+                        raise RuntimeError("Another Xod process is starting Underkeel and it "
+                                           "still isn't answering; Xod won't start a second "
+                                           "one on the same port.")
+                    await asyncio.sleep(1.0)
+
+    async def _start_locked(self, model: Optional[str] = None) -> Dict[str, Any]:
+        """Start the one server, and wait until it answers. The caller holds the
+        in-process lock and the cross-process spawn guard, and has just probed:
+        nothing is answering. Raises RuntimeError with the honest reason."""
+        binary = binary_path()
+        if not binary:
+            raise RuntimeError("Underkeel isn't running, and Xod couldn't find the Underkeel program "
+                               "to start it. Start Underkeel yourself, or set its path in the "
+                               "\"underkeel_path\" setting.")
+        if self.proc is not None and self.proc.poll() is not None:
+            self.restarts += 1          # ours died: this start is a restart
+            self.proc = None
+        if model:
+            # The load this start performs goes through the same budget gate as every
+            # other engine's (services/model_budget.py), before anything starts. A
+            # refusal raises ModelBudgetRefused: no partial start, no silent failure.
+            from app.services import model_budget
+            await model_budget.model_budget.require_load("underkeel", model, _estimate_gb(model), "underkeel_engine")
+        cmd = [binary, "serve", "--port", str(_port())]
+        if model:
+            cmd += ["--model", model]
+        SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
+        with open(SERVER_LOG, "wb") as log:     # the child keeps its own handle; a fresh log each start
+            self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log,
+                                         cwd=str(Path.home()))
+        self.model = model
+        deadline = time.time() + 240
+        while time.time() < deadline:
+            st = await self.probe(timeout=3.0)
+            if st is not None:
+                self.started_at = time.time()
+                self.last_error = None
+                self.adopted = False
+                self.model = st.get("loaded_model") or model
+                logger.info(f"Underkeel serving on port {_port()} (started by Xod, "
+                            f"pid {self.proc.pid if self.proc else 'unknown'})")
+                if self.model:
+                    try:
                         from app.services import model_budget
-                        model_budget.model_budget.note_load_failed("underkeel", model, "underkeel_engine")
-                    raise RuntimeError(f"Underkeel didn't start: {self.last_error}")
-                await asyncio.sleep(1)
-            await self.stop()
-            if model:
-                from app.services import model_budget
-                model_budget.model_budget.note_load_failed("underkeel", model, "underkeel_engine")
-            raise RuntimeError("Underkeel took too long to start.")
+                        gb = self.family_rss_gb()
+                        if gb is None and st.get("weight_bytes"):
+                            gb = round(st["weight_bytes"] / 1024 ** 3, 2)
+                        model_budget.model_budget.note_loaded("underkeel", self.model, gb, "underkeel_engine")
+                    except Exception:
+                        pass
+                return st
+            if self.proc is not None and self.proc.poll() is not None:
+                # Our child is gone. Had another Underkeel answered in the meantime, the
+                # probe above would have adopted it; nothing answering means it failed.
+                self.last_error = _log_tail() or f"exit code {self.proc.returncode}"
+                self.proc = None
+                if model:
+                    from app.services import model_budget
+                    model_budget.model_budget.note_load_failed("underkeel", model, "underkeel_engine")
+                raise RuntimeError(f"Underkeel didn't start: {self.last_error}")
+            await asyncio.sleep(1)
+        await self.stop()
+        if model:
+            from app.services import model_budget
+            model_budget.model_budget.note_load_failed("underkeel", model, "underkeel_engine")
+        raise RuntimeError("Underkeel took too long to start.")
 
     async def stop(self) -> None:
         """Stops the server Xod started. An adopted server is not Xod's process to
-        kill: services/local_servers.py unloads its model instead."""
+        kill: services/local_servers.py unloads its model instead, and a backend
+        shutdown (app/main.py) leaves it running for the same reason."""
         p, self.proc = self.proc, None
         if p and p.poll() is None:
             p.terminate()
@@ -281,6 +446,10 @@ class UnderkeelEngine:
                 await asyncio.to_thread(p.wait, 8)
             except Exception:
                 p.kill()
+        elif self.adopted:
+            logger.info(f"Underkeel on port {_port()} is an adopted external instance: "
+                        "leaving it running")
+        self.adopted = False
         self.started_at = None
 
     async def restart(self, model: Optional[str] = None, why: str = "") -> Dict[str, Any]:
@@ -295,7 +464,9 @@ class UnderkeelEngine:
     def status(self) -> Dict[str, Any]:
         return {"ours_running": self.ours_running(), "model": self.model, "port": _port(),
                 "since": self.started_at, "last_error": self.last_error, "restarts": self.restarts,
-                "last_used": self.last_used, "user_off": user_off(), "binary": binary_path()}
+                "last_used": self.last_used, "user_off": user_off(), "binary": binary_path(),
+                "adopted": self.adopted, "adopted_version": self.adopted_version,
+                "child_pid": self.proc.pid if self.proc else None}
 
 
 underkeel_engine = UnderkeelEngine()

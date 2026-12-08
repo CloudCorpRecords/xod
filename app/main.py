@@ -1395,6 +1395,19 @@ async def _stop_terminal_sessions():
 
 
 @app.on_event("shutdown")
+async def _stop_underkeel():
+    """An Underkeel server Xod started itself stops with the backend, instead of
+    outliving it as an unowned duplicate on the port. An adopted one (started by
+    the person or the managed service) is not Xod's to stop: stop() leaves it
+    running."""
+    try:
+        from app.services import underkeel_engine
+        await underkeel_engine.underkeel_engine.stop()
+    except Exception:
+        pass
+
+
+@app.on_event("shutdown")
 async def _note_planned_shutdown():
     """Tell the Partner this exit was planned (a quit, an update): the marker
     keeps the revival it performs from spending its unplanned restart cap
