@@ -1,7 +1,7 @@
 # Tree discipline port: inventory of Xod before the port
 
 Taken 2026-12-08 against the canonical tree at commit d6be4f2 (shipped
-v1.1.88). Rene's directive: Tree's operating discipline should also apply
+v1.1.88). Directive: Tree's operating discipline should also apply
 to Xod, so Xod can do it also. This file records what Xod already had,
 with exact paths, before anything was added.
 

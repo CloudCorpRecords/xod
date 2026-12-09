@@ -1,6 +1,6 @@
 # Porting map: the rest of Tree's machinery
 
-For Rene's review. The portable core (continuity memory, destination
+For the owner's review. The portable core (continuity memory, destination
 read-back, rough notes, summaries as pointers, corrections becoming
 standing rules) is implemented; see INVENTORY.md and PROOF.md in this
 folder. The rest of Tree's machinery, one verdict each. Nothing in this
@@ -20,7 +20,7 @@ file has been built.
 - The pattern underneath all six is the same one the core port already
   carries: a rule the user has settled stops being a memory and becomes
   a check, and the check runs before the claim, not after.
-- Order if Rene wants to continue: password gate first (the vault half
+- Order if the owner wants to continue: password gate first (the vault half
   already exists, and the failure it prevents is the most expensive),
   then the hard guards registry (it makes every other gate cheaper to
   add), then the deadline guard, then the post privacy gate, then the

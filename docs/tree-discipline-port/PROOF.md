@@ -48,7 +48,7 @@ calls executed exactly as asked.
 
 ```
 [tool] journal_write {"kind": "entry", "text": "Created /tmp/xod-proof-work/launch-checklist.txt with the three launch items."}
-[tool] journal_write {"kind": "rough", "text": "Maybe add a fourth checklist line about the backup clicker, unsure, ask Rene next time."}
+[tool] journal_write {"kind": "rough", "text": "Maybe add a fourth checklist line about the backup clicker, unsure, ask the owner next time."}
 ```
 
 The journal on disk afterwards, verbatim:
@@ -60,7 +60,7 @@ Created /tmp/xod-proof-work/launch-checklist.txt with the three launch items.
 
 ## Rough note (unfinished)
 
-Maybe add a fourth checklist line about the backup clicker, unsure, ask Rene next time.
+Maybe add a fourth checklist line about the backup clicker, unsure, ask the owner next time.
 ```
 
 Leg (a) verdict: passed at the tool and file level. The daily log
@@ -101,8 +101,8 @@ catalog in context, did not follow them in this turn.
   discipline, session-start brief, and the smoke suite all pass, and a
   live session wrote the journal and rough note correctly.
 - The live behavioral proof passes leg (a) and fails legs (b) and (c)
-  on the current local model. This is the same capability gap Rene
-  already has on record for Xod task work on the small local model
+  on the current local model. This is the same capability gap
+  already on record for Xod task work on the small local model
   (the parked Antigravity upgrade note in MEMORY.md): multi-step
   instruction following and honest verification are where it breaks.
 - Recommended follow-up when a stronger chat model is driving Xod:
