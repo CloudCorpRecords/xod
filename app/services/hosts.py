@@ -98,6 +98,25 @@ def _cloud_credential_ref(provider: str) -> Optional[str]:
     return f"secret-store:{provider}_api_key"
 
 
+def _provider_has_key(provider: str) -> bool:
+    """True when this install holds a usable key for the provider. A provider
+    with no key store at all (the custom server) is not key gated: its
+    credential is the configured address, not a key."""
+    try:
+        from app.services import key_profiles
+        if provider not in key_profiles.KEY_PROVIDERS:
+            return True
+        if key_profiles.provider_has_key(provider):
+            return True
+    except Exception:
+        pass
+    try:
+        from app.config import settings
+        return bool((getattr(settings, f"{provider}_api_key", "") or "").strip())
+    except Exception:
+        return False
+
+
 def _config_entries():
     """Registry entries provable from the configuration this install already
     holds, plus the dedupe key of the currently configured backend.
@@ -144,13 +163,7 @@ def _config_entries():
     except Exception:
         key_providers = ()
     for p in key_providers:
-        has_key = False
-        try:
-            from app.services import key_profiles
-            has_key = key_profiles.provider_has_key(p)
-        except Exception:
-            has_key = bool((getattr(settings, f"{p}_api_key", "") or "").strip())
-        if not has_key:
+        if not _provider_has_key(p):
             continue
         models: List[str] = []
         try:
@@ -169,6 +182,17 @@ def _config_entries():
         entries.append(entry)
         if p == provider and active_key is None:
             active_key = _dedupe_key(entry)
+    # Every other key provider imports too, key or not, so the Hosts list
+    # shows the whole cloud shelf: a provider without a key is listed with
+    # that state plain on its row instead of staying invisible until a key
+    # exists. Its credential reference stays empty until a key is saved.
+    for p in key_providers:
+        if _provider_has_key(p):
+            continue
+        entry = _new_entry(display_name=PROVIDER_NAMES.get(p, p), kind="cloud",
+                           engine=p, address_candidates=[],
+                           credential_ref=None, models=[])
+        entries.append(entry)
     return entries, active_key
 
 
@@ -293,8 +317,11 @@ async def list_hosts_with_state() -> Dict[str, Any]:
         row["recent_speed_tps"] = speed
         if entry.get("kind") == "cloud":
             row["reachable"] = None
+            row["kind_label"] = "Cloud API"
+            row["has_key"] = _provider_has_key(entry.get("engine") or "")
             out.append(row)
             continue
+        row["kind_label"] = "Local device"
         live = await _fetch_status(entry)
         if live is None:
             row["reachable"] = False
@@ -339,6 +366,10 @@ async def set_active(host_id: str) -> Dict[str, Any]:
         provider = entry.get("engine") or ""
         if provider not in CLOUD_PROVIDERS:
             return {"ok": False, "error": f"{name} is not a cloud provider Xod knows how to call."}
+        if not _provider_has_key(provider):
+            return {"ok": False,
+                    "error": f"No API key saved for {name}. Add one under "
+                             "Settings, Keys and providers, then switch."}
         models = entry.get("models") or []
         model = models[0] if models else (settings.llm_model if settings.llm_provider == provider else "")
         if not model:

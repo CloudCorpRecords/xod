@@ -205,5 +205,75 @@ check("second load adds no duplicates",
 check("user rename survives re-import", h["rename_kept"])
 check("host_id stable across loads", h["host_ids_stable"])
 
+CLOUD_GATE_CHILD = r"""
+import asyncio, json, os, sys
+sys.path.insert(0, os.environ["XOD_REPO_ROOT"])
+from app.services.storage import init_db, set_setting, get_setting
+init_db()
+set_setting("llm_provider", "underkeel")
+set_setting("llm_model", "")
+set_setting("llm_base_url", "")
+
+from app.services import hosts
+
+reg = hosts.load_registry()
+cloud = {e["engine"]: e for e in reg["hosts"] if e["kind"] == "cloud"}
+unkeyed = sorted(p for p, e in cloud.items() if not e.get("credential_ref"))
+
+async def probe():
+    payload = await hosts.list_hosts_with_state()
+    rows = {h["engine"]: h for h in payload["hosts"]}
+    refused = await hosts.set_active(cloud["groq"]["host_id"])
+    return payload, rows, refused
+
+payload, rows, refused = asyncio.run(probe())
+provider_after_refusal = get_setting("llm_provider")
+active_after_refusal = hosts.load_registry()["active_host_id"]
+
+from app.services import secret_store
+secret_store.save("groq_api_key", "sk-groq-test")
+
+async def probe2():
+    payload2 = await hosts.list_hosts_with_state()
+    rows2 = {h["engine"]: h for h in payload2["hosts"]}
+    switched = await hosts.set_active(cloud["groq"]["host_id"])
+    return rows2, switched
+
+rows2, switched = asyncio.run(probe2())
+
+print("RESULT " + json.dumps({
+    "cloud_providers_listed": sorted(cloud.keys()),
+    "unkeyed_providers": unkeyed,
+    "kind_groq": rows["groq"].get("kind") if "groq" in rows else None,
+    "kind_underkeel": rows["underkeel"].get("kind") if "underkeel" in rows else None,
+    "label_groq": rows["groq"].get("kind_label") if "groq" in rows else None,
+    "label_underkeel": rows["underkeel"].get("kind_label") if "underkeel" in rows else None,
+    "groq_has_key_before": rows["groq"].get("has_key") if "groq" in rows else None,
+    "refused_ok": refused.get("ok"),
+    "refused_error": refused.get("error"),
+    "provider_after_refusal": provider_after_refusal,
+    "active_unchanged_after_refusal": active_after_refusal == payload["active_host_id"],
+    "groq_has_key_after": rows2["groq"].get("has_key") if "groq" in rows2 else None,
+    "switch_ok": switched.get("ok"),
+    "provider_after_switch": get_setting("llm_provider"),
+}))
+"""
+
+g, _ = run_child(CLOUD_GATE_CHILD)
+check("unkeyed cloud providers are listed, not invisible",
+      g["cloud_providers_listed"] == ["anthropic", "fireworks", "gemini", "groq", "openai", "openrouter"])
+check("unkeyed providers carry no credential reference", len(g["unkeyed_providers"]) == 6)
+check("payload marks cloud and local kinds distinctly",
+      g["kind_groq"] == "cloud" and g["kind_underkeel"] == "local_engine"
+      and bool(g["label_groq"]) and bool(g["label_underkeel"]) and g["label_groq"] != g["label_underkeel"])
+check("unkeyed row reports has_key false", g["groq_has_key_before"] is False)
+check("unkeyed provider refused as active",
+      g["refused_ok"] is False and "No API key" in (g["refused_error"] or ""))
+check("refusal changes nothing",
+      g["provider_after_refusal"] == "underkeel" and g["active_unchanged_after_refusal"])
+check("keyed row reports has_key true", g["groq_has_key_after"] is True)
+check("keyed cloud provider can be set active",
+      g["switch_ok"] is True and g["provider_after_switch"] == "groq")
+
 print(f"\n{passed} passed, {failed} failed")
 sys.exit(1 if failed else 0)

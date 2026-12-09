@@ -27,11 +27,14 @@
   function hostRow(h) {
     const badges = [];
     if (h.active) badges.push(`<span class="px-2 py-0.5 rounded-full bg-brand-500/20 text-brand-300 border border-brand-500/40 text-[10px] font-semibold">ACTIVE</span>`);
-    if (h.kind === "cloud") badges.push(`<span class="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 text-[10px] font-semibold">CLOUD</span>`);
+    if (h.kind === "cloud") badges.push(`<span class="px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30 text-[10px] font-semibold">CLOUD API</span>`);
+    else badges.push(`<span class="px-2 py-0.5 rounded-full bg-zinc-500/15 text-zinc-300 border border-zinc-500/30 text-[10px] font-semibold">LOCAL DEVICE</span>`);
     let state = "";
     if (h.kind === "cloud") {
       const models = (h.models || []).filter(Boolean);
-      state = `<p class="text-[12px] text-zinc-400">${models.length ? `Model: ${esc(models[0])}` : "No model configured"}</p>`;
+      state = h.has_key === false
+        ? `<p class="text-[12px] text-amber-300/90">No API key saved. Add a key to switch to this provider.</p>`
+        : `<p class="text-[12px] text-zinc-400">${models.length ? `Model: ${esc(models[0])}` : "No model configured"}</p>`;
     } else if (h.reachable && h.live) {
       const lv = h.live;
       const bits = [];
@@ -49,7 +52,9 @@
       ? `<p class="text-[11.5px] text-zinc-500">Recent speed from your history: ${h.recent_speed_tps} tokens/s</p>` : "";
     const btn = h.active
       ? `<span class="text-[12px] text-zinc-500 shrink-0">Active</span>`
-      : `<button data-set-active="${esc(h.host_id)}" class="px-3 py-1.5 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-100 text-[12px] font-medium shrink-0">Set active</button>`;
+      : (h.kind === "cloud" && h.has_key === false)
+        ? `<button data-add-key="1" class="px-3 py-1.5 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-100 text-[12px] font-medium shrink-0">Add a key</button>`
+        : `<button data-set-active="${esc(h.host_id)}" class="px-3 py-1.5 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-100 text-[12px] font-medium shrink-0">Set active</button>`;
     return `
       <div class="p-3.5 rounded-2xl border ${h.active ? "border-brand-500/50 bg-brand-500/[0.05]" : "border-white/[0.06]"} space-y-1">
         <div class="flex items-center justify-between gap-3">
@@ -97,6 +102,14 @@
         if (e.target.closest("[data-close-hosts]")) {
           root.classList.remove("is-open");
           return setTimeout(() => root.classList.add("hidden"), 250);
+        }
+        const keyBtn = e.target.closest("[data-add-key]");
+        if (keyBtn) {
+          root.classList.remove("is-open");
+          setTimeout(() => root.classList.add("hidden"), 250);
+          if (typeof openSettingsPanel === "function") openSettingsPanel();
+          if (typeof openSettingsTab === "function") openSettingsTab("search");
+          return;
         }
         const btn = e.target.closest("[data-set-active]");
         if (btn) {
