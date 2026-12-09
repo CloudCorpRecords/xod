@@ -4131,6 +4131,10 @@ function createAssistantMessageContainer() {
       <!-- Main Synthesis Content -->
       <div class="prose-custom min-w-0"></div>
 
+      <!-- Served-by line (telemetry slice 1): telemetry.js fills this when
+           the stream's final telemetry event arrives -->
+      <div class="served-by-slot"></div>
+
       <!-- Action Footer -->
       <div class="action-footer hidden flex items-center gap-2 pt-2.5 border-t border-white/[0.08] text-xs text-zinc-400">
         <button class="btn-copy hover:text-white flex items-center gap-1 px-2.5 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
@@ -5398,6 +5402,8 @@ function handleResearchEvent(event, assistantBubble) {
   } else if (event.type === "memory") {
     // Xod picked up (or forgot) something about the person: a small note under the answer, with Undo.
     if (window.XodAboutYou) XodAboutYou.note(event, assistantBubble.wrapper && assistantBubble.wrapper.querySelector(".flex-1"));
+  } else if (event.type === "telemetry") {
+    if (window.renderTelemetryLine) window.renderTelemetryLine(event.record, assistantBubble);
   } else if (event.type === "escalation_offer" || event.type === "route_info") {
     if (window.renderRouteEvent) window.renderRouteEvent(event);
   } else if (event.type === "content") {
