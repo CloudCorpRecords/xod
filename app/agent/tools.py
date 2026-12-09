@@ -3394,6 +3394,72 @@ TOOL_DEFINITIONS = [
                 }
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "journal_write",
+            "description": "Appends to today's journal in the working record (journal/YYYY-MM-DD.md in the data folder). Use kind 'entry' for what you actually did (tasks, results, dead ends, decisions) and kind 'rough' for a half-formed plan at the end of a work block, written as-is with its open questions. Write entries as you go; future sessions reconstruct state from this journal.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "The journal text, in your own words. For a rough note, keep the rough edges: half-formed is the point."
+                    },
+                    "kind": {
+                        "type": "string",
+                        "description": "'entry' (default) or 'rough' for an unfinished plan or open question."
+                    }
+                },
+                "required": ["text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "working_brief",
+            "description": "Reads the working record brief: standing rules, the curated memory file, and the recent journal (yesterday's tail and today's so far). Call this at the start of work whenever the brief is not already in your context, and reconstruct state from it instead of relying on recall.",
+            "parameters": {
+                "type": "object",
+                "properties": {}
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "standing_rule",
+            "description": "Records a standing rule in RULES.md in the data folder. Use this the day the user corrects the same behavior a second time: the correction graduates into a durable rule that every later session reads at start. Write the rule as one plain instruction.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "The rule, as one plain instruction (for example: 'Keep answers under five lines unless asked for detail')."
+                    }
+                },
+                "required": ["text"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "curate_memory",
+            "description": "Adds one distilled line to MEMORY.md, the curated long-term file in the data folder, for a fact or decision that will stay true across days. The journal holds detail; this file stays small. Not for preferences by meaning (those go to memory_store) and not for daily events (those go to journal_write).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "One distilled fact or decision, a single line."
+                    }
+                },
+                "required": ["text"]
+            }
+        }
     }
 ]
 
@@ -5618,6 +5684,32 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             res = await memory_service.auto_index_workspace(workspace_path=target_path)
             return {"status": "indexed", "count": res.get("indexed_memories", 0), "result": res}
 
+        elif name == "journal_write":
+            from app.services import working_record
+            kind = (arguments.get("kind") or "entry").strip().lower()
+            if kind not in ("entry", "rough"):
+                kind = "entry"
+            path = await asyncio.to_thread(
+                working_record.append_journal, arguments.get("text", ""), kind)
+            return {"status": "written", "kind": kind, "path": str(path)}
+
+        elif name == "working_brief":
+            from app.services import working_record
+            brief = await asyncio.to_thread(working_record.read_brief)
+            return {"brief": brief, **working_record.stats()}
+
+        elif name == "standing_rule":
+            from app.services import working_record
+            path = await asyncio.to_thread(
+                working_record.add_rule, arguments.get("text", ""))
+            return {"status": "recorded", "path": str(path)}
+
+        elif name == "curate_memory":
+            from app.services import working_record
+            path = await asyncio.to_thread(
+                working_record.append_curated, arguments.get("text", ""))
+            return {"status": "curated", "path": str(path)}
+
         else:
             return {"error": f"Unknown tool: {name}"}
 
@@ -6048,6 +6140,12 @@ def _select_builtin_tools(query: str, persona: str = "ultimate_researcher", max_
     # Long-term Memory & Knowledge Vault
     if any(k in q for k in ["memory", "remember", "recall", "memorize", "preference", "vault", "learn", "habit", "index workspace", "architecture"]):
         affinities.extend(["memory_search", "memory_store", "memory_list", "memory_index_workspace"])
+
+    # Working record: journal, brief, standing rules, curated memory
+    if any(k in q for k in ["journal", "log", "note", "notes", "rough", "plan", "rule", "rules",
+                            "brief", "where were we", "where did we", "pick up", "left off",
+                            "yesterday", "status", "progress", "done", "verify", "finished"]):
+        affinities.extend(["journal_write", "working_brief", "standing_rule", "curate_memory"])
 
     # Persona based preferences
     if "acquisition" in p:

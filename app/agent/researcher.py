@@ -574,6 +574,19 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
         except Exception as e:
             logger.debug(f"Memory auto-recall skipped: {e}")
 
+        # Working record: standing rules, curated memory, recent journal.
+        # Injected on the first substantive turn of a session so the agent
+        # reconstructs state from its written record instead of recall.
+        try:
+            query_for_brief = user_query.strip()
+            if query_for_brief and len(query_for_brief) >= 3 and not self._is_conversational_greeting(query_for_brief):
+                from app.services import working_record
+                brief = await asyncio.to_thread(working_record.read_brief)
+                if brief:
+                    system_prompt += f"\n\n{brief}\n"
+        except Exception as e:
+            logger.debug(f"Working record brief skipped: {e}")
+
         conversation_thread: List[Dict[str, Any]] = [
             {"role": "system", "content": system_prompt},
             *messages
