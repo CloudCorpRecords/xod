@@ -1785,6 +1785,77 @@ class LLMService:
         _rescue: bool = False,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Streams text chunks and reasoning tokens directly. task: see chat_completion.
+        think=False skips a local reasoning model's thinking phase (much faster first word).
+
+        Telemetry (services/telemetry.py): every call that finishes or fails
+        leaves one per-request record, built from the endpoint the call
+        actually used and the usage the provider actually returned, so the
+        served-by line under an answer names what really served it."""
+        from app.services import telemetry
+        scope: Dict[str, Any] = {}
+        started = time.time()
+        first_token_at: Optional[float] = None
+        error_text: Optional[str] = None
+        cancelled = False
+        try:
+            async for event in self._stream_chat_completion_impl(
+                    messages, temperature=temperature, max_tokens=max_tokens, tier=tier,
+                    endpoint_override=endpoint_override, task=task, group_id=group_id,
+                    think=think, tools=tools, tool_choice=tool_choice, _rescue=_rescue,
+                    _telemetry_scope=scope):
+                if first_token_at is None and event.get("type") in ("content", "reasoning") and event.get("content"):
+                    first_token_at = time.time()
+                if event.get("type") == "error" and error_text is None:
+                    error_text = str(event.get("content") or "error")
+                yield event
+        except (GeneratorExit, asyncio.CancelledError):
+            cancelled = True
+            raise
+        except Exception as e:
+            if error_text is None:
+                error_text = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            try:
+                info = scope.get("info") or {}
+                if error_text is not None and scope.get("usage") is None:
+                    finish_reason = "error"
+                elif cancelled:
+                    finish_reason = "cancelled"
+                else:
+                    finish_reason = scope.get("finish_reason") or "stop"
+                if cancelled:
+                    meta = telemetry.cached_engine_meta(info)
+                else:
+                    try:
+                        meta = await telemetry.engine_meta(info)
+                    except Exception:
+                        meta = telemetry.cached_engine_meta(info)
+                record = telemetry.build_record(
+                    info=info, usage=scope.get("usage"), started=started,
+                    first_token_at=first_token_at, ended=time.time(),
+                    finish_reason=finish_reason, error=error_text,
+                    engine_meta=meta, client=telemetry.current_client())
+                telemetry.record_call(record)
+            except Exception:
+                pass
+
+    async def _stream_chat_completion_impl(
+        self,
+        messages: List[Dict[str, Any]],
+        temperature: float = 0.3,
+        max_tokens: int = 4096,
+        tier: Optional[str] = None,
+        endpoint_override: Optional[Dict[str, Any]] = None,
+        task: Optional[str] = None,
+        group_id: Optional[str] = None,
+        think: Optional[bool] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        tool_choice: str = "auto",
+        _rescue: bool = False,
+        _telemetry_scope: Optional[Dict[str, Any]] = None,
+    ) -> AsyncGenerator[Dict[str, Any], None]:
+        """Streams text chunks and reasoning tokens directly. task: see chat_completion.
         think=False skips a local reasoning model's thinking phase (much faster first word)."""
         streamed: List[str] = []
         reasoned = 0
@@ -1801,6 +1872,8 @@ class LLMService:
             pass
         info = endpoint_override or (self.resolve_endpoint_for_tier(tier) if tier else self.get_endpoint_info())
         info = await self._apply_auto_model(info, endpoint_override, tier)
+        if _telemetry_scope is not None:
+            _telemetry_scope["info"] = info
         if info["provider"] in ("openai", "gemini", "groq", "openrouter", "fireworks", "anthropic") and info["api_key"] == "missing":
             yield {"type": "error", "content": f"Missing API key for {info['provider'].upper()}. Please open Settings (⚙️) and enter your {info['provider'].replace('_', ' ').title()} API key."}
             return
@@ -1808,6 +1881,8 @@ class LLMService:
         from app.services import model_budget
         try:
             info, engine_start = await self._ensure_local_or_route(info)
+            if _telemetry_scope is not None:
+                _telemetry_scope["info"] = info
         except model_budget.ModelBudgetRefused as e:
             yield {"type": "error", "content": str(e)}
             return
@@ -1828,6 +1903,7 @@ class LLMService:
         if info["provider"] in ("openai", "openrouter", "groq", "fireworks", "gemini", "ollama", "lm_studio", "underkeel", "local", "custom"):
             payload["stream_options"] = {"include_usage": True}   # token counts (cost, and the Usage tab for local models too)
         _usage: Optional[Dict[str, Any]] = None
+        _finish_reason: Optional[str] = None
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = tool_choice
@@ -1887,6 +1963,8 @@ class LLMService:
                                     if chunk.get("usage"):
                                         _usage = chunk["usage"]
                                     choice = chunk.get("choices", [{}])[0]
+                                    if choice.get("finish_reason"):
+                                        _finish_reason = choice["finish_reason"]
                                     delta = choice.get("delta", {})
 
                                     # Reasoning / thought tokens
@@ -1966,6 +2044,8 @@ class LLMService:
                     llm_routing.record(info["provider"], info["model"], _usage,
                                        prompt_chars=len(json.dumps(messages)), completion_chars=sum(len(x) for x in streamed) + reasoned,
                                        kind="stream", task=task, started=started, key_profile=info.get("key_profile"))
+                    if _telemetry_scope is not None:
+                        _telemetry_scope.update(usage=_usage, finish_reason=_finish_reason)
                     if task and streamed:
                         from app.services import dataset_recorder
                         ex_id = dataset_recorder.capture(
