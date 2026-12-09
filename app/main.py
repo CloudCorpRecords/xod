@@ -2720,6 +2720,8 @@ async def chat_endpoint(request: ChatRequest):
             return
         route = llm_routing.start_turn(cloud_ep)
         yield f"data: {json.dumps({'type': 'session_info', 'session_id': session_id, 'is_new': is_new_session})}\n\n"
+        from app.services import telemetry
+        tele_token, tele_collector = telemetry.start_collection(client="phone" if request.source == "phone" else "desktop")
         from app.services import soul
         soul.note_busy(+1)
         try:   # what you said is how the companion learns (thanks, corrections, your interests, your name)
@@ -2831,6 +2833,16 @@ async def chat_endpoint(request: ChatRequest):
                 except Exception as e:
                     logger.debug(f"memory: {e}")
 
+            # Telemetry (slice 1): the record of the call that actually served
+            # this answer rides back as the final event; the same record is
+            # already appended to the local telemetry store.
+            try:
+                served = telemetry.last_record(tele_collector)
+                if served:
+                    yield f"data: {json.dumps({'type': 'telemetry', 'record': served})}\n\n"
+            except Exception as e:
+                logger.debug(f"telemetry emit: {e}")
+
             # Smart routing: say which model answered and what it cost, or offer a stronger one.
             if route.endpoint:
                 yield f"data: {json.dumps({'type': 'route_info', 'model': route.endpoint.get('label') or route.endpoint['model'], 'reason': route.escalated_reason, 'cost_usd': round(route.cost_usd, 4), 'calls': route.cloud_calls})}\n\n"
@@ -2844,6 +2856,7 @@ async def chat_endpoint(request: ChatRequest):
             yield f"data: {json.dumps(err_event)}\n\n"
         finally:
             soul.note_busy(-1)
+            telemetry.end_collection(tele_token)
             try:
                 turn_quality.finish(turn, assistant_content, [e.get("name") for e in tool_events if e.get("type") == "tool_call" and e.get("name")])
             except Exception as e:
@@ -2896,6 +2909,28 @@ async def chat_endpoint(request: ChatRequest):
             "X-Accel-Buffering": "no"
         }
     )
+
+@app.get("/api/hosts")
+async def hosts_list_endpoint():
+    """Saved hosts with live state merged in (DEVICE-ROUTING-SPEC slice 1).
+    On first run the registry imports the backends this install already has
+    configured, so a pre-existing backend is listed with no setup action."""
+    from app.services import hosts
+    return await hosts.list_hosts_with_state()
+
+
+class HostActiveRequest(BaseModel):
+    host_id: str
+
+
+@app.post("/api/hosts/active")
+async def hosts_set_active_endpoint(req: HostActiveRequest):
+    """Switches the backend new chats use, through the same persistence the
+    endpoint resolution reads. An unreachable local host fails with a plain
+    error and changes nothing; nothing is ever silently substituted."""
+    from app.services import hosts
+    return await hosts.set_active(req.host_id)
+
 
 @app.get("/api/config")
 async def get_config():
