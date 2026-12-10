@@ -349,6 +349,7 @@ async def _unload(engine: str, model: str) -> bool:
             from app.services.llm import llm_service
             async with httpx.AsyncClient(timeout=30) as c:
                 r = await c.post(f"{llm_service.get_underkeel_native_base()}/api/models/unload", json={})
+                llm_service.forget_underkeel_status()
             return r.status_code < 300
     except Exception as e:
         logger.warning(f"unload {engine}/{model} failed: {e}")

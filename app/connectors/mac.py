@@ -35,6 +35,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from app.services.objc_pool import pooled
+
 READ = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 DELETE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
@@ -806,6 +808,7 @@ def _run_loop(done: Any, seconds: float) -> None:
         NSRunLoop.currentRunLoop().runUntilDate_(NSDate.dateWithTimeIntervalSinceNow_(0.2))
 
 
+@pooled
 def _here() -> Dict[str, Any]:
     """This Mac's location from Location Services (Wi-Fi), once you've allowed Xod."""
     import CoreLocation
@@ -843,6 +846,7 @@ def _here() -> Dict[str, Any]:
     return out
 
 
+@pooled
 def _search(query: str, center: Any = None, radius_m: float = 3000, limit: int = 8) -> List[Any]:
     """Apple Maps' own search (MapKit): no account and no key."""
     import MapKit
@@ -882,6 +886,7 @@ async def places_nearby(what: str = "", near: str = "", radius_km: float = 3, li
         raise Problem(f"Apple Maps search didn't work: {type(e).__name__}: {e}"[:300])
 
 
+@pooled
 def _places(what: str, near: str, radius_km: float, limit: int, query: str) -> List[Dict[str, Any]]:
     import CoreLocation
     # Small models often send the whole request as `query` ("coffee shops near Union Square, San Francisco").

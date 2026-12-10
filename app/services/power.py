@@ -26,6 +26,8 @@ import threading
 import time
 from typing import Any, Dict, Optional
 
+from app.services.objc_pool import pooled
+
 logger = logging.getLogger("xod.power")
 
 _state: Dict[str, Any] = {"reasons": {}, "backend": None, "lock": threading.Lock()}
@@ -202,6 +204,7 @@ def held_reasons() -> list:
 
 # ------------------------------------------------------------------ lock state (read-only)
 
+@pooled
 def _mac_locked() -> Optional[bool]:
     try:
         out = subprocess.run(["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"],
@@ -248,6 +251,7 @@ def is_locked() -> Optional[bool]:
     return None
 
 
+@pooled
 def _mac_idle() -> Optional[float]:
     try:
         from Quartz import CGEventSourceSecondsSinceLastEventType

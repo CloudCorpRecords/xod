@@ -59,6 +59,13 @@ DEFAULT_DAYS = 7
 MAX_THREADS = 12                    # metadata reads per Gmail account per refresh (bounded work)
 WARM_MAX_AGE_SECONDS = 1800         # the warmer refreshes a source older than this
 WARM_CHECK_SECONDS = 60
+# 2026-12-10 leak fix: a source whose route can never work on this host (the built-in
+# CLIs live at VM paths that do not exist on a Mac) failed, never earned a checked_at,
+# and so the warmer retried it every minute forever, three sources at a time. A missing
+# binary now disables its source until the binary exists; other failures back off
+# exponentially to an hour. An explicit refresh (skip_if_younger_than=0) always tries.
+FAIL_BACKOFF_BASE = 180.0
+FAIL_BACKOFF_CAP = 3600.0
 
 GWS_CLI = os.environ.get("XOD_GWS_CLI", "/opt/hatch/bin/hatch_gws_cli")
 MUSE_MAIL_CLI = os.environ.get("XOD_MUSE_MAIL_CLI", "/opt/hatch/bin/muse-mail")
@@ -203,6 +210,8 @@ def _cli_json(argv: List[str], timeout: float, retries: int) -> Any:
             return json.loads(_run_cli(argv, timeout))
         except Exception as e:
             last = e
+            if "route unavailable:" in str(e):
+                break       # a binary that is not on this host will not appear in 3 seconds
             if attempt < retries:
                 time.sleep(3 if attempt == 0 else 8)
     raise RouteError(_truncate(last) if last else "route failed")
@@ -354,6 +363,16 @@ def _lock_for(key: str) -> threading.Lock:
         return _locks.setdefault(key, threading.Lock())
 
 
+def _breaker_open(digest: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """True while a background refresh should not even try: the route's binary is
+    still missing on this host, or the failure backoff has not run out."""
+    missing = digest.get("route_missing")
+    if missing:
+        return not Path(str(missing)).exists()
+    nxt = digest.get("next_attempt_at")
+    return bool(nxt) and (time.time() if now is None else now) < float(nxt)
+
+
 def refresh_source(src: Dict[str, Any], days: int = DEFAULT_DAYS,
                    skip_if_younger_than: float = 0.0) -> Dict[str, Any]:
     """One source's refresh, serialized per source. On success the digest is
@@ -375,6 +394,8 @@ def refresh_source(src: Dict[str, Any], days: int = DEFAULT_DAYS,
             if cached and cached.get("ok") and not cached.get("error") \
                     and age is not None and age < skip_if_younger_than:
                 return cached
+            if cached and _breaker_open(cached):
+                return cached   # missing binary, or still inside the failure backoff
         attempt_at = _now_iso()
         cached = read_digest(key)
         try:
@@ -382,10 +403,21 @@ def refresh_source(src: Dict[str, Any], days: int = DEFAULT_DAYS,
         except Exception as e:
             error = _truncate(e)
             digest = dict(cached) if cached else _empty_digest(key)
+            fails = int(digest.get("fail_count") or 0) + 1
             digest.update(last_attempt_at=attempt_at, error=error,
-                          ok=bool(digest.get("checked_at")))
+                          ok=bool(digest.get("checked_at")), fail_count=fails)
+            m = re.search(r"route unavailable: (\S+) not found", error)
+            if m:
+                digest["route_missing"] = m.group(1)
+                digest.pop("next_attempt_at", None)
+            else:
+                digest.pop("route_missing", None)
+                digest["next_attempt_at"] = time.time() + min(
+                    FAIL_BACKOFF_CAP, FAIL_BACKOFF_BASE * 2 ** min(fails - 1, 6))
             _write_digest(digest)
-            logger.warning(f"inbox source {key} refresh failed: {error}")
+            if fails == 1 or m:
+                logger.warning(f"inbox source {key} refresh failed: {error}"
+                               + (" (disabled until that route exists)" if m else " (backing off)"))
             return digest
         digest = {"source": key, "checked_at": _now_iso(), "last_attempt_at": attempt_at,
                   "ok": True, "error": None, "items": result["items"],

@@ -316,28 +316,41 @@ def main():
           n1 == 1 and allow5.presses == 1 and stuck_rows and "confirmation missing" in stuck_rows[0]["decision"],
           f"presses={allow5.presses} stuck={stuck_rows[:1]}")
 
-    print("M9 a trigger looks three times (cards build in stages), never on a timer of its own")
+    print("M9 a trigger storm coalesces into one look, at least MIN_SCAN_INTERVAL after the last")
     muse_app.set_enabled(True)
 
     async def burst_check():
         import asyncio as _a
         calls = []
-        real_scan, real_delays = muse_app._run_scan, muse_app.BURST_DELAYS
+        real_scan = muse_app._run_scan
+        real_min, real_settle = muse_app.MIN_SCAN_INTERVAL, muse_app.BURST_SETTLE
 
         async def fake_scan():
             calls.append(1)
-        muse_app._run_scan, muse_app.BURST_DELAYS = fake_scan, (0.05, 0.12, 0.2)
+            muse_app._state["last_scan_at"] = time.time()
+        muse_app._run_scan = fake_scan
+        muse_app.MIN_SCAN_INTERVAL, muse_app.BURST_SETTLE = 0.3, 0.05
         muse_app._state["loop"] = _a.get_running_loop()
+        muse_app._state["last_scan_at"] = None
+        muse_app._state["burst_handle"] = None
         try:
-            muse_app._schedule_burst()
+            for _ in range(10):          # a busy app: the observer fires and fires
+                muse_app._schedule_burst()
+            await _a.sleep(0.15)
+            first = len(calls)
+            muse_app._schedule_burst()   # right after a look: deferred to the interval, not dropped
+            await _a.sleep(0.1)
+            early = len(calls)
             await _a.sleep(0.35)
+            return first, early, len(calls)
         finally:
-            muse_app._run_scan, muse_app.BURST_DELAYS = real_scan, real_delays
+            muse_app._run_scan = real_scan
+            muse_app.MIN_SCAN_INTERVAL, muse_app.BURST_SETTLE = real_min, real_settle
             muse_app._state["loop"] = None
-        return calls
-    burst_calls = _asyncio.run(burst_check())
-    check("one trigger -> looks at 0.25s, 1s and 2.5s (here scaled down), so a late-rendering button is caught",
-          len(burst_calls) == 3, f"looks={len(burst_calls)}")
+            muse_app._state["burst_handle"] = None
+    first, early, total = _asyncio.run(burst_check())
+    check("ten triggers -> one look; a trigger right after it waits out the interval, then looks",
+          (first, early, total) == (1, 1, 2), f"first={first} early={early} total={total}")
 
     print("M10 buttons that live just outside the card group (the side-panel Gmail card)")
     send_out = El("AXButton", "Send")

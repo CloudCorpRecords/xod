@@ -74,6 +74,8 @@ import uuid
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional
 
+from app.services.objc_pool import pooled
+
 logger = logging.getLogger("xod.muse_app")
 
 SETTING = "muse_auto_approve"
@@ -82,7 +84,15 @@ DEBOUNCE_SEC = 0.3
 # After a window-change trigger, look three times: cards build in stages, and the buttons (the part
 # Xod presses) often arrive a beat after the card itself. Each look is a ~0.25s tree walk with no
 # model call and no screenshot, and looks only ever happen on a trigger or the 30s backstop.
-BURST_DELAYS = (0.25, 1.0, 2.5)
+BURST_DELAYS = (0.25, 1.0, 2.5)   # the staged looks one trigger used to take; kept for the record
+# 2026-12-10 leak fix: on a busy Muse app the observer fired near-constantly and each
+# trigger took all three staged looks, a full tree walk every couple of seconds all day.
+# Now a trigger takes ONE look, and observer looks are at least MIN_SCAN_INTERVAL apart:
+# a button that renders late fires its own window-change event, which is deferred to the
+# interval boundary, never dropped. Worst case a card waits about 5s instead of 2.5s;
+# the 30s backstop and the press-confirmation look are unchanged.
+MIN_SCAN_INTERVAL = 5.0
+BURST_SETTLE = 0.25
 SCAN_TIMEOUT = 10.0  # a healthy in-process walk takes well under a second; this only guards a stuck tree
 REPRESS_AFTER = 4.0   # legacy name: delay before checking whether a pressed card disappeared
 MAX_PRESS_TRIES = 1   # no repeat of a successful/uncertain action while its card remains visible
@@ -517,6 +527,7 @@ def _muse_pid():
     return b.pid() if b else None
 
 
+@pooled
 def _bring_forward() -> Optional[int]:
     """Muse in front, for a card it only answers there; the app that was in front, for _put_back."""
     b, pid = _backends.backend(), _muse_pid()
@@ -524,6 +535,7 @@ def _bring_forward() -> Optional[int]:
     return f(pid) if f and pid else None
 
 
+@pooled
 def _put_back(prev: Optional[int]) -> None:
     f = getattr(_backends.backend(), "put_back", None)
     if f and prev:
@@ -662,6 +674,7 @@ def _review_outcome(entry: Dict[str, Any], cid: str, action: str,
 
 
 # ------------------------------------------------------------------ turbo press fallback (1.1.71)
+@pooled
 def _element_center(el) -> Optional[Any]:
     """The screen center of an accessibility element, or None when its
     frame cannot be read. Mirrors services/desktop.py's frame read."""
@@ -683,6 +696,7 @@ def _element_center(el) -> Optional[Any]:
     return (float(p.x) + float(s.width) / 2.0, float(p.y) + float(s.height) / 2.0)
 
 
+@pooled
 def _real_click(el) -> bool:
     """One real mouse click at the element's center, posted the way a
     person's click arrives. The Muse app takes these on cards where
@@ -742,6 +756,7 @@ def _hunt_label(ax, root_el, skip_card, label):
     return found[0] if found else None
 
 
+@pooled
 def _find_card_button(cid: str, chosen: str):
     """Re-find one card's approving button element, fresh, for the
     click retry: fronting Muse can re-render the panel, so the
@@ -804,6 +819,7 @@ def _find_card_button(cid: str, chosen: str):
         return None
 
 
+@pooled
 def _click_retry(cid: str, chosen: str) -> bool:
     """The turbo press fallback: the AX press was accepted but the
     card is still showing, so press it the way a person would. Muse
@@ -828,6 +844,7 @@ def _click_retry(cid: str, chosen: str) -> bool:
             _put_back(prev)
 
 
+@pooled
 def _open_composite_card() -> bool:
     """Some cards reach the panel only as tappable rows (one button
     carrying the card's whole text) until the row is opened; the
@@ -875,6 +892,7 @@ def _open_composite_card() -> bool:
     return err == 0
 
 
+@pooled
 def _scan(press: bool, skip_ids: Optional[set] = None) -> Dict[str, Any]:
     """Find each approval card (a group named "Approval request for …"), read what it asks, choose its
     approving button, and press it when press=True (and this isn't a dry run). press=False only reads.
@@ -1079,11 +1097,19 @@ def _queue_log(entries: List[Dict[str, Any]], stuck_ids: set) -> None:
     and the action taken or the skip reason. The per-card approvals-history
     rows are written by _log as before; this is the pass-level view that
     shows the whole queue was worked, not just its head."""
+    # Only changes are logged: a card sitting already-pressed or stuck used to earn a
+    # line on every pass (506 lines for one card in one hour, 2026-12-10). The card id
+    # plus its class and action is the identity; the same triple again says nothing new.
+    seen = _state.setdefault("queue_logged", {})
+    present = {}
     for e in entries:
         cid = _card_id(e)
         cls = e.get("queue_class") or _classify(e, cid in stuck_ids)
         act = f"pressed {e.get('button')}" if e.get("pressed") else (e.get("reason") or "no action")
-        logger.info(f"muse queue: {cls} card {cid} ({e.get('type') or 'Muse'}): {act}")
+        present[cid] = (cls, act)
+        if seen.get(cid) != (cls, act):
+            logger.info(f"muse queue: {cls} card {cid} ({e.get('type') or 'Muse'}): {act}")
+    _state["queue_logged"] = present   # a card that left is forgotten; its return logs again
 
 
 def _partner_press_card(raw: Dict[str, Any], skip_ids: Optional[set], want_front: bool,
@@ -1659,6 +1685,7 @@ def _audit_scan_error(err: Exception, err_msg: str) -> None:
 async def _run_scan() -> None:
     if not active():
         return  # paused, off, or away mode while you're at the computer
+    _state["last_scan_at"] = time.time()
     try:
         await scan_once()
         if _state.get("warned"):
@@ -1680,16 +1707,40 @@ def _fire_scan() -> None:
         asyncio.run_coroutine_threadsafe(_run_scan(), loop)
 
 
+def _burst_delay(now: float, last_scan_at) -> float:
+    """How long an observer trigger waits before its one look: the settle beat,
+    or whatever is left of MIN_SCAN_INTERVAL since the last scan, whichever is
+    longer. Pure, so the pacing is testable without a window."""
+    if not last_scan_at:
+        return BURST_SETTLE
+    return max(BURST_SETTLE, MIN_SCAN_INTERVAL - (now - float(last_scan_at)))
+
+
 def _schedule_burst() -> None:
-    """On the event loop: cancel the pending burst and schedule BURST_DELAYS looks. Each look is
-    the cheap AX walk; the scan lock keeps them one at a time."""
+    """On the event loop: one coalesced look per trigger storm. A look already
+    pending covers every event that arrived before it runs, so further triggers
+    add nothing; the chat-options watcher hears the same event for its own pacer."""
+    try:
+        from app.services import muse_options
+        muse_options.note_event()
+    except Exception:
+        pass
     loop = _state.get("loop")
     if loop is None or not active():
         return
-    for h in _state.get("burst_handles") or []:
-        h.cancel()
-    _state["burst_handles"] = [loop.call_later(d, lambda: asyncio.ensure_future(_run_scan()))
-                               for d in BURST_DELAYS]
+    try:
+        from app.services import footprint
+        if footprint.shed("muse_bursts"):
+            return   # memory guardrail: the 30s backstop still looks
+    except Exception:
+        pass
+    pending = _state.get("burst_handle")
+    if pending is not None and not pending.cancelled():
+        return
+    def _fire():
+        _state["burst_handle"] = None
+        asyncio.ensure_future(_run_scan())
+    _state["burst_handle"] = loop.call_later(_burst_delay(time.time(), _state.get("last_scan_at")), _fire)
 
 
 async def _watch() -> None:

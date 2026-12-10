@@ -18,6 +18,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from app.services.objc_pool import pooled
+
 MAC = sys.platform == "darwin"
 CHAT_DB = Path.home() / "Library" / "Messages" / "chat.db"
 FULL_DISK = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
@@ -177,6 +179,7 @@ def messages_readable() -> bool:
         return False
 
 
+@pooled
 def location_status() -> str:
     """allowed, denied, ask or unknown, from Location Services (no prompt)."""
     if not MAC:
@@ -315,6 +318,7 @@ async def allow(aid: str) -> Dict[str, Any]:
     return {"success": True, "state": "allowed", "message": msg}
 
 
+@pooled
 def _ask_location() -> str:
     import CoreLocation
     from Foundation import NSDate, NSRunLoop

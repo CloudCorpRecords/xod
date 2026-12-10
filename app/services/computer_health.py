@@ -59,6 +59,7 @@ logger = logging.getLogger("xod.computer_health")
 
 HEALTH_PATH = DATA_DIR / "computer-health.json"
 LOG_PATH = DATA_DIR / "computer-health-log.jsonl"
+LOG_MAX_BYTES = 8 * 1024 ** 2   # 2026-12-10: this log had grown to 31 MB unbounded; one rotated copy is kept
 HISTORY_KEEP = 288                      # one day of 5-minute checks
 GB = 1024 ** 3
 
@@ -528,6 +529,11 @@ def _public_census(census: Dict[str, Any]) -> Dict[str, Any]:
 def _append_log(entry: Dict[str, Any]) -> None:
     try:
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if LOG_PATH.stat().st_size >= LOG_MAX_BYTES:
+                os.replace(LOG_PATH, LOG_PATH.with_suffix(".jsonl.1"))
+        except OSError:
+            pass
         with open(LOG_PATH, "a") as fh:
             fh.write(json.dumps(entry) + "\n")
     except Exception as e:

@@ -81,6 +81,8 @@ _state: Dict[str, Any] = {"task": None, "cards_seen": 0, "would_press": 0, "held
 from app.services import muse_app as _core  # noqa: E402
 from app.services import muse_backends as _backends  # noqa: E402
 
+from app.services.objc_pool import pooled
+
 
 def _ax_api():
     b = _backends.backend()
@@ -369,6 +371,7 @@ def _log(entry: Dict[str, Any]) -> bool:
 
 
 # ------------------------------------------------------------------ one scan
+@pooled
 def scan(ax=None, pid: Optional[int] = None) -> Dict[str, Any]:
     """One read of Chrome's window: warm-up check, panel cards, bubbles, decisions, logging.
     Never presses. ax/pid are injectable for tests; the defaults reach the real Chrome."""

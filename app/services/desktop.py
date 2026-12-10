@@ -40,6 +40,8 @@ import uuid
 from typing import Any, Dict, List, Optional, Tuple
 
 import ctypes
+
+from app.services.objc_pool import pooled
 try:
     from ctypes import wintypes as _wt
 except Exception:          # ctypes.wintypes exists on Windows only
@@ -720,6 +722,7 @@ def enabled() -> bool:
     return PACK in packs.enabled()
 
 
+@pooled
 def permissions() -> Dict[str, Any]:
     """What this computer allows Xod: on a Mac, Screen Recording (to see) and Accessibility (to use the mouse and
     keyboard); on Windows, running inside the signed-in desktop session, which allows both at once."""
@@ -828,6 +831,7 @@ def _open_pane(which: str) -> None:
     _asked[which] = time.time()
 
 
+@pooled
 def request_permissions(force: bool = True) -> Dict[str, Any]:
     """Asks for what's missing. On a Mac: its own prompts first, then the exact Settings page, one at a time (the
     screen first), so you only have to flip a switch. On Windows there is no switch: either Xod runs in your
@@ -953,6 +957,7 @@ def check_app(app: Dict[str, str]) -> Optional[Dict[str, Any]]:
 
 
 # ------------------------------------------------------------------ the screen
+@pooled
 def _display() -> Dict[str, float]:
     if WIN:
         return _win_display()
@@ -961,6 +966,7 @@ def _display() -> Dict[str, float]:
     return {"x": b.origin.x, "y": b.origin.y, "w": b.size.width, "h": b.size.height}
 
 
+@pooled
 def _app_of_pid(pid: int) -> Optional[Dict[str, Any]]:
     if WIN:
         return _win_app_of_pid(pid)
@@ -971,6 +977,7 @@ def _app_of_pid(pid: int) -> Optional[Dict[str, Any]]:
     return {"name": str(a.localizedName() or ""), "bundle": str(a.bundleIdentifier() or ""), "pid": int(pid)}
 
 
+@pooled
 def front_app() -> Dict[str, Any]:
     """The app in front right now. NSWorkspace's answer goes stale in a program with no window of its own (it only
     updates on its run loop, which Xod's server doesn't run), so ask Accessibility, then the window list."""
@@ -1008,6 +1015,7 @@ def front_app() -> Dict[str, Any]:
     return {"name": str(a.localizedName() or ""), "bundle": str(a.bundleIdentifier() or ""), "pid": int(a.processIdentifier())}
 
 
+@pooled
 def running_apps() -> List[Dict[str, Any]]:
     """Regular apps running now. (NSWorkspace's list, like its front app, can lag in a program with no run loop:
     _running() and _app_at() ask by bundle id and process id instead, which are always current.)"""
@@ -1029,6 +1037,7 @@ def running_apps() -> List[Dict[str, Any]]:
     return out
 
 
+@pooled
 def windows() -> List[Dict[str, Any]]:
     """Windows on screen, front first: their app, title and where they are."""
     if WIN:
@@ -1101,6 +1110,7 @@ def _label(el: Any) -> str:
     return ""
 
 
+@pooled
 def elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0) -> Tuple[List[Dict[str, Any]], List[str]]:
     """The front window's controls (numbered from 1) and some of its text, from the platform accessibility tree."""
     if WIN:
@@ -1446,6 +1456,7 @@ def chrome_draft_text(query: str = "", text: str = "", window: Optional[int] = N
 
 
 # ------------------------------------------------------------------ the mouse and keyboard
+@pooled
 def _cursor() -> Tuple[float, float]:
     if WIN:
         pt = _wt.POINT()
@@ -1500,6 +1511,7 @@ def _post(ev: Any) -> None:
     Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
 
+@pooled
 def _post_mouse(kind: str, pt: Tuple[float, float], button: str = "left", clicks: int = 1) -> None:
     if WIN:
         user32 = _win_api()["user32"]
@@ -1522,6 +1534,7 @@ def _post_mouse(kind: str, pt: Tuple[float, float], button: str = "left", clicks
     _post(ev)
 
 
+@pooled
 def _post_scroll(dy: float, dx: float) -> None:
     if WIN:
         user32 = _win_api()["user32"]
@@ -1535,6 +1548,7 @@ def _post_scroll(dy: float, dx: float) -> None:
     _post(ev)
 
 
+@pooled
 def _glide(to: Tuple[float, float], steps: int = 12) -> None:
     """Moves the pointer there in a short visible glide, so you can see what Xod is doing."""
     x0, y0 = _cursor()
@@ -1543,6 +1557,7 @@ def _glide(to: Tuple[float, float], steps: int = 12) -> None:
         time.sleep(0.012)
 
 
+@pooled
 def _app_at(pt: Tuple[float, float]) -> Dict[str, Any]:
     """The app whose window is under that point (what a click there would use)."""
     if WIN:
@@ -1589,6 +1604,7 @@ def _did(what: str, app: Dict[str, Any], extra: Optional[Dict[str, Any]] = None)
 _AX_PRESSABLE_ROLES = {"Button", "MenuItem", "CheckBox", "RadioButton", "Tab", "TabButton", "DisclosureTriangle", "Link"}
 
 
+@pooled
 def _ax_press_el(el: Any) -> bool:
     """Press a macOS AX element directly without moving the mouse cursor. Returns True only on AXPress == 0."""
     if WIN or el is None:
@@ -1673,6 +1689,7 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
     return _did(f"scrolled {direction}", app)
 
 
+@pooled
 def _focused_is_password() -> bool:
     if WIN:
         return _win_focused_is_password()
@@ -1692,6 +1709,7 @@ QUIET_SEC = 2.0          # you used the keyboard or mouse this recently: Xod wai
 QUIET_WAIT_SEC = 20.0    # ...for at most this long, then says so instead of grabbing the keyboard
 
 
+@pooled
 def _ax_insert(text: str) -> bool:
     """Puts the text at the cursor of the focused field through Accessibility (its selected text is replaced, as typing
     would), with no key events and no clipboard, so it lands in that field even if another window comes forward. True
@@ -1711,6 +1729,7 @@ def _ax_insert(text: str) -> bool:
     return isinstance(after, str) and after != before and text in after
 
 
+@pooled
 def _user_active() -> bool:
     """You (not Xod) pressed a key or moved the mouse in the last QUIET_SEC seconds."""
     if WIN:
@@ -1787,6 +1806,7 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
     return _did(f"typed \"{shown}\" {how}" + (" and pressed Return" if enter else ""), app)
 
 
+@pooled
 def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> None:
     """Types it into what's focused. Pasted (your clipboard is put back right after): apps take a paste reliably, where
     synthetic key events for each letter are dropped by some (Notes did) and arrive as a "paste" in others anyway.
@@ -1819,6 +1839,7 @@ def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> N
     _mark_left()
 
 
+@pooled
 def _clipboard_get() -> Optional[str]:
     if WIN:
         try:
@@ -1832,6 +1853,7 @@ def _clipboard_get() -> Optional[str]:
         return None
 
 
+@pooled
 def _clipboard_set(text: str) -> None:
     if WIN:
         _win_clipboard_set(text)
@@ -1873,6 +1895,7 @@ MODS = {"cmd": "Command", "command": "Command", "shift": "Shift", "option": "Alt
 RISKY_KEYS = {"cmd+q", "cmd+option+escape", "cmd+shift+q", "cmd+option+shift+q", "ctrl+cmd+q", "cmd+delete", "cmd+shift+delete"}
 
 
+@pooled
 def _press(keys: List[str]) -> None:
     if WIN:
         kb = _win_api()["user32"].keybd_event
@@ -1954,6 +1977,7 @@ async def open_app(name: str) -> Dict[str, Any]:
     return _did(f"opened {name}", app)
 
 
+@pooled
 def _bring_forward(name: str, bundle: str, seconds: float = 6.0) -> bool:
     if WIN:
         deadline = time.time() + seconds
@@ -2129,6 +2153,7 @@ def close_terminal_window(wid: int) -> Dict[str, Any]:
     return {"success": True, "closed": wid, "stopped": stopped}
 
 
+@pooled
 def _running(bundle: str) -> bool:
     if WIN:
         return any(w["_bundle"] == (bundle or "").lower() for w in _win_windows_raw())

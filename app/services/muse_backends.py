@@ -23,6 +23,8 @@ import sys
 import threading
 from typing import Any, Callable, List, Optional
 
+from app.services.objc_pool import autorelease_pool, pooled
+
 logger = logging.getLogger("xod.muse_backends")
 
 
@@ -57,6 +59,7 @@ class MacAX:
     def perform(self, el, action) -> int:
         return int(self._perform(el, action))
 
+    @pooled
     def element_at(self, x: float, y: float):
         """The element under a screen point (iPhone Mirroring taps), or None."""
         try:
@@ -131,7 +134,11 @@ class MacObserver:
                 pass
             CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), kCFRunLoopDefaultMode)
             while not self._stop.is_set():
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, False)
+                # One pool per run-loop turn: every notification the turn
+                # delivers autoreleases elements and strings, and this
+                # thread lives as long as the watcher does (objc_pool.py).
+                with autorelease_pool():
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, False)
         except Exception as e:
             self._failed = True
             logger.warning(f"Muse app observer stopped ({e}); the backstop scan still runs")
@@ -152,6 +159,7 @@ class MacBackend:
     def observer(self, pid: int, on_event: Callable[[], None]):
         return MacObserver(pid, on_event)
 
+    @pooled
     def bring_forward(self, pid: int) -> Optional[int]:
         """Puts Muse in front (unhidden, its window unminimized), for a card it only answers there. Returns the
         pid of the app that was in front, for put_back; None when Muse already was, or it can't be done."""
@@ -175,6 +183,7 @@ class MacBackend:
         except Exception:
             return None
 
+    @pooled
     def put_back(self, prev: Optional[int]) -> None:
         """The app that was in front before bring_forward goes back in front."""
         if not prev:

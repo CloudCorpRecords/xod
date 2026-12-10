@@ -3985,6 +3985,14 @@ async def _watch_handoffs():
 
 
 @app.on_event("startup")
+async def _memory_guardrail():
+    # The backend watches its own footprint and sheds watchers over budget, so a
+    # leak can never again swap the machine to death quietly (services/footprint.py).
+    from app.services import footprint
+    footprint.start()
+
+
+@app.on_event("startup")
 async def _watch_muse_app():
     from app.services import muse_app, run_mode
     if run_mode.skip("muse_app"):

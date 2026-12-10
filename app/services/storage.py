@@ -3,6 +3,7 @@ import json
 import time
 import uuid
 import sqlite3
+import threading
 import logging
 from pathlib import Path
 from typing import List, Dict, Any, Optional
@@ -18,6 +19,46 @@ def get_db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(str(DB_PATH))
     conn.row_factory = sqlite3.Row
     return conn
+
+
+_read_local = threading.local()
+
+
+def _settings_read(sql: str, args: tuple = ()):
+    """One settings SELECT on a thread-local connection kept open for the thread.
+
+    2026-12-10 leak fix, the safe slice of the SQLite finding: settings are read
+    constantly (every watcher tick asks the switch), and each read used to open a
+    fresh connection against a 114 MB database, which re-reads and re-parses the
+    whole schema before the first query -- visible as sqlite3ReadSchema on the
+    event loop in stack samples. Reads only, one connection per thread, the read
+    transaction ended after every query so a write from any other connection is
+    seen at once. Writers keep their own short-lived connections exactly as
+    before: callers across the codebase close() what they open, nest connections,
+    and set per-connection pragmas (secure_delete), so pooling the write side is
+    a refactor of its own, deliberately not folded into a leak fix."""
+    conn = getattr(_read_local, "conn", None)
+    if conn is None or getattr(_read_local, "path", None) != str(DB_PATH):
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        conn = get_db_connection()
+        _read_local.conn, _read_local.path = conn, str(DB_PATH)
+    try:
+        cursor = conn.execute(sql, args)
+        rows = cursor.fetchall()
+        cursor.close()
+        conn.rollback()          # end the read transaction: the next read sees fresh writes
+        return rows
+    except Exception:
+        _read_local.conn = None  # a broken connection is never kept
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
 
 def init_db():
     """Initializes SQLite tables for persistent settings, chat sessions, and messages."""
@@ -186,11 +227,8 @@ def init_db():
 # SETTINGS STORAGE
 # -------------------------------------------------------------
 def get_setting(key: str, default: str = "") -> str:
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT value FROM settings WHERE key = ?", (key,))
-    row = cursor.fetchone()
-    conn.close()
+    rows = _settings_read("SELECT value FROM settings WHERE key = ?", (key,))
+    row = rows[0] if rows else None
     if row:
         return row["value"] or default
     return default
@@ -202,11 +240,8 @@ def has_setting(key: str) -> bool:
     "use the provider's own endpoint"), so existence is not the same as
     truthiness: get_setting returns its default for an empty stored value.
     """
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT 1 FROM settings WHERE key = ?", (key,))
-    row = cursor.fetchone()
-    conn.close()
+    rows = _settings_read("SELECT 1 FROM settings WHERE key = ?", (key,))
+    row = rows[0] if rows else None
     return row is not None
 
 
@@ -248,11 +283,7 @@ def delete_setting(key: str) -> None:
     conn.close()
 
 def get_all_settings() -> Dict[str, str]:
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT key, value FROM settings")
-    rows = cursor.fetchall()
-    conn.close()
+    rows = _settings_read("SELECT key, value FROM settings")
     return {row["key"]: row["value"] for row in rows}
 
 # -------------------------------------------------------------

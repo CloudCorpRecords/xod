@@ -245,12 +245,22 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from app.services.objc_pool import pooled
+from app.services.watcher_pacing import Pacer
+
 logger = logging.getLogger("xod.grokbot_app")
 
 APP_NAME = "Grok Bot"
 BUNDLE_ID = "com.anysphere.sand"
 PROCESS_NAME = "Grok Bot"
-BACKSTOP_SEC = 5.0
+# 2026-12-10 leak fix: this was 5.0, a full accessibility-tree walk every five seconds
+# forever, and with no autorelease pool it was the largest single leak source in the
+# backend (services/objc_pool.py). Now macOS says when the window changes (the same
+# AXObserver the Muse watcher uses), walks are at least MIN_SCAN_INTERVAL apart, and
+# this backstop only covers an event that never came. Worst case a card no event
+# announced waits 45s instead of 5s; an announced one waits seconds.
+BACKSTOP_SEC = 45.0
+MIN_SCAN_INTERVAL = 5.0
 SCAN_TIMEOUT = 10.0
 QUEUE_MAX_PRESSES = 25   # per scan() pass; a pathological panel cannot loop forever
 DRY_RUN = bool(os.environ.get("XOD_GROKBOT_APP_DRY_RUN"))
@@ -299,6 +309,7 @@ def dry_run() -> bool:
 
 
 # ------------------------------------------------------------------ finding the app
+@pooled
 def _grokbot_pid() -> Optional[int]:
     """The Grok Bot app's pid, by bundle id (the identity the owner
     named: com.anysphere.sand), with a process-name fallback. None
@@ -1702,6 +1713,7 @@ def _press_batch_prompt_tree(ax, prompt: Dict[str, Any],
 
 
 # ------------------------------------------------------------------ one tree (own walk)
+@pooled
 def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     """Find Grok Bot cards in one tree, gate them, press the ones the
     rules allow. ax/root are injectable for tests, in the FakeAX
@@ -2263,6 +2275,7 @@ def _partner_scan_press(skip_ids: Optional[set] = None,
 
 
 # ------------------------------------------------------------------ one pass over the app
+@pooled
 def scan() -> Dict[str, Any]:
     """One watcher pass over the Grok Bot app, by whichever hands
     are right: the Partner when it advertises this surface and is
@@ -2303,7 +2316,7 @@ def scan() -> Dict[str, Any]:
     return _scan_own(pid)
 
 
-WAKE_AFTER_STILL_SCANS = 24   # ~2 min of identical trees at BACKSTOP_SEC
+WAKE_AFTER_STILL_SCANS = 3    # ~2 min of identical trees at the 45s backstop
 WAKE_MIN_INTERVAL = 600.0     # at most one wake per 10 min
 WEDGE_AFTER_SEC = 1200.0      # 20 min of identical trees: past wake territory
 WEDGE_MIN_WAKES = 2           # wakes already fired into this still stretch
@@ -2414,6 +2427,7 @@ def _escalate_wedge(now: float) -> None:
         pass
 
 
+@pooled
 def _wake_window(pid: int) -> bool:
     """Nudge a backgrounded Grok Bot window awake. Chromium freezes
     a window's accessibility tree while the app sits in the
@@ -2581,21 +2595,69 @@ def status() -> Dict[str, Any]:
             "last": _state["last"], "error": _state.get("error")}
 
 
+_pacer = Pacer(BACKSTOP_SEC, MIN_SCAN_INTERVAL)
+
+
+def _sync_observer(pid: Optional[int]) -> None:
+    """An AXObserver on exactly this Grok Bot pid (the muse_app pattern): it only
+    notes that the window changed; the watch loop stays the one scanner, so two
+    walks can never press the same card at once. Any failure leaves the backstop."""
+    obs = _state.get("observer")
+    if pid is None:
+        if obs is not None:
+            try:
+                obs.stop()
+            except Exception:
+                pass
+            _state["observer"], _state["observer_pid"] = None, None
+        return
+    alive = True
+    if obs is not None and callable(getattr(obs, "alive", None)):
+        alive = bool(obs.alive())
+    if obs is not None and _state.get("observer_pid") == pid and alive:
+        return
+    if obs is not None:
+        try:
+            obs.stop()
+        except Exception:
+            pass
+        _state["observer"], _state["observer_pid"] = None, None
+    if time.time() - float(_state.get("observer_retry_at") or 0.0) < 60.0:
+        return   # an observer that keeps dying is retried a minute apart, not every tick
+    _state["observer_retry_at"] = time.time()
+    try:
+        from app.services import muse_backends as _backends
+        b = _backends.backend()
+        _state["observer"] = b.observer(pid, _pacer.note_event) if b else None
+        _state["observer_pid"] = pid if _state["observer"] is not None else None
+    except Exception:
+        _state["observer"], _state["observer_pid"] = None, None
+
+
 async def _watch() -> None:
     _state["loop"] = asyncio.get_running_loop()
+    tick = 0
     while True:
         try:
             from app.services import muse_app as _core
             if _core.enabled() and _core.active():
-                await asyncio.to_thread(scan)
-                _state["error"] = None
+                tick += 1
+                if tick % 5 == 1:      # finding the app and (re)attaching the observer: every ~5s, not every tick
+                    _sync_observer(await asyncio.to_thread(_grokbot_pid))
+                from app.services import footprint
+                if _pacer.due() and not footprint.shed("grokbot"):
+                    _pacer.mark()
+                    await asyncio.to_thread(scan)
+                    _state["error"] = None
+            else:
+                _sync_observer(None)
         except Exception as e:
             if "platform" in str(e) or "backend" in str(e):
                 _state["error"] = "waiting for the desktop backend to come up"
             else:
                 _state["error"] = f"Can't reach Grok Bot's cards: {str(e)[:200]}"
             logger.warning(f"Grok Bot card watcher: {e}")
-        await asyncio.sleep(BACKSTOP_SEC)
+        await asyncio.sleep(1)
 
 
 def _run_watcher_loop(ready: threading.Event) -> None:

@@ -892,7 +892,19 @@ def wake() -> None:
         _loop_ref.call_soon_threadsafe(_wake.set)
 
 
+def _check_wait(failures: int) -> float:
+    """Seconds before the next mail check. The outbox already backs off
+    exponentially (retry_outbox: 429 and 5xx, 507 included, are Unreachable;
+    a 403 is a permanent MailError and drops the message), but the pickup check
+    retried a failing relay every 30 seconds forever (2026-12-10). A wake()
+    (mail arrived at this computer's own post office) still cuts the wait short."""
+    if failures <= 0:
+        return float(POLL_SECONDS)
+    return float(min(1800, POLL_SECONDS * 2 ** min(failures, 6)))
+
+
 async def _loop() -> None:
+    failures = 0
     while True:
         try:
             # Phase 3: the post office heals itself. Every cycle first makes sure
@@ -900,13 +912,15 @@ async def _loop() -> None:
             # it isn't); only a genuinely failed recovery becomes "paused".
             await ensure_home_post()
             if status()["set_up"]:
-                await check()
+                res = await check()
+                failures = 0 if res.get("success") else failures + 1
                 await retry_outbox()
                 _reply_with_task_results()
         except Exception as e:
+            failures += 1
             logger.warning(f"Agent Mail check failed: {e}")
         try:
-            await asyncio.wait_for(_wake.wait(), POLL_SECONDS)
+            await asyncio.wait_for(_wake.wait(), _check_wait(failures))
         except asyncio.TimeoutError:
             pass
         _wake.clear()

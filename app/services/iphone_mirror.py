@@ -27,6 +27,8 @@ import tempfile
 import threading
 from typing import Any, Dict, List, Optional
 
+from app.services.objc_pool import pooled
+
 SETTING = "iphone_mirroring"
 PLATFORM = "iphone-mirroring"
 APP_NAME = "iPhone Mirroring"
@@ -141,6 +143,7 @@ def _screenshot(pid: Optional[int]) -> Optional[str]:
         return None
 
 
+@pooled
 def status(ax=None, pid: Optional[int] = None) -> Dict[str, Any]:
     out: Dict[str, Any] = {"supported": sys.platform == "darwin", "enabled": enabled(),
                            "platform": PLATFORM, "running": False, "paused": False, "message": ""}
@@ -176,6 +179,7 @@ def list_entry() -> Dict[str, Any]:
             "capabilities": {"screen": bool(st["enabled"]), "tap": bool(st["enabled"])}}
 
 
+@pooled
 def read_screen(ax=None) -> Dict[str, Any]:
     if sys.platform != "darwin" and ax is None and "ax" not in _injected:
         # An injected Accessibility backend is the platform-neutral seam (the
@@ -196,6 +200,7 @@ def read_screen(ax=None) -> Dict[str, Any]:
             "buttons": walked["buttons"], "screenshot_uri": _screenshot(pid)}
 
 
+@pooled
 def tap(x: int, y: int, ax=None) -> Dict[str, Any]:
     if sys.platform != "darwin" and ax is None and "ax" not in _injected:
         # Same injected-backend seam as read_screen above.

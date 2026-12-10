@@ -349,10 +349,15 @@ def grokbot_pid() -> Optional[int]:
     """The Grok Bot app's pid, via AppKit's running-apps list, with a
     pgrep fallback (partner_ax._muse_pid's shape)."""
     try:
+        import objc
         from AppKit import NSWorkspace
-        for app in NSWorkspace.sharedWorkspace().runningApplications():
-            if str(app.bundleIdentifier() or "") == BUNDLE_ID:
-                return int(app.processIdentifier())
+        # One pool per look: the Partner polls this for its whole life, and an
+        # undrained NSWorkspace list is exactly what leaked the backend to
+        # 40 GB (app/services/objc_pool.py; the Partner imports no app code).
+        with objc.autorelease_pool():
+            for app in NSWorkspace.sharedWorkspace().runningApplications():
+                if str(app.bundleIdentifier() or "") == BUNDLE_ID:
+                    return int(app.processIdentifier())
     except Exception:
         pass
     try:

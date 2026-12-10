@@ -942,7 +942,39 @@ class LLMService:
         url = (settings.llm_base_url if settings.llm_provider == "underkeel" else "") or "http://127.0.0.1:11435/v1"
         return url.replace("/v1", "").rstrip("/")
 
-    async def get_underkeel_status(self, with_models: bool = True) -> Dict[str, Any]:
+    async def _underkeel_status_json(self, root_url: str, force: bool = False):
+        """The engine's /api/status JSON, coalesced. Several UI surfaces poll status
+        on their own timers and together they asked the engine every 1.6 seconds all
+        day (2026-12-10); one answer now serves them all for a few seconds. Idle is
+        cached longest, a busy or loading engine barely at all (that is when the
+        numbers move), and force=True always asks: a load's read-back must be the
+        server's word now, never a cached one. None when nothing answering counts."""
+        import time as _time
+        cache = getattr(self, "_uk_status_cache", None)
+        if not force and cache and cache[0] == root_url:
+            st = cache[2]
+            ttl = 1.0 if st is None else (0.75 if (st.get("busy") or st.get("loading_model")) else 4.0)
+            if _time.time() - cache[1] < ttl:
+                return st
+        st = None
+        try:
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                res = await client.get(f"{root_url}/api/status")
+                if res.status_code == 200 and (res.json() or {}).get("engine") == "underkeel":
+                    st = res.json()
+        except Exception as e:
+            logger.debug(f"Underkeel status check error: {e}")
+        self._uk_status_cache = (root_url, _time.time(), st)
+        return st
+
+    def forget_underkeel_status(self) -> None:
+        """Xod just changed what the engine holds (a load or an unload, here or in
+        local_servers / model_budget): the coalesced status is spent. Without this
+        the chat path after an unload saw the cached resident model and never
+        loaded the pick again -- the underkeel provider suite caught it."""
+        self._uk_status_cache = None
+
+    async def get_underkeel_status(self, with_models: bool = True, force: bool = False) -> Dict[str, Any]:
         """Queries Underkeel's /api/status: is it answering, and which model is resident.
         The answer only counts when the server names itself ("engine": "underkeel") — the
         port is Underkeel's by configuration, but adoption is by name, not by port alone.
@@ -951,16 +983,8 @@ class LLMService:
         root_url = self.get_underkeel_native_base()
         offline = {"online": False, "server_url": root_url, "loaded_model": None,
                    "models": [], "total_models": 0, "weight_gb": None}
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
-                res = await client.get(f"{root_url}/api/status")
-                if res.status_code != 200:
-                    return offline
-                st = res.json()
-            if st.get("engine") != "underkeel":
-                return offline
-        except Exception as e:
-            logger.debug(f"Underkeel status check error: {e}")
+        st = await self._underkeel_status_json(root_url, force=force)
+        if st is None:
             return offline
         weight_gb = round((st.get("weight_bytes") or 0) / (1024 ** 3), 2) or None
         loaded = st.get("loaded_model")
@@ -1090,7 +1114,7 @@ class LLMService:
         from app.services import model_budget, underkeel_engine
         if underkeel_engine.user_off():
             underkeel_engine.set_user_off(False)   # asking for a load is picking it again
-        status = await self.get_underkeel_status()
+        status = await self.get_underkeel_status(force=True)   # a load decision is never made on a cached status
         if not status.get("online"):
             # Not answering: the supervisor starts it, with this model loaded —
             # through the same budget gate as every other start.
@@ -1153,7 +1177,7 @@ class LLMService:
             model_budget.model_budget.note_load_failed("underkeel", model_key, "underkeel_load")
             return {"success": False, "message": f"Connection error loading model: {str(e)}"}
         # Read back, don't assume: the server's own status names the resident model.
-        st = await self.get_underkeel_status(with_models=False)
+        st = await self.get_underkeel_status(with_models=False, force=True)
         now = (st.get("loaded_model") or {}).get("key")
         if not now or now.lower() != model_key.lower():
             model_budget.model_budget.note_load_failed("underkeel", model_key, "underkeel_load")
@@ -1172,7 +1196,7 @@ class LLMService:
         /api/models/unload. The server itself keeps running (whoever owns it —
         Xod or the standalone service — keeps owning it)."""
         from app.services import model_budget
-        status = await self.get_underkeel_status(with_models=False)
+        status = await self.get_underkeel_status(with_models=False, force=True)
         if not status.get("online"):
             return {"success": False, "message": "Underkeel isn't running."}
         loaded = (status.get("loaded_model") or {}).get("key")
@@ -1186,6 +1210,7 @@ class LLMService:
                 return {"success": False, "message": f"Unload failed: {res.text[:200]}"}
         except Exception as e:
             return {"success": False, "message": f"Connection error unloading model: {str(e)}"}
+        self.forget_underkeel_status()
         model_budget.model_budget.note_unloaded("underkeel", loaded, "explicit", "underkeel_unload")
         from app.services import underkeel_engine
         if underkeel_engine.underkeel_engine.model == loaded:

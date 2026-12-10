@@ -83,7 +83,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("xod.muse_options")
 
-BACKSTOP_SEC = 5.0
+# 2026-12-10 leak fix: this was 5.0, a second full walk of the Muse tree every five
+# seconds beside the card watcher's own (services/objc_pool.py). The card watcher's
+# AXObserver now notes window changes here too (note_event), walks are at least
+# MIN_SCAN_INTERVAL apart, and this backstop covers a missed event. A chat option
+# widget is not a seconds-critical card: worst case it waits 45s instead of 5s.
+BACKSTOP_SEC = 45.0
+MIN_SCAN_INTERVAL = 10.0
 MIN_OPTION_WORDS = 2
 MAX_OPTIONS = 6
 REVIEW_TIMEOUT_S = 60.0     # the model call itself
@@ -150,6 +156,9 @@ _start_lock = threading.Lock()
 
 from app.services import muse_app as _core  # noqa: E402
 from app.services import muse_backends as _backends  # noqa: E402
+
+from app.services.objc_pool import pooled
+from app.services.watcher_pacing import Pacer
 
 
 def dry_run() -> bool:
@@ -445,6 +454,7 @@ def _log(entry: Dict[str, Any]) -> bool:
 
 
 # ------------------------------------------------------------------ one scan
+@pooled
 def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     """Find widgets in one tree, ask the AI review for the pick, press when
     allowed. ax/root are injectable for tests, in the FakeAX shape of the
@@ -552,6 +562,7 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     return entries
 
 
+@pooled
 def scan(ax=None, pid: Optional[int] = None) -> Dict[str, Any]:
     """One read of the Muse app's tree (the chat surface Xod already watches)."""
     ax = ax or _ax_api()
@@ -595,17 +606,26 @@ def status() -> Dict[str, Any]:
             "last": _state["last"], "error": _state.get("error")}
 
 
+_pacer = Pacer(BACKSTOP_SEC, MIN_SCAN_INTERVAL)
+
+
+def note_event() -> None:
+    """The Muse window changed (the card watcher's observer says so)."""
+    _pacer.note_event()
+
+
 async def _watch() -> None:
     _state["loop"] = asyncio.get_running_loop()
     while True:
         try:
-            if _core.enabled() and _core.active():
+            if _core.enabled() and _core.active() and _pacer.due():
+                _pacer.mark()
                 await asyncio.to_thread(scan)
                 _state["error"] = None
         except Exception as e:
             _state["error"] = f"Can't reach Muse chat options: {str(e)[:200]}"
             logger.warning(f"Muse option watcher: {e}")
-        await asyncio.sleep(BACKSTOP_SEC)
+        await asyncio.sleep(1)
 
 
 def _run_watcher_loop(ready: threading.Event) -> None:

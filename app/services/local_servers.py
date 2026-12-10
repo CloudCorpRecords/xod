@@ -211,6 +211,7 @@ async def stop(server: str, reason: str = "user_stop") -> Dict[str, Any]:
             try:
                 async with httpx.AsyncClient(timeout=30) as c:
                     await c.post(f"{llm_service.get_underkeel_native_base()}/api/models/unload", json={})
+                    llm_service.forget_underkeel_status()
             except Exception as e:
                 logger.warning(f"Underkeel unload on stop failed: {e}")
         # Deliberate: supervision leaves it off (no auto-start, no idle revival) until
