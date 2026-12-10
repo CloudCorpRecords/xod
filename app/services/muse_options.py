@@ -351,53 +351,87 @@ def _walk(ax, el, depth=0):
         yield from _walk(ax, c, depth + 1)
 
 
-def _subtree(ax, el, depth=0, out=None):
-    if out is None:
-        out = {"buttons": {}, "texts": []}
-    if depth > 12:
-        return out
-    role, label = _role(ax, el), _label(ax, el)
-    if role == "AXButton" and label:
-        out["buttons"].setdefault(label, el)
-    elif label and role in ("AXStaticText", "AXGroup", "AXDocument"):
-        out["texts"].append(label)
-    for c in _children(ax, el):
-        _subtree(ax, c, depth + 1, out)
-    return out
-
-
 def find_widgets(ax, root) -> List[Dict[str, Any]]:
     """Option widgets in a Muse chat tree: innermost containers with 2-6 sibling
     sentence-labelled buttons (none of them approval/navigation buttons) plus
-    question text that is not itself a button label."""
+    question text that is not itself a button label.
+
+    ONE walk (2026-12-10 leak round 2). The first version ran a fresh subtree
+    walk for every element in the tree, then re-walked candidates to drop
+    ancestors: on the real Muse tree that was tens of thousands of
+    cross-process attribute copies per scan, a median 2.83s scan, and about
+    1.65 MB a scan of native memory the autorelease pool does not reclaim
+    (a single pooled walk of the same tree measured flat). The rules are
+    unchanged, exactly: candidates are elements within depth 40, a
+    candidate sees buttons and texts within 12 levels below itself, in
+    document order, first button of a label wins. What changed is only how
+    often the tree is asked: every element is read once, each button and
+    text is handed up to the ancestors close enough to see it, and
+    innermost-only is decided from parent links already in hand."""
+    # elements, depths, parents in document order. Depth 52, not 40: a
+    # candidate at depth 40 still sees 12 levels below itself.
+    els, depths, parents = [], [], []
+    stack = [(root, 0, -1)]
+    while stack:
+        el, depth, parent = stack.pop()
+        if depth > 52:
+            continue
+        idx = len(els)
+        els.append(el); depths.append(depth); parents.append(parent)
+        kids = _children(ax, el) if depth < 52 else []
+        stack.extend((c, depth + 1, idx) for c in reversed(list(kids)))
+    buttons_at: List[Dict[str, Any]] = [{} for _ in els]
+    texts_at: List[List[str]] = [[] for _ in els]
+    for idx, el in enumerate(els):
+        role = _role(ax, el)
+        if role not in ("AXButton", "AXStaticText", "AXGroup", "AXDocument"):
+            continue          # no label copies for elements no rule can use
+        label = _label(ax, el)
+        if role == "AXButton" and label:
+            kind = buttons_at
+        elif label and role in ("AXStaticText", "AXGroup", "AXDocument"):
+            kind = texts_at
+        else:
+            continue
+        node = idx
+        for _ in range(13):            # itself plus the 12 ancestors that see it
+            if node < 0:
+                break
+            if kind is buttons_at:
+                buttons_at[node].setdefault(label, el)
+            else:
+                texts_at[node].append(label)
+            node = parents[node]
     candidates = []
-    for el, _depth in _walk(ax, root):
-        sub = _subtree(ax, el)
-        labels = list(sub["buttons"])
+    for idx, el in enumerate(els):
+        if depths[idx] > 40:
+            continue
+        buttons, texts = buttons_at[idx], texts_at[idx]
+        labels = list(buttons)
         if not (2 <= len(labels) <= MAX_OPTIONS):
             continue
         if any(l.casefold() in NOT_OPTION_LABELS for l in labels):
             continue
         if any(len(l.split()) < MIN_OPTION_WORDS and len(l) < 8 for l in labels):
             continue
-        qtexts = [t for t in sub["texts"] if t not in labels]
+        qtexts = [t for t in texts if t not in labels]
         if not qtexts:
             continue
         question = max(qtexts, key=len)
         if "?" not in question and not re.search(
                 r"\b(want|should|shall|which|pick|choose|prefer)\b", question, re.I):
             continue
-        candidates.append({"el": el, "question": " ".join(question.split()),
-                           "buttons": sub["buttons"], "style": _style_hint(ax, el)})
+        candidates.append({"idx": idx, "el": el, "question": " ".join(question.split()),
+                           "buttons": buttons, "style": _style_hint(ax, el)})
     # Innermost only: an ancestor contains the same buttons because its subtree does.
-    def contains(a, b):
-        return any(node is b for node, _ in _walk(ax, a))
-    widgets = []
+    shadowed = set()
     for c in candidates:
-        if any(o is not c and contains(c["el"], o["el"]) for o in candidates):
-            continue
-        widgets.append({k: c[k] for k in ("question", "buttons", "style")})
-    return widgets
+        node = parents[c["idx"]]
+        while node >= 0:
+            shadowed.add(node)
+            node = parents[node]
+    return [{k: c[k] for k in ("question", "buttons", "style")}
+            for c in candidates if c["idx"] not in shadowed]
 
 
 # ------------------------------------------------------------------ the record
@@ -595,6 +629,14 @@ def _task_running(task: Any) -> bool:
     return True
 
 
+def _shed() -> bool:
+    try:
+        from app.services import footprint
+        return footprint.shed("muse_options")
+    except Exception:
+        return False
+
+
 def status() -> Dict[str, Any]:
     return {"target": "chat_options", "label": "Muse chat options (AI review, most expansive)",
             "watching": _task_running(_state.get("task")),
@@ -603,10 +645,17 @@ def status() -> Dict[str, Any]:
             "policy": "AI review picks the most expansive option (authorizes the most work / "
                       "broadest scope); a failed or unclear review holds, never guesses",
             "reviews": dict(_state["reviews"]), "last_review": _state["last_review"],
-            "last": _state["last"], "error": _state.get("error")}
+            "last": _state["last"], "error": _state.get("error"),
+            "shed": _shed(), "shed_note": ("paused by the memory guardrail: the backend "
+                    "footprint grew over budget, so this watcher is off until it falls "
+                    "back or Xod restarts") if _shed() else None}
 
 
-_pacer = Pacer(BACKSTOP_SEC, MIN_SCAN_INTERVAL)
+# Settle pacing (leak round 2): a busy chat fires observer events about once a
+# second, so "an event happened" alone meant a full walk every minimum
+# interval all day. Now the tree must go quiet for a beat first; a tree that
+# never goes quiet is still looked at within the backstop.
+_pacer = Pacer(BACKSTOP_SEC, MIN_SCAN_INTERVAL, settle_sec=3.0, max_event_delay_sec=45.0)
 
 
 def note_event() -> None:
@@ -618,7 +667,7 @@ async def _watch() -> None:
     _state["loop"] = asyncio.get_running_loop()
     while True:
         try:
-            if _core.enabled() and _core.active() and _pacer.due():
+            if _core.enabled() and _core.active() and _pacer.due() and not _shed():
                 _pacer.mark()
                 await asyncio.to_thread(scan)
                 _state["error"] = None

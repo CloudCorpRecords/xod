@@ -138,6 +138,9 @@
       return `<div><b class="text-zinc-200">${esc(r.name)}</b>: ${job}${next}</div>`;
     }).join("");
     body.innerHTML = `<div>${L.handoff_on ? "On" : "Off (no repos watched)"}${L.auto_approve && L.auto_approve.on ? (L.auto_approve.mode === "away" ? " · auto-approve when you're away" : " · auto-approve on") : (L.auto_approve && L.auto_approve.paused_until ? " · auto-approve paused" : "")}${L.auto_approve && L.auto_approve.awake_held ? " · keeping the display awake" : ""}</div>`
+      + ((L.auto_approve && L.auto_approve.memory_guardrail && (L.auto_approve.memory_guardrail.shed || []).length)
+        ? `<div class="text-amber-300">Memory guardrail: Xod's backend grew over its budget, so ${esc((L.auto_approve.memory_guardrail.shed_labels || L.auto_approve.memory_guardrail.shed).join(", "))} ${L.auto_approve.memory_guardrail.shed.length > 1 ? "are" : "is"} paused until memory falls back. Restarting Xod hands the memory back and turns everything on again.</div>`
+        : "")
       + `<div>${usageLine(L.usage)}</div>` + rows;
     if (!modelsLoaded && L.models) {
       modelsLoaded = true;

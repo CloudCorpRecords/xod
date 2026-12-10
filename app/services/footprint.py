@@ -16,9 +16,12 @@ flat after, footprint about 2.0 GB total). The first check, a minute in, is
 the baseline. Then, every two minutes:
 
   +750 MB   warn, once per episode, in the log and in status()
-  +1.5 GB   shed the Grok Bot watcher (the most frequent tree walker)
+  +1.5 GB   shed the Grok Bot watcher AND the Muse chat-options watcher
+            (round 2: the 2026-12-10 soak proved options was the biggest
+            remaining leaker and this guardrail never shed it, so the slope
+            only halved when Grok Bot went)
   +2.5 GB   also shed Muse observer bursts (its 30s backstop still runs)
-  8 GB abs  shed both whatever the baseline was
+  8 GB abs  shed everything whatever the baseline was
 
 Shedding stops the growth; it cannot hand leaked memory back, which is why the
 pool fix is the real repair and this is the guardrail behind it. Watchers come
@@ -40,9 +43,13 @@ logger = logging.getLogger("xod.footprint")
 CHECK_EVERY_SEC = 120.0
 FIRST_CHECK_SEC = 60.0          # let startup allocations land before the baseline
 WARN_GROWTH = 750 * 1024 ** 2
-SHED_GROKBOT_GROWTH = 1536 * 1024 ** 2
+SHED_WATCHERS_GROWTH = 1536 * 1024 ** 2
+SHED_GROKBOT_GROWTH = SHED_WATCHERS_GROWTH   # old name, kept for readers
 SHED_BURSTS_GROWTH = 2560 * 1024 ** 2
 ABSOLUTE_SHED = 8 * 1024 ** 3
+
+_SHED_LABELS = {"grokbot": "Grok Bot cards", "muse_options": "Muse chat options",
+                "muse_bursts": "Muse card bursts (the slow backstop still runs)"}
 
 _state: Dict[str, Any] = {"baseline": None, "current": None, "checked_at": None,
                           "warned": False, "shed": set(), "task": None}
@@ -85,8 +92,8 @@ def evaluate(current: Optional[int], now: Optional[float] = None) -> Dict[str, A
         return status()
     growth = int(current) - int(_state["baseline"])
     shed = set()
-    if growth >= SHED_GROKBOT_GROWTH or current >= ABSOLUTE_SHED:
-        shed.add("grokbot")
+    if growth >= SHED_WATCHERS_GROWTH or current >= ABSOLUTE_SHED:
+        shed.update(("grokbot", "muse_options"))
     if growth >= SHED_BURSTS_GROWTH or current >= ABSOLUTE_SHED:
         shed.add("muse_bursts")
     if growth < WARN_GROWTH and current < ABSOLUTE_SHED:
@@ -120,7 +127,8 @@ def status() -> Dict[str, Any]:
     return {"baseline_bytes": base, "footprint_bytes": cur,
             "growth_bytes": (cur - base) if (base is not None and cur is not None) else None,
             "checked_at": _state.get("checked_at"), "warned": bool(_state.get("warned")),
-            "shed": sorted(_state.get("shed") or [])}
+            "shed": sorted(_state.get("shed") or []),
+            "shed_labels": [_SHED_LABELS.get(n, n) for n in sorted(_state.get("shed") or [])]}
 
 
 async def _loop() -> None:

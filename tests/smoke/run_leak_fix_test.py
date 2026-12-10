@@ -69,6 +69,20 @@ p.mark(now=1005.0)
 check("the walk answered the event", not p.due(now=1020.0))
 check("the backstop covers an event that never came", p.due(now=1050.0))
 
+q = Pacer(backstop_sec=45, min_interval_sec=10, settle_sec=3, max_event_delay_sec=45)
+q.mark(now=1000.0); q.note_event(now=1005.0)
+q.note_event(now=1010.0)
+check("settle: events inside the quiet beat keep holding the walk", not q.due(now=1012.0))
+check("settle: a quiet beat after the last event releases it", q.due(now=1013.0))
+r = Pacer(backstop_sec=300, min_interval_sec=10, settle_sec=3, max_event_delay_sec=45)
+r.mark(now=1000.0)
+for t in range(1001, 1047):
+    r.note_event(now=float(t))
+check("settle: still holding while the first change is inside its allowance",
+      not r.due(now=1045.0))
+check("settle: a tree that never goes quiet still gets looked at in bounds",
+      r.due(now=1046.0))
+
 from app.services import muse_app
 check("muse burst delay: settle beat when idle", muse_app._burst_delay(100.0, None) == muse_app.BURST_SETTLE)
 check("muse burst delay: the rest of the interval right after a scan",
@@ -205,15 +219,122 @@ check("ordinary growth sheds nothing", not fp.status()["shed"] and not fp.status
 fp.evaluate(2 * GB + 1 * GB, now=300.0)
 check("a gigabyte of growth warns", fp.status()["warned"] and not fp.status()["shed"])
 fp.evaluate(2 * GB + 2 * GB, now=400.0)
-check("more growth sheds the Grok Bot watcher first", fp.shed("grokbot") and not fp.shed("muse_bursts"))
+check("more growth sheds Grok Bot AND chat options (round 2: options was the "
+      "biggest leaker and was never shed)",
+      fp.shed("grokbot") and fp.shed("muse_options") and not fp.shed("muse_bursts"))
+check("shed state carries plain labels for the UI, not just log names",
+      "Muse chat options" in fp.status()["shed_labels"])
 fp.evaluate(2 * GB + 3 * GB, now=500.0)
 check("still growing also sheds Muse bursts (the backstop stays)",
       fp.shed("grokbot") and fp.shed("muse_bursts"))
 fp.evaluate(2 * GB + 100 * 1024 ** 2, now=600.0)
 check("back inside budget restores the watchers", not fp.status()["shed"] and not fp.status()["warned"])
 fp.evaluate(9 * GB, now=700.0)
-check("an absolute ceiling sheds both whatever the baseline", fp.shed("grokbot") and fp.shed("muse_bursts"))
+check("an absolute ceiling sheds everything whatever the baseline",
+      fp.shed("grokbot") and fp.shed("muse_options") and fp.shed("muse_bursts"))
 check("this process has a readable footprint", (fp.phys_footprint() or 0) > 0)
+
+print("L9b round 2: one walk, one snapshot, real-tree slope")
+class _El:
+    def __init__(self, role, label="", children=()):
+        self.role, self.label, self.children, self.parent = role, label, list(children), None
+        for c in self.children:
+            c.parent = self
+class _CountingAX:
+    def __init__(self, root): self.root, self.calls = root, 0
+    def trusted(self): return True
+    def create_app(self, pid): return self.root
+    def attr(self, el, name):
+        self.calls += 1
+        return {"AXParent": el.parent, "AXRole": el.role, "AXChildren": el.children}.get(
+            name, el.label if name in ("AXTitle", "AXDescription", "AXValue") else None)
+    def perform(self, el, action): return 0
+def _widget(q, *opts):
+    return _El("AXGroup", "", [_El("AXStaticText", q), *[_El("AXButton", o) for o in opts]])
+# A big chat: hundreds of message groups, two real widgets buried in it, one
+# wrapped in extra containers that see the same buttons (innermost must win).
+_msgs = [_El("AXGroup", "", [_El("AXStaticText", f"message number {i} with some words"),
+                             _El("AXButton", "Copy"), _El("AXButton", "Retry")])
+         for i in range(300)]
+_w1 = _widget("Want me to send those 7 queued DMs now?",
+              "Send the 7 queued DMs via the standing tab", "Keep building the list first")
+_w2 = _El("AXGroup", "", [_El("AXGroup", "", [_widget(
+    "Should I publish every finished tool today?",
+    "Publish every finished tool today", "Wait until tomorrow instead")])])
+_root = _El("AXApplication", "", [_El("AXWindow", "", _msgs[:150] + [_w1] + _msgs[150:] + [_w2])])
+_ax = _CountingAX(_root)
+_found = muse_options.find_widgets(_ax, _root)
+check("one walk finds both buried widgets, innermost only",
+      len(_found) == 2 and "queued DMs" in _found[0]["question"]
+      and "publish every" in _found[1]["question"]
+      and len(_found[0]["buttons"]) == 2, f"found={[f['question'] for f in _found]}")
+_els = 1 + 1 + 300 * 4 + 12
+check("the tree is asked about each element a few times, not once per ancestor",
+      _ax.calls < _els * 6, f"calls={_ax.calls} elements~{_els}")
+# Depth rule kept: buttons more than 12 levels below a container are not its.
+_deep = _widget("Want the deep one found at its own level?",
+                "Yes find the deep widget here", "No leave the deep widget alone")
+_nest = _deep
+for _ in range(20):
+    _nest = _El("AXGroup", "", [_nest])
+check("a widget 20 containers down is found once, at its own level",
+      len(muse_options.find_widgets(_CountingAX(_nest), _nest)) == 1)
+# Grok Bot snapshot: repeated finders cost one read; a press throws it away.
+_groot = _El("AXApplication", "", [_El("AXWindow", "", [
+    _El("AXGroup", "", [_El("AXStaticText", f"chat line {i}"), _El("AXStaticText", "some draft words here"), _El("AXButton", "Copy")])
+    for i in range(200)])])
+_gax = _CountingAX(_groot); _cached = grokbot_app._cached(_gax)
+for _ in range(3):
+    grokbot_app._find_prompts(_cached, _groot); grokbot_app._find_flips(_cached, _groot)
+    grokbot_app._find_shells(_cached, _groot, [])
+check("three rounds of Grok Bot finders read the tree about once",
+      _gax.calls < 802 * 8, f"calls={_gax.calls}")
+_groot.children[0].children[0].children[0].label = "Posted"
+check("the snapshot is a snapshot until an action", not grokbot_app._find_flips(_cached, _groot))
+_cached.perform(_groot, "AXPress")
+check("any press throws the snapshot away, so read-back is always real",
+      bool(grokbot_app._find_flips(_cached, _groot)))
+if sys.platform == "darwin":
+    # The regression the Finder tree was too small to catch: the ACTUAL scan
+    # paths on the ACTUAL large trees, slope per scan. Round 1 measured
+    # about 1.65 MB a scan (options) and 0.9 (Grok Bot) here.
+    from app.services.objc_pool import autorelease_pool as _pool
+    def _slope(fn, n=12):
+        for _ in range(2):
+            with _pool(): fn()
+        gc.collect(); a = fp.phys_footprint()
+        for _ in range(n):
+            with _pool(): fn()
+            gc.collect()
+        return (fp.phys_footprint() - a) / (1024 ** 2) / n
+    try:
+        _rax = muse_options._ax_api(); _pid = muse_app._muse_pid()
+    except Exception:
+        _rax, _pid = None, None
+    if _rax is not None and _pid and _rax.trusted():
+        with _pool():
+            _n = len(list(muse_options._walk(_rax, _rax.create_app(_pid))))
+        _s = _slope(lambda: muse_options.find_widgets(_rax, _rax.create_app(_pid)))
+        print(f"    real Muse tree {_n} elements, find_widgets {_s:+.3f} MB a scan")
+        check("find_widgets on the real large tree stays near flat",
+              _n < 300 or _s < 0.35, f"slope={_s:.3f} MB/scan elements={_n}")
+    else:
+        print("    (Muse app not running or not trusted here: real-tree options slope unmeasured)")
+    _gpid = grokbot_app._grokbot_pid() if _rax is not None else None
+    if _gpid and _rax.trusted():
+        def _gfind():
+            a = grokbot_app._cached(_rax); r = a.create_app(_gpid)
+            nodes = grokbot_app._find_card_nodes(a, r)
+            pr = grokbot_app._find_prompts(a, r); grokbot_app._find_secrets(a, r)
+            grokbot_app._find_flips(a, r); grokbot_app._find_shells(a, r, nodes)
+            grokbot_app._find_unpressables(a, r, nodes, pr)
+        _s = _slope(_gfind)
+        print(f"    real Grok Bot finders {_s:+.3f} MB a scan")
+        check("Grok Bot finders on the real tree stay near flat", _s < 0.25,
+              f"slope={_s:.3f} MB/scan")
+    else:
+        print("    (Grok Bot not running here: real-tree Grok Bot slope unmeasured)")
+
 
 print("L10 the leak regression: watcher work, pooled, flat footprint")
 if sys.platform != "darwin":

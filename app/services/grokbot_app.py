@@ -390,6 +390,63 @@ def _pick_grokbot_button(labels: List[str]) -> Optional[str]:
 
 
 # ------------------------------------------------------------------ reading the tree
+class _CachedAX:
+    """One scan's snapshot of the tree (2026-12-10 leak round 2).
+
+    The finders below each ask "what is in this container" for every element
+    in the tree (prompts, secrets, unpressables, flips, shells), and every
+    ask used to re-walk that container over cross-process attribute copies:
+    the same quadratic shape that leaked about 1.65 MB a scan in the chat
+    options watcher, measured here at about 0.9 MB a scan and a median 3.8s.
+    The rules in the finders are delicate and were earned card by card, so
+    they are not rewritten; instead one scan reads each element attribute
+    once and remembers subtree and card-parts answers, which turns the
+    repeated walks into dictionary lookups over a consistent snapshot.
+
+    Freshness is the whole risk, so it is handled in one place: ANY action
+    (perform, set_attr) throws the whole snapshot away. A press is therefore
+    always read back against the real tree, a dropdown opened by a press is
+    really re-read, and only the quiet stretches between actions are cached.
+    Element identity is the Python object: cached children lists hand back
+    the same objects, so the walk stays on one set of elements. A parent
+    fetched fresh is a new object and simply misses the cache, correct but
+    uncached, and there are only a handful of those climbs per scan."""
+
+    def __init__(self, ax):
+        self._ax = ax
+        self._attrs: Dict[Any, Any] = {}
+        self._subtrees: Dict[Any, Any] = {}
+        self._parts: Dict[Any, Any] = {}
+
+    def attr(self, el, name):
+        key = (id(el), name)
+        if key not in self._attrs:
+            self._attrs[key] = (el, self._ax.attr(el, name))   # el kept: no id reuse
+        return self._attrs[key][1]
+
+    def invalidate(self) -> None:
+        self._attrs.clear(); self._subtrees.clear(); self._parts.clear()
+
+    def perform(self, *args, **kwargs):
+        try:
+            return self._ax.perform(*args, **kwargs)
+        finally:
+            self.invalidate()
+
+    def set_attr(self, *args, **kwargs):
+        try:
+            return self._ax.set_attr(*args, **kwargs)
+        finally:
+            self.invalidate()
+
+    def __getattr__(self, name):
+        return getattr(self._ax, name)
+
+
+def _cached(ax):
+    return ax if isinstance(ax, _CachedAX) else _CachedAX(ax)
+
+
 def _label(ax, el) -> str:
     for name in ("AXTitle", "AXDescription", "AXValue"):
         value = ax.attr(el, name)
@@ -403,19 +460,35 @@ def _children(ax, el):
 
 
 def _subtree(ax, el, depth: int = 0, out: Optional[List] = None) -> List:
-    """Every element in el's subtree, in document order (el first)."""
+    """Every element in el's subtree, in document order (el first).
+    A top-level ask inside a cached scan is remembered (see _CachedAX);
+    callers get their own list, so nobody can mutate the snapshot."""
+    cache = getattr(ax, "_subtrees", None) if out is None and depth == 0 else None
+    if cache is not None and id(el) in cache:
+        return list(cache[id(el)][1])
+    result = _subtree_walk(ax, el, depth, out)
+    if cache is not None:
+        cache[id(el)] = (el, list(result))
+    return result
+
+
+def _subtree_walk(ax, el, depth: int = 0, out: Optional[List] = None) -> List:
     out = [] if out is None else out
     out.append(el)
     if depth > 48:
         return out
     for c in _children(ax, el):
-        _subtree(ax, c, depth + 1, out)
+        _subtree_walk(ax, c, depth + 1, out)
     return out
 
 
 def _card_parts(ax, node):
     """(texts, buttons-by-label) inside one candidate container, the
     card_info shape muse_app and the Partner walk both use."""
+    cache = getattr(ax, "_parts", None)
+    if cache is not None and id(node) in cache:
+        texts, buttons = cache[id(node)][1]
+        return list(texts), dict(buttons)
     texts, buttons = [], {}
     for el in _subtree(ax, node):
         role, label = str(ax.attr(el, "AXRole") or ""), _label(ax, el).strip()
@@ -423,6 +496,8 @@ def _card_parts(ax, node):
             buttons.setdefault(label, el)
         elif label and role == "AXStaticText":
             texts.append(label)
+    if cache is not None:
+        cache[id(node)] = (node, (list(texts), dict(buttons)))
     return texts, buttons
 
 
@@ -1346,6 +1421,7 @@ def _process_pending_verifies(ax, root) -> None:
     A flip found late still verifies; a card that never flipped
     inside the window escalates once. Runs on the own walk's
     passes, right after the tree scan."""
+    ax = _cached(ax)      # every pending card reads the same one snapshot
     now = time.time()
     for cid, att in list(_state["press_attempts"].items()):
         if cid in _state["verified_ids"]:
@@ -1722,6 +1798,7 @@ def scan_tree(ax, root, press: bool = True) -> List[Dict[str, Any]]:
     over, never a stop."""
     from app.services import grokbot_approvals as gate
     from app.services import muse_app as _core
+    ax = _cached(ax)      # one snapshot per scan; any press throws it away
     entries: List[Dict[str, Any]] = []
     nodes = _find_card_nodes(ax, root)
     sliders = _carousel_sliders(ax, root, nodes)
@@ -2557,6 +2634,14 @@ def _task_running(task: Any) -> bool:
         return True
 
 
+def _shed() -> bool:
+    try:
+        from app.services import footprint
+        return footprint.shed("grokbot")
+    except Exception:
+        return False
+
+
 def status() -> Dict[str, Any]:
     return {"target": "grokbot_app",
             "label": "Grok Bot cards (Bible's Post / Reply / Send, Xod presses)",
@@ -2592,10 +2677,16 @@ def status() -> Dict[str, Any]:
                       "never pressed), "
                       "and an app wedged on a stale session is "
                       "relaunched when wakes stop helping",
-            "last": _state["last"], "error": _state.get("error")}
+            "last": _state["last"], "error": _state.get("error"),
+            "shed": _shed(), "shed_note": ("paused by the memory guardrail: the backend "
+                    "footprint grew over budget, so this watcher is off until it falls "
+                    "back or Xod restarts") if _shed() else None}
 
 
-_pacer = Pacer(BACKSTOP_SEC, MIN_SCAN_INTERVAL)
+# Settle pacing (leak round 2): wait for the window to stop changing for a
+# beat, which is when a card has finished rendering; a window that never
+# goes quiet is still looked at within fifteen seconds of the first change.
+_pacer = Pacer(BACKSTOP_SEC, MIN_SCAN_INTERVAL, settle_sec=2.0, max_event_delay_sec=15.0)
 
 
 def _sync_observer(pid: Optional[int]) -> None:

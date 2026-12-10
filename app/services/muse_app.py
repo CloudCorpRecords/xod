@@ -299,6 +299,11 @@ def status() -> Dict[str, Any]:
     except Exception:
         out["review"] = None
     try:
+        from app.services import footprint
+        out["memory_guardrail"] = footprint.status()
+    except Exception:
+        out["memory_guardrail"] = None
+    try:
         from app.services import muse_escalate
         out["escalations"] = muse_escalate.status()
     except Exception:
