@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.90
+
+- **Hosts: cloud providers stand apart, and saved-key state is on the list (`app/services/hosts.py`, `app/static/js/hosts.js`)**: cloud providers in the Hosts list now carry a Cloud API badge that sets them apart from local devices, and every cloud row shows whether a key is saved for it. A provider with a saved key is switchable right from the list; Set active on a provider with no saved key is refused with a plain explanation and a route to Settings > Keys & providers, instead of failing later at request time. Local device rows are unchanged.
+
 ## 1.1.89
 
 - **Every answer can say what served it (telemetry slice 1: `app/services/telemetry.py`, `app/services/llm.py`, `app/main.py`, `app/static/js/telemetry.js`)**: each chat request now produces a local per-request record naming the serving device, engine and version, model and quant, token counts, prefill time, decode speed, time to first token, total time, and how the request finished. The record belongs to the user: it is stored only on this device (telemetry/requests.jsonl in the Xod data directory), is never uploaded anywhere, and holds no prompt or answer text. The chat shows a quiet served-by line under each answer (model, device, total time); click it to see the full record. Fields a provider cannot report are left empty rather than estimated. The Underkeel serve writes the same record in its own log directory and returns it in its responses, so the record describes what the engine actually did, not what the app asked for.
