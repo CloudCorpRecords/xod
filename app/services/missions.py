@@ -1833,6 +1833,22 @@ def list_missions(limit: int = 50) -> List[Dict[str, Any]]:
     return [get_mission(r["id"]) for r in rows]
 
 
+def mission_counts() -> Dict[str, int]:
+    """How many real (non-scratch) missions sit in each state the status line
+    cares about. The line refreshes every few seconds and used to pull the
+    full mission list (50 missions, every subtask, hundreds of KB, an N+1
+    of queries) just to count three states."""
+    c = _conn()
+    rows = c.execute("SELECT state, goal, origin FROM missions "
+                     "WHERE state IN ('planning', 'running', 'paused')").fetchall()
+    c.close()
+    out = {"planning": 0, "running": 0, "paused": 0}
+    for r in rows:
+        if not is_scratch_mission(r["goal"] or "", r["origin"] or "user"):
+            out[r["state"]] += 1
+    return out
+
+
 def list_subtasks(mission_id: str) -> List[Dict[str, Any]]:
     c = _conn()
     rows = c.execute("SELECT * FROM mission_subtasks WHERE mission_id = ? ORDER BY idx ASC",

@@ -1284,6 +1284,18 @@ html.xod-calm * {
   backdrop-filter: none !important;
   -webkit-backdrop-filter: none !important;
 }
+/* Every animation, not an allowlist: one infinite animation anywhere (a
+   Tailwind animate-pulse dot, a work spinner, a glow) keeps Chromium
+   producing frames at display rate and the GPU process compositing a
+   full retina window nobody is looking at. The named lists above missed
+   those, which is why calm still burned a quarter of a core in the GPU
+   process. Cosmetic only: everything resumes on the first interaction,
+   and a voice wave paused while unfocused is a wave nobody could see. */
+html.xod-calm *,
+html.xod-calm *::before,
+html.xod-calm *::after {
+  animation-play-state: paused !important;
+}
 
 /* Responsive mobile / iPad / laptop layout */
 .xod-topbar button { white-space: nowrap; }

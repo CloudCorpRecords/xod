@@ -796,6 +796,12 @@ async def list_missions():
     return {"missions": missions.list_missions()}
 
 
+@app.get("/api/missions/counts")
+async def missions_counts():
+    from app.services import missions
+    return missions.mission_counts()
+
+
 @app.get("/api/missions/{mission_id}")
 async def get_mission(mission_id: str):
     from app.services import missions
@@ -3520,10 +3526,13 @@ async def get_lmstudio_status():
     return status
 
 @app.get("/api/crew")
-async def crew_list():
-    """The Crew (services/crew.py): jobs Xod hands to coding agents (Muse, natively), their steps and what they ask."""
+async def crew_list(waiting: int = 0):
+    """The Crew (services/crew.py): jobs Xod hands to coding agents (Muse, natively), their steps and what they ask.
+    waiting=1 is the needs-your-OK chip's poll: only jobs waiting on you, not
+    the whole board (tens of KB) every four seconds."""
     from app.services import crew
-    return {"jobs": crew.jobs()}
+    jobs = crew.jobs(active_only=True) if waiting else crew.jobs()
+    return {"jobs": [j for j in jobs if j["status"] == "waiting"] if waiting else jobs}
 
 
 class CrewStart(BaseModel):

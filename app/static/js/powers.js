@@ -201,7 +201,10 @@
     const dt = Math.min(0.05, (t - last) / 1000);
     last = t;
     try { step(t, dt); } catch (e) { if (!F.warned) { F.warned = true; console.warn("Xod powers:", e); } }
-    requestAnimationFrame(tick);
+    // Vsync only while the familiar is out in a live window; an idle rAF loop
+    // keeps the GPU process compositing forever (see mascot.js frame()).
+    if (F.out && !document.hidden && !document.documentElement.classList.contains("xod-calm")) requestAnimationFrame(tick);
+    else setTimeout(tick, 250);
   }
 
   function step(t, dt) {

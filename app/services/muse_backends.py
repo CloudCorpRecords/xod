@@ -21,6 +21,7 @@ import logging
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Callable, List, Optional
 
 from app.services.objc_pool import autorelease_pool, pooled
@@ -175,10 +176,22 @@ class MacAX:
             return None
 
 
+PID_CACHE_SEC = 5.0
+_mac_pid_cache: dict = {"at": 0.0, "pid": None}
+
+
 def _mac_pid() -> Optional[int]:
+    """Muse's pid, cached a few seconds: the watcher tick asks every second
+    and each ask was a pgrep subprocess (~16 ms wall). A restarted Muse is
+    found within the cache window, well inside the 30 s backstop; a pid that
+    died inside the window fails its scan gracefully, as a dead pid always did."""
+    now = time.monotonic()
+    if now - _mac_pid_cache["at"] < PID_CACHE_SEC:
+        return _mac_pid_cache["pid"]
     r = subprocess.run(["pgrep", "-x", "Muse"], capture_output=True, text=True, timeout=5)
     pids = (r.stdout or "").split()
-    return int(pids[0]) if pids else None
+    _mac_pid_cache.update(at=now, pid=int(pids[0]) if pids else None)
+    return _mac_pid_cache["pid"]
 
 
 class MacObserver:

@@ -627,8 +627,14 @@
   let last = now();
   let lastPaint = 0;
   function frame() {
-    requestAnimationFrame(frame);
-    if (document.hidden) { last = now(); return; }
+    // Asking for vsync is itself the cost: an unconditional rAF loop keeps
+    // the compositor and GPU process producing frames at display rate even
+    // when the paint below is capped to once a second. Hidden or calm, check
+    // back on a plain timer instead (watchAgent clears calm within 250 ms of
+    // any interaction, so motion resumes inside one tick of this).
+    if (document.hidden) { last = now(); setTimeout(frame, 500); return; }
+    if (document.documentElement.classList.contains("xod-calm")) setTimeout(frame, 250);
+    else requestAnimationFrame(frame);
     const t = now();
     const dt = Math.min(0.05, (t - last) / 1000);
     last = t;

@@ -97,5 +97,5 @@
         <div class="text-zinc-500">Move the mouse to take over.</div></div>
       <button data-desktop-stop class="px-2 py-1 rounded-md text-red-300 bg-red-500/10 hover:bg-red-500/20 shrink-0">Stop</button>`;
   }
-  setInterval(() => { if (window.enabledPacks && window.enabledPacks.has("desktop-control")) watch(); }, 1500);
+  setInterval(() => { if (!document.hidden && window.enabledPacks && window.enabledPacks.has("desktop-control")) watch(); }, 1500);
 })();

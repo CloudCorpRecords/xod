@@ -166,6 +166,7 @@
   }
 
   async function refresh() {
+    if (document.hidden) return;
     try {
       const res = await fetch(`/api/system/resources?sort=${_sort}`);
       if (!res.ok) return;
@@ -177,7 +178,7 @@
 
   function _schedule() {
     if (_timer) clearInterval(_timer);
-    _timer = setInterval(refresh, _open ? 2500 : 5000);
+    _timer = setInterval(refresh, _open ? 2500 : 15000);   // closed, the pill only needs to be roughly fresh; each poll walks the process table and probes three engines
   }
 
   function toggle(ev) {

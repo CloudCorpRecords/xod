@@ -242,13 +242,30 @@ def _win_locked() -> Optional[bool]:
         return None
 
 
+LOCK_CACHE_SEC = 5.0
+_lock_cache: Dict[str, Any] = {"at": 0.0, "value": None}
+
+
 def is_locked() -> Optional[bool]:
-    """True/False when the OS will say, None when it can't be told from here."""
+    """True/False when the OS will say, None when it can't be told from here.
+
+    Cached for a few seconds: on a Mac this spawns ioreg and parses a ~200 KB
+    plist (measured 38 ms wall, 9 ms of backend CPU, plus the ioreg child),
+    and status() is reached twice a second from the watcher's sync_crew tick
+    alone, so an uncached read burned a steady slice of a core forever just
+    to rebuild a dict nobody looked at. Five seconds of lock-state lag is
+    invisible next to the away window it feeds (minutes)."""
+    now = time.monotonic()
+    if now - _lock_cache["at"] < LOCK_CACHE_SEC:
+        return _lock_cache["value"]
     if sys.platform == "darwin":
-        return _mac_locked()
-    if sys.platform == "win32":
-        return _win_locked()
-    return None
+        value = _mac_locked()
+    elif sys.platform == "win32":
+        value = _win_locked()
+    else:
+        value = None
+    _lock_cache.update(at=now, value=value)
+    return value
 
 
 @pooled

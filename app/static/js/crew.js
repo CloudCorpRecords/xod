@@ -448,8 +448,9 @@
 
   // Anywhere in the app: a chip when an agent is waiting for your OK.
   const watch = createRefreshGate(async (isCurrent) => {
+    if (document.hidden) return;   // nobody can see the chip; the tray still counts
     if (window.enabledPacks && !window.enabledPacks.has("cli-agents")) return;
-    const d = await api("/api/crew");
+    const d = await api("/api/crew?waiting=1");
     if (!isCurrent() || !d.jobs) return;
     const waiting = (d.jobs || []).filter((j) => j.status === "waiting");
     if (!waiting.length) { if (chip) chip.classList.add("hidden"); return; }

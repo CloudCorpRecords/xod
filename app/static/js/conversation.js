@@ -791,10 +791,13 @@
   // While Xod talks, the rings follow its voice instead.
   (function voiceRings() {
     const tick = () => {
-      if (dock && C.active && (C.state === "speaking" || C.state === "thinking") && window.XodSpeech && XodSpeech.audioPlaying()) {
+      const live = dock && C.active && (C.state === "speaking" || C.state === "thinking");
+      if (live && window.XodSpeech && XodSpeech.audioPlaying()) {
         dock.style.setProperty("--lvl", clamp(XodSpeech.level() * 9, 0, 1).toFixed(3));
       }
-      requestAnimationFrame(tick);
+      // Vsync only mid-conversation; idle, this loop alone kept frames coming.
+      if (live && !document.hidden) requestAnimationFrame(tick);
+      else setTimeout(tick, 250);
     };
     requestAnimationFrame(tick);
   })();

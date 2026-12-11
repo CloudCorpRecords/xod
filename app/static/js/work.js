@@ -139,20 +139,19 @@
   let lastStatusFetch = 0;
   async function refreshStatusLine(force) {
     const now = Date.now();
-    if (!force && now - lastStatusFetch < 4000) return;
+    if (!force && (document.hidden || now - lastStatusFetch < 4000)) return;   // a hidden window shows no line
     lastStatusFetch = now;
     const line = $("xodStatusText");
     if (!line) return;
     try {
-      const [counts, ms, su] = await Promise.all([api("/api/tasks/counts"), api("/api/missions"), api("/api/setup").catch(() => null)]);
-      const missions = (Array.isArray(ms.missions) ? ms.missions : []).filter((m) => !m.scratch);
+      const [counts, ms, su] = await Promise.all([api("/api/tasks/counts"), api("/api/missions/counts").catch(() => ({})), api("/api/setup").catch(() => null)]);
+      const mc = ms || {};   // counts only: the full mission list was hundreds of KB every refresh
       // A brain problem (the picked model isn't loaded, the engine is off)
       // needs the user exactly like a waiting task does: "All good" must
       // never stand while it exists.
       const brainProblem = su && su.brain && su.brain.state !== "ready" && su.brain.problem ? su.brain.problem : null;
-      const needs = (counts.waiting || 0) + missions.filter((m) => m.state === "paused").length + (brainProblem ? 1 : 0);
-      const working = (counts.working || 0) + (counts.queued || 0)
-        + missions.filter((m) => m.state === "planning" || m.state === "running").length;
+      const needs = (counts.waiting || 0) + (mc.paused || 0) + (brainProblem ? 1 : 0);
+      const working = (counts.working || 0) + (counts.queued || 0) + (mc.planning || 0) + (mc.running || 0);
       window.__xodStatus = { needsYou: needs, working };
       line.textContent = WorkRouter.statusLineText({ needsYou: needs, working });
       const dot = $("xodStatusDot");
