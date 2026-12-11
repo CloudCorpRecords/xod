@@ -89,7 +89,10 @@ logger = logging.getLogger("xod.muse_options")
 # MIN_SCAN_INTERVAL apart, and this backstop covers a missed event. A chat option
 # widget is not a seconds-critical card: worst case it waits 45s instead of 5s.
 BACKSTOP_SEC = 45.0
-MIN_SCAN_INTERVAL = 10.0
+MIN_SCAN_INTERVAL = 30.0   # round 2 soak: at 10s a merely busy chat still
+# walked about four times a minute, and one real-tree walk costs about 0.14 MB
+# of native memory no pool reclaims. A widget is not a seconds-critical card;
+# half a minute between looks is inside the 45s backstop already accepted.
 MIN_OPTION_WORDS = 2
 MAX_OPTIONS = 6
 REVIEW_TIMEOUT_S = 60.0     # the model call itself
