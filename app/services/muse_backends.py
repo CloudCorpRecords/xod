@@ -30,6 +30,107 @@ logger = logging.getLogger("xod.muse_backends")
 
 # ------------------------------------------------------------------ macOS (Accessibility)
 
+# Text attributes are copied WITHOUT PyObjC, and the copy is released.
+#
+# Why (2026-12-10 leak round 3, measured on the real Muse tree):
+# AXUIElementCopyAttributeValue hands the caller a +1 CoreFoundation object
+# (the Copy rule). Through PyObjC, elements and arrays come back wrapped and
+# owned -- a children/role walk of the 787-element tree measured exactly
+# flat, 200 walks running -- but a CFString comes back as a Python unicode
+# and the +1 original is never released. Reading the tree's labels alone
+# (about 63,000 characters) leaked 0.124 MB a walk, linear, no plateau, and
+# malloc pressure relief returned nothing: live strings, not fragmentation.
+# The controlled proof: 500 copies of one 2,079-character AXValue leaked
+# 2.515 MB through PyObjC and 2.515 MB through ctypes with the release
+# deliberately omitted, and stayed flat through ctypes with CFRelease. An
+# autorelease pool cannot fix this -- a +1 copy was never autoreleased --
+# which is why rounds 1 and 2 (pools, one walk, pacing) shrank the leak in
+# proportion to the text read but never flattened it.
+#
+# So a text attribute is copied with ctypes, decoded, and CFReleased in the
+# same breath. Anything that is not a CFString (a slider's numeric AXValue,
+# a checkbox's number) is released and re-read through PyObjC exactly as
+# before, so no caller sees a different type. If the ctypes route is
+# unavailable for any reason, PyObjC answers as it always did: a watcher
+# that leaks slowly still beats a watcher that cannot read.
+AX_TEXT_ATTRS = frozenset({
+    "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue",
+    "AXPlaceholderValue", "AXHelp", "AXStyle", "AXIdentifier", "AXLabel",
+})
+_cf_ax = None          # (CoreFoundation, ApplicationServices) or False
+_cf_ax_lock = threading.Lock()
+_cf_attr_names = {}    # attr name -> CFString kept for the process (a handful)
+
+
+def _cf_ax_libs():
+    global _cf_ax
+    if _cf_ax is None:
+        with _cf_ax_lock:
+            if _cf_ax is None:
+                try:
+                    import ctypes
+                    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+                    svc = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+                    cf.CFRelease.argtypes = [ctypes.c_void_p]
+                    cf.CFGetTypeID.restype = ctypes.c_ulong
+                    cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+                    cf.CFStringGetTypeID.restype = ctypes.c_ulong
+                    cf.CFStringGetLength.restype = ctypes.c_long
+                    cf.CFStringGetLength.argtypes = [ctypes.c_void_p]
+                    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+                    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+                    svc.AXUIElementCopyAttributeValue.restype = ctypes.c_int
+                    svc.AXUIElementCopyAttributeValue.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+                    _cf_ax = (cf, svc)
+                except Exception:
+                    _cf_ax = False
+    return _cf_ax or None
+
+
+def ax_copy_text(el, name):
+    """(handled, value) for one text attribute of a real AX element.
+
+    handled=True means the answer is final: the string, or None when the
+    element has no such attribute. handled=False means the caller should
+    ask PyObjC (the value is not text, or this route is unavailable)."""
+    libs = _cf_ax_libs()
+    if libs is None or sys.platform != "darwin":
+        return False, None
+    cf, svc = libs
+    try:
+        import ctypes
+
+        import objc
+        ptr = objc.pyobjc_id(el)
+    except Exception:
+        return False, None
+    with _cf_ax_lock:
+        cf_name = _cf_attr_names.get(name)
+        if cf_name is None:
+            cf_name = cf.CFStringCreateWithCString(None, name.encode(), 0x08000100)  # UTF-8
+            _cf_attr_names[name] = cf_name
+    out = ctypes.c_void_p()
+    err = svc.AXUIElementCopyAttributeValue(ptr, cf_name, ctypes.byref(out))
+    if err != 0 or not out.value:
+        return True, None
+    try:
+        if cf.CFGetTypeID(out) != cf.CFStringGetTypeID():
+            return False, None     # a number, a bool, a value object: PyObjC's job
+        n = cf.CFStringGetLength(out)
+        if n <= 0:
+            return True, ""
+
+        class _CFRange(ctypes.Structure):
+            _fields_ = [("location", ctypes.c_long), ("length", ctypes.c_long)]
+        cf.CFStringGetCharacters.argtypes = [ctypes.c_void_p, _CFRange, ctypes.c_void_p]
+        buf = ctypes.create_string_buffer(n * 2)
+        cf.CFStringGetCharacters(out, _CFRange(0, n), buf)
+        return True, buf.raw.decode("utf-16-le", "replace")
+    finally:
+        cf.CFRelease(out)          # the +1 copy, released in the same breath
+
+
 class MacAX:
     """The slice of ApplicationServices used here, so tests can stand in a fake tree."""
 
@@ -53,6 +154,10 @@ class MacAX:
         return app
 
     def attr(self, el, name):
+        if name in AX_TEXT_ATTRS:
+            handled, value = ax_copy_text(el, name)
+            if handled:
+                return value
         err, value = self._copy(el, name, None)
         return value if err == 0 else None
 

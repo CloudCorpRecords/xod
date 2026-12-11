@@ -1084,6 +1084,14 @@ def _screenshot() -> Tuple[Any, float]:
 def _ax(el: Any, attr: str) -> Any:
     import ApplicationServices as AS
     try:
+        # Text goes through the released-copy route (muse_backends.py):
+        # through PyObjC every AX string copy leaks its +1 original, and a
+        # desktop walk reads a window's worth of labels a look.
+        from app.services.muse_backends import AX_TEXT_ATTRS, ax_copy_text
+        if attr in AX_TEXT_ATTRS:
+            handled, val = ax_copy_text(el, attr)
+            if handled:
+                return val
         err, val = AS.AXUIElementCopyAttributeValue(el, attr, None)
         return val if err == 0 else None
     except Exception:

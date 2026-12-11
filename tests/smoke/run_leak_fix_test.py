@@ -336,6 +336,55 @@ if sys.platform == "darwin":
         print("    (Grok Bot not running here: real-tree Grok Bot slope unmeasured)")
 
 
+print("L9c round 3: an AX string copy is released, not leaked")
+if sys.platform != "darwin":
+    check("off macOS there are no CoreFoundation string copies", True)
+else:
+    # The root cause rounds 1 and 2 were pacing around: through PyObjC,
+    # AXUIElementCopyAttributeValue returns a CFString as Python unicode
+    # and never releases the +1 original, so every label a watcher read
+    # stayed in the process (measured: 500 copies of one 2,079-character
+    # AXValue leaked 2.515 MB through PyObjC, 2.515 MB through ctypes with
+    # the release omitted, flat with CFRelease). Copy the longest real
+    # label in the tree enough times to leak megabytes the old way.
+    from app.services.objc_pool import autorelease_pool as _pool3
+    try:
+        _ax3 = muse_options._ax_api(); _pid3 = muse_app._muse_pid()
+    except Exception:
+        _ax3, _pid3 = None, None
+    _long = None
+    if _ax3 is not None and _pid3 and _ax3.trusted():
+        with _pool3():
+            for _el, _d in muse_options._walk(_ax3, _ax3.create_app(_pid3)):
+                for _name in ("AXTitle", "AXDescription", "AXValue"):
+                    _v = _ax3.attr(_el, _name)
+                    if isinstance(_v, str) and (_long is None or len(_v) > _long[0]):
+                        _long = (len(_v), _el, _name)
+                    if _v:
+                        break
+    if _long and _long[0] >= 100:
+        _n_chars, _el, _name = _long
+        _copies = min(20000, max(500, 2000000 // _n_chars))
+        with _pool3():
+            for _ in range(50):
+                _ax3.attr(_el, _name)
+        gc.collect(); _a = fp.phys_footprint()
+        with _pool3():
+            for _ in range(_copies):
+                _ax3.attr(_el, _name)
+        gc.collect(); _growth = (fp.phys_footprint() - _a) / (1024 ** 2)
+        print(f"    {_copies} copies of a {_n_chars}-character {_name}: {_growth:+.2f} MB")
+        check("thousands of AX string copies leave the footprint flat",
+              _growth < 1.5, f"growth={_growth:.2f} MB copies={_copies} chars={_n_chars}")
+        # The released route answers exactly what PyObjC answered.
+        import ApplicationServices as _AS
+        _err, _old = _AS.AXUIElementCopyAttributeValue(_el, _name, None)
+        check("the released text route returns the same string PyObjC did",
+              _err == 0 and _ax3.attr(_el, _name) == str(_old))
+    else:
+        print("    (no long real label here: string-copy slope unmeasured)")
+
+
 print("L10 the leak regression: watcher work, pooled, flat footprint")
 if sys.platform != "darwin":
     check("off macOS there is no PyObjC to leak (the pool is a no-op)", True)
@@ -379,7 +428,11 @@ else:
                 _batch()
             gc.collect()
         readings["pooled"] = fp.phys_footprint()
-        for _ in range(4):
+        # Eight rounds, not four (round 3): the AX text in the batch no
+        # longer leaks pooled OR unpooled -- the copy is released outright
+        # -- so the unpooled signal is NSWorkspace/Quartz alone and needs
+        # the rounds to clear the same threshold honestly.
+        for _ in range(8):
             _batch()                       # the old way, to prove the batch can leak
             gc.collect()
         readings["unpooled"] = fp.phys_footprint()
@@ -389,7 +442,7 @@ else:
     pooled_growth = (readings["pooled"] - readings["start"]) / MB
     unpooled_growth = (readings["unpooled"] - readings["pooled"]) / MB
     print(f"    real AX walk included: {bool(have_ax and finder)}; "
-          f"8 pooled rounds {pooled_growth:+.1f} MB, 4 unpooled rounds {unpooled_growth:+.1f} MB")
+          f"8 pooled rounds {pooled_growth:+.1f} MB, 8 unpooled rounds {unpooled_growth:+.1f} MB")
     check("eight pooled rounds of watcher work leave the footprint flat",
           pooled_growth < 6.0, f"growth={pooled_growth:.1f} MB")
     check("the same work unpooled leaks, so the flat line means something",
