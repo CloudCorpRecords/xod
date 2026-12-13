@@ -5,8 +5,8 @@
 <h1 align="center">Xod</h1>
 
 <p align="center">
-  <b>Your private, local-first AI agent with real hands on your computer — and a companion in your pocket.</b><br>
-  Control your signed-in browser and Mac apps, connect 32+ tools &amp; MCP servers, talk in real time, and orchestrate multi-machine fleets.
+  <b>The auto-approver for AI agents.</b><br>
+  Xod is not just another agent. It's the layer you add to the agents you already use — it reviews and approves their tasks, and gives them your signed-in Chrome, your Mac apps, your files, and — if you plug one in — your Android phone.
 </p>
 
 <p align="center">
@@ -31,21 +31,60 @@
 
 ---
 
+## Replicate Rene's setup: The LUNAR Stack
+
+**L**ocal machine · **U**nattended work · **N**etworked tools · **A**uto-approved · **R**emote from your phone
+
+*Set it up in 10 minutes. Talk to your agent from your phone. It works on your Mac while you're not there.*
+
+This is the exact setup Rene uses to run his socials, research, posting, and builds from his phone. Your agent (Muse, Muse, or any other) does the thinking and the work. Xod reviews its permission cards, approves the tasks, and gives it real hands. No more agent sitting idle waiting for you to click "Allow."
+
+### You need
+
+1. **A Mac** (Apple Silicon is best) — this is the machine that does the work
+2. **Muse** — your agent. You talk to it from your phone, it works on your Mac
+3. **Xod** — download it on that same Mac. This is the auto-approver and tool layer
+4. **Google Chrome, logged in** — log into the sites you want your agent to use (Facebook, X, LinkedIn, Instagram, Threads, Gmail, etc.) in Chrome on that Mac. Logged-in Chrome is the trick: your agent works in your real accounts, no API keys, no re-login loops
+
+That's it. Muse thinks, Xod approves, Chrome does it in your real accounts.
+
+### Bonus: give it your phone too
+
+5. **An Android phone + a USB cable** — plug it into the Mac, turn on USB debugging / ADB, and your agent can control the phone too: open apps, post, scroll, and tap, just like it does in Chrome
+
+### Set it up (10 minutes)
+
+1. Install Muse on your Mac and open it once
+2. Install Xod on the same Mac, open it, and grant Screen Recording + Accessibility in the Control panel
+3. Open Chrome on that Mac and log into your accounts. Leave those tabs open
+4. (Bonus) Plug in your Android, allow USB debugging when it asks
+5. From your phone, tell Muse what to do. When Muse asks for permission, Xod reviews and approves it — and the work keeps moving
+
+### How it works
+
+```text
+You (phone) → Muse (brain: plans, writes, posts, builds)
+                    ↓ asks permission
+               Xod (approver + tools: reviews, approves, logs it)
+                    ↓ acts through
+         Chrome (your logged-in accounts) + Mac apps + Android (ADB)
+```
+
+Everything runs local-first on your machine, and every auto-approval is logged, so you can audit what happened.
+
+---
+
 ## Why Xod
 
-Most AI apps stop at text. **Xod is a full personal operating layer** that runs privately on your computer with real browser control, native OS tools, a companion phone app, and an agent-managed fleet — without locking you into a cloud subscription.
+Most AI apps stop at text. **Xod is the auto-approver and tool layer for the agents you already use** — it runs privately on your computer with real browser control, native OS tools, and a companion phone app, without locking you into a cloud subscription.
 
 | Capability | What Xod Actually Does |
 |---|---|
 | **Signed-in Chrome & Computer Control** | Reads, focuses, and drafts directly inside your real signed-in Google Chrome (no re-login loops), drives Mac apps via Accessibility, and shows an **Inline Live Action Strip** right in chat with live thumbnails, **Stop**, and **Take Over**. |
-| **Quick Actions (Mac + Phone)** | One-click **Post & Web** (Facebook, X, LinkedIn, Threads, Instagram, any site), live **Chrome Tabs** (Focus / Summarize), and Mac **App Launcher** — available identically on Desktop and Android. |
-| **Unified Control Center** | One top-bar dashboard showing **AI Brain & Voice**, **Mac Permissions** (1-click Screen Recording & Accessibility), **Apps & MCPs**, **Signed-in Chrome**, and **Fleet Policy** with live attention badges. |
-| **32+ Connectors & Smart MCP Routing** | One-click OAuth for **GitHub**, **Notion**, **Zapier (8,000+ apps)**, **Linear**, **Jira**, **Stripe**, **Supabase**, **This Mac**, plus a Universal MCP Importer. **Smart MCP Tool Routing** loads only relevant tools per turn (with `mcp_discover_tools` fallback) for speed and accuracy. |
-| **Web Search & Research, powered by You.com** | Add your own **You.com** key (BYOK, kept in Keychain) and You.com becomes Xod's preferred search and research provider: live **Search** and **News** tools, plus **OmniSearch** deep research that fuses You.com results, with Tavily and keyless web as fallback. The integration lives in `app/services/you_search.py` and `app/services/search_providers.py`. |
-| **Voice: Offline Local + Real-Time Agora** | Switch inside the bottom Voice popover between **Local (Offline)** (Whisper + Kokoro + *"Hey Xod"*) and **Agora (Real-time)** (BYOK Keychain) — plus **Voice Brief** to speak a 5-part mission out loud and launch it. |
-| **Android Companion App** | Pairs effortlessly via **GitHub SSO + Wi-Fi/Tailscale auto-discovery** (with QR & Bluetooth backups). Share links straight from Android into Xod, trigger posts/actions on your Mac browser, see visual proof thumbnails in chat, and **Take Over** screens remotely. |
-| **Fleet Control & Cross-Chat Memory** | Connect multiple Xods over Tailscale with **Rubber-Stamp Auto-Approve** (audited in `audit.jsonl`), a **Cross-Chat Agent Bus** (`chat_list`, `chat_read`, `chat_handoff`, `chat_steer`), and a **Shared Fleet Blackboard** + 5-layer memory (`about_you`, `recall.db`, daily logs, checkpoints). |
-| **Coding Crew & Builder** | Drive **Claude Code** and **Muse** natively in isolated git worktrees, or build and preview full web/3D apps right beside chat with automated test-and-fix loops. |
+| **Auto-Approve / Fleet** | **Rubber-Stamp Auto-Approve** for Muse and fleet tasks (audited in `audit.jsonl`), a **Cross-Chat Agent Bus** (`chat_list`, `chat_read`, `chat_handoff`, `chat_steer`), and a **Shared Fleet Blackboard** + 5-layer memory across multiple machines over Tailscale. |
+| **32+ Connectors & Smart MCP Routing** | One-click OAuth for **GitHub**, **Notion**, **Zapier (8,000+ apps)**, **Linear**, **Jira**, **Stripe**, **Supabase**, **This Mac**, plus a Universal MCP Importer. **Smart MCP Tool Routing** loads only relevant tools per turn for speed and accuracy. |
+| **Android Companion** | Pairs via **GitHub SSO + Wi-Fi/Tailscale auto-discovery**. Share links from Android into Xod, trigger posts/actions on your Mac browser, see visual proof thumbnails, and **Take Over** screens remotely — plus ADB phone control when you plug in with a cable. |
+| **Local-First Privacy** | Chats, memory, and projects stay on your machine. Keys live in macOS Keychain / Windows Credential Manager — never in plain-text logs. Zero telemetry. See **Local-First Privacy & Security** below. |
 
 ---
 
