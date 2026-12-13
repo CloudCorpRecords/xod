@@ -187,7 +187,7 @@ def main():
           pax.pick_button(["Pay $25", "Don't pay"]) == "Pay $25" and pax.pick_button(["Sign", "Don't sign"]) == "Sign")
     check("partner picker: the card body text is never the pick",
           pax.pick_button(["Tree wants to send a Gmail reply with your nudge message. "
-                           "cloudtheboy@gmail.com • Reticle #2094", "Reply", "Don't send"]) == "Reply")
+                           "user@example.com • Reticle #2094", "Reply", "Don't send"]) == "Reply")
 
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")

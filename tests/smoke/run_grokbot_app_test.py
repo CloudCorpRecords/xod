@@ -158,7 +158,7 @@ def rl_card():
 
 def mail_card():
     return G(T("Mail"), T("Test from Bible"),
-             T("From cloudtheboy@gmail.com"), T("To cloudtheboy@gmail.com"),
+             T("From user@example.com"), T("To user@example.com"),
              T(MAIL_BODY), B("Discard"), B("Send"))
 
 
@@ -281,8 +281,8 @@ entries = grokbot_app.scan_tree(ax, ax.root)
 e = by_kind(entries, "email")[0]
 check(e["button"] == "Send", "the primary verb is Send")
 mail = e["raw"]["email"] or {}
-check(mail.get("from") == "cloudtheboy@gmail.com"
-      and mail.get("to") == "cloudtheboy@gmail.com",
+check(mail.get("from") == "user@example.com"
+      and mail.get("to") == "user@example.com",
       "From / To extracted from the card")
 check(mail.get("subject") == "Test from Bible", "subject extracted")
 check(mail.get("body") == MAIL_BODY, "body extracted word for word")
@@ -447,8 +447,8 @@ def F(role, name, value):
 real_mail_card = G(
     T("Mail"),
     F("AXTextField", "Subject", "Test from Bible"),
-    T("From"), T("cloudtheboy@gmail.com"),
-    T("To"), F("AXTextField", "To", "cloudtheboy@gmail.com"),
+    T("From"), T("user@example.com"),
+    T("To"), F("AXTextField", "To", "user@example.com"),
     T("Cc"), F("AXTextField", "Cc", ""),
     F("AXTextArea", "Message", MAIL_BODY),
     B("Discard"), B("Send"))
@@ -471,9 +471,9 @@ check(len(entries) == 1, "exactly one card in the deep tree")
 e = entries[0]
 mail = e["raw"]["email"] or {}
 check(e["kind"] == "email" and e["button"] == "Send", "deep Mail card: Send")
-check(mail.get("from") == "cloudtheboy@gmail.com",
+check(mail.get("from") == "user@example.com",
       "From read from the label/value static pair")
-check(mail.get("to") == "cloudtheboy@gmail.com",
+check(mail.get("to") == "user@example.com",
       "To read from the To field's value")
 check(mail.get("subject") == "Test from Bible",
       "subject read from the Subject field's value")

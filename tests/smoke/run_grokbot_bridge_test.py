@@ -9,7 +9,7 @@ bound at the bridge's _mail_send_fn seam; X cards to Grok's queue
 only) -> destination read-back before anything counts as done.
 
 Fixtures mirror the screenshots: the Mail test card (From/To
-cloudtheboy@gmail.com, subject "Test from Bible", the exact body
+user@example.com, subject "Test from Bible", the exact body
 Bible drafted) and the Sebastian Raschka RSI reply card. The mail
 executor and both read-backs are injected fakes: nothing sends,
 nothing posts, anywhere.
@@ -44,8 +44,8 @@ from app.services.storage import set_setting  # noqa: E402
 EMAIL_BODY = ("Hey, this is a test email from Bible to check the "
               "approval card.\n\nIf you're reading this in your inbox, "
               "pressing Send worked.\n\n- Cloud")
-EMAIL_PAYLOAD = {"kind": "email", "from": "cloudtheboy@gmail.com",
-                 "to": "cloudtheboy@gmail.com", "subject": "Test from Bible",
+EMAIL_PAYLOAD = {"kind": "email", "from": "user@example.com",
+                 "to": "user@example.com", "subject": "Test from Bible",
                  "body": EMAIL_BODY}
 RASCHKA_PAYLOAD = {
     "kind": "x_reply", "thread_id": "thread-bridge-rsi",
@@ -87,8 +87,8 @@ print("== email card intake (the 'Test from Bible' card, made real) ==")
 br = b.Bridge()
 rendered = br.submit(dict(EMAIL_PAYLOAD))
 check("email card renders From/To/Subject/Body exactly",
-      rendered["mail"] == {"from": "cloudtheboy@gmail.com",
-                           "to": ["cloudtheboy@gmail.com"],
+      rendered["mail"] == {"from": "user@example.com",
+                           "to": ["user@example.com"],
                            "subject": "Test from Bible", "body": EMAIL_BODY})
 check("email card buttons are Send + Discard",
       rendered["buttons"] == ["Send", "Discard"])
@@ -102,7 +102,7 @@ email_id = rendered["card_id"]
 print("== email approve dispatches through the real mail seam, exact ==")
 out = asyncio.run(br.decide(email_id, approve=True))
 check("executor called once, with the exact To / Body / Subject",
-      len(mail_calls) == 1 and mail_calls[0]["to"] == ["cloudtheboy@gmail.com"]
+      len(mail_calls) == 1 and mail_calls[0]["to"] == ["user@example.com"]
       and mail_calls[0]["text"] == EMAIL_BODY
       and mail_calls[0]["subject"] == "Test from Bible")
 check("read-back of the sent message marks the card verified (done)",

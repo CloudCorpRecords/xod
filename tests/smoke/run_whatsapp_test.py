@@ -56,7 +56,7 @@ LIST_SCREEN = """App: WhatsApp
 [2] ImageButton "Search" @950,150
 [3] TextView "Mama" @400,350
 [4] TextView "Robin Taylor" @420,520
-[5] TextView "Aysha Medlin" @430,690"""
+[5] TextView "Priya Sharma" @430,690"""
 
 SEARCH_SCREEN = """App: WhatsApp
 [1] EditText "Search..." @480,150
@@ -161,8 +161,8 @@ async def main():
     check("one partial match resolves to its row", kind == "partial" and el["label"] == "Robin T. (work)", kind)
     kind, el = wa.find_chat_match(results_screen, "Nobody Here")
     check("no match is none", kind == "none", kind)
-    kind, el = wa.find_chat_match(wa.parse_screen(LIST_SCREEN)["elements"], "Aysha")
-    check("a single partial match resolves", kind == "partial" and el["label"] == "Aysha Medlin", kind)
+    kind, el = wa.find_chat_match(wa.parse_screen(LIST_SCREEN)["elements"], "Priya")
+    check("a single partial match resolves", kind == "partial" and el["label"] == "Priya Sharma", kind)
 
     print("G the approval gate, proven with a spying executor")
     store = wa.WhatsAppStore(TMP / "wa-gate.json")

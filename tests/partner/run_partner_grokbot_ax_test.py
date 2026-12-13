@@ -136,7 +136,7 @@ def rl_card():
 
 def mail_card():
     return G(T("Mail"), T("Test from Bible"),
-             T("From cloudtheboy@gmail.com"), T("To cloudtheboy@gmail.com"),
+             T("From user@example.com"), T("To user@example.com"),
              T(MAIL_BODY), B("Discard"), B("Send"))
 
 

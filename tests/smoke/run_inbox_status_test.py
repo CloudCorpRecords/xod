@@ -46,7 +46,7 @@ def check(name, ok, detail=""):
 
 
 NOW_MS = int(time.time() * 1000)
-CB = "992606166ca84388ac4e34ab6f1d0497"     # cloudtheboy (matches services/inbox_status.py defaults)
+CB = "00000000000000000000000000000000"     # user (matches services/inbox_status.py defaults)
 FB = "01298b0cbdfa45bd9374d34aeabe2f96"     # founders bay
 
 META = {
@@ -55,17 +55,17 @@ META = {
            "payload": {"headers": [{"name": "From", "value": "Lais Example <lais@example.com>"},
                                    {"name": "Subject", "value": "Quarterly widget numbers"}]}},
     "m0": {"id": "m0", "threadId": "t1", "internalDate": str(NOW_MS - 5000),
-           "payload": {"headers": [{"name": "From", "value": "cloudtheboy@gmail.com"}]}},
+           "payload": {"headers": [{"name": "From", "value": "user@example.com"}]}},
     "m3": {"id": "m3", "threadId": "t2", "internalDate": str(NOW_MS - 2000),
            "payload": {"headers": [{"name": "From", "value": "Person Two <two@example.com>"},
                                    {"name": "Subject", "value": "Re: hello"}]}},
     "m4": {"id": "m4", "threadId": "t2", "internalDate": str(NOW_MS - 500),
-           "payload": {"headers": [{"name": "From", "value": "cloudtheboy@gmail.com"}]}},
+           "payload": {"headers": [{"name": "From", "value": "user@example.com"}]}},
     "m5": {"id": "m5", "threadId": "t3", "internalDate": str(NOW_MS - 3000),
            "payload": {"headers": [{"name": "From", "value": "notifications@github.com"},
                                    {"name": "Subject", "value": "[repo] CI failed"}]}},
     "m6": {"id": "m6", "threadId": "t4", "internalDate": str(NOW_MS - 4000),
-           "payload": {"headers": [{"name": "From", "value": "cloudtheboy@gmail.com"},
+           "payload": {"headers": [{"name": "From", "value": "user@example.com"},
                                    {"name": "Subject", "value": "note to self"}]}},
     "m7": {"id": "m7", "threadId": "t5", "internalDate": str(NOW_MS - 6000),
            "snippet": "the event photos are ready",
@@ -132,7 +132,7 @@ def main():
 
     srcs = {s["key"]: s for s in ib.load_sources()}
     check("default sources are the three tracked mailboxes",
-          sorted(srcs) == ["gmail-cloudtheboy", "gmail-foundersbay", "muse-mail"])
+          sorted(srcs) == ["gmail-user", "gmail-foundersbay", "muse-mail"])
 
     # ---- phase A: route down, nothing ever read -> unread, never empty ----------
     st = ib.status()
@@ -152,7 +152,7 @@ def main():
 
     # ---- phase B: two sources read, one still down ------------------------------
     ROUTE["down_all"] = False
-    ib.refresh_source(srcs["gmail-cloudtheboy"])
+    ib.refresh_source(srcs["gmail-user"])
     ib.refresh_source(srcs["muse-mail"])
     ans = ib.needs_reply(max_age_minutes=1440)
     drain_background()
@@ -167,7 +167,7 @@ def main():
           "mt1" in by_thread and "mt2" not in by_thread)
     check("items carry their source's checked_at",
           all(i["source_checked_at"] for i in ans["needs_reply"]))
-    cb = ans["sources"]["gmail-cloudtheboy"]
+    cb = ans["sources"]["gmail-user"]
     check("source stats are auditable (threads seen, automated filtered)",
           cb["threads_seen"] == 5 and cb["automated_filtered"] == 1 and cb["status"] == "ok")
     check("the down source is named unread, not empty",
@@ -209,19 +209,19 @@ def main():
           any(i["thread_id"] == "ft1" for i in ans["needs_reply"]) and ans["complete"] is True)
 
     # ---- phase E: the background freshness guard --------------------------------
-    # Route drops for cloudtheboy only. A guarded refresh of the just-refreshed
+    # Route drops for user only. A guarded refresh of the just-refreshed
     # digest must be a no-op (a real attempt would fail and flip it to stale);
     # an unguarded explicit refresh must still re-read and go stale.
-    ROUTE["down_accounts"] = {"992606166ca84388ac4e34ab6f1d0497"}
-    ib.refresh_source(srcs["gmail-cloudtheboy"], skip_if_younger_than=3600)
+    ROUTE["down_accounts"] = {"00000000000000000000000000000000"}
+    ib.refresh_source(srcs["gmail-user"], skip_if_younger_than=3600)
     st = ib.status()
     check("a guarded background refresh leaves a fresh ok digest untouched",
-          st["sources"]["gmail-cloudtheboy"]["state"] == "ok"
-          and st["sources"]["gmail-cloudtheboy"]["last_error"] is None)
-    ib.refresh_source(srcs["gmail-cloudtheboy"])
+          st["sources"]["gmail-user"]["state"] == "ok"
+          and st["sources"]["gmail-user"]["last_error"] is None)
+    ib.refresh_source(srcs["gmail-user"])
     st = ib.status()
     check("an unguarded refresh still re-reads (and goes stale on the down route)",
-          st["sources"]["gmail-cloudtheboy"]["state"] == "stale")
+          st["sources"]["gmail-user"]["state"] == "stale")
     ROUTE["down_accounts"] = set()
 
     # ---- manifest registration, with limits and no content ----------------------

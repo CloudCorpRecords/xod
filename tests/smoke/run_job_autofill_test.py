@@ -49,7 +49,7 @@ def word(path: Path, lines):
 MINE = ["Sam Rivera", "Brooklyn, NY · sam.rivera@example.com · (555) 201-7788",
         "linkedin.com/in/sam-rivera-dev · github.com/samrivera",
         "Experience", "Forward Deployed Engineer, Testco (2019 - now)", "Built customer deployments in Python and TypeScript."]
-THEIRS = ["Alex Medlin", "Austin, TX · alex.medlin@example.org · 555-300-1212", "Experience", "Product designer, 2016 - now"]
+THEIRS = ["Alex Morgan", "Austin, TX · alex.morgan@example.org · 555-300-1212", "Experience", "Product designer, 2016 - now"]
 ME = {"names": ["Sam Rivera"], "emails": []}
 af.identity = lambda: ME
 
@@ -79,11 +79,11 @@ async def main():
     check("a model's made-up email, link, phone and vague years are dropped; the city stays", kept == {"location": "Brooklyn, NY"}, str(kept))
 
     print("J3 picking yours from this computer")
-    theirs = local(word(TMP / "Resume_AMedlin.docx", THEIRS), 2_000_000_000)        # newer, but someone else's
+    theirs = local(word(TMP / "Resume_AMorgan.docx", THEIRS), 2_000_000_000)        # newer, but someone else's
     mine = local(word(TMP / "Sam-Rivera-Resume.docx", MINE), 1_900_000_000)
     r = await af.autofill({"phone": "555-999-0000"}, files=[theirs, mine], use_model=False)
     check("it picks yours, not the newer one that's someone else's", r["resume"] and r["resume"]["name"] == "Sam-Rivera-Resume.docx", str(r.get("resume")))
-    check("…and says it skipped theirs", r["skipped"] == ["Resume_AMedlin.docx"] and "someone else" in r["note"], r["note"])
+    check("…and says it skipped theirs", r["skipped"] == ["Resume_AMorgan.docx"] and "someone else" in r["note"], r["note"])
     check("fills the empty boxes, with the résumé as the source", r["fields"].get("email") == "sam.rivera@example.com"
           and r["fields"].get("resume_path") == mine["path"] and "Sam-Rivera-Resume.docx" in r["from"]["email"], json.dumps(r["fields"]))
     check("…and leaves what you already typed alone", "phone" not in r["fields"])
@@ -112,7 +112,7 @@ async def main():
         tool = name.split("__")[-1]
         if tool == "search_files":
             return {"success": True, "content": json.dumps({"files": [
-                {"id": "doc1", "title": "Resume_AMedlin (1)", "mimeType": af.GDOC, "modifiedTime": "2026-10-16T17:08:54.407Z", "owner": "me@example.com"},
+                {"id": "doc1", "title": "Resume_AMorgan (1)", "mimeType": af.GDOC, "modifiedTime": "2026-10-16T17:08:54.407Z", "owner": "me@example.com"},
                 {"id": "doc2", "title": "Sam Rivera Resume", "mimeType": af.GDOC, "modifiedTime": "2026-10-15T17:45:01.090Z", "owner": "me@example.com"},
                 {"id": "img", "title": "resume photo.png", "mimeType": "image/png", "modifiedTime": "2026-10-16T00:00:00Z"}]})}
         if tool == "read_file_content":
@@ -127,7 +127,7 @@ async def main():
     files = await af.drive_files("google-drive")
     check("Drive is searched for résumés, and pictures are left out", [f["id"] for f in files] == ["doc1", "doc2"], str(files))
     r = await af.autofill({}, files=files, use_model=False)
-    check("someone else's Doc is skipped, yours is used", r["resume"] and r["resume"]["name"] == "Sam Rivera Resume" and r["skipped"] == ["Resume_AMedlin (1)"], str(r.get("resume")))
+    check("someone else's Doc is skipped, yours is used", r["resume"] and r["resume"]["name"] == "Sam Rivera Resume" and r["skipped"] == ["Resume_AMorgan (1)"], str(r.get("resume")))
     saved = r["fields"].get("resume_path", "")
     check("your Google Doc is saved on this computer as a PDF, for uploading", saved.endswith("Sam Rivera Resume.pdf") and Path(saved).read_bytes() == pdf
           and os.path.samefile(Path(saved).parent.parent, TMP / "data"), saved)     # samefile: Windows may spell TMP short (RUNNER~1)

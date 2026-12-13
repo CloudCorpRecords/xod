@@ -49,7 +49,7 @@ def check(name, ok, detail=""):
 
 
 FAMILY = "test-family"
-ACCOUNT = "cloudtheboy@gmail.com"
+ACCOUNT = "user@example.com"
 REG = TMP / "registry.json"
 
 

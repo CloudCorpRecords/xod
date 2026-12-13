@@ -72,11 +72,15 @@ MUSE_MAIL_CLI = os.environ.get("XOD_MUSE_MAIL_CLI", "/opt/hatch/bin/muse-mail")
 
 # The built-in source set: this instance's mailboxes, read through the host's
 # signed-in routes. inbox_sources.json in the data folder replaces this list.
+_OWNER_EMAIL = os.environ.get("XOD_OWNER_EMAIL", "user@example.com")
+_GMAIL_ACCOUNT_ID = os.environ.get("XOD_GMAIL_ACCOUNT_ID",
+                                   "00000000000000000000000000000000")
+
 DEFAULT_SOURCES: List[Dict[str, Any]] = [
-    {"key": "gmail-cloudtheboy", "kind": "gmail",
-     "account_id": "992606166ca84388ac4e34ab6f1d0497",
-     "label": "cloudtheboy@gmail.com",
-     "self_addresses": ["cloudtheboy@gmail.com"]},
+    {"key": "gmail-user", "kind": "gmail",
+     "account_id": _GMAIL_ACCOUNT_ID,
+     "label": _OWNER_EMAIL,
+     "self_addresses": [_OWNER_EMAIL]},
     {"key": "gmail-foundersbay", "kind": "gmail",
      "account_id": "01298b0cbdfa45bd9374d34aeabe2f96",
      "label": "owner@example.com",

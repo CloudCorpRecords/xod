@@ -56,7 +56,7 @@ def have(mod):
 INBOX = TMP / "shared" / "tree-inbox"
 REGISTRY = {
     "family": "test-family",
-    "account": "cloudtheboy@gmail.com",
+    "account": "user@example.com",
     "devices": [
         {"id": "razer-test", "name": "razer-test-box", "platform": "Windows",
          "endpoint": "100.80.212.74", "capabilities": ["Windows hands"],

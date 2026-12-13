@@ -172,7 +172,7 @@ gpt-6.1-terra). Tiers 0–8 all passed 3/3 consecutive live passes of all 69 che
 - **Sign in with GitHub, using the device flow, on both sides.**
   - GitHub itself reports the login and the verified emails (scope `read:user user:email`). Typed-in accounts no
     longer count.
-  - The family account is an email (`registry.json`, `cloudtheboy@gmail.com`), while GitHub signs in by login. Both
+  - The family account is an email (`registry.json`, `user@example.com`), while GitHub signs in by login. Both
     sides therefore match on the login **or** any verified email.
   - The desktop's Family panel has a field for the GitHub app's Client ID (`POST /api/family/control/github-client-id`).
   - The computer hands the Client ID to paired phones through `phone_enroll.state()["github_client_id"]`. The phone

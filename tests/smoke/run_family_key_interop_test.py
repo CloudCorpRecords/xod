@@ -64,12 +64,12 @@ def check(name, ok, detail=""):
 
 
 FAMILY = "interop-family"
-ACCOUNT = "cloudtheboy@gmail.com"
+ACCOUNT = "user@example.com"
 KEYRING_FILE = TMP / "keys.json"
 DRIVE_SPACE = TMP / "drive-space"                 # the registry's synced space (Drive stand-in)
 REG = DRIVE_SPACE / "family" / "registry.json"
 DRIVE_BUNDLE = DRIVE_SPACE / "family" / "vault.bundle.json"
-RDRIVE_ACCOUNT = TMP / "Documents" / "rdrive" / "data" / "files" / "cloudtheboy"
+RDRIVE_ACCOUNT = TMP / "Documents" / "rdrive" / "data" / "files" / "user"
 RDRIVE_BUNDLE = RDRIVE_ACCOUNT / "family" / "vault.bundle.json"
 os.environ["XOD_FAMILY_REGISTRY_PATH"] = str(REG)
 

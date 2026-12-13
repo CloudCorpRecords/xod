@@ -58,7 +58,7 @@ app.services.agent_mail.send — Xod's Agent Mail, the only mail
 send path in this tree. It is async and returns
 {"success": bool, "sent_to": [...], "thread": str, ...}.
 Agent Mail delivers to agent addresses (its ADDRESS_RE accepts
-ordinary address shapes, e.g. cloudtheboy@gmail.com parses), but
+ordinary address shapes, e.g. user@example.com parses), but
 delivery to a plain Gmail inbox is the relay's business, not a
 guarantee this bridge makes: a send the path reports as failed or
 queued leaves the card email_sent/unknown, never verified, until

@@ -67,7 +67,7 @@ def main():
     from app.services import family_rules as fr
     from app.services import capability_manifest as cm
 
-    space = TMP / "Documents" / "rdrive" / "data" / "files" / "cloudtheboy"
+    space = TMP / "Documents" / "rdrive" / "data" / "files" / "user"
     space.mkdir(parents=True)
     target = space / "family-rules.json"
     target.write_text(json.dumps(SEED), encoding="utf-8")

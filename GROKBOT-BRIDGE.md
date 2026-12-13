@@ -66,8 +66,8 @@ Email card (the "Test from Bible" card, made real):
 ```json
 {
   "kind": "email",
-  "from": "cloudtheboy@gmail.com",
-  "to": "cloudtheboy@gmail.com",
+  "from": "user@example.com",
+  "to": "user@example.com",
   "subject": "Test from Bible",
   "body": "Hey, this is a test email from Bible to check the approval card.\n\nIf you're reading this in your inbox, pressing Send worked.\n\n- Cloud"
 }
