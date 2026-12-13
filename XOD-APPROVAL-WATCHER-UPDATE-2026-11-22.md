@@ -84,7 +84,7 @@ The picker now filters the card's body-text button, details toggles, and the Don
 the owner's 11:58 screenshot showed the panel as Allowed / "Always allowed": while Xod was down, the owner granted the standing allow on the Mac, and the waiting workers executed. Verified at the destinations:
 
 - **Gmail nudge — SENT.** Sent folder holds the nudge replies from user@example.com, including reticle PR #2094 at 11:43:11 and again at 12:02:47, PR #1635 at 11:44:21, PR #1633 at 11:57:21 (the batch the owner authorized with "Send the six nudges now"; the #2093 nudge was separately held by its own lane over a stale draft, per the campaign record).
-- **Johnny Oz event — CREATED.** Google Calendar: "the Johnny Oz AI chat event", **Mon Nov 23, 2026, 2:00–2:30 PM PT**, Zoom location, attendee Johnny Oz (johnnyozbooking@gmail.com), created 2026-11-22 11:42:47 PT, event id `blnsojps2mvstvdf4tu84tlf40`.
+- **Johnny Oz event — CREATED.** Google Calendar: "the Johnny Oz AI chat event", **Mon Nov 23, 2026, 2:00–2:30 PM PT**, Zoom location, attendee Johnny Oz (attendee@example.com), created 2026-11-22 11:42:47 PT, event id `blnsojps2mvstvdf4tu84tlf40`.
 - **Devin code share — DONE.** Card pressed by Xod at 11:43:10; the free Devin account was created and verified the same day (credits exhausted at signup; no payment entered — recorded in MEMORY.md).
 - **Instagram send — pressed by Xod at 11:43:41** ("allowed by Xod"). The send executed under the same grant window; it was not separately re-read at the destination in this pass.
 
