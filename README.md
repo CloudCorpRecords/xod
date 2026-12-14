@@ -14,7 +14,8 @@
   <a href="https://github.com/CloudCorpRecords/xod/releases/latest/download/Xod-Windows-Setup.exe"><b>Download for Windows</b></a> ·
   <a href="https://github.com/CloudCorpRecords/xod-android"><b>Android Companion</b></a> ·
   <a href="#quick-start">Quick Start</a> ·
-  <a href="docs/CHANGELOG.md">Changelog</a>
+  <a href="docs/CHANGELOG.md">Changelog</a> ·
+  <a href="https://rene-turcios-shop.fourthwall.com"><b>Merch</b></a>
 </p>
 
 <p align="center">
@@ -163,6 +164,14 @@ xod/
 ├── scripts/      Release automation, privacy checks & license generator
 └── tests/        Smoke, fleet, desktop, and regression test suites
 ```
+
+---
+
+## Merch
+
+Xod has official merch: tees, hoodies, mugs, totes, and stickers, $8 to $55. Built at 2 A.M. energy, moon included.
+
+**[Shop the Xod store](https://rene-turcios-shop.fourthwall.com)**
 
 ---
 
