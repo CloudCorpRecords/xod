@@ -29,6 +29,7 @@ import time
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from app.services.llm import llm_service, parse_llm_json, JSON_MIN_TOKENS
+from app.agent.tool_args import parse_tool_arguments
 from app.services import run_observability as run_obs
 from app.services import long_execution
 
@@ -1109,14 +1110,24 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         for i, tc in enumerate(calls[:4]):
             name = tc.get("function", {}).get("name", "")
             raw = tc.get("function", {}).get("arguments") or "{}"
-            try:
-                args = json.loads(raw) if isinstance(raw, str) else dict(raw)
-            except ValueError:
-                args = {}
-            if not isinstance(args, dict):
+            # AGE-109: never run a tool on silently emptied arguments
+            # (computer_write_file would write an empty file). On malformed
+            # arguments the error becomes the tool result so the model can
+            # re-issue the call with well-formed JSON.
+            args, args_error = parse_tool_arguments(raw)
+            if args is None:
                 args = {}
             cid = tc.get("id") or f"work_{step}_{i}"
             answered_ids.add(cid)
+            if args_error:
+                res: Any = {"success": False, "error": args_error}
+                out = _out(res)
+                log.append({"name": name, "args": args, "fp": _fp(name, args), "failed": True,
+                            "out": out[-3000:], "page": False, "exit": None, "new": True})
+                _keep_full, max_tool_body, _thr, _h, _t = _worker_context_limits()
+                convo.append({"role": "tool", "tool_call_id": cid, "name": name,
+                              "content": _tool_content(res, max_tool_body)})
+                continue
             if name not in allowed:
                 res: Any = {"success": False, "error": f"{name} isn't a tool here. Use one of: {', '.join(sorted(allowed))}."}
             else:

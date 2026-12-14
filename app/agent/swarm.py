@@ -12,6 +12,7 @@ with strictly pruned action spaces, concise instructions, and targeted model tie
 import asyncio
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -20,8 +21,14 @@ from typing import List, Dict, Any, Optional, AsyncGenerator
 from app.config import settings
 from app.services.llm import llm_service
 from app.agent.tools import TOOL_DEFINITIONS, execute_tool
+from app.agent.tool_args import parse_tool_arguments
 
 logger = logging.getLogger("swarm")
+
+# AGE-112: one hung sub-agent must never hang the whole mission. Each worker
+# runs under this bound; a timeout becomes that agent's "timeout" result and
+# the swarm completes and reports it.
+AGENT_TIMEOUT_SEC = float(os.environ.get("XOD_SWARM_AGENT_TIMEOUT_SEC", "180"))
 
 @dataclass
 class SubAgentSpec:
@@ -43,7 +50,7 @@ class SubAgentResult:
     tier_requested: str
     tier_resolved: str
     model_used: str
-    status: str  # "completed", "partial", "error"
+    status: str  # "completed", "partial", "error", "timeout"
     findings: str
     tool_calls_count: int
     tool_history: List[Dict[str, Any]] = field(default_factory=list)
@@ -246,6 +253,7 @@ BEHAVIORAL DIRECTIVES:
         tool_calls_count = 0
         hop = 0
         final_findings = ""
+        result_status = "completed"
 
         try:
             while hop < self.spec.max_hops:
@@ -254,6 +262,7 @@ BEHAVIORAL DIRECTIVES:
                 deliberation_content = ""
 
                 # Deliberate using assigned tier/endpoint
+                stream_error = None
                 async for ev in llm_service.deliberate_stream(
                     messages=messages,
                     tools=self.allowed_tool_defs,
@@ -264,31 +273,56 @@ BEHAVIORAL DIRECTIVES:
                     if ev.get("type") == "deliberation_complete":
                         deliberation_calls = ev.get("tool_calls", [])
                         deliberation_content = ev.get("content", "")
+                    elif ev.get("type") == "error":
+                        # AGE-112: a stream error (missing key, budget
+                        # refusal) used to be indistinguishable from "the
+                        # model answered with no tools" and the run reported
+                        # success. It is an error; surface it as one.
+                        stream_error = ev.get("content") or "The model stream failed."
+                if stream_error:
+                    raise RuntimeError(stream_error)
 
                 if not deliberation_calls:
                     # Model provided final text
                     final_findings = deliberation_content or "Mission completed with no additional tools required."
                     break
 
-                # Execute pruned tool calls
-                executed_calls = []
-                executed_results = []
+                # Execute pruned tool calls, then feed the results back
+                # into the conversation so the specialist can chain
+                # dependent steps and reason over its own evidence
+                # (AGE-112 Fix B; previously the loop compiled one-line
+                # summaries after a single hop and the model never saw a
+                # single tool result).
+                turn_calls = []
+                turn_results = []
 
                 for tc in deliberation_calls:
                     fn_name = tc.get("function", {}).get("name", "")
-                    # Security check: ensure tool is in pruned action space
+                    call_id = tc.get("id") or f"sub_{agent_id}_{tool_calls_count}"
+                    tool_calls_count += 1
+
+                    # Security check: ensure tool is in pruned action space.
+                    # A blocked call is fed back to the model as an error
+                    # naming the allowed tools, so it can adapt instead of
+                    # the call being silently dropped (which used to end in
+                    # a fabricated "completed" with nothing executed).
                     if fn_name not in self.spec.tools:
-                        logger.warning(f"SubAgent {agent_id} attempted unauthorized tool {fn_name}. Ignored.")
+                        logger.warning(f"SubAgent {agent_id} attempted unauthorized tool {fn_name}. Blocked with feedback.")
+                        res = {"success": False, "error": f"Tool '{fn_name}' is not available to this agent. Allowed tools: {', '.join(self.spec.tools)}."}
+                        tool_history.append({
+                            "tool": fn_name, "args": {}, "summary": self._summarize_result(fn_name, res),
+                            "result": res, "duration_ms": 0, "span_id": f"span_tool_{call_id}", "blocked": True,
+                        })
+                        turn_calls.append(tc)
+                        turn_results.append((tc, call_id, res))
                         continue
 
                     raw_args = tc.get("function", {}).get("arguments", "{}")
-                    try:
-                        args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    except Exception:
+                    # AGE-109: malformed arguments become an error result
+                    # the model can correct, never a silent {} execution.
+                    args, args_error = parse_tool_arguments(raw_args)
+                    if args is None:
                         args = {}
-
-                    call_id = tc.get("id") or f"sub_{agent_id}_{tool_calls_count}"
-                    tool_calls_count += 1
 
                     tool_start = time.time()
                     span_id = f"span_tool_{call_id}"
@@ -309,12 +343,13 @@ BEHAVIORAL DIRECTIVES:
                         "timestamp": tool_start
                     })
 
-                    res = await execute_tool(fn_name, args, active_workspace_path=self.active_workspace_path)
+                    if args_error:
+                        res = {"success": False, "error": args_error}
+                    else:
+                        res = await execute_tool(fn_name, args, active_workspace_path=self.active_workspace_path)
                     tool_duration_ms = int((time.time() - tool_start) * 1000)
                     summary = self._summarize_result(fn_name, res)
 
-                    executed_calls.append(tc)
-                    executed_results.append(res)
                     tool_history.append({
                         "tool": fn_name,
                         "args": args,
@@ -323,7 +358,11 @@ BEHAVIORAL DIRECTIVES:
                         "duration_ms": tool_duration_ms,
                         "span_id": span_id
                     })
-                    raw_evidence[fn_name] = res
+                    # Evidence accumulates: repeat calls to the same tool
+                    # used to overwrite each other, keeping only the last.
+                    raw_evidence.setdefault(fn_name, []).append(res)
+                    turn_calls.append(tc)
+                    turn_results.append((tc, call_id, res))
 
                     await event_queue.put({
                         "type": "subagent_tool_result",
@@ -342,18 +381,42 @@ BEHAVIORAL DIRECTIVES:
                         "timestamp": time.time()
                     })
 
-                # Once pruned tools are executed, compile concise factual findings immediately
-                if executed_calls:
+                # Feed this hop's calls and results back into the
+                # conversation and deliberate again: the specialist sees
+                # its own evidence and can chain the next step.
+                messages.append({
+                    "role": "assistant",
+                    "content": deliberation_content or "",
+                    "tool_calls": turn_calls,
+                })
+                for _tc, _call_id, _res in turn_results:
+                    try:
+                        _body = json.dumps(_res, default=str)
+                    except Exception:
+                        _body = str(_res)
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": _call_id,
+                        "name": _tc.get("function", {}).get("name", ""),
+                        "content": _body[:4000],
+                    })
+
+            if not final_findings:
+                # Hop budget exhausted without a final answer: report the
+                # evidence actually gathered, honestly, as partial. The old
+                # code claimed "Mission completed with verified
+                # observations." here even when nothing had executed —
+                # false success that corrupted every downstream signal.
+                result_status = "partial"
+                if tool_history:
                     findings_bullets = []
                     for item in tool_history:
                         title = self._format_tool_title(item["tool"])
-                        summary = item["summary"]
-                        findings_bullets.append(f"- **{title}**: {summary}")
-                    final_findings = "\n".join(findings_bullets) if findings_bullets else "Pruned tools executed successfully."
-                    break
-
-            if not final_findings:
-                final_findings = "Mission completed with verified observations."
+                        findings_bullets.append(f"- **{title}**: {item['summary']}")
+                    final_findings = ("Partial findings (step budget reached before the agent could synthesize a final answer):\n"
+                                      + "\n".join(findings_bullets))
+                else:
+                    final_findings = "The agent produced no final answer and executed no tools within its step budget."
 
             duration_ms = int((time.time() - start_time) * 1000)
 
@@ -362,7 +425,7 @@ BEHAVIORAL DIRECTIVES:
                 "agent_id": agent_id,
                 "agent_name": self.spec.name,
                 "agent_role": self.spec.role,
-                "status": "completed",
+                "status": result_status,
                 "findings": final_findings,
                 "duration_ms": duration_ms,
                 "tier": tier_resolved,
@@ -379,7 +442,7 @@ BEHAVIORAL DIRECTIVES:
                 tier_requested=self.spec.tier,
                 tier_resolved=tier_resolved,
                 model_used=model_used,
-                status="completed",
+                status=result_status,
                 findings=final_findings,
                 tool_calls_count=tool_calls_count,
                 tool_history=tool_history,
@@ -631,31 +694,79 @@ class SwarmCoordinator:
             "subagents": roster
         }
 
-        # Initialize SubAgent worker instances
-        workers = [
-            SubAgent(spec, active_workspace_path=self.active_workspace_path)
-            for spec in specs
-        ]
-
-        # Launch concurrent background execution
-        async def run_worker(w: SubAgent):
-            return await w.execute(event_queue, host_context=host_context)
-
-        worker_tasks = [asyncio.create_task(run_worker(w)) for w in workers]
-
-        # Drain the queue while tasks are running
-        while not all(t.done() for t in worker_tasks) or not event_queue.empty():
+        # AGE-112 Fix A: construction happens INSIDE each guarded worker
+        # (one spec whose endpoint resolution throws used to kill the whole
+        # mission before any task started), every worker runs under a
+        # timeout, gather tolerates exceptions, and a finally block cancels
+        # any worker still running when this stream ends or its consumer
+        # goes away — no orphaned sub-agents holding tools (the terminal
+        # operator's tool set includes shell access).
+        async def run_worker(spec: SubAgentSpec) -> SubAgentResult:
             try:
-                # Wait for next event with a short timeout
-                event = await asyncio.wait_for(event_queue.get(), timeout=0.1)
-                yield event
-                event_queue.task_done()
+                w = SubAgent(spec, active_workspace_path=self.active_workspace_path)
+            except Exception as e:
+                return SubAgentResult(
+                    agent_id=spec.id, name=spec.name, role=spec.role,
+                    tier_requested=spec.tier, tier_resolved=spec.tier,
+                    model_used="", status="error",
+                    findings=f"Sub-agent could not start: {e}",
+                    tool_calls_count=0, duration_ms=0, error=str(e),
+                )
+            try:
+                return await asyncio.wait_for(
+                    w.execute(event_queue, host_context=host_context),
+                    timeout=AGENT_TIMEOUT_SEC,
+                )
             except asyncio.TimeoutError:
-                await asyncio.sleep(0.02)
-                continue
+                await event_queue.put({
+                    "type": "subagent_status", "agent_id": spec.id,
+                    "status": "timeout",
+                    "message": f"Timed out after {AGENT_TIMEOUT_SEC:g}s",
+                    "duration_ms": int(AGENT_TIMEOUT_SEC * 1000),
+                })
+                return SubAgentResult(
+                    agent_id=spec.id, name=spec.name, role=spec.role,
+                    tier_requested=spec.tier,
+                    tier_resolved=w.endpoint_info.get("tier_resolved", "local"),
+                    model_used=w.endpoint_info.get("model", settings.llm_model),
+                    status="timeout",
+                    findings=f"Sub-agent timed out after {AGENT_TIMEOUT_SEC:g}s; its mission did not finish.",
+                    tool_calls_count=0, duration_ms=int(AGENT_TIMEOUT_SEC * 1000),
+                    error="timeout",
+                )
 
-        # Collect final results from all worker tasks
-        results: List[SubAgentResult] = await asyncio.gather(*worker_tasks)
+        worker_tasks = [asyncio.create_task(run_worker(s)) for s in specs]
+
+        try:
+            # Drain the queue while tasks are running
+            while not all(t.done() for t in worker_tasks) or not event_queue.empty():
+                try:
+                    # Wait for next event with a short timeout
+                    event = await asyncio.wait_for(event_queue.get(), timeout=0.1)
+                    yield event
+                    event_queue.task_done()
+                except asyncio.TimeoutError:
+                    await asyncio.sleep(0.02)
+                    continue
+
+            # Collect final results from all worker tasks
+            results_raw = await asyncio.gather(*worker_tasks, return_exceptions=True)
+        finally:
+            for t in worker_tasks:
+                if not t.done():
+                    t.cancel()
+        results: List[SubAgentResult] = []
+        for spec, r in zip(specs, results_raw):
+            if isinstance(r, SubAgentResult):
+                results.append(r)
+            else:
+                results.append(SubAgentResult(
+                    agent_id=spec.id, name=spec.name, role=spec.role,
+                    tier_requested=spec.tier, tier_resolved=spec.tier,
+                    model_used="", status="error",
+                    findings=f"Sub-agent failed unexpectedly: {r}",
+                    tool_calls_count=0, duration_ms=0, error=str(r),
+                ))
         total_duration_ms = int((time.time() - swarm_start) * 1000)
         total_tools_count = sum(r.tool_calls_count for r in results)
 

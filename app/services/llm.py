@@ -537,6 +537,17 @@ def reconcile_tool_transcript(messages: List[Dict[str, Any]]) -> List[Dict[str, 
     and drop any orphaned/duplicate tool messages before sending to the model API."""
     if not messages:
         return []
+    # Tool-call argument integrity (AGE-109): repair or neutralize malformed
+    # tool_call arguments before this transcript is re-sent. One malformed
+    # arguments string stored in history otherwise makes strict
+    # OpenAI-compatible servers reject EVERY later request with HTTP 400
+    # "`arguments` must be valid JSON" (the Ember code2-13 run-killer).
+    # This function is the single choke point all send sites pass through.
+    try:
+        from app.agent.tool_args import sanitize_history_arguments
+        sanitize_history_arguments(messages)
+    except Exception:
+        pass
     out: List[Dict[str, Any]] = []
     i = 0
     n = len(messages)

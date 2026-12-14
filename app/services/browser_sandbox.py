@@ -400,7 +400,7 @@ How to work:
 - Long pages: "read_more" shows the next part of the page text; "scroll" moves the view so more elements appear ([below] = below the visible area).
 - If a link opened a new tab, it shows in OPEN TABS; "switch_tab" to the one you need.
 - Forms: fill EVERY field the USER PROFILE or the user's messages cover (including optional ones) before Continue/Next/Submit. Empty fields show no val=.
-- Every value you type or select must come from USER PROFILE, the GOAL, or the user's messages. Never invent or assume names, emails, numbers, history, or answers to questions (yes/no included). If a field asks something none of those cover, "ask_user" with the exact question; don't guess, even for optional fields.
+- Every value you type or select must come from USER PROFILE, the GOAL, the user's messages, or a page you read earlier in THIS mission (for example a one-time code shown in the user's own inbox that this task sent you to fetch). Never invent or assume names, emails, numbers, history, or answers to questions (yes/no included). If a field asks something none of those cover, "ask_user" with the exact question; don't guess, even for optional fields. Passwords are never covered by the read-it-on-a-page rule: passwords only ever come from the GOAL or the saved login.
 - File upload fields: if the GOAL gives a specific local file path, use "upload" with the file input's "index" and "file_path". Only use "upload_resume" for résumé/CV upload fields when no explicit file path is in the GOAL.
 - Passwords: on a login form with SAVED LOGIN = yes, use "log_in" then click sign in. If the user's GOAL explicitly hands you a username and password (e.g. a demo/practice login or wrong-password test), you may "type" those exact credentials directly into the username and password fields and click login (do NOT try to create a new account when the goal asks to log in with given credentials). Otherwise, if no saved login exists and no credentials were handed, sign up if asked or "ask_user" to log in once with Take Over.
 - If already signed in (avatar, account menu, "Sign out"), don't log in again.
@@ -498,15 +498,30 @@ _STOPWORDS = {"which", "would", "about", "there", "their", "please", "select", "
 _YES_NO = {"yes", "no", "y", "n", "true", "false"}
 
 
-def _value_is_grounded(value: str, question: str, profile: Dict[str, Any], goal: str) -> bool:
+def _value_is_grounded(value: str, question: str, profile: Dict[str, Any], goal: str, harvested: str = "") -> bool:
     """
     True if a form value can be traced to the user's profile, request, or chat replies.
     Stops the model from inventing answers (e.g. picking "No" for a question nobody answered).
+
+    AGE-115: `harvested` is text this same mission read on pages it visited
+    (e.g. a one-time code shown in the user's own inbox earlier in the task).
+    A code-like value that appears verbatim in that text is grounded: the
+    user already possesses it in their own accounts, and the mission itself
+    fetched it for this task. Hard limits: this exemption never applies to
+    a password question, and never to a value with spaces or prose shape —
+    only single code-like tokens (letters/digits/dash/underscore, 4-32
+    chars). Password fields never reach this function at all (the caller
+    excludes them), and credentials the user did not already possess can
+    never be "harvested" because they never appear on a page the mission
+    legitimately read.
     """
     v = (value or "").strip().lower()
     if not v:
         return True
     sources = (goal + " " + json.dumps(profile)).lower()
+    if harvested and "password" not in (question or "").lower() \
+            and re.fullmatch(r"[a-z0-9][a-z0-9\-_]{3,31}", v) and v in harvested.lower():
+        return True
     if v in _YES_NO:
         # A bare yes/no is only grounded if the user said something about this question's topic.
         words = [w for w in re.findall(r"[a-z]{5,}", (question or "").lower()) if w not in _STOPWORDS]
@@ -5111,6 +5126,21 @@ class BrowserSandboxService:
         mission_record["log"] = history
         self.latest_mission = mission_record
         profile = load_user_profile()
+        # AGE-115: page text this mission has actually read, kept so the
+        # form-answer gate can ground values the mission itself harvested
+        # from the user's own pages during this task (see _value_is_grounded).
+        harvested_parts: List[str] = []
+        harvested_len = [0]
+
+        def _harvest(text: str) -> None:
+            if not text:
+                return
+            part = text[:8000]
+            if harvested_len[0] + len(part) > 64000:
+                return
+            harvested_parts.append(part)
+            harvested_len[0] += len(part)
+
         sites_seen: List[str] = []
         walled_sites: List[str] = []           # sites that answered with a bot-check / block page
         check_skipped: List[str] = []          # sites whose bot check a read-only mission skipped instead of waiting
@@ -5231,6 +5261,24 @@ class BrowserSandboxService:
                     "and my built-in browser is a separate browser with its own profile and sign-ins, so "
                     f"nothing I did here would be happening in {_named_goal}. This task needs desktop "
                     "control of the real surface or adopting your real Chrome (/api/browser/adopt), not the built-in sandbox."))
+
+        # --- AGE-116: per-surface policy gate + expected account --------------
+        # The registry (services/surface_policy.py, modeled on Tree's
+        # hard-guards) is consulted before the first navigation: a surface
+        # that forbids this browser kind (e.g. a never-login surface while
+        # in the sandbox browser) stops the mission here with a precise
+        # report, before anything is navigated or typed.
+        from app.services import surface_policy as _sp
+        identity_checked_hosts: set = set()
+        _policy_target = start_url or _guess_start_url(goal)
+        if _policy_target:
+            _blocked = _sp.check_browser_allowed(_policy_target, self.browser_mode)
+            if _blocked:
+                return await finish("blocked", _blocked)
+            _expected = _sp.expected_account_for(_policy_target, profile, goal)
+            if _expected:
+                history.append(f"(note) expected account on this surface: {_expected}. "
+                               "If a page says it is signed in as someone else, stop and report it; never type credentials to fix it.")
 
         # --- Start somewhere sensible -------------------------------------------------
         target_nav_url = None if resume_here else (start_url or _guess_start_url(goal))
@@ -5732,7 +5780,7 @@ class BrowserSandboxService:
                     and not _is_password_field(element):
                 value = str(plan.get("text", ""))
                 question = await self._field_question(index)
-                if not _value_is_grounded(value, question, profile, goal):
+                if not _value_is_grounded(value, question, profile, goal, harvested="\n".join(harvested_parts)):
                     dataset_recorder.label(step_example, -1, f"invented a value for '{question[:60]}'")
                     ask = (f"The form on **{_page_name(self.current_title, self.current_url)}** asks: "
                            f"**\"{question or label or 'a field'}\"**. I don't know your answer, so I didn't fill it in. "
@@ -5744,6 +5792,34 @@ class BrowserSandboxService:
             tabs_before = await self._page_tab_ids()
             url_before = self.current_url
             text_before = await self._page_text_snapshot()
+            _harvest(text_before)
+
+            # --- AGE-116: expected-account verification before acting -------
+            # Once per host per mission, before the first action that does
+            # something (type/click/submit-class), read back who this page
+            # says is signed in and compare with the expected account for
+            # the surface. A stated DIFFERENT account, or a login wall on a
+            # never-login surface, stops the mission with a precise report.
+            # Nothing is ever typed to "fix" a wrong account.
+            if action in ("type", "select", "choose", "click", "check", "uncheck", "log_in", "create_password", "upload"):
+                try:
+                    _host = _sp._host_of(self.current_url)
+                except Exception:
+                    _host = ""
+                if _host and _host not in identity_checked_hosts:
+                    identity_checked_hosts.add(_host)
+                    _expected_here = _sp.expected_account_for(self.current_url, profile, goal)
+                    _mismatch = _sp.identity_mismatch(text_before, _expected_here)
+                    if _mismatch:
+                        record("ask_user", True, _mismatch, index, status="waiting")
+                        return await finish("needs_input", _mismatch)
+                    _pol_here = _sp.policy_for_url(self.current_url)
+                    if _pol_here and _pol_here.get("never_login") and _sp.looks_like_login_wall(text_before):
+                        _msg = (f"{_pol_here.get('surface') or _host} is a never-login surface, and this page is a "
+                                f"sign-in page: the surface is logged out. I stopped before acting and typed "
+                                f"nothing. Sign in on the already-signed-in browser surface, or tell me another route.")
+                        record("ask_user", True, _msg, index, status="waiting")
+                        return await finish("needs_input", _msg)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
                 if action == "click":

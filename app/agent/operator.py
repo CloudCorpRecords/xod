@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
 
 from app.services.llm import llm_service
+from app.agent.tool_args import parse_tool_arguments
 
 logger = logging.getLogger("xod.operator")
 
@@ -58,6 +59,11 @@ VERBS_RE = re.compile(r"\b(add|create|make|new|put|schedule|book|set up|update|c
                       r"delete|remove|cancel|clear|complete|finish|check off|tick off|mark|archive|close|reopen|flag|list|show|find|"
                       r"search|look up|read|open|what'?s|what is|what are|do i have|when is|any|how many)\b", re.I)
 NOT_MINE_RE = re.compile(r"\b(how (do|does|to)|explain|what is a|history of|write (me )?(a|an) (essay|poem|story))\b", re.I)
+# An absolute path with at least two components (/Users/x/file.txt,
+# C:\Users\x\file.txt), or any URL: the signature of a filesystem or web
+# job, never an apps job. (The email-to-website workflow is URL-driven;
+# "inbox" in a URL must not make it a Mail-app job.) AGE-110.
+_FILESYSTEM_PATH_RE = re.compile(r"(?:/[\w.\-]+){2,}|[A-Za-z]:\\(?:[^\s\\]+\\)*[^\s\\]+|https?://[^\s]+")
 CHANGE_RE = re.compile(r"(update|edit|change|move|delete|remove|complete|archive|close|set_)", re.I)   # tools that change an item
 # A request to change something, and a reply that talks as if it's done or waiting for an OK (see the nudge in stream()).
 ASKS_CHANGE_RE = re.compile(r"\b(add|create|make|put|schedule|book|delete|remove|cancel|check off|tick off|complete|finish|mark|move|"
@@ -196,6 +202,16 @@ def route(query: str, has_attachment: bool = False, messages: Optional[List[Dict
         if tools:
             return {"mode": "apps", "tools": tools}
     if NOT_MINE_RE.search(q) or not VERBS_RE.search(q):
+        return None
+    # Filesystem jobs wear app words as filenames and folder names
+    # ("notes.txt", "cu-sandbox/inbox/"): the DOMAINS regexes match those
+    # words and the apps loop then claims a job it cannot do — it has no
+    # tool that writes or renames arbitrary files, so the request dies with
+    # "I can't ... with the tools available here" (measured in the
+    # 2026-12-14 Ember CU battery: file-01, file-02, fail-03). An absolute
+    # path with real depth, a Windows path, or a URL in the request means
+    # the computer worker / browser lanes own the job. AGE-110.
+    if _FILESYSTEM_PATH_RE.search(q):
         return None
     # Agent Mail is Xod's own (agent addresses, a relay), not the Mail app: the main agent and its agent_mail tools take it.
     if re.search(r"agent[ -]?mail|agent address|agent inbox|post office|mail relay", q, re.I):
@@ -427,9 +443,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         for i, tc in enumerate(calls[:4]):
             name = tc.get("function", {}).get("name", "")
             raw = tc.get("function", {}).get("arguments") or "{}"
-            try:
-                args = json.loads(raw) if isinstance(raw, str) else dict(raw)
-            except ValueError:
+            # AGE-109: malformed arguments become an error tool result the
+            # model can correct, never a silent {} that runs the tool empty.
+            args, args_error = parse_tool_arguments(raw)
+            if args is None:
                 args = {}
             cid = tc.get("id") or f"op_{step}_{i}"
             answered_ids.add(cid)
@@ -439,6 +456,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 res: Any = {"success": True, "note": "Same as the call just above: done once, not again."}
             elif name not in allowed:
                 res = {"success": False, "error": f"{name} isn't one of the tools for this."}
+            elif args_error:
+                res = {"success": False, "error": args_error}
             else:
                 seen.add(same)
                 yield {"type": "tool_call", "name": name, "args": args, "id": cid}

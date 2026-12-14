@@ -312,7 +312,7 @@ class AgenticResearcher:
                 async for ev in self._stream_named_surface(early_mission["goal"], early_mission["named_surface"]):
                     yield ev
                 return
-            async for ev in self._stream_browser_mission(**early_mission):
+            async for ev in self._stream_browser_mission(**early_mission, messages=messages):
                 yield ev
             return
 
@@ -660,7 +660,7 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                 async for ev in self._stream_named_surface(mission["goal"], mission["named_surface"]):
                     yield ev
                 return
-            async for ev in self._stream_browser_mission(**mission):
+            async for ev in self._stream_browser_mission(**mission, messages=messages):
                 yield ev
             return
 
@@ -733,6 +733,7 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
             step["status"] = "in_progress"
             yield {"type": "plan_step", "step_id": step["id"], "status": "in_progress"}
             yield {"type": "status", "content": f"• {step['title']}…"}
+            swarm_all_failed = False
 
             if step.get("is_swarm"):
                 from app.agent.swarm import SwarmCoordinator
@@ -742,6 +743,7 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                     "type": "status",
                     "content": f"⚡ Xod Conductor: Spawning JIT Sub-Agent Swarm ({len(subagent_specs)} specialists)..."
                 }
+                swarm_results = []
                 async for ev in swarm_coord.run_swarm_stream(subagent_specs):
                     ev_type = ev.get("type")
                     if ev_type == "subagent_tool_result":
@@ -752,7 +754,25 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                             "type": "evidence_update",
                             "stats": evidence_board.get_stats()
                         }
+                    elif ev_type == "swarm_complete":
+                        swarm_results = ev.get("results", [])
                     yield ev
+                if swarm_results:
+                    # AGE-112 Fix C: the specialists' own conclusions used
+                    # to exist only as a UI event. Put them in the
+                    # conversation thread so the synthesis and follow-up
+                    # turns can see what the swarm actually concluded, per
+                    # agent — and if every specialist failed, say so on the
+                    # plan instead of completing the step.
+                    digest = [f"Sub-agent swarm findings ({len(swarm_results)} specialists):"]
+                    for r in swarm_results:
+                        digest.append(f"- {r.get('name')} [{r.get('status')}]: {r.get('findings') or ''}")
+                    conversation_thread.append({
+                        "role": "assistant",
+                        "content": "\n".join(digest)
+                    })
+                    if all(r.get("status") in ("error", "timeout") for r in swarm_results):
+                        swarm_all_failed = True
             elif step.get("is_visual"):
                 yield {"type": "status", "content": "Looking at the image…"}
                 yield {
@@ -890,6 +910,11 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                     step["status"] = "failed"
                     yield {"type": "plan_step", "step_id": step["id"], "status": "failed"}
                     continue
+
+            if swarm_all_failed:
+                step["status"] = "failed"
+                yield {"type": "plan_step", "step_id": step["id"], "status": "failed"}
+                continue
 
             step["status"] = "completed"
             yield {"type": "plan_step", "step_id": step["id"], "status": "completed"}
@@ -2636,6 +2661,37 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 f"{r['tool']} ({r['kind'].replace('_', ' ')})" for r in recent[-5:]))
         return "\n".join(lines)
 
+    # AGE-114: a mixed errand's non-browser tail ("...and write the code to
+    # /path/file.txt"). Browser missions used to end at the browser's edge:
+    # the web work was done correctly, the mission reported Done, and the
+    # save-the-result half silently evaporated because the mission tool
+    # space has no computer tools (4 of 10 failures in the 2026-12-14 Ember
+    # CU battery: brw-01/04/05/06). The router now splits the errand: the
+    # mission runs first, then the tail runs in the computer worker loop
+    # with the mission's result handed across, and the final report states
+    # both halves — an errand never reports Done while a requested step
+    # was not executed.
+    _FOLLOW_ON_RE = re.compile(
+        r"\b(?:and\s+)?(?:write|save|store|put|record|note|copy|append)\b(?:[^.;]|\.(?=\d)){0,140}?"
+        r"\b(?:to|into|in|as)\b(?:[^.;]|\.(?=\d)){0,60}?"
+        r"(/[^\s,;]+|[\w.\-]+\.(?:txt|md|csv|json|log|html?|py|js|ts|xml|yaml|yml))\b",
+        re.I,
+    )
+
+    @classmethod
+    def _follow_on_step(cls, query: str) -> Optional[str]:
+        """The non-browser tail of a mixed errand, verbatim, or None."""
+        m = cls._FOLLOW_ON_RE.search(query or "")
+        if not m:
+            return None
+        start = m.start()
+        # Start the clause at its verb (skip a leading "and").
+        clause = (query or "")[start:].strip()
+        clause = re.sub(r"^and\s+", "", clause, flags=re.I)
+        # Cut at the end of the sentence.
+        clause = re.split(r"(?<=[.!?])\s", clause)[0].strip()
+        return clause or None
+
     def _mission_request(self, user_query: str, deliberation: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """Decides whether this turn should run (or resume) a browser mission."""
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
@@ -2735,7 +2791,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         return ""
 
     async def _stream_browser_mission(
-        self, goal: str, start_url: Optional[str], allow_submit: bool, max_steps: int, resuming: bool
+        self, goal: str, start_url: Optional[str], allow_submit: bool, max_steps: int, resuming: bool,
+        messages: Optional[List[Dict[str, Any]]] = None
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
@@ -2807,7 +2864,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         _claim = _resources.acquire("browser", _origin, ttl=45 if _chat else 120)
         if not _claim["granted"]:
             yield {"type": "status", "content": f"⏳ Waiting for the browser ({_claim.get('reason') or 'another task is using it'})…"}
-            _claim = await _resources.wait_for("browser", _origin, max_wait=30 if _chat else 600, ttl=45 if _chat else 120)
+            # AGE-111: chat used to wait only 30s — a working holder keeps
+            # the browser for minutes (heartbeated mission), so any
+            # back-to-back browser request was refused with "didn't start,
+            # ask again" even though the queue would have served it in turn
+            # (measured in the 2026-12-14 Ember CU battery: brw-02 refused
+            # while brw-01's session still held the claim). Wait long
+            # enough for one full mission ahead in the queue; the status
+            # line above already told the user it is waiting.
+            _claim = await _resources.wait_for("browser", _origin, max_wait=240 if _chat else 600, ttl=45 if _chat else 120)
         if not _claim["granted"]:
             yield {"type": "tool_result", "name": "browser_run_mission", "summary": "browser busy",
                    "data": {"status": "deferred", "reason": _claim.get("reason")}, "id": "mission_1"}
@@ -2870,12 +2935,49 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             except Exception:
                 pass
 
+        # AGE-114: mission composition. If the errand had a non-browser tail
+        # (write/save the result to a file), run it now in the computer
+        # worker loop with the mission's result handed across. The report
+        # below states both halves; if the tail did not run or produced no
+        # verified summary, the errand is reported as partially done, never
+        # as Done.
+        follow_on = self._follow_on_step(goal)
+        follow_report = ""
+        if follow_on and result.get("status") == "completed":
+            yield {"type": "status", "content": "Finishing the rest of the errand on the computer…"}
+            follow_query = (f"{follow_on}\n\nResult obtained in the browser: "
+                            f"{result.get('final_answer') or '(the browser mission reported success without details)'}")
+            try:
+                from app.agent import worker as _worker
+                _job = _worker.route(follow_query, messages or []) or {
+                    "goal": follow_query, "kind": "computer", "resume": "", "extra": ""}
+                _collected: List[str] = []
+                async for _ev in _worker.stream(follow_query, messages or [], _job, execute_tool, spoken=False):
+                    if _ev.get("type") == "content":
+                        _collected.append(_ev.get("content") or "")
+                    elif _ev.get("type") in ("status", "tool_call", "tool_result"):
+                        yield _ev
+                follow_report = "".join(_collected).strip()
+            except Exception as _e:
+                follow_report = f"the follow-on step could not run ({_e})"
+
         yield {"type": "tool_result", "name": "browser_run_mission",
                "summary": f"{result.get('status', 'done')} after {len(result.get('steps', []))} steps",
                "data": {k: v for k, v in result.items() if k != "steps"}, "id": "mission_1"}
         yield {"type": "plan_step", "step_id": 1, "status": "completed"}
         yield {"type": "plan_step", "step_id": 2, "status": "in_progress"}
-        yield {"type": "content", "content": self._format_mission_report(result)}
+        _report = self._format_mission_report(result)
+        if follow_on:
+            if result.get("status") == "completed" and follow_report and "could not run" not in follow_report:
+                _report += f"\n\n**Follow-on step** ({follow_on}): {follow_report}"
+            elif result.get("status") == "completed":
+                _report += (f"\n\n**Partially done:** the browser part finished, but the follow-on step "
+                            f"({follow_on}) has no verified result yet"
+                            + (f" — {follow_report}." if follow_report else "."))
+            else:
+                _report += (f"\n\n**Not done:** the follow-on step ({follow_on}) was not run, "
+                            f"because the browser part did not complete.")
+        yield {"type": "content", "content": _report}
         yield {"type": "plan_step", "step_id": 2, "status": "completed"}
         yield {"type": "done"}
 
