@@ -121,7 +121,13 @@ def recent_audits(limit: int = 15) -> List[Dict[str, Any]]:
         return []
 
 
-def evaluate_fleet_card(kind: str, ref: str, sender: str, request_preview: str) -> Dict[str, Any]:
+def evaluate_fleet_card(
+    kind: str,
+    ref: str,
+    sender: str,
+    request_preview: str,
+    proof_receipt: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Evaluate a verified same-account fleet card under the rubber-stamp policy."""
     cur = mode()
     if cur == "act":
@@ -148,13 +154,17 @@ def evaluate_fleet_card(kind: str, ref: str, sender: str, request_preview: str) 
             "mode": cur,
             "reason": "fleet_auto_approve is off; waiting for manual OK",
         }
-    audit({
+    audit_row: Dict[str, Any] = {
         "kind": kind,
         "ref": ref,
         "sender": sender,
         "preview": (request_preview or "")[:240],
         **verdict,
-    })
+    }
+    if proof_receipt is not None:
+        audit_row["proof_receipt"] = proof_receipt
+        verdict["proof_receipt"] = proof_receipt
+    audit(audit_row)
     return verdict
 
 

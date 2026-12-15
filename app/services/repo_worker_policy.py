@@ -158,6 +158,20 @@ POLICY = {
     },
 
     # ------------------------------------------------------------------
+    # Proof gate (code-proof Breeze receipts). Deterministic verification of
+    # `.code-proof/breeze/` artifacts via `app/services/proof_evidence.py`.
+    # Advisory by default: missing Lean or inconclusive proofs fall back to
+    # normal CI/test gates (tier_0_tests), never stalling a run. A confirmed
+    # bug (Lean refutation + native replay) hard-blocks the open plan.
+    "proof_gate": {
+        "mode": "advisory",
+        "max_compiles": 10,
+        "timeout_sec": 180,
+        "block_on_confirmed_bug": True,
+        "auto_promote_tier1": False,
+    },
+
+    # ------------------------------------------------------------------
     # The fleet CLIs the wrappers run (phase 1: wrap, do not rewrite).
     # Versions are floors, resolved through npx at run time. prosecheck
     # is the one gap: built, in daily use, but not yet published to npm,

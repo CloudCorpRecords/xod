@@ -2932,25 +2932,36 @@ class BrowserSandboxService:
                 "submitTarget": submit_index
             }
             fill_script = """
-            ((params) => {
+            (async (params) => {
                 const fields = params.fields || [];
                 const submitTarget = params.submitTarget;
                 const filled = [];
 
+                function deepQuery(root, predicate) {
+                    const allNodes = Array.from(root.querySelectorAll('*'));
+                    for (const node of allNodes) {
+                        if (predicate(node)) return node;
+                        if (node.shadowRoot) {
+                            const shadowFound = deepQuery(node.shadowRoot, predicate);
+                            if (shadowFound) return shadowFound;
+                        }
+                    }
+                    return null;
+                }
+
+                function deepQueryAll(root, predicate, out = []) {
+                    const allNodes = Array.from(root.querySelectorAll('*'));
+                    for (const node of allNodes) {
+                        if (predicate(node)) out.push(node);
+                        if (node.shadowRoot) {
+                            deepQueryAll(node.shadowRoot, predicate, out);
+                        }
+                    }
+                    return out;
+                }
+
                 function findFieldElement(f) {
                     let el = null;
-
-                    function deepQuery(root, predicate) {
-                        const allNodes = Array.from(root.querySelectorAll('*'));
-                        for (const node of allNodes) {
-                            if (predicate(node)) return node;
-                            if (node.shadowRoot) {
-                                const shadowFound = deepQuery(node.shadowRoot, predicate);
-                                if (shadowFound) return shadowFound;
-                            }
-                        }
-                        return null;
-                    }
 
                     // 1. By Set-of-Marks index
                     if (f.index !== undefined && f.index !== null) {
@@ -2973,8 +2984,9 @@ class BrowserSandboxService:
                     if (f.name) {
                         const nLower = f.name.toLowerCase();
                         el = deepQuery(document, node => {
-                            const nameVal = (node.name || '').toLowerCase();
-                            const idVal = (node.id || '').toLowerCase();
+                            if (!node.getAttribute) return false;
+                            const nameVal = (node.getAttribute('name') || '').toLowerCase();
+                            const idVal = (node.getAttribute('id') || '').toLowerCase();
                             return nameVal === nLower || idVal === nLower || nameVal.includes(nLower) || idVal.includes(nLower);
                         });
                         if (el) return el;
@@ -3131,26 +3143,55 @@ class BrowserSandboxService:
                 }
 
                 let submitted = false;
+                let submitBox = null;
+                let submitDisabled = false;
                 if (submitTarget !== null && submitTarget !== undefined) {
-                    let subEl = null;
-                    if (String(submitTarget).match(/^\\d+$/)) {
-                        subEl = document.querySelector(`[data-xod-idx="${submitTarget}"]`);
-                    }
-                    if (!subEl && typeof submitTarget === 'string') {
-                        try { subEl = document.querySelector(submitTarget); } catch(e) {}
-                        if (!subEl) {
-                            const btns = Array.from(document.querySelectorAll('button, input[type="submit"], [role="button"], a.btn, a.button'));
-                            subEl = btns.find(b => (b.innerText || b.value || '').toLowerCase().includes(submitTarget.toLowerCase()));
+                    const findSubmit = () => {
+                        let subEl = null;
+                        if (String(submitTarget).match(/^\\d+$/)) {
+                            subEl = deepQuery(document, n => n.getAttribute && n.getAttribute('data-xod-idx') === String(submitTarget));
                         }
+                        if (!subEl && typeof submitTarget === 'string') {
+                            try {
+                                subEl = document.querySelector(submitTarget) || deepQuery(document, n => {
+                                    try { return n.matches && n.matches(submitTarget); } catch(e) { return false; }
+                                });
+                            } catch(e) {}
+                            if (!subEl) {
+                                const btns = deepQueryAll(document, n => {
+                                    if (!n.matches) return false;
+                                    try { return n.matches('button, input[type="submit"], [role="button"], a.btn, a.button'); } catch(e) { return false; }
+                                });
+                                const q = submitTarget.toLowerCase();
+                                subEl = btns.find(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').toLowerCase().includes(q));
+                            }
+                        }
+                        if (!subEl) {
+                            subEl = deepQuery(document, n => n.matches && (n.matches('button[type="submit"]') || n.matches('input[type="submit"]')));
+                        }
+                        return subEl;
+                    };
+
+                    // Let async frameworks (React/Vue/Next.js) flush state updates and enable submit buttons.
+                    let subEl = findSubmit();
+                    const isDis = (el) => Boolean(el && (el.disabled || el.getAttribute('aria-disabled') === 'true'));
+                    for (let waitStep = 0; waitStep < 6 && (!subEl || isDis(subEl)); waitStep++) {
+                        await new Promise(r => setTimeout(r, 100));
+                        subEl = findSubmit();
                     }
-                    if (!subEl) {
-                        subEl = document.querySelector('button[type="submit"], input[type="submit"]');
-                    }
+
                     if (subEl) {
                         subEl.scrollIntoView({ behavior: 'instant', block: 'center' });
-                        subEl.focus();
-                        subEl.click();
-                        submitted = true;
+                        const rect = subEl.getBoundingClientRect();
+                        if (rect && rect.width > 0 && rect.height > 0) {
+                            submitBox = { cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
+                        }
+                        submitDisabled = isDis(subEl);
+                        if (!submitDisabled) {
+                            subEl.focus();
+                            subEl.click();
+                            submitted = true;
+                        }
                     } else if (filled.length > 0) {
                         // Fallback: try form requestSubmit on the first filled element's parent form
                         const firstInput = findFieldElement(fields[0]);
@@ -3172,7 +3213,9 @@ class BrowserSandboxService:
                     filled_count: filled.length,
                     filled: filled,
                     unmatched: unmatched,
-                    submitted: submitted
+                    submitted: submitted,
+                    submit_disabled: submitDisabled,
+                    submit_box: submitBox
                 };
             })""" + f"({json.dumps(fill_params)})"
 
@@ -3183,7 +3226,8 @@ class BrowserSandboxService:
 
                 res = await self._send_cdp(ws, "Runtime.evaluate", {
                     "expression": fill_script,
-                    "returnByValue": True
+                    "returnByValue": True,
+                    "awaitPromise": True,
                 })
                 val = res.get("result", {}).get("value") or {}
 
@@ -3191,6 +3235,27 @@ class BrowserSandboxService:
                 snap_after = await self._snapshot_page(ws)
                 from app.services.browser_state import diff_page_snapshots
                 delta = diff_page_snapshots(snap_before, snap_after)
+
+                # If JS .click() was ignored by a site requiring trusted mouse events,
+                # fall back to a real CDP mouse click at the submit button's coordinates.
+                used_cdp_fallback = False
+                if (submit_index is not None
+                        and val.get("submitted")
+                        and not delta.get("url_changed")
+                        and not delta.get("title_changed")
+                        and not delta.get("new_validation_errors")
+                        and not delta.get("modal_opened")
+                        and not delta.get("text_delta")
+                        and isinstance(val.get("submit_box"), dict)):
+                    box = val["submit_box"]
+                    try:
+                        await self._dispatch_human_mouse_move_and_click(ws, float(box["cx"]), float(box["cy"]))
+                        used_cdp_fallback = True
+                        await asyncio.sleep(1.5)
+                        snap_after = await self._snapshot_page(ws)
+                        delta = diff_page_snapshots(snap_before, snap_after)
+                    except Exception:
+                        pass
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
@@ -3202,9 +3267,27 @@ class BrowserSandboxService:
                 if b64:
                     self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
 
+                validation_errors = list(delta.get("new_validation_errors") or [])
+                submit_verified = None
+                if submit_index is not None:
+                    submit_verified = bool(
+                        val.get("submitted")
+                        and not validation_errors
+                        and (
+                            delta.get("url_changed")
+                            or delta.get("title_changed")
+                            or bool(delta.get("modal_opened"))
+                            or bool(delta.get("text_delta"))
+                            or delta.get("summary") not in (None, "", "no visible change")
+                        )
+                    )
+
                 return {
-                    "success": True,
+                    "success": (not fields or int(val.get("filled_count") or 0) > 0) and (submit_index is None or bool(val.get("submitted"))),
                     "filled_summary": val,
+                    "submit_verified": submit_verified,
+                    "used_cdp_fallback": used_cdp_fallback,
+                    "validation_errors": validation_errors,
                     "delta": delta,
                     "url": self.current_url,
                     "title": self.current_title,

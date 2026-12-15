@@ -9,6 +9,7 @@ one policy file; the gates come from the maintainer profile's Stages 0 to 6).
 
   repo_wave, repo_check, repo_friction, repo_racecheck   Greenlight wrappers
   repo_reprocheck, repo_prosecheck, repo_commitcheck     the toolkit gates
+  repo_proofcheck                                        Breeze proof receipt check
   repo_ci_gate                                           the full-CI gate
   repo_find_work                                         Stages 0 to 2
   repo_open_plan                                         Stages 3 to 5, dry-run
@@ -397,6 +398,30 @@ def commitcheck(args: Dict[str, Any]) -> Dict[str, Any]:
     res["claimed"] = {"report": data}
     res["verified"] = {"state": "ok", "report": data}
     return res
+
+
+def proofcheck(args: Dict[str, Any]) -> Dict[str, Any]:
+    """Deterministically verify `.code-proof/breeze/` proof receipts (Tier-1
+    encoding evidence or confirmed bug refutation). Never runs an LLM."""
+    from app.services import proof_evidence
+    timeout_sec = int(args.get("timeout_sec") or POLICY["proof_gate"]["timeout_sec"])
+    run_lean = bool(args.get("run_lean_check", True))
+    skill_dir = args.get("skill_dir")
+    if args.get("run_dir"):
+        return proof_evidence.verify_breeze_run(
+            str(args["run_dir"]),
+            source_path=args.get("source_path"),
+            skill_dir=skill_dir,
+            run_lean_check=run_lean,
+            timeout_sec=timeout_sec,
+        )
+    _need(args, "repo_dir")
+    return proof_evidence.verify_repo_proofs(
+        str(args["repo_dir"]),
+        skill_dir=skill_dir,
+        run_lean_check=run_lean,
+        timeout_sec=timeout_sec,
+    )
 
 
 # ------------------------------------------------------------------ the full-CI gate
@@ -987,6 +1012,40 @@ def open_plan(args: Dict[str, Any]) -> Dict[str, Any]:
             blocked_by.append(
                 f"the full CI gate reads {cig['verified'].get('state')}, not pass")
 
+    proof_receipt: Optional[Dict[str, Any]] = None
+    proof_run_dir = args.get("proof_run_dir")
+    clone_dir = args.get("clone_dir")
+    should_check_proof = bool(
+        proof_run_dir
+        or args.get("proof_check")
+        or (clone_dir and (Path(str(clone_dir)) / ".code-proof" / "breeze").is_dir())
+    )
+    if should_check_proof and (proof_run_dir or clone_dir):
+        p_args: Dict[str, Any] = {
+            "run_lean_check": bool(args.get("run_lean_check", True)),
+        }
+        if proof_run_dir:
+            p_args["run_dir"] = proof_run_dir
+            if args.get("proof_source_path"):
+                p_args["source_path"] = args["proof_source_path"]
+        else:
+            p_args["repo_dir"] = clone_dir
+        if args.get("proof_skill_dir"):
+            p_args["skill_dir"] = args["proof_skill_dir"]
+        pr = proofcheck(p_args)
+        gate_results["proof"] = {
+            "tier": pr.get("tier"),
+            "limits": pr.get("limits") or [],
+            **pr["verified"],
+        }
+        evidence += pr["evidence"]
+        if (POLICY["proof_gate"]["block_on_confirmed_bug"]
+                and pr["verified"].get("blocks_approval")):
+            blocked_by.append(
+                "code-proof Breeze confirmed a bug via Lean refutation + native replay")
+        if pr.get("tier") in ("tier_1_breeze_encoding", "refuted_bug_confirmed"):
+            proof_receipt = gate_results["proof"]
+
     would_open = gate["verdict"] == "pass" and not blocked_by
     steps = [
         "fresh clone of the repo, smallest fix in the repo's own style",
@@ -1002,6 +1061,7 @@ def open_plan(args: Dict[str, Any]) -> Dict[str, Any]:
     verified = {"state": "dry_run", "would_open": would_open,
                 "blocked_by": blocked_by, "gates": gate_results,
                 "clearings": gate.get("clearings") or [],
+                "proof_receipt": proof_receipt,
                 "requires_approval": bool(POLICY["open"]["requires_approval"]),
                 "requires_human_prose": bool(gate["flags"].get("requires_human_prose"))}
     return _shaped({"plan_for": f"{repo}#{issue}", "steps": steps}, verified, evidence)
@@ -1095,6 +1155,7 @@ TOOLS = {
     "repo_reprocheck": reprocheck,
     "repo_prosecheck": prosecheck,
     "repo_commitcheck": commitcheck,
+    "repo_proofcheck": proofcheck,
     "repo_ci_gate": ci_gate,
     "repo_find_work": find_work,
     "repo_open_plan": open_plan,

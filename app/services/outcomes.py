@@ -37,7 +37,7 @@ SIDE_EFFECT_TOOLS = {
 }
 # Sending twice is a second message; writing the same bytes twice is the same file.
 SIDE_EFFECT_TOOLS.add("test_send")
-NON_IDEMPOTENT = {"test_send", "agent_mail_send", "phone", "tailscale_files", "browser_run_mission", "browser_interact",
+NON_IDEMPOTENT = {"test_send", "agent_mail_send", "phone", "tailscale_files", "browser_run_mission",
                   "computer_run_applescript", "computer_start_job"}
 
 # tool -> fn(args) -> (outcome, evidence): read the destination now. Tests register their own.

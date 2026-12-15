@@ -1014,6 +1014,38 @@ class SystemControlService:
             except Exception as e:
                 return {"success": False, "error": str(e)}
 
+        # Glob/batch move or copy (e.g. ~/Downloads/*.pdf -> ~/Documents/Invoices/)
+        if action in ("move", "copy") and any(ch in src_path for ch in ("*", "?", "[")):
+            import glob as _glob
+            if not dst:
+                return {"success": False, "error": f"Destination directory required for batch {action}"}
+            matches = sorted(_glob.glob(src_path))
+            if not matches:
+                return {"success": False, "error": f"No files matched pattern: {src_path}"}
+            dst_dir = os.path.expanduser(dst)
+            for m in matches:
+                bad = self._unsafe_target(m, destructive=(action == "move"))
+                if bad:
+                    return {"success": False, "refused": True, "error": bad}
+            try:
+                os.makedirs(dst_dir, exist_ok=True)
+                items = []
+                for m in matches:
+                    target = os.path.join(dst_dir, os.path.basename(m.rstrip("\\/")))
+                    if action == "move":
+                        landed = shutil.move(m, target)
+                    else:
+                        if os.path.isdir(m):
+                            shutil.copytree(m, target, dirs_exist_ok=True)
+                            landed = target
+                        else:
+                            landed = shutil.copy2(m, target)
+                    items.append({"src": m, "dst": landed})
+                return {"success": True, "action": action, "pattern": src_path, "dst_dir": dst_dir,
+                        "count": len(items), "items": items}
+            except Exception as e:
+                return {"success": False, "error": str(e)}
+
         if not os.path.exists(src_path):
             return {"success": False, "error": f"Source path does not exist: {src_path}"}
 
@@ -1045,10 +1077,17 @@ class SystemControlService:
             try:
                 if os.path.isdir(src_path):
                     shutil.copytree(src_path, dst_path, dirs_exist_ok=True)
+                    final_dst = dst_path
                 else:
-                    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-                    shutil.copy2(src_path, dst_path)
-                return {"success": True, "action": "copy", "src": src_path, "dst": dst_path}
+                    if os.path.isdir(dst_path):
+                        final_dst = os.path.join(dst_path, os.path.basename(src_path))
+                    else:
+                        parent = os.path.dirname(dst_path)
+                        if parent:
+                            os.makedirs(parent, exist_ok=True)
+                        final_dst = dst_path
+                    shutil.copy2(src_path, final_dst)
+                return {"success": True, "action": "copy", "src": src_path, "dst": final_dst}
             except Exception as e:
                 return {"success": False, "error": str(e)}
 
@@ -1057,9 +1096,15 @@ class SystemControlService:
                 return {"success": False, "error": "Destination path required for move"}
             dst_path = os.path.expanduser(dst)
             try:
-                os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-                shutil.move(src_path, dst_path)
-                return {"success": True, "action": "move", "src": src_path, "dst": dst_path}
+                if os.path.isdir(dst_path):
+                    final_dst = os.path.join(dst_path, os.path.basename(src_path.rstrip("\\/")))
+                else:
+                    parent = os.path.dirname(dst_path)
+                    if parent:
+                        os.makedirs(parent, exist_ok=True)
+                    final_dst = dst_path
+                landed = shutil.move(src_path, dst_path)
+                return {"success": True, "action": "move", "src": src_path, "dst": landed or final_dst}
             except Exception as e:
                 return {"success": False, "error": str(e)}
 
