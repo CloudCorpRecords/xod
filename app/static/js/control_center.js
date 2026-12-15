@@ -85,6 +85,7 @@
       }
       pendingAutonomyTarget = null;
       refreshControlCenter();
+      if (window.refreshTopAutonomy) window.refreshTopAutonomy();
     } catch (e) {
       if (errEl) {
         errEl.textContent = String(e.message || e);
@@ -362,6 +363,13 @@
         <div id="ccAutonomyErr" class="hidden rounded-lg bg-red-500/10 border border-red-500/25 px-3 py-2 text-[12px] text-red-300"></div>
       </section>
 
+      <!-- 6 & 7. Power User & Developer Tools (collapsed by default to keep Control Center clean) -->
+      <details class="rounded-xl bg-surface-850/70 border border-white/[0.07] p-4">
+        <summary class="text-[13px] font-semibold text-zinc-200 cursor-pointer select-none flex items-center justify-between gap-2">
+          <span>Power User &amp; Developer Tools</span>
+          <span class="text-[11px] font-normal text-zinc-400">Fleet Control · Training Data Vault</span>
+        </summary>
+        <div class="mt-4 space-y-4">
       <!-- 6. Fleet Control, Rubber-Stamp Auto-Approve & Cross-Chat Blackboard -->
       <section class="rounded-xl bg-surface-850 border border-white/[0.07] p-4 space-y-3">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -454,6 +462,8 @@
             : "Exports sft_chat.jsonl, dpo_preferences.jsonl, agent_trajectories.jsonl, dataset_card.json, and SHA256SUMS.txt."}
         </div>
       </section>
+        </div>
+      </details>
 
       <!-- 8. Activity Replay & Instant Checkpoints (1-Click Undo) -->
       <section class="rounded-xl bg-surface-850 border border-white/[0.07] p-4 space-y-3">

@@ -245,10 +245,21 @@ def _drain_pipe_background(pipe: Any) -> None:
 
 def _detect_local_backend_port() -> int:
     """Finds the actual port this Xod FastAPI server is listening on (default 8000)."""
+    import sys
     for env_key in ("XOD_PORT", "PORT", "UVICORN_PORT"):
         raw = (os.environ.get(env_key) or "").strip()
         if raw.isdigit():
             return int(raw)
+    # Check uvicorn CLI args (--port 8010 or --port=8010) before probing so startup prewarm
+    # always targets this exact process's port even before uvicorn binds its socket.
+    argv = list(getattr(sys, "argv", []) or [])
+    for idx, arg in enumerate(argv):
+        if arg == "--port" and idx + 1 < len(argv) and str(argv[idx + 1]).isdigit():
+            return int(argv[idx + 1])
+        if isinstance(arg, str) and arg.startswith("--port="):
+            val = arg.split("=", 1)[1].strip()
+            if val.isdigit():
+                return int(val)
     # Probe common Xod ports for our /api/agora/v1/chat/completions route (expects 401, not 404).
     for cand in (8000, 8001, 8010, 8787):
         try:
@@ -270,6 +281,7 @@ def prewarm_custom_llm_tunnel() -> None:
 
     def _warm() -> None:
         try:
+            time.sleep(1.5)  # let uvicorn finish binding its socket before probing
             ensure_custom_llm_url()
         except Exception:
             pass

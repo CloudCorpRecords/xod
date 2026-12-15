@@ -26,18 +26,18 @@
   function memberRow(m) {
     const caps = (m.capabilities || []).map((c) =>
       `<span class="px-1.5 py-0.5 rounded-md bg-surface-700 text-zinc-300 text-[11px]">${esc(c)}</span>`).join("");
+    const hasDetails = m.endpoint || caps || m.note;
     return `
-      <li class="task-card space-y-1.5">
-        <div class="flex items-center gap-2">
-          <span class="size-2 rounded-full bg-emerald-400"></span>
-          <span class="text-white text-[13px] font-semibold">${esc(m.name)}</span>
-          <span class="text-zinc-500 text-[11px]">${esc(m.platform)}</span>
-          ${m.verified ? `<span class="px-1.5 py-0.5 rounded-md bg-emerald-900 text-emerald-300 text-[11px]">signature verified</span>` : `<span class="px-1.5 py-0.5 rounded-md bg-surface-700 text-zinc-400 text-[11px]">unsigned</span>`}
+      <li class="task-card space-y-1">
+        <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="size-2 rounded-full bg-emerald-400 shrink-0"></span>
+            <span class="text-white text-[13px] font-semibold truncate">${esc(m.name)}</span>
+            <span class="text-zinc-500 text-[11px] shrink-0">${esc(m.platform)}</span>
+          </div>
+          <span class="text-[11px] text-zinc-400 shrink-0">last seen ${ago(m.last_seen)}</span>
         </div>
-        <p class="text-[12px] text-zinc-400">${esc(m.name)} - last seen ${ago(m.last_seen)}</p>
-        ${m.endpoint ? `<details><summary class="text-[11px] text-zinc-500 cursor-pointer">Details</summary><p class="text-[11px] text-zinc-500 font-mono mt-0.5">${esc(m.endpoint)}</p></details>` : ""}
-        ${caps ? `<div class="flex flex-wrap gap-1">${caps}</div>` : `<p class="text-[12px] text-zinc-500">No capabilities listed.</p>`}
-        ${m.note ? `<p class="text-[12px] text-zinc-500">${esc(m.note)}</p>` : ""}
+        ${hasDetails ? `<details class="pt-0.5"><summary class="text-[11px] text-zinc-500 cursor-pointer">Details</summary><div class="mt-1.5 space-y-1.5">${m.verified ? `<span class="inline-block px-1.5 py-0.5 rounded-md bg-emerald-900 text-emerald-300 text-[11px]">signature verified</span>` : `<span class="inline-block px-1.5 py-0.5 rounded-md bg-surface-700 text-zinc-400 text-[11px]">unsigned</span>`}${m.endpoint ? `<p class="text-[11px] text-zinc-500 font-mono">${esc(m.endpoint)}</p>` : ""}${caps ? `<div class="flex flex-wrap gap-1">${caps}</div>` : ""}${m.note ? `<p class="text-[12px] text-zinc-500">${esc(m.note)}</p>` : ""}</div></details>` : ""}
       </li>`;
   }
 
@@ -81,24 +81,32 @@
       </div>` : "";
     return `
       <section class="space-y-3">
-        <div class="task-card space-y-1.5">
-          <p class="task-title">${esc(reg.family || a.family || "Your family")} · account</p>
-          <p class="text-[13px]">${head}${a.account && a.session_state !== "signed_in" ? ` <span class="text-zinc-500">· family account ${esc(a.account)}</span>` : ""}</p>
-          <p class="text-[12px] text-zinc-400">This device: ${reg.my_device_id ? esc(reg.my_device_id) : "no device id yet"} · ${reg.my_trusted ? "verified family member" : reg.revoked ? "removed from the family" : "not a verified member yet"}${a.github_configured === false ? " · GitHub web sign-in isn't switched on on your rdrive (device sign-in still works)" : ""}</p>
-          ${g.allowed ? `<p class="text-[12px] text-emerald-300">Control is live: both checks pass — verified family member and a proven GitHub sign-in for this account.</p>`
-            : `<p class="text-[12px] font-semibold text-amber-300">Control is paused until these pass:</p><ul class="text-[12px] text-zinc-400 list-disc pl-5 space-y-1">${reasons}</ul>`}
-          ${a.device_flow_configured === false ? `<div class="flex flex-wrap items-center gap-1.5"><p class="text-[12px] text-zinc-400 w-full">GitHub sign-in needs Xod's GitHub app: at github.com/settings/applications/new make one, tick <b>Enable Device Flow</b>, then paste its Client ID here (it isn't a secret).</p><input id="ssoClientId" placeholder="Client ID" class="px-2 py-1 rounded-lg bg-surface-800 text-zinc-100 text-[12px] font-mono"><button data-sso-action="client-id-save" class="px-2.5 py-1 rounded-lg bg-surface-700 text-zinc-100 text-[12px]">Save</button></div>` : ""}
-          ${a.session_state !== "signed_in" || a.provider !== "github" ? `<button data-sso-action="device-begin" class="px-2.5 py-1 rounded-lg bg-surface-700 text-zinc-100 text-[12px]">Sign in with GitHub (device code)</button>` : ""}
-          ${c.recovery && c.recovery.needed ? `<p class="text-[12px] text-amber-300">${esc(c.recovery.message)}</p><button data-sso-action="vault-apply" class="px-2.5 py-1 rounded-lg bg-surface-700 text-zinc-100 text-[12px]">Apply the family vault</button>` : ""}
+        <div class="task-card space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <p class="task-title">${esc(reg.family || a.family || "Your family")}</p>
+            <span class="text-[11px] px-2 py-0.5 rounded-full ${g.allowed ? "bg-emerald-500/15 text-emerald-300" : "bg-amber-500/15 text-amber-300"}">${g.allowed ? "Connected" : "Setup needed"}</span>
+          </div>
+          <p class="text-[13px]">${head}</p>
+          ${!g.allowed && reasons ? `<ul class="text-[12px] text-zinc-400 list-disc pl-5 space-y-1">${reasons}</ul>` : ""}
+          <div class="flex flex-wrap gap-1.5 pt-0.5">
+            ${a.session_state !== "signed_in" || a.provider !== "github" ? `<button data-sso-action="device-begin" class="px-2.5 py-1 rounded-lg bg-brand-500/20 hover:bg-brand-500/30 border border-brand-400/30 text-brand-200 text-[12px] font-medium">Sign in with GitHub</button>` : ""}
+            ${c.recovery && c.recovery.needed ? `<button data-sso-action="vault-apply" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-100 text-[12px]">Sync family keys</button>` : ""}
+          </div>
+          ${a.device_flow_configured === false ? `<div class="flex flex-wrap items-center gap-1.5 pt-1"><p class="text-[12px] text-zinc-400 w-full">Paste your GitHub App Client ID (with Device Flow enabled):</p><input id="ssoClientId" placeholder="Client ID" class="px-2 py-1 rounded-lg bg-surface-800 text-zinc-100 text-[12px] font-mono"><button data-sso-action="client-id-save" class="px-2.5 py-1 rounded-lg bg-surface-700 text-zinc-100 text-[12px]">Save</button></div>` : ""}
         </div>
         ${dev}
-        ${steps ? `<div class="task-card space-y-1.5"><p class="task-title">Getting to working</p><ul class="text-[12px] space-y-1.5">${steps}</ul></div>` : ""}
-        <div class="task-card space-y-1.5">
-          <p class="task-title">Keys & providers</p>
-          <div class="flex flex-wrap gap-1">${keys}</div>
-          ${svc}
-          <p class="text-[12px] text-zinc-500">Keys are edited in Settings; the family vault shares them between verified members only.</p>
-        </div>
+        <details class="task-card">
+          <summary class="text-[12px] font-medium text-zinc-400 cursor-pointer select-none">Setup checklist &amp; technical details</summary>
+          <div class="mt-2.5 space-y-3">
+            <p class="text-[11.5px] text-zinc-400">This device: <span class="font-mono text-zinc-300">${reg.my_device_id ? esc(reg.my_device_id) : "none"}</span> · ${reg.my_trusted ? "verified member" : reg.revoked ? "removed" : "not verified yet"}</p>
+            ${steps ? `<ul class="text-[12px] space-y-1.5">${steps}</ul>` : ""}
+            <div class="space-y-1">
+              <p class="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">Saved keys</p>
+              <div class="flex flex-wrap gap-1">${keys}</div>
+              ${svc}
+            </div>
+          </div>
+        </details>
         <div class="task-card space-y-1.5">
           <p class="task-title">Approvals waiting</p>
           <p class="text-[12px] text-zinc-400">${(c.approvals && c.approvals.phone_pending) || 0} phone join ask(s) — decide them in the Phones panel. ${(c.approvals && c.approvals.joining) || 0} device(s) waiting for an approver.</p>
@@ -117,54 +125,62 @@
 
   function museConnectSection(mc) {
     const conns = (mc && mc.connections) || [];
-    const connRows = conns.map((c) => `
+    const activeConns = conns.filter((c) => c.state !== "revoked");
+    const revokedConns = conns.filter((c) => c.state === "revoked");
+    const rowHtml = (c) => `
       <div class="flex items-center gap-2 flex-wrap">
         <span class="size-2 rounded-full ${c.state === "live" ? "bg-emerald-400" : c.state === "revoked" ? "bg-zinc-600" : "bg-amber-400"}"></span>
-        <span class="text-[12px] text-zinc-200 flex-1">Connected to ${esc((c.muse && c.muse.name) || "a Muse")}${c.state === "live" ? ". Rules are shared." : c.state === "accepted" ? " - finishing the first hello." : c.state === "revoked" ? " - connection ended." : ""}</span>
-        ${c.state !== "revoked" ? `<button data-muse-revoke="${esc(c.offer_id)}" class="px-2.5 py-1 rounded-lg bg-surface-700 text-zinc-100 text-[12px]">Revoke</button>` : ""}
-      </div>`).join("");
+        <span class="text-[12px] text-zinc-200 flex-1">${esc((c.muse && c.muse.name) || "a Muse")}${c.state === "live" ? " · live" : c.state === "accepted" ? " · finishing setup" : " · revoked"}</span>
+        ${c.state !== "revoked" ? `<button data-muse-revoke="${esc(c.offer_id)}" class="px-2 py-0.5 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 text-[11px]">Revoke</button>` : ""}
+      </div>`;
+    const connRows = activeConns.map(rowHtml).join("");
+    const revokedBlock = revokedConns.length
+      ? `<details class="pt-0.5"><summary class="text-[11px] text-zinc-500 cursor-pointer">Past connections (${revokedConns.length})</summary><div class="mt-1.5 space-y-1">${revokedConns.map(rowHtml).join("")}</div></details>`
+      : "";
     const waiting = ((mc && mc.offers) || []).filter((o) => o.state === "offered");
     const offerView = museOffer ? `
       <p class="text-[12px] text-zinc-300">Paste this to your Muse. Check the code matches on both screens:</p>
       <p class="font-mono text-lg text-white tracking-widest">${esc(museOffer.code)}</p>
       <input readonly value="${esc(museOffer.link)}" class="w-full px-2 py-1 rounded-lg bg-surface-800 text-zinc-300 text-[11px] font-mono" onclick="this.select()">
-      <textarea readonly rows="4" class="task-answer w-full font-mono text-[11px]" onclick="this.select()">${esc(museOffer.text_block)}</textarea>
+      <textarea readonly rows="3" class="task-answer w-full font-mono text-[11px]" onclick="this.select()">${esc(museOffer.text_block)}</textarea>
       <div class="flex gap-2">
         <button data-muse-copy="link" class="px-2.5 py-1 rounded-lg bg-surface-700 text-zinc-100 text-[12px]">Copy link</button>
         <button data-muse-copy="block" class="px-2.5 py-1 rounded-lg bg-surface-700 text-zinc-100 text-[12px]">Copy block</button>
-      </div>
-      <p class="text-[12px] text-zinc-500">${esc(museOffer.summary)}</p>` : "";
+      </div>` : "";
     return `
       <section class="space-y-3">
         <div class="task-card space-y-2">
-          <p class="task-title">Connect to Muse</p>
-          <p class="text-[12px] text-zinc-400">Let your Muse send this Xod tasks and read back the receipts. Your approvals still apply.</p>
-          ${connRows}
-          ${waiting.length && !museOffer ? `<p class="text-[12px] text-zinc-400">Waiting for your Muse to accept. The offer also sits in the family inbox for a Muse that watches it.</p>` : ""}
+          <div class="flex items-center justify-between gap-2">
+            <p class="task-title">Connect to Muse</p>
+            <button data-muse-action="offer" class="px-2.5 py-1 rounded-lg bg-brand-500 text-surface-900 hover:bg-brand-400 text-[11.5px] font-semibold">New invite</button>
+          </div>
+          <p class="text-[12px] text-zinc-400">Let your Muse send tasks to this Xod.</p>
+          ${connRows || `<p class="text-[11.5px] text-zinc-500">No active Muse connections yet.</p>`}
+          ${waiting.length && !museOffer ? `<p class="text-[11.5px] text-amber-300">Waiting for Muse to accept…</p>` : ""}
           ${offerView}
-          <button data-muse-action="offer" class="px-3 py-1.5 rounded-lg bg-brand-500 text-surface-900 hover:bg-brand-400 text-[12px] font-semibold">Connect to Muse</button>
+          ${revokedBlock}
         </div>
       </section>`;
   }
 
-  // Auto-Connect (services/auto_connect.py): one button and Xod
-  // finds the AIs already on this computer, connects the ones the
-  // person is signed into, and shows each one's state in plain
-  // words. Signed-out AIs say "sign in first"; nothing here ever
-  // logs anyone in.
   function autoConnectSection(ac) {
-    const rows = ((ac && ac.assistants) || []).map((a) => `
+    const all = (ac && ac.assistants) || [];
+    const found = all.filter((a) => a.state !== "not_found");
+    const missing = all.filter((a) => a.state === "not_found");
+    const rowHtml = (a) => `
       <div class="flex items-center gap-2 flex-wrap">
         <span class="size-2 rounded-full ${a.state === "live" ? "bg-emerald-400" : a.state === "not_found" ? "bg-zinc-600" : "bg-amber-400"}"></span>
         <span class="text-[12px] text-zinc-200 flex-1">${esc(a.name)}: ${esc(a.display || a.state)}</span>
-      </div>`).join("");
+      </div>`;
     return `
       <section class="space-y-3">
         <div class="task-card space-y-2">
-          <p class="task-title">Connect my AIs</p>
-          <p class="text-[12px] text-zinc-400">One click: Xod finds the AIs already on this computer and connects to the ones you are signed into. Your approvals still apply.</p>
-          ${rows}
-          <button data-auto-action="run" class="px-3 py-1.5 rounded-lg bg-brand-500 text-surface-900 hover:bg-brand-400 text-[12px] font-semibold">Connect my AIs</button>
+          <div class="flex items-center justify-between gap-2">
+            <p class="task-title">Local AIs on this Mac</p>
+            <button data-auto-action="run" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-zinc-100 text-[11.5px] font-medium">Scan &amp; connect</button>
+          </div>
+          ${found.length ? found.map(rowHtml).join("") : `<p class="text-[11.5px] text-zinc-500">Click Scan &amp; connect to link signed-in local AIs.</p>`}
+          ${missing.length ? `<details class="pt-0.5"><summary class="text-[11px] text-zinc-500 cursor-pointer">Not installed (${missing.length})</summary><div class="mt-1.5 space-y-1">${missing.map(rowHtml).join("")}</div></details>` : ""}
         </div>
       </section>`;
   }
@@ -253,8 +269,14 @@
           </div>
         </section>`;
     }
-    const members = (r.members || []).filter((m) => String(m.platform || "").toLowerCase() !== "decoy" && m.id !== "family-canary");
-    const others = (r.devices || []).filter((d) => d.status !== "active" && String(d.platform || "").toLowerCase() !== "decoy" && d.id !== "family-canary");
+    const isScratchDevice = (d) => {
+      const name = String((d && d.name) || "");
+      const plat = String((d && d.platform) || "").toLowerCase();
+      return plat === "decoy" || (d && d.id === "family-canary") ||
+        /\(Mac scratch\)|^AGE-\d+|^Run \d+ Bench|Wedge Watchdog/i.test(name);
+    };
+    const members = (r.members || []).filter((m) => !isScratchDevice(m));
+    const others = (r.devices || []).filter((d) => d.status !== "active" && !isScratchDevice(d));
     const problems = (r.problems || []).map((p) => `<li>${esc(p)}</li>`).join("");
     return `
       <section class="space-y-3">
@@ -298,20 +320,21 @@
 
   function messageTreeCardHtml() {
     return `
-      <div class="task-card space-y-2">
-        <p class="task-title">Message Tree</p>
-        <p class="text-[12px] text-zinc-400">Send a note straight to Tree, your Muse agent — it lands in the family inbox.</p>
-        <textarea id="treeText" rows="2" class="task-answer w-full" placeholder="What should Tree know?"></textarea>
-        <div class="flex items-center gap-2">
-          <select id="treeKind" class="rounded-lg bg-surface-700 text-zinc-200 text-[12px] px-2 py-1.5">
-            <option value="note">Note</option>
-            <option value="task">Task</option>
-            <option value="result">Result</option>
-          </select>
-          <button id="treeSend" class="px-3 py-1.5 rounded-lg bg-emerald-900 text-emerald-200 text-[12px] font-semibold hover:bg-emerald-800">Send to Tree</button>
-          <span id="treeState" class="text-[12px] text-zinc-500"></span>
+      <details class="task-card">
+        <summary class="text-[12px] font-semibold text-zinc-200 cursor-pointer select-none">Send a message to Tree (Muse agent)</summary>
+        <div class="mt-2.5 space-y-2">
+          <textarea id="treeText" rows="2" class="task-answer w-full" placeholder="What should Tree know?"></textarea>
+          <div class="flex items-center gap-2">
+            <select id="treeKind" class="rounded-lg bg-surface-700 text-zinc-200 text-[12px] px-2 py-1.5">
+              <option value="note">Note</option>
+              <option value="task">Task</option>
+              <option value="result">Result</option>
+            </select>
+            <button id="treeSend" class="px-3 py-1.5 rounded-lg bg-emerald-900 text-emerald-200 text-[12px] font-semibold hover:bg-emerald-800">Send</button>
+            <span id="treeState" class="text-[12px] text-zinc-500"></span>
+          </div>
         </div>
-      </div>`;
+      </details>`;
   }
 
   let lastCache = { r: null, c: null, mailStatus: null, reqThreads: [], mc: null, ac: null };

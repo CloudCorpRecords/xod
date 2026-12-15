@@ -350,7 +350,9 @@ async def check() -> Dict[str, Any]:
                 from app.services import underkeel_engine
                 if not underkeel_engine.user_off() and underkeel_engine.binary_path():
                     try:
-                        await underkeel_engine.underkeel_engine.ensure_running(model)
+                        # Start Underkeel in standby (no model preloaded) so boot/background
+                        # checks never consume RAM until the user explicitly loads or chats.
+                        await underkeel_engine.underkeel_engine.ensure_running(None)
                         started = True
                     except Exception as e:
                         logger.debug(f"Underkeel start failed: {e}")

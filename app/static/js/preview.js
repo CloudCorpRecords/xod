@@ -471,6 +471,15 @@
     if (!S.building) S.reloadTimer = setTimeout(reload, 400);
   }
 
+  function onBuildFailed(ev) {
+    S.building = false;
+    $("building")?.classList.add("hidden");
+    const msg = (ev && ev.error) ? `Build failed: ${ev.error}` : "Build failed.";
+    if ($("buildmsg")) $("buildmsg").textContent = msg;
+    if (typeof showToast === "function") showToast(msg);
+    window.dispatchEvent(new CustomEvent("xod:build", { detail: { phase: "failed", error: msg } }));
+  }
+
   function onBuildDone(ev, bubble) {
     S.building = false;
     $("building")?.classList.add("hidden");
@@ -542,7 +551,7 @@
   function reset() { S.recent = null; if (!S.open) S.app = null; edgeButton(); }
 
   window.XodPreview = {
-    open, openWorkbench, close, reload, check, launch, onLaunch, onBuildStarted, onBuildDone, onToolResult, onStatus, fromHistory, refreshForScope, reset,
+    open, openWorkbench, close, reload, check, launch, onLaunch, onBuildStarted, onBuildDone, onBuildFailed, onToolResult, onStatus, fromHistory, refreshForScope, reset,
     state: () => ({ open: S.open, app: S.app, tab: S.tab, viewport: S.viewport, errors: S.errors, logs: S.logs.slice(-50), building: S.building }),
   };
 })();

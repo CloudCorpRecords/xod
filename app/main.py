@@ -1380,6 +1380,29 @@ async def autonomy_mode_set_endpoint(req: AutonomyModeRequest):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+class ThinkingLevelRequest(BaseModel):
+    level: str
+
+
+@app.get("/api/thinking-level")
+async def thinking_level_get_endpoint():
+    from app.services.storage import get_setting
+    level = (get_setting("thinking_level", "medium") or "medium").strip().lower()
+    if level not in ("low", "medium", "high"):
+        level = "medium"
+    return {"level": level, "levels": ["low", "medium", "high"]}
+
+
+@app.post("/api/thinking-level")
+async def thinking_level_set_endpoint(req: ThinkingLevelRequest):
+    from app.services.storage import set_setting
+    level = (req.level or "").strip().lower()
+    if level not in ("low", "medium", "high"):
+        raise HTTPException(status_code=400, detail="Thinking level must be low, medium, or high.")
+    set_setting("thinking_level", level)
+    return {"level": level, "levels": ["low", "medium", "high"]}
+
+
 @app.on_event("shutdown")
 async def _stop_crew_host():
     try:

@@ -40,9 +40,23 @@
     p.classList.remove("is-open");
     setTimeout(() => p.classList.add("hidden"), 250);
   }
-  window.openLibraryPanel = () => { if (window.surfaceHighlight) window.surfaceHighlight("library"); openDrawer("libraryPanel"); renderLibraryProjects(); };
+  window.openLibraryPanel = () => {
+    if (window.surfaceHighlight) window.surfaceHighlight("library");
+    openDrawer("libraryPanel");
+    renderLibraryProjects();
+    setTimeout(() => {
+      const inp = $("librarySearchInput");
+      if (inp) inp.focus();
+    }, 80);
+  };
   window.closeLibraryPanel = () => closeDrawer("libraryPanel");
-  window.openSettingsPanel = () => { if (window.surfaceHighlight) window.surfaceHighlight("settings"); openDrawer("settingsPanel"); renderPlayground(); syncBrainMirror(); };
+  window.openSettingsPanel = () => {
+    if (window.surfaceHighlight) window.surfaceHighlight("settings");
+    openDrawer("settingsPanel");
+    renderPlayground();
+    syncBrainMirror();
+    refreshTopAutonomy();
+  };
   window.closeSettingsPanel = () => closeDrawer("settingsPanel");
 
   function closeAllSurfaces() {
@@ -125,25 +139,202 @@
     }
   }
 
-  // ---------- Library: real projects (Playground rules still apply) ----------
+  // ---------- Library: real projects + search, filters, and quick-pick ----------
+  let libraryFilter = "all";
+  let libraryProjectsCache = [];
+
+  window.setLibraryFilter = (cat) => {
+    libraryFilter = cat || "all";
+    document.querySelectorAll("#libraryFilterBar [data-lib-filter]").forEach((b) =>
+      b.classList.toggle("is-active", b.dataset.libFilter === libraryFilter));
+    window.filterLibraryPanel();
+  };
+
+  window.filterLibraryPanel = () => {
+    const q = (($("librarySearchInput") || {}).value || "").trim().toLowerCase();
+    let visibleCount = 0;
+    document.querySelectorAll("#libraryBody [data-lib-section]").forEach((sec) => {
+      const secName = sec.dataset.libSection;
+      const secAllowed = libraryFilter === "all" || libraryFilter === secName;
+      if (!secAllowed) {
+        sec.classList.add("hidden");
+        return;
+      }
+      let secHasMatch = false;
+      sec.querySelectorAll("[data-lib-item]").forEach((item) => {
+        const hay = ((item.dataset.libItem || "") + " " + (item.textContent || "")).toLowerCase();
+        const match = !q || hay.includes(q);
+        item.classList.toggle("hidden", !match);
+        if (match) { secHasMatch = true; visibleCount++; }
+      });
+      sec.classList.toggle("hidden", !secHasMatch);
+    });
+    const empty = $("libraryEmptyState");
+    if (empty) empty.classList.toggle("hidden", visibleCount > 0);
+  };
+
+  window.useLibraryProjectInChat = (name) => {
+    window.closeLibraryPanel();
+    const input = $("chatInput");
+    if (input) {
+      const prefix = `In project "${name}": `;
+      if (!input.value.startsWith(prefix)) input.value = prefix + input.value;
+      input.focus();
+    }
+    if (typeof showToast === "function") showToast(`Picked "${name}" for chat`);
+  };
+
   async function renderLibraryProjects() {
     const host = $("libraryProjects");
     if (!host) return;
     try {
       const data = await api("/api/projects");
       const real = (data.projects || []).filter((p) => !p.scratch);
+      libraryProjectsCache = real;
       host.innerHTML = real.length
         ? real.map((p) => `
-          <button onclick="openLibraryProject('${esc(p.slug)}')" class="w-full text-left task-card hover:border-brand-500">
-            <p class="task-title">${esc(p.name)}</p>
-            ${p.description ? `<p class="text-[12px] text-zinc-400 truncate">${esc(p.description)}</p>` : ""}
-          </button>`).join("")
-        : `<p class="text-[13px] text-zinc-500">No projects yet. Ask Xod to start one.</p>`;
+          <div class="task-card hover:border-brand-500 flex items-center justify-between gap-2" data-lib-item="${esc((p.name || '') + ' ' + (p.description || '') + ' ' + (p.slug || ''))}">
+            <button onclick="openLibraryProject('${esc(p.slug)}')" class="flex-1 min-w-0 text-left">
+              <p class="task-title truncate">${esc(p.name)}</p>
+              ${p.description ? `<p class="text-[12px] text-zinc-400 truncate">${esc(p.description)}</p>` : ""}
+            </button>
+            <button onclick="useLibraryProjectInChat('${esc(p.name)}')" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-[11px] text-zinc-200 shrink-0" title="Reference this project in chat">Pick</button>
+          </div>`).join("")
+        : `<p class="text-[13px] text-zinc-500" data-lib-item="no projects empty">No projects yet. Ask Xod to start one.</p>`;
     } catch (_) {
-      host.innerHTML = `<p class="text-[13px] text-zinc-500">Could not load projects just now.</p>`;
+      host.innerHTML = `<p class="text-[13px] text-zinc-500" data-lib-item="error">Could not load projects just now.</p>`;
     }
+    window.filterLibraryPanel();
     if (window.lucide) lucide.createIcons();
   }
+
+  // ---------- 1-click Top-Bar & Settings Autonomy Mode switcher ----------
+  let autonomyState = { mode: "standard", locked: false, disclaimer: "" };
+  let pendingAutonomyMode = null;
+
+  function renderAutonomyUI() {
+    const mode = autonomyState.mode || "standard";
+    const locked = !!autonomyState.locked;
+    const label = mode === "xod" ? "Xod Mode" : mode === "turbo" ? "Turbo" : "Standard";
+
+    const topLabel = $("topAutonomyLabel");
+    const topDot = $("topAutonomyDot");
+    const topBtn = $("topAutonomyBtn");
+    if (topLabel) topLabel.textContent = label;
+    if (topDot) {
+      topDot.className = "size-1.5 rounded-full shrink-0 " + (
+        mode === "xod" ? "bg-purple-400" : mode === "turbo" ? "bg-amber-400" : "bg-brand-400"
+      );
+    }
+    if (topBtn) {
+      topBtn.classList.toggle("border-amber-400/50", mode === "turbo");
+      topBtn.classList.toggle("border-purple-400/50", mode === "xod");
+    }
+
+    const badge = $("settingsAutonomyBadge");
+    if (badge) {
+      badge.textContent = locked ? `${label} (locked)` : label;
+      badge.className = "text-[11px] font-medium " + (
+        mode === "xod" ? "text-purple-300" : mode === "turbo" ? "text-amber-300" : "text-zinc-300"
+      );
+    }
+    const lockNote = $("topAutonomyLockNote");
+    if (lockNote) lockNote.classList.toggle("hidden", !locked);
+
+    document.querySelectorAll("[data-amode], [data-settings-amode]").forEach((btn) => {
+      const m = btn.dataset.amode || btn.dataset.settingsAmode;
+      const active = m === mode;
+      btn.disabled = locked;
+      btn.classList.toggle("opacity-50", locked);
+      btn.classList.toggle("ring-1", active);
+      btn.classList.toggle("ring-brand-400", active && m === "standard");
+      btn.classList.toggle("ring-amber-400", active && m === "turbo");
+      btn.classList.toggle("ring-purple-400", active && m === "xod");
+    });
+
+    const showConfirm = !!pendingAutonomyMode;
+    const msg = autonomyState.disclaimer ||
+      `Enable ${pendingAutonomyMode === "xod" ? "Xod Mode" : "Turbo Mode"}? Execution safety rails will be turned off.`;
+    [["topAutonomyConfirm", "topAutonomyConfirmText"], ["settingsAutonomyConfirm", "settingsAutonomyConfirmText"], ["modalAutonomyConfirm", "modalAutonomyConfirmText"]].forEach(([boxId, txtId]) => {
+      const box = $(boxId), txt = $(txtId);
+      if (box) box.classList.toggle("hidden", !showConfirm);
+      if (txt && showConfirm) txt.textContent = msg;
+    });
+  }
+
+  async function refreshTopAutonomy() {
+    try {
+      const res = await api("/api/autonomy/mode");
+      if (res && res.mode) {
+        autonomyState = res;
+        renderAutonomyUI();
+      }
+    } catch (_) {}
+  }
+  window.refreshTopAutonomy = refreshTopAutonomy;
+
+  window.toggleTopAutonomyMenu = (e) => {
+    if (e) e.stopPropagation();
+    const m = $("topAutonomyMenu");
+    if (!m) return;
+    const willOpen = m.classList.contains("hidden");
+    m.classList.toggle("hidden");
+    if (willOpen) refreshTopAutonomy();
+  };
+
+  async function applyTopAutonomy(mode, confirmed) {
+    try {
+      const res = await fetch("/api/autonomy/mode", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode, confirmed_disclaimer: !!confirmed }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (typeof showToast === "function") showToast(data.detail || "Could not change mode right now.");
+        return;
+      }
+      autonomyState = data;
+      pendingAutonomyMode = null;
+      renderAutonomyUI();
+      const m = $("topAutonomyMenu");
+      if (m) m.classList.add("hidden");
+      const label = mode === "xod" ? "Xod Mode" : mode === "turbo" ? "Turbo" : "Standard";
+      if (typeof showToast === "function") showToast(`Autonomy Mode: ${label}`);
+    } catch (_) {
+      if (typeof showToast === "function") showToast("Could not reach Xod to switch mode.");
+    }
+  }
+
+  window.selectTopAutonomy = (mode) => {
+    if (autonomyState.locked) {
+      if (typeof showToast === "function") showToast("Wait for the running job to finish before changing mode.");
+      return;
+    }
+    if (mode === "standard") {
+      pendingAutonomyMode = null;
+      applyTopAutonomy("standard", false);
+      return;
+    }
+    pendingAutonomyMode = mode;
+    renderAutonomyUI();
+  };
+  window.confirmTopAutonomy = () => {
+    if (pendingAutonomyMode) applyTopAutonomy(pendingAutonomyMode, true);
+  };
+  window.cancelTopAutonomy = () => {
+    pendingAutonomyMode = null;
+    renderAutonomyUI();
+  };
+
+  document.addEventListener("click", (e) => {
+    const wrap = $("topAutonomyWrap"), menu = $("topAutonomyMenu");
+    if (wrap && menu && !wrap.contains(e.target)) {
+      menu.classList.add("hidden");
+      if (pendingAutonomyMode) { pendingAutonomyMode = null; renderAutonomyUI(); }
+    }
+  });
+  refreshTopAutonomy();
 
   window.openLibraryProject = (slug) => {
     window.closeLibraryPanel();

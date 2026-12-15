@@ -836,8 +836,8 @@ button.xa-row:hover, label.xa-row:hover { background: rgba(255, 250, 240, 0.04);
 
 /* ---------------------------------------------------------------- preview pane (js/preview.js) */
 .preview-pane {
-  --pv-w: 46%;
-  position: relative; flex: 0 0 var(--pv-w); width: var(--pv-w); min-width: 320px; max-width: 75%;
+  --pv-w: 50%;
+  position: relative; flex: 0 0 var(--pv-w); width: var(--pv-w); min-width: 260px; max-width: 72%;
   display: flex; flex-direction: column; min-height: 0;
   background: #0d1020; border-left: 1px solid rgba(255, 250, 240, 0.08);
   animation: pv-in 0.35s var(--spring, cubic-bezier(.2,.9,.3,1.2));
@@ -906,7 +906,9 @@ button.xa-row:hover, label.xa-row:hover { background: rgba(255, 250, 240, 0.04);
   box-shadow: -6px 0 18px -6px rgba(242, 178, 74, 0.5); }
 .pv-edge.hidden { display: none; }
 .pv-edge i { rotate: 90deg; }
-@media (max-width: 900px) {
+/* Keep Chat visible on the left side-by-side down to 640px (half-screen Mac windows);
+   only overlay full-screen on narrow mobile viewports. */
+@media (max-width: 639px) {
   .preview-pane { position: absolute; inset: 0; width: auto; max-width: none; min-width: 0; z-index: 40; }
   .pv-grip { display: none; }
 }

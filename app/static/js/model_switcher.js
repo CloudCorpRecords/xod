@@ -190,27 +190,28 @@ function _syncTopBrainPill(r) {
   const loadedRow = choices.find((c) => c.loaded && c.state === "answering")
     || choices.find((c) => c.loaded)
     || (brain.state === "ready" ? choices.find((c) => c.state === "answering") : null);
+  const currentChoice = choices.find((c) => c.current);
   const loadedName = loadedRow
     ? loadedRow.label
-    : (brain.loaded_model || (brain.state === "ready" ? brain.answering_model : "") || "");
+    : (brain.loaded_model || (brain.state === "ready" ? brain.answering_model : "") || (currentChoice ? (currentChoice.label || currentChoice.model) : "") || r.current_model || brain.model || "");
   if (loadedName) {
     if (dot) dot.className = "size-2 rounded-full bg-emerald-400 shrink-0";
-    lbl.textContent = `Loaded: ${loadedName}`;
+    lbl.textContent = loadedRow ? loadedName : loadedName;
     const rtText = loadedRow
       ? (loadedRow.execution_path === "keel" ? "Keel" : (loadedRow.runtime_label || loadedRow.engine_label || loadedRow.group || ""))
-      : (brain.provider_label || brain.provider || "");
+      : (brain.provider_label || brain.provider || (currentChoice && currentChoice.group) || "");
     if (rt) {
       rt.textContent = rtText;
       rt.className = rtText === "Keel"
-        ? "hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 shrink-0"
+        ? "hidden 2xl:inline-block text-[10px] px-1.5 py-0.5 rounded bg-violet-500/20 text-violet-300 shrink-0"
         : rtText === "MLX"
-          ? "hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 shrink-0"
-          : "hidden sm:inline-block text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300 shrink-0";
+          ? "hidden 2xl:inline-block text-[10px] px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-300 shrink-0"
+          : "hidden 2xl:inline-block text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300 shrink-0";
       rt.classList.toggle("hidden", !rtText);
     }
   } else {
     if (dot) dot.className = "size-2 rounded-full bg-zinc-500 shrink-0";
-    lbl.textContent = "No model loaded";
+    lbl.textContent = "Pick a model";
     if (rt) { rt.textContent = ""; rt.classList.add("hidden"); }
   }
 }
@@ -395,14 +396,30 @@ function _renderDeckSlot(r) {
       </div>`;
   }
 
-  // 3. Empty deck — no model loaded
+  // 3. Active cloud / custom model (no local RAM model needed)
+  const curChoice = (r.choices || []).find((c) => c.current);
+  const activeCloudModel = (curChoice && (curChoice.label || curChoice.model)) || r.current_model || brain.model || "";
+  if (activeCloudModel) {
+    const provLabel = brain.provider_label || brain.provider || (curChoice && curChoice.group) || "Cloud";
+    return `
+      <div class="mb-2.5 p-2.5 rounded-lg bg-emerald-500/[0.08] border border-emerald-500/25">
+        <div class="flex items-center gap-2">
+          <span class="size-2 rounded-full bg-emerald-400 shrink-0"></span>
+          <span class="text-[11px] uppercase tracking-wider font-semibold text-emerald-300">Active model</span>
+        </div>
+        <div class="mt-1 pl-4 text-[12px] font-medium text-white truncate">${escapeHtml(activeCloudModel)}</div>
+        <div class="mt-0.5 pl-4 text-[11px] text-zinc-400">${escapeHtml(provLabel)} · Ready to chat (pick a local model below to switch)</div>
+      </div>`;
+  }
+
+  // 4. Empty deck — no model selected or loaded
   return `
     <div class="mb-2.5 p-2.5 rounded-lg bg-white/[0.03] border border-white/[0.08]">
       <div class="flex items-center gap-2">
         <span class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
-        <span class="text-[11px] uppercase tracking-wider font-semibold text-zinc-400">No model loaded</span>
+        <span class="text-[11px] uppercase tracking-wider font-semibold text-zinc-400">No model selected</span>
       </div>
-      <div class="mt-1 pl-4 text-[11px] text-zinc-500">Pick a model below to load it into memory.</div>
+      <div class="mt-1 pl-4 text-[11px] text-zinc-500">Pick a local or cloud model below to start chatting.</div>
     </div>`;
 }
 
@@ -653,3 +670,137 @@ async function retryKeychain() {
   if (r.readable) { showToast("Saved keys are back."); modelSwitcher = null; await loadModelSwitcher(); }
   else showToast("Still waiting — choose Always Allow on the macOS prompt.");
 }
+
+// ---------- Composer Model + Thinking Level Picker (Google-style) ----------
+let composerThinkingLevel = "medium";
+
+function _thinkingTitle(lvl) {
+  return lvl === "low" ? "Low" : lvl === "high" ? "High" : "Medium";
+}
+
+function syncComposerModelPill(r) {
+  const data = r || modelSwitcher;
+  const lbl = document.getElementById("composerModelLabel");
+  const thk = document.getElementById("composerThinkingLabel");
+  if (thk) thk.textContent = _thinkingTitle(composerThinkingLevel);
+  if (!lbl || !data) return;
+  const choices = data.choices || [];
+  const brain = data.brain || {};
+  const active = choices.find((c) => c.current) || choices.find((c) => c.loaded && c.state === "answering") || choices.find((c) => c.loaded);
+  const name = (active && (active.label || active.model)) || brain.loaded_model || brain.answering_model || data.current_model || brain.model || "Pick a model";
+  lbl.textContent = name;
+}
+
+async function loadComposerThinkingLevel() {
+  try {
+    const res = await fetch("/api/thinking-level").then((x) => x.json());
+    if (res && res.level) {
+      composerThinkingLevel = res.level;
+      syncComposerModelPill();
+      renderComposerModelMenu();
+    }
+  } catch (_) {}
+}
+
+window.setComposerThinkingLevel = async function setComposerThinkingLevel(lvl) {
+  composerThinkingLevel = lvl;
+  syncComposerModelPill();
+  renderComposerModelMenu();
+  try {
+    const res = await fetch("/api/thinking-level", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ level: lvl }),
+    }).then((x) => x.json());
+    if (res && res.level) composerThinkingLevel = res.level;
+    syncComposerModelPill();
+    renderComposerModelMenu();
+    if (typeof showToast === "function") showToast(`Thinking level: ${_thinkingTitle(composerThinkingLevel)}`);
+  } catch (_) {}
+};
+
+function renderComposerModelMenu() {
+  const menu = document.getElementById("composerModelMenu");
+  if (!menu || menu.classList.contains("hidden")) return;
+  const r = modelSwitcher;
+  const choices = (r && r.choices) ? r.choices.filter((c) => c.current || !_EMBED_MODEL_RE.test(String(c.model || c.label || ""))) : [];
+  const thinkRow = `
+    <div class="px-2 pt-1 pb-2 mb-1.5 border-b border-white/[0.08]">
+      <div class="flex items-center justify-between mb-1.5">
+        <span class="text-[11px] font-semibold text-zinc-400">Thinking level</span>
+        <span class="text-[11px] text-zinc-500">${_thinkingTitle(composerThinkingLevel)}</span>
+      </div>
+      <div class="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-surface-950/80 border border-white/[0.06]">
+        ${[["low", "Low"], ["medium", "Medium"], ["high", "High"]].map(([k, txt]) => `
+          <button type="button" onclick="setComposerThinkingLevel('${k}')" class="px-2 py-1 rounded-md text-[11.5px] font-medium transition-colors ${
+            composerThinkingLevel === k
+              ? "bg-brand-500 text-surface-900 font-semibold"
+              : "text-zinc-300 hover:bg-white/[0.06]"
+          }">${txt}</button>
+        `).join("")}
+      </div>
+    </div>`;
+
+  const rows = choices.slice(0, 14).map((c) => {
+    const idx = (r.choices || []).indexOf(c);
+    const active = !!c.current;
+    const isCloud = c.group === "Online" || c.provider === "custom" || c.provider === "openai" || c.provider === "anthropic" || c.provider === "gemini" || c.provider === "fireworks" || c.provider === "openrouter" || c.provider === "groq";
+    const sub = c.runtime_label || c.engine_label || c.provider_label || c.group || "";
+    const icon = isCloud ? "sparkles" : "cpu";
+    const iconCol = isCloud ? "text-brand-400" : "text-cyan-400";
+    return `
+      <button type="button" onclick="useModelChoice(${idx});document.getElementById('composerModelMenu').classList.add('hidden');"
+        class="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-left transition-colors ${active ? "bg-white/[0.08]" : "hover:bg-white/[0.05]"}">
+        <i data-lucide="${icon}" class="size-3.5 ${iconCol} shrink-0"></i>
+        <span class="flex-1 min-w-0">
+          <span class="block text-[12.5px] font-medium text-white truncate">${escapeHtml(c.label || c.model)}</span>
+          ${sub ? `<span class="block text-[10.5px] text-zinc-400 truncate">${escapeHtml(sub)}${c.loaded ? " · loaded" : ""}</span>` : ""}
+        </span>
+        ${active ? `<i data-lucide="check" class="size-3.5 text-brand-400 shrink-0"></i>` : `<i data-lucide="chevron-right" class="size-3 text-zinc-600 shrink-0"></i>`}
+      </button>`;
+  }).join("");
+
+  menu.innerHTML = `
+    <div class="px-2.5 pt-1 pb-1.5 text-[11px] font-semibold text-zinc-400">Model</div>
+    ${thinkRow}
+    <div class="space-y-0.5 max-h-[38vh] overflow-y-auto">
+      ${rows || `<div class="px-2.5 py-3 text-[11.5px] text-zinc-500">Loading models…</div>`}
+    </div>
+    <div class="mt-1.5 pt-1.5 border-t border-white/[0.08] space-y-0.5">
+      <button type="button" onclick="document.getElementById('composerModelMenu').classList.add('hidden');if(window.openSettingsTab) openSettingsTab('models');"
+        class="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg text-[11.5px] text-zinc-300 hover:bg-white/[0.06] transition-colors">
+        <span class="flex items-center gap-2"><i data-lucide="sliders-horizontal" class="size-3.5 text-zinc-400"></i>Manage models &amp; keys</span>
+        <i data-lucide="chevron-right" class="size-3 text-zinc-500"></i>
+      </button>
+    </div>`;
+  if (window.lucide) lucide.createIcons();
+}
+
+window.toggleComposerModelMenu = function toggleComposerModelMenu(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  const menu = document.getElementById("composerModelMenu");
+  if (!menu) return;
+  const opening = menu.classList.contains("hidden");
+  menu.classList.toggle("hidden");
+  if (opening) {
+    renderComposerModelMenu();
+    loadModelSwitcher().then(() => {
+      syncComposerModelPill();
+      renderComposerModelMenu();
+    });
+  }
+};
+
+document.addEventListener("click", (e) => {
+  const wrap = document.getElementById("composerModelWrap");
+  const menu = document.getElementById("composerModelMenu");
+  if (wrap && menu && !wrap.contains(e.target)) menu.classList.add("hidden");
+});
+
+const _origSyncTopBrainPill = _syncTopBrainPill;
+_syncTopBrainPill = function (r) {
+  _origSyncTopBrainPill(r);
+  syncComposerModelPill(r);
+};
+
+loadComposerThinkingLevel();

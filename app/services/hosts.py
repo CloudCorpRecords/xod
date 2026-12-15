@@ -375,7 +375,11 @@ async def set_active(host_id: str) -> Dict[str, Any]:
         if not model:
             ep = LLMService()._build_endpoint(provider)
             model = ep.get("model") or ""
-        save_model_choice(provider, model, "", chosen_by="hosts")
+        base_url = ""
+        if provider == "custom":
+            addrs = entry.get("address_candidates") or []
+            base_url = (addrs[0] if addrs else "") or (settings.llm_base_url or "")
+        save_model_choice(provider, model, base_url, chosen_by="hosts")
         registry["active_host_id"] = host_id
         with _lock:
             _save(registry)

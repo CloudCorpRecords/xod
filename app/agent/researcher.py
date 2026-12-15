@@ -382,7 +382,7 @@ class AgenticResearcher:
         # them in headless Chrome, fixes what breaks, and opens the result in the preview pane.
         if not has_image:
             from app.agent import builder
-            decision = builder.route(user_query, messages, active_workspace_path)
+            decision = await builder.route_with_ai(user_query, messages, active_workspace_path)
             if decision:
                 async for ev in builder.stream(user_query, messages, active_workspace_path, execute_tool, decision, spoken=spoken):
                     yield ev
@@ -2281,7 +2281,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             meta.append((str(h.get("title") or url).strip()[:90], url))
 
         # ---- answer
-        max_out = 110 if spoken else (1800 if deep else 600)
+        # Give reasoning models (e.g. Ember, R1, Qwen3) enough headroom for internal
+        # thinking tokens so they never hit max_tokens before emitting visible content.
+        max_out = 400 if spoken else (4096 if deep else 2400)
         msgs = prompt(blocks)
         yield {"type": "status", "content": "Writing the answer…"}
         await warmer.settle()
@@ -2291,6 +2293,14 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if ch.get("type") == "content":
                 written += ch.get("content", "")
             yield ch
+        if not written.strip():
+            # Safety net: if a reasoning model still exhausted max_out before writing
+            # visible text, retry once with a higher token ceiling.
+            async for ch in llm_service.stream_chat_completion(messages=msgs, temperature=0.3,
+                                                               max_tokens=4096, think=False):
+                if ch.get("type") == "content":
+                    written += ch.get("content", "")
+                yield ch
         # Number for number, the results it actually cited (the model only sees the numbers).
         cited = []
         for grp in re.findall(r"\[(\d+(?:\s*[,;]\s*\d+)*)\]", written):

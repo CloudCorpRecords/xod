@@ -320,12 +320,18 @@ async def _after_stall(info: Dict[str, Any], e: Exception, engine_start: Optiona
 
 def _quiet_thinking(payload: Dict[str, Any], info: Dict[str, Any], think: Optional[bool]) -> None:
     """think=False: as little thinking as the model allows, so the answer comes quickly and fits its budget.
-    Local servers can switch it off. Fireworks can only turn it down (reasoning_effort low), and a reasoning model
-    there still thinks first, which used to use up a short answer's whole budget (an answer that was all thinking):
-    cloud requests get room for that on top."""
-    if think is not False:
-        return
+    When think is not False, honors the user's Thinking Level setting (low / medium / high)."""
     p = info["provider"]
+    if think is not False:
+        try:
+            from app.services.storage import get_setting
+            lvl = (get_setting("thinking_level", "medium") or "medium").strip().lower()
+        except Exception:
+            lvl = "medium"
+        if lvl in ("low", "medium", "high") and p in ("fireworks", "custom", "openai", "openrouter", "ollama", "lm_studio"):
+            if (p, info["model"]) not in _no_effort and "reasoning_effort" not in payload:
+                payload["reasoning_effort"] = lvl
+        return
     if p in ("lm_studio", "ollama"):
         payload["reasoning_effort"] = "none"
     elif p in ("xod", "local", "underkeel"):     # mlx_lm.server, llama.cpp, Underkeel and most other servers read the chat template's switch
@@ -333,7 +339,7 @@ def _quiet_thinking(payload: Dict[str, Any], info: Dict[str, Any], think: Option
         if p == "underkeel":
             payload["thinking"] = False
     elif p in CLOUD_PROVIDERS:
-        if p == "fireworks" and (p, info["model"]) not in _no_effort:
+        if p in ("fireworks", "custom", "openai", "openrouter") and (p, info["model"]) not in _no_effort:
             payload["reasoning_effort"] = "low"
         _bk = "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
         payload[_bk] = int(payload.get(_bk) or 1024) + CLOUD_THINK_HEADROOM
@@ -1927,6 +1933,8 @@ class LLMService:
             "Authorization": f"Bearer {info['api_key']}",
             "Content-Type": "application/json"
         }
+        if max_tokens is None:
+            max_tokens = 4096
         payload = {
             "model": info["model"],
             "messages": reconcile_tool_transcript(messages),

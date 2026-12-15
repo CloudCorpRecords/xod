@@ -3178,7 +3178,7 @@ function renderStoredAssistantMessage(m) {
       <div class="prose-custom min-w-0">
         ${marked.parse(m.content || "")}
       </div>
-      <div class="action-footer flex items-center gap-2 pt-2 border-t border-surface-800 text-xs text-zinc-400">
+      <div class="action-footer flex flex-wrap items-center gap-1.5 pt-2 border-t border-surface-800 text-xs text-zinc-400">
         <button class="btn-copy hover:text-white flex items-center gap-1 px-2.5 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
           <i data-lucide="copy" class="size-3.5"></i> Copy
         </button>
@@ -4136,7 +4136,7 @@ function createAssistantMessageContainer() {
       <div class="served-by-slot"></div>
 
       <!-- Action Footer -->
-      <div class="action-footer hidden flex items-center gap-2 pt-2.5 border-t border-white/[0.08] text-xs text-zinc-400">
+      <div class="action-footer hidden flex flex-wrap items-center gap-1.5 pt-2.5 border-t border-white/[0.08] text-xs text-zinc-400">
         <button class="btn-copy hover:text-white flex items-center gap-1 px-2.5 py-1 rounded-lg hover:bg-white/[0.06] transition-colors">
           <i data-lucide="copy" class="size-3.5"></i> Copy
         </button>
@@ -5382,6 +5382,9 @@ function handleResearchEvent(event, assistantBubble) {
   } else if (event.type === "build_done") {
     if (assistantBubble.noteWorkStatus && event.title) assistantBubble.noteWorkStatus(`Updated ${event.title}`);
     if (window.XodPreview) XodPreview.onBuildDone(event, assistantBubble);
+  } else if (event.type === "build_failed") {
+    if (assistantBubble.noteWorkStatus) assistantBubble.noteWorkStatus("Build failed");
+    if (window.XodPreview && XodPreview.onBuildFailed) XodPreview.onBuildFailed(event);
   } else if (event.type === "tool_result") {
     assistantBubble.updateToolResult(event.name, event.summary, event.data, event.id);
     if (assistantBubble.noteWorkToolResult) assistantBubble.noteWorkToolResult(event.name, event.summary, event.data, event.id);

@@ -43,11 +43,11 @@ BUILD_RE = re.compile(rf"\b(make|build|create|code|write|program|generate|develo
 WANT_GAME_RE = re.compile(r"^\s*(?:hey |so |ok(?:ay)? |yo )?(?:i (?:want|need|wanna)|i'?d like|let'?s (?:make|build|do|create)|can (?:i|we) (?:get|have|make))"
                           r"(?: to (?:make|build|play|have))?(?: me| us)? (?:a|an|my own|some)\b.{0,60}?\b(?:video ?)?games?\b", re.I)
 NOT_BUILD_RE = re.compile(r"\b(image|picture|photo|drawing of|video|essay|poem|story|email|report on)\b", re.I)
-CHANGE_RE = re.compile(r"^\s*(please |can you |could you |now |ok(ay)? |also |and )*(make|change|add|remove|delete|fix|turn|let|give|use|put|"
+CHANGE_RE = re.compile(r"^\s*(please |pls |plz |can you |can u |could you |could u |now |ok(ay)? |also |and )*(make|change|add|remove|delete|fix|turn|let|give|use|put|"
                        r"move|speed|slow|increase|decrease|replace|rename|swap|set|show|hide|include|improve|polish|update|tweak|"
                        r"adjust|resize|recolor|rewrite|redo|try|undo|it should|the \w+ should|i want|i'd like|i would like)\b", re.I)
-RUN_RE = re.compile(r"^\s*(please |can you |could you |now )*(test|check|debug)( it| this| the (game|app|preview|site))?( again| for (errors|bugs))?\s*[.!?]*$", re.I)
-LAUNCH_RE = re.compile(r"^\s*(please |can you |could you |now |ok(?:ay)? |let'?s )*(launch|open|start|play|run|fire up|boot up)( up)?"
+RUN_RE = re.compile(r"^\s*(please |pls |plz |can you |can u |could you |could u |now )*(test|check|debug)( it| this| the (game|app|preview|site))?( again| for (errors|bugs))?\s*[.!?]*$", re.I)
+LAUNCH_RE = re.compile(r"^\s*(please |pls |plz |can you |can u |could you |could u |now |ok(?:ay)? |let'?s )*(launch|open|start|play|run|fire up|boot up)( up)?"
                        r"( it| this| that| the (game|app|site|page|thing)| my (game|app))?( (up|in|as) (a |its own |the )?(window|app|browser))?( again| now)?\s*[.!?]*$", re.I)
 _IT = r"(?:it|this|that|the (?:game|app|project|folder|thing)|(?:the |its |the game'?s? |the app'?s? )?folder|my (?:game|app))"
 MANAGE_RE = re.compile(rf"^\s*(?:please |can you |could you |now |ok(?:ay)? |also |and )*(?:"
@@ -273,6 +273,70 @@ def route(query: str, messages: List[Dict[str, Any]], workspace: Optional[str]) 
     return None
 
 
+_AI_ROUTE_PROMPT = """Decide whether the user's message is meant for the App/Game Builder.
+Reply with JSON only: {"action": "change"|"run"|"launch"|"new"|"none"}
+- "change": user wants to edit, tweak, fix, add features, or give feedback on the current app/game (even casually, e.g. "emojis on the blocks would be cool", "pieces fall too fast", "can u add sound").
+- "run": user wants to test/check/debug the current app/game.
+- "launch": user wants to open/play the current app/game.
+- "new": user wants to build a brand new separate web app/game/website.
+- "none": unrelated question, web search, file task, or general chat."""
+
+
+async def route_with_ai(query: str, messages: List[Dict[str, Any]], workspace: Optional[str]) -> Optional[Dict[str, Any]]:
+    """AI-first builder routing: uses fast deterministic check for obvious matches,
+    then asks the active model (local or cloud API) whenever an active app exists
+    in this chat/workspace so natural phrasing is never missed by regex."""
+    fast = route(query, messages, workspace)
+    if fast is not None:
+        return fast
+    q = (query or "").strip()
+    if not q or len(q) > 600:
+        return None
+    prev = last_build(messages)
+    app_dir = Path(prev["path"]) if prev and prev.get("path") and Path(prev["path"]).is_dir() else None
+    if not app_dir and workspace:
+        apps = previews.find_apps(workspace)
+        if apps:
+            app_dir = Path(apps[0]["path"])
+    if not app_dir:
+        return None
+    title = (prev or {}).get("title") or app_dir.name
+    summary = ""
+    try:
+        mark = app_dir / previews.APP_MARK
+        if mark.is_file():
+            info = json.loads(mark.read_text())
+            title = info.get("title") or title
+            summary = info.get("summary") or ""
+    except Exception:
+        pass
+    try:
+        raw = await llm_service.chat_completion(
+            messages=[
+                {"role": "system", "content": _AI_ROUTE_PROMPT},
+                {"role": "user", "content": f"Active app in Preview: {title} ({summary})\nUser message: {q}"},
+            ],
+            temperature=0.0,
+            max_tokens=80,
+            think=False,
+        )
+        m = re.search(r"\{[^{}]*\}", raw or "")
+        if not m:
+            return None
+        action = str(json.loads(m.group(0)).get("action") or "none").strip().lower()
+        if action == "change":
+            return {"mode": "change", "dir": app_dir}
+        if action == "run":
+            return {"mode": "run", "dir": app_dir}
+        if action == "launch":
+            return {"mode": "launch", "dir": app_dir}
+        if action == "new":
+            return {"mode": "new"}
+    except Exception as e:
+        logger.debug("builder AI route skipped: %s", e)
+    return None
+
+
 class Builder:
     def __init__(self, execute_tool, spoken: bool = False):
         self.execute_tool = execute_tool
@@ -294,17 +358,23 @@ class Builder:
         if not ok:
             raise RuntimeError(f"Couldn't write {path.name}: {(res or {}).get('error')}")
 
-    async def _stream_code(self, messages: List[Dict[str, Any]], label: str, max_tokens: int = 9000) -> AsyncGenerator[Dict[str, Any], None]:
+    async def _stream_code(self, messages: List[Dict[str, Any]], label: str, max_tokens: int = 16384) -> AsyncGenerator[Dict[str, Any], None]:
         """Streams a model reply, showing progress as it grows; the full text arrives as {"type": "_text"}."""
-        text, last = "", 0.0
+        text, think_chars, last = "", 0, 0.0
         async for ch in llm_service.stream_chat_completion(messages=messages, temperature=0.25, max_tokens=max_tokens,
                                                            think=False, task="builder"):
-            if ch.get("type") == "content":
+            ctype = ch.get("type")
+            if ctype == "content":
                 text += ch.get("content", "")
                 if time.time() - last > 0.6:
                     last = time.time()
                     yield {"type": "status", "content": f"{label}… {text.count(chr(10))} lines"}
-            elif ch.get("type") == "error":
+            elif ctype in ("thinking", "reasoning"):
+                think_chars += len(ch.get("content", "") or "")
+                if time.time() - last > 1.0:
+                    last = time.time()
+                    yield {"type": "status", "content": f"{label}… planning ({think_chars:,} chars)"}
+            elif ctype == "error":
                 raise RuntimeError(ch.get("content") or "the model stopped")
         yield {"type": "_text", "text": text}
 
@@ -338,7 +408,7 @@ class Builder:
         msgs = [{"role": "system", "content": CHANGE_PROMPT.format(three=THREE_RULES if three else "")},
                 {"role": "user", "content": task}]
         text = ""
-        async for ev in self._stream_code(msgs, label, max_tokens=6000):
+        async for ev in self._stream_code(msgs, label, max_tokens=12000):
             if ev["type"] == "_text":
                 text = ev["text"]
             else:
@@ -482,6 +552,22 @@ class Builder:
                 else:
                     yield ev
             code = extract_code(text)
+            if not code:
+                # Reasoning models can spend their whole budget thinking on a large file;
+                # retry once with an explicit instruction to write concise code immediately.
+                retry_msgs = [
+                    msgs[0],
+                    {"role": "user", "content": msgs[1]["content"] +
+                     f"\n\nIMPORTANT: Keep your reasoning very brief and output the complete working `{rel}` immediately inside one ```{lang_of(rel)} code block."},
+                ]
+                yield {"type": "status", "content": f"Retrying {rel}…"}
+                text = ""
+                async for ev in self._stream_code(retry_msgs, f"Retrying {rel}", max_tokens=16384):
+                    if ev["type"] == "_text":
+                        text = ev["text"]
+                    else:
+                        yield ev
+                code = extract_code(text)
             if not code:
                 raise RuntimeError(f"The model didn't write {rel}.")
             written[rel] = code[:MAX_FILE_CHARS]
@@ -869,5 +955,6 @@ async def stream(query: str, messages: List[Dict[str, Any]], workspace: Optional
             yield ev
     except Exception as e:
         logger.exception("builder failed")
+        yield {"type": "build_failed", "error": str(e)}
         yield {"type": "content", "content": f"I couldn't finish building it: {e}"}
         yield {"type": "done"}

@@ -86,8 +86,23 @@
       );
     }
     if (navDot) navDot.classList.toggle("hidden", state !== "live");
+    const callBtn = document.getElementById("btnCallXod");
+    if (callBtn) {
+      const activeCall = state === "live" || state === "connecting";
+      callBtn.dataset.callActive = activeCall ? "1" : "";
+      if (activeCall) {
+        callBtn.className = "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-semibold text-white bg-red-500/90 hover:bg-red-500 border border-red-400/50 transition-colors whitespace-nowrap";
+        callBtn.innerHTML = `<i data-lucide="phone-off" class="size-3.5"></i><span>End Call</span>`;
+        callBtn.title = "End active call and stop Xod talking";
+      } else {
+        callBtn.className = "flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] font-medium text-emerald-300 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 transition-colors whitespace-nowrap";
+        callBtn.innerHTML = `<i data-lucide="phone" class="size-3.5 text-emerald-400"></i><span>Call Xod</span><i data-lucide="chevron-down" class="size-3 text-emerald-400/80"></i>`;
+        callBtn.title = "Call Xod";
+      }
+      if (window.lucide) lucide.createIcons();
+    }
     if (startBtn) {
-      startBtn.classList.toggle("hidden", state === "live" || state === "stopping");
+      startBtn.classList.toggle("hidden", state === "connecting" || state === "live" || state === "stopping");
       startBtn.disabled = state === "connecting";
     }
     if (stopBtn) {
@@ -235,12 +250,25 @@
       rtcClient = AgoraRTC.createClient({ mode: "rtc", codec: "vp8" });
       rtcClient.on("user-published", async (user, mediaType) => {
         try {
+          if (!rtcClient) return;
+          const stillHere = (rtcClient.remoteUsers || []).some((u) => u.uid === user.uid);
+          if (!stillHere) return;
           await rtcClient.subscribe(user, mediaType);
           if (mediaType === "audio" && user.audioTrack) {
+            setError("");
             user.audioTrack.play();
           }
         } catch (err) {
+          const msg = String((err && (err.code || err.message)) || err || "");
+          if (msg.includes("INVALID_REMOTE_USER") || msg.includes("not in the channel")) {
+            return; // transient agent rejoin/disconnect; next user-published will subscribe cleanly
+          }
           setError("Remote audio error: " + (err.message || err));
+        }
+      });
+      rtcClient.on("user-unpublished", (user, mediaType) => {
+        if (mediaType === "audio" && user && user.audioTrack) {
+          try { user.audioTrack.stop(); } catch (_) {}
         }
       });
 
@@ -292,44 +320,87 @@
     } catch (_) {}
   }
 
+  window.stopAllXodVoice = async function () {
+    try { if (window.XodSpeech && typeof window.XodSpeech.stop === "function") window.XodSpeech.stop(); } catch (_) {}
+    try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (_) {}
+    try {
+      document.querySelectorAll("audio").forEach((a) => { try { a.pause(); a.currentTime = 0; } catch (_) {} });
+    } catch (_) {}
+    try {
+      if (window.XodConversation && typeof window.XodConversation.stop === "function") window.XodConversation.stop();
+    } catch (_) {}
+    if (isLive || rtcClient || activeAgentId) {
+      await stopVoiceBrief();
+    } else {
+      await cleanupRtc();
+      updateUiState("idle", "Ready");
+    }
+    if (typeof showToast === "function") showToast("Stopped voice & audio.");
+  };
+
   window.toggleCallTargetMenu = function (ev) {
     if (ev && ev.stopPropagation) ev.stopPropagation();
+    const callBtn = document.getElementById("btnCallXod");
+    if (isLive || rtcClient || (callBtn && callBtn.dataset.callActive === "1")) {
+      window.stopAllXodVoice();
+      return;
+    }
+    // Also silence any active TTS immediately if user clicks Call while Xod is speaking
+    try { if (window.XodSpeech && typeof window.XodSpeech.stop === "function") window.XodSpeech.stop(); } catch (_) {}
     const menu = document.getElementById("callTargetMenu");
     if (!menu) return;
     const willOpen = menu.classList.contains("hidden");
     menu.classList.toggle("hidden");
     if (willOpen) {
-      refreshCallMuseMenu();
       if (window.lucide) lucide.createIcons();
     }
   };
 
+  function applyCallHeader(preset) {
+    const titleEl = document.getElementById("vbModalTitle");
+    const subEl = document.getElementById("vbModalSub");
+    const hintEl = document.getElementById("vbHint");
+    const briefsWrap = document.getElementById("vbBriefsSection");
+    const localBtn = document.getElementById("vbLocalVoiceBtn");
+    if (preset === "call") {
+      if (titleEl) titleEl.textContent = "Call Xod (Agora)";
+      if (subEl) subEl.textContent = "Live low-latency Agora voice call with Xod.";
+      if (hintEl) hintEl.textContent = "Talk naturally with Xod over Agora voice.";
+      if (briefsWrap) briefsWrap.classList.add("hidden");
+      if (localBtn) localBtn.classList.remove("hidden");
+    } else {
+      if (titleEl) titleEl.textContent = "Voice Brief";
+      if (subEl) subEl.textContent = "Brief Xod out loud. When you finish, the 5-section brief lands here ready to run.";
+      if (hintEl) hintEl.textContent = "Xod will ask for your mission, verifiable done-state, guardrails, decision rights, and window, then read the brief back.";
+      if (briefsWrap) briefsWrap.classList.remove("hidden");
+      if (localBtn) localBtn.classList.remove("hidden");
+    }
+  }
+
   window.pickCallTarget = async function (target) {
     const menu = document.getElementById("callTargetMenu");
     if (menu) menu.classList.add("hidden");
-    activeCallPreset = target === "muse" ? "muse" : "call";
-    if (target === "muse") {
+    if (target === "agora") {
+      activeCallPreset = "call";
       if (typeof window.openVoiceBriefModal === "function") {
         window.openVoiceBriefModal();
-        setTimeout(() => startVoiceBrief("muse"), 220);
+        applyCallHeader("call");
+        setTimeout(() => startVoiceBrief("call"), 180);
       }
       return;
     }
-    // Always prefer Agora when configured so Call Xod uses Agora RTC/ConvoAI instead of
-    // silently falling back to the local laptop mic/tools path.
+    // Computer Tools Call: start Xod's direct live voice conversation with all Mac tools.
+    activeCallPreset = "call";
     try {
-      const st = await (await fetch("/api/voice-brief/status")).json();
-      if (st && st.configured && typeof window.openVoiceBriefModal === "function") {
-        window.openVoiceBriefModal();
-        setTimeout(() => startVoiceBrief("call"), 220);
-        return;
-      }
+      localStorage.setItem("xod_voice_engine", "local");
+      localStorage.setItem("xod_voice_engine_explicit", "1");
     } catch (_) {}
+    if (window.XodConversation && typeof window.XodConversation.start === "function") {
+      window.XodConversation.start({ source: "button" });
+      return;
+    }
     if (typeof window.toggleJarvisVoice === "function") {
       window.toggleJarvisVoice();
-    } else if (typeof window.openVoiceBriefModal === "function") {
-      window.openVoiceBriefModal();
-      setTimeout(() => startVoiceBrief("call"), 220);
     }
   };
 
