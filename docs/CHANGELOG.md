@@ -1,9 +1,9 @@
 # Changelog
 
-## 1.1.96
+## 1.1.97
 
 - **Windows Muse auto-approver parity (`app/services/muse_backends.py`, `app/services/muse_app.py`)**: targets Windows Muse (`Muse.Root.exe` / `Muse.exe`), fixes `UIA_ProcessIdProperty` (`30002`), initializes COM and generates `UIAutomationClient` on demand, scopes scans directly to the `Needs review` UIA group (avoiding WinUI3/WebView2 cyclic-tree timeouts), skips `Approvals history`, adds Windows `user32` window fronting + click fallback, and uses a 5-second backstop cadence on Windows.
-- **Windows auto-updater & packaging fixes (`electron/updater.js`, `electron/scripts/bundle-python.js`, `app/services/terminal_pro.py`, `app/static/js/surfaces.js`)**: stops lingering processes locking `installDir` before running the silent NSIS installer and logs installer exit codes to `install.log`; isolates bundled Python installs with `PYTHONNOUSERSITE=1` + `pip check`; guards top-level `import pty` on Windows; fixes outside-click handler dismissing the Turbo / Xod Mode confirmation box in Settings.
+- **Windows auto-updater & packaging fixes (`electron/updater.js`, `electron/scripts/bundle-python.js`, `app/services/terminal_pro.py`, `app/static/js/surfaces.js`)**: stops lingering processes locking `installDir` before running the silent NSIS installer and logs installer exit codes to `install.log`; isolates bundled Python installs with `PYTHONNOUSERSITE=1` + `pip check` (before the intentional `torch` uninstall so macOS builds stay green); guards top-level `import pty` on Windows; fixes outside-click handler dismissing the Turbo / Xod Mode confirmation box in Settings.
 
 ## 1.1.92
 

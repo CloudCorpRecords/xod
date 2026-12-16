@@ -64,12 +64,12 @@ fs.rmSync(path.join(libIn(OUT), "EXTERNALLY-MANAGED"), { force: true });
 const reqs = path.join(__dirname, "..", "..", "requirements.txt");
 const sh = (args) => execFileSync(py, ["-B", ...args], { stdio: "inherit", env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: "1", PYTHONNOUSERSITE: "1", PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } });
 sh(["-m", "pip", "install", "--no-compile", "--only-binary=:all:", "-r", reqs]);
+sh(["-m", "pip", "check"]);
 // Media Studio's libraries are a one-time download on first use instead (app/services/media_packages.py),
 // which keeps Xod's download about a third smaller. pip stays, to fetch them.
 // imageio-ffmpeg is left out too: its ffmpeg is a GPL build, so it's fetched from PyPI on first use rather
 // than redistributed inside the app.
 sh(["-m", "pip", "uninstall", "-y", "torch", "diffusers", "accelerate", "peft", "sympy", "networkx", "mpmath", "imageio-ffmpeg"]);
-sh(["-m", "pip", "check"]);
 // Drop the packages' own test suites (never imported by the app).
 const sp = path.join(libIn(OUT), "site-packages");
 for (const name of fs.readdirSync(sp)) {
