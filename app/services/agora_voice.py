@@ -60,6 +60,9 @@ _AGORA_LLM_SECRET: str = ""
 _TUNNEL_PROC: Any = None
 _TUNNEL_URL: str = ""
 _TUNNEL_LOCK: Any = None
+_TUNNEL_VERIFIED_AT: float = 0.0
+_TUNNEL_WARMING: bool = False
+_TUNNEL_LAST_FAIL_AT: float = 0.0
 _CALL_SESSION_ID: str = ""
 _CALL_ACTIVITY: Dict[str, Any] = {
     "state": "idle",
@@ -273,39 +276,63 @@ def _detect_local_backend_port() -> int:
 
 def prewarm_custom_llm_tunnel() -> None:
     """Start & verify the ephemeral cloudflared tunnel in a background daemon thread so calls connect in 0s."""
+    global _TUNNEL_WARMING
     import threading
     if not is_configured():
         return
     if _TUNNEL_URL and _TUNNEL_PROC is not None and _TUNNEL_PROC.poll() is None:
         return
+    if _TUNNEL_WARMING:
+        return
+    if _TUNNEL_LAST_FAIL_AT and (time.time() - _TUNNEL_LAST_FAIL_AT) < 60.0:
+        return
+    _TUNNEL_WARMING = True
 
     def _warm() -> None:
+        global _TUNNEL_WARMING
         try:
             time.sleep(1.5)  # let uvicorn finish binding its socket before probing
-            ensure_custom_llm_url()
+            ensure_custom_llm_url(allow_cold_start=True)
         except Exception:
             pass
+        finally:
+            _TUNNEL_WARMING = False
 
     threading.Thread(target=_warm, name="agora-tunnel-prewarm", daemon=True).start()
 
 
-def ensure_custom_llm_url(local_port: int = 0) -> str:
+def ensure_custom_llm_url(local_port: int = 0, allow_cold_start: bool = True) -> str:
     """
     Returns a public HTTPS URL for `/api/agora/v1/chat/completions` so Agora ConvoAI can
     call Xod's FULL agent (with all tools, memory, terminal, Tailscale remote_device).
     Uses AGORA_CUSTOM_LLM_URL if set, else an ephemeral `cloudflared` quick tunnel if installed.
-    Waits for tunnel registration + Cloudflare DoH A-record before probing HTTP 401 so macOS
-    mDNSResponder never caches a premature NXDOMAIN.
+    When `allow_cold_start=False` (used by live phone/watch calls), NEVER blocks waiting for a
+    cold tunnel or `_TUNNEL_LOCK`: returns the prewarmed tunnel if ready, else kicks off
+    background prewarm and returns "" immediately so the call connects in ~1s.
     """
-    global _TUNNEL_PROC, _TUNNEL_URL
+    global _TUNNEL_PROC, _TUNNEL_URL, _TUNNEL_VERIFIED_AT, _TUNNEL_LAST_FAIL_AT
     explicit = (os.environ.get("AGORA_CUSTOM_LLM_URL") or "").strip().rstrip("/")
     if explicit:
         return explicit if explicit.endswith("/chat/completions") else f"{explicit}/api/agora/v1/chat/completions"
 
+    if not allow_cold_start:
+        url = _TUNNEL_URL
+        proc = _TUNNEL_PROC
+        if url and proc is not None and proc.poll() is None:
+            endpoint = f"{url}/api/agora/v1/chat/completions"
+            if (time.time() - _TUNNEL_VERIFIED_AT) < 120.0:
+                return endpoint
+            if _probe_public_llm_url(endpoint, timeout=1.5):
+                _TUNNEL_VERIFIED_AT = time.time()
+                return endpoint
+        prewarm_custom_llm_tunnel()
+        return ""
+
     with _get_tunnel_lock():
         if _TUNNEL_URL and _TUNNEL_PROC is not None and _TUNNEL_PROC.poll() is None:
             endpoint = f"{_TUNNEL_URL}/api/agora/v1/chat/completions"
-            if _probe_public_llm_url(endpoint, timeout=2.5):
+            if (time.time() - _TUNNEL_VERIFIED_AT) < 120.0 or _probe_public_llm_url(endpoint, timeout=2.5):
+                _TUNNEL_VERIFIED_AT = time.time()
                 return endpoint
             logger.warning("Existing cloudflared tunnel %s failed health probe; restarting", _TUNNEL_URL)
             try:
@@ -314,6 +341,7 @@ def ensure_custom_llm_url(local_port: int = 0) -> str:
                 pass
             _TUNNEL_PROC = None
             _TUNNEL_URL = ""
+            _TUNNEL_VERIFIED_AT = 0.0
 
         import shutil
         import subprocess
@@ -352,24 +380,28 @@ def ensure_custom_llm_url(local_port: int = 0) -> str:
                 # macOS mDNSResponder negatively caches a premature NXDOMAIN.
                 time.sleep(5.0)
                 _wait_for_doh_a_record(host, max_wait=10.0)
-                probe_deadline = time.time() + 10.0
+                probe_deadline = time.time() + 20.0
                 ready = False
                 while time.time() < probe_deadline and proc.poll() is None:
                     if _probe_public_llm_url(endpoint, timeout=3.0):
                         ready = True
                         break
-                    time.sleep(1.2)
+                    time.sleep(1.5)
                 if ready:
                     _TUNNEL_PROC = proc
                     _TUNNEL_URL = found_url
+                    _TUNNEL_VERIFIED_AT = time.time()
+                    _TUNNEL_LAST_FAIL_AT = 0.0
                     logger.info("Started verified cloudflared tunnel (port %s) for Agora Full-Tools LLM: %s", port, found_url)
                     return endpoint
+                _TUNNEL_LAST_FAIL_AT = time.time()
                 logger.warning("cloudflared tunnel %s did not pass HTTP 401 probe in time; falling back to managed LLM", found_url)
             try:
                 proc.terminate()
             except Exception:
                 pass
         except Exception as e:
+            _TUNNEL_LAST_FAIL_AT = time.time()
             logger.debug("cloudflared tunnel unavailable: %s", e)
         return ""
 
@@ -1156,7 +1188,7 @@ class AgoraVoiceService:
         if isinstance(output_audio_codec, str) and output_audio_codec.strip():
             params["output_audio_codec"] = output_audio_codec.strip()
 
-        custom_llm_url = await asyncio.to_thread(ensure_custom_llm_url) if is_call else ""
+        custom_llm_url = await asyncio.to_thread(ensure_custom_llm_url, 0, False) if is_call else ""
         llm_block: Dict[str, Any] = {
             "style": "openai",
             "input_modalities": ["text"],
