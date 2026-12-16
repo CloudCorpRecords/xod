@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.96
+
+- **Windows Muse auto-approver parity (`app/services/muse_backends.py`, `app/services/muse_app.py`)**: targets Windows Muse (`Muse.Root.exe` / `Muse.exe`), fixes `UIA_ProcessIdProperty` (`30002`), initializes COM and generates `UIAutomationClient` on demand, scopes scans directly to the `Needs review` UIA group (avoiding WinUI3/WebView2 cyclic-tree timeouts), skips `Approvals history`, adds Windows `user32` window fronting + click fallback, and uses a 5-second backstop cadence on Windows.
+- **Windows auto-updater & packaging fixes (`electron/updater.js`, `electron/scripts/bundle-python.js`, `app/services/terminal_pro.py`, `app/static/js/surfaces.js`)**: stops lingering processes locking `installDir` before running the silent NSIS installer and logs installer exit codes to `install.log`; isolates bundled Python installs with `PYTHONNOUSERSITE=1` + `pip check`; guards top-level `import pty` on Windows; fixes outside-click handler dismissing the Turbo / Xod Mode confirmation box in Settings.
+
 ## 1.1.92
 
 - **Idle CPU: Xod stops asking for frames it does not need (`app/static/js/mascot.js`, `app/static/js/powers.js`, `app/static/js/conversation.js`, `app/static/css/style.css`)**: measured live on 1.1.91, unfocused but onscreen, by cumulative CPU-time deltas over 240 seconds, the app used 60.94% of one core while doing nothing: GPU 27.98%, renderer 18.71%, backend 10.32%, with the audio utility, network utility, and Electron main making up the rest, and short-lived helper processes not counted in that total. Three unconditional requestAnimationFrame loops (the mascot, the powers familiar, and the voice rings) kept the compositor producing frames at display rate even when the paints below them were capped. Asking for vsync is itself the cost. Each loop now asks for vsync only while it is actually animating in a visible, non-calm window, and checks back on a plain timer otherwise, so motion resumes within a tick of any interaction. Calm mode also pauses every animation now; its old allowlist missed pulses and work spinners.

@@ -79,7 +79,7 @@ from app.services.objc_pool import pooled
 logger = logging.getLogger("xod.muse_app")
 
 SETTING = "muse_auto_approve"
-BACKSTOP_SEC = 30.0
+BACKSTOP_SEC = 5.0 if sys.platform == "win32" else 30.0
 DEBOUNCE_SEC = 0.3
 # After a window-change trigger, look three times: cards build in stages, and the buttons (the part
 # Xod presses) often arrive a beat after the card itself. Each look is a ~0.25s tree walk with no

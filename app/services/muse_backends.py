@@ -414,15 +414,20 @@ class WinAX:
     def trusted(self) -> bool:
         return True  # UIA has no Accessibility grant; a higher-integrity Muse may still refuse (attr -> None)
 
-    def create_app(self, pid: int):
-        if self._app_root is not None:
-            return self._app_root if isinstance(self._app_root, _WinEl) else _WinEl(self, self._app_root)
+    def find_window(self, pid: int):
         uia = self._uia()
         root = uia.GetRootElement()
         cond = uia.CreatePropertyCondition(UIA_ProcessIdProperty, pid)
         found = root.FindFirst(2, cond)  # TreeScope_Children
-        if found is None:
+        if not found:
             raise RuntimeError(f"No Muse window found for pid {pid}")
+        return found
+
+    def create_app(self, pid: int):
+        if self._app_root is not None:
+            return self._app_root if isinstance(self._app_root, _WinEl) else _WinEl(self, self._app_root)
+        uia = self._uia()
+        found = self.find_window(pid)
         # WinUI3/WebView2 Muse on Windows exposes a deep/cyclic UIA tree where walking
         # from the window root can hit the 10s scan timeout and revisit history rows.
         # Narrow directly to the "Needs review" Group when present (~50ms vs 10s+).
@@ -430,7 +435,7 @@ class WinAX:
             c_name = uia.CreatePropertyCondition(30005, "Needs review")   # UIA_NamePropertyId
             c_type = uia.CreatePropertyCondition(30003, 50026)            # UIA_GroupControlTypeId
             nr = found.FindFirst(7, uia.CreateAndCondition(c_name, c_type))
-            if nr is not None:
+            if nr:
                 return _WinEl(self, nr)
         except Exception:
             pass
@@ -534,7 +539,7 @@ class WinObserver:
         self._automation, self._element, self._handler = None, None, None
         try:
             ax = WinAX()
-            self._element = ax.create_app(pid)
+            self._element = _WinEl(ax, ax.find_window(pid))
             self._automation = ax._uia()
             handler = _make_structure_handler(on_event)
             self._handler = handler
