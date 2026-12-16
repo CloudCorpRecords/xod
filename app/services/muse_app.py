@@ -683,11 +683,16 @@ def _review_outcome(entry: Dict[str, Any], cid: str, action: str,
 def _element_center(el) -> Optional[Any]:
     """The screen center of an accessibility element, or None when its
     frame cannot be read. Mirrors services/desktop.py's frame read."""
+    ax = _ax_api()
+    rect = ax.attr(el, "UIABoundingRectangle")
+    if isinstance(rect, (tuple, list)) and len(rect) == 4:
+        l, t, r, b = rect
+        if (r - l) > 1 and (b - t) > 1:
+            return ((float(l) + float(r)) / 2.0, (float(t) + float(b)) / 2.0)
     try:
         import ApplicationServices as AS
     except Exception:
         return None
-    ax = _ax_api()
     pos, size = ax.attr(el, "AXPosition"), ax.attr(el, "AXSize")
     if pos is None or size is None:
         return None
@@ -710,11 +715,23 @@ def _real_click(el) -> bool:
     center = _element_center(el)
     if center is None:
         return False
+    x, y = center
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.SetCursorPos(int(x), int(y))
+            time.sleep(0.05)
+            user32.mouse_event(0x0002, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTDOWN
+            time.sleep(0.08)
+            user32.mouse_event(0x0004, 0, 0, 0, 0)  # MOUSEEVENTF_LEFTUP
+            return True
+        except Exception:
+            return False
     try:
         import Quartz
     except Exception:
         return False
-    x, y = center
     try:
         for etype in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventLeftMouseUp):
             ev = Quartz.CGEventCreateMouseEvent(None, etype, (x, y), Quartz.kCGMouseButtonLeft)
@@ -873,6 +890,8 @@ def _open_composite_card() -> bool:
             return
         role = str(ax.attr(el, "AXRole") or "")
         label = _label(ax, el).strip()
+        if role == "AXGroup" and label.lower() == "approvals history":
+            return
         card = in_card or (role == "AXGroup" and "approval request" in label.lower())
         if role == "AXButton" and not card and label:
             low = label.lower()
@@ -969,8 +988,12 @@ def _scan(press: bool, skip_ids: Optional[set] = None) -> Dict[str, Any]:
             raise TimeoutError(f"Muse app scan timed out after {SCAN_TIMEOUT:.0f}s")
         if depth > 40:
             return
-        if str(ax.attr(el, "AXRole") or "") == "AXGroup" and "approval request" in _label(ax, el).lower():
-            title = _label(ax, el)
+        el_role = str(ax.attr(el, "AXRole") or "")
+        el_label = _label(ax, el)
+        if el_role == "AXGroup" and el_label.strip().lower() == "approvals history":
+            return
+        if el_role == "AXGroup" and "approval request" in el_label.lower():
+            title = el_label
             buttons, what, texts = card_info(el)
             chosen = _pick_button(list(buttons))
             if chosen is None:

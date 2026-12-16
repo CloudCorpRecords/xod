@@ -30,7 +30,8 @@ test("generate_update_feeds.py emits valid latest-mac.yml and latest.yml and upd
   fs.writeFileSync(macDmg, "fake-mac-dmg-bytes-1.1.59");
   fs.writeFileSync(winExe, "fake-win-exe-bytes-1.1.59");
 
-  execFileSync("python3", [GEN_SCRIPT, "--version", "1.1.59", "--mac", macDmg, "--win", winExe, "--out-dir", dir]);
+  const py = process.platform === "win32" ? "python" : "python3";
+  execFileSync(py, [GEN_SCRIPT, "--version", "1.1.59", "--mac", macDmg, "--win", winExe, "--out-dir", dir]);
 
   const macYaml = fs.readFileSync(path.join(dir, "latest-mac.yml"), "utf8");
   const winYaml = fs.readFileSync(path.join(dir, "latest.yml"), "utf8");
@@ -61,4 +62,17 @@ test("generate_update_feeds.py emits valid latest-mac.yml and latest.yml and upd
   assert.equal(updater.swap(false), false);
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("buildWinInstallScript stops lingering installDir processes, waits for installer exit, and logs", () => {
+  const script = updater.buildWinInstallScript(
+    "C:\\Users\\test\\AppData\\Local\\Programs\\xod-desktop",
+    "C:\\Users\\test\\AppData\\Local\\Temp\\Xod\\updates\\Xod-1.1.95-x64-setup.exe",
+    true,
+    "C:\\Users\\test\\AppData\\Local\\Temp\\Xod\\updates\\install.log"
+  );
+  assert.match(script, /Stop-Process -Id \$p\.ProcessId -Force/);
+  assert.match(script, /@\('\/S', '--force-run'\)/);
+  assert.match(script, /\$proc\.WaitForExit\(\)/);
+  assert.match(script, /\$proc\.ExitCode/);
 });

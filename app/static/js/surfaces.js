@@ -331,7 +331,8 @@
     const wrap = $("topAutonomyWrap"), menu = $("topAutonomyMenu");
     if (wrap && menu && !wrap.contains(e.target)) {
       menu.classList.add("hidden");
-      if (pendingAutonomyMode) { pendingAutonomyMode = null; renderAutonomyUI(); }
+      const inSettingsAutonomy = e.target && e.target.closest && e.target.closest("[data-settings-amode], #settingsAutonomyConfirm, #modalAutonomyConfirm");
+      if (pendingAutonomyMode && !inSettingsAutonomy) { pendingAutonomyMode = null; renderAutonomyUI(); }
     }
   });
   refreshTopAutonomy();

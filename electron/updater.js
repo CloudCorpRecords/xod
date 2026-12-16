@@ -244,6 +244,39 @@ async function stage(release, onProgress) {
   return staged;
 }
 
+function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
+  const esc = (s) => String(s || "").replace(/'/g, "''");
+  const dir = esc(installDir);
+  const exe = esc(installerPath);
+  const logFile = esc(logPath);
+  const argList = relaunch ? "@('/S', '--force-run')" : "@('/S')";
+  return [
+    `$log = '${logFile}'`,
+    "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null",
+    `"$(Get-Date -Format o) starting windows update: $('${exe}')" | Out-File -FilePath $log -Append -Encoding utf8`,
+    "$deadline = (Get-Date).AddSeconds(15)",
+    "$busy = @()",
+    "while ((Get-Date) -lt $deadline) {",
+    `  $busy = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${dir}', [System.StringComparison]::OrdinalIgnoreCase) })`,
+    "  if ($busy.Count -eq 0) { break }",
+    "  Start-Sleep -Milliseconds 500",
+    "}",
+    "if ($busy.Count -gt 0) {",
+    '  "$(Get-Date -Format o) stopping lingering installDir processes: $(($busy | ForEach-Object { \"$($_.Name):$($_.ProcessId)\" }) -join \", \")" | Out-File -FilePath $log -Append -Encoding utf8',
+    "  foreach ($p in $busy) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }",
+    "  $releaseDeadline = (Get-Date).AddSeconds(5)",
+    "  while ((Get-Date) -lt $releaseDeadline) {",
+    `    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${dir}', [System.StringComparison]::OrdinalIgnoreCase) })`,
+    "    if ($left.Count -eq 0) { break }",
+    "    Start-Sleep -Milliseconds 250",
+    "  }",
+    "}",
+    `$proc = Start-Process -FilePath '${exe}' -ArgumentList ${argList} -PassThru`,
+    "$proc.WaitForExit()",
+    '"$(Get-Date -Format o) installer exited with code $($proc.ExitCode)" | Out-File -FilePath $log -Append -Encoding utf8',
+  ].join("\r\n");
+}
+
 // A detached script swaps the bundles after this process exits, then (optionally) opens Xod again.
 function swap(relaunch) {
   if (!ready || installing) return false;
@@ -263,23 +296,11 @@ function swap(relaunch) {
   if (WIN) {
     // Silent per-user install over the current one; --force-run opens Xod again afterwards.
     // The installer replaces files in the install folder, so it must not start until Xod's own
-    // processes are gone: the server is detached and can still be shutting down after this shell
-    // exits, and an installer started over a still-running copy can sit spinning on locked files
-    // (the 2026-11-01 update: setup removed the old shortcuts, then never finished). The Mac
-    // branch below already waits for this process to exit before swapping; Windows waits the
-    // same way, through a small detached PowerShell shim that starts the installer once no
-    // process is running out of the install folder anymore (or after 120 s, whichever is first).
-    const installDir = path.dirname(app.getPath("exe")).replace(/'/g, "''");
-    const args = relaunch ? "/S --force-run" : "/S";
-    const psScript = [
-      "$deadline = (Get-Date).AddSeconds(120)",
-      "while ((Get-Date) -lt $deadline) {",
-      `  $busy = Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${installDir}', [System.StringComparison]::OrdinalIgnoreCase) }`,
-      "  if (!$busy) { break }",
-      "  Start-Sleep -Milliseconds 500",
-      "}",
-      `Start-Process -FilePath '${ready.appPath.replace(/'/g, "''")}' -ArgumentList '${args}'`,
-    ].join("\r\n");
+    // processes (and any external MCP processes running out of installDir) are gone: NSIS /S
+    // fails silently if python.exe or DLLs in the install folder are file-locked.
+    const installDir = path.dirname(app.getPath("exe"));
+    const logPath = path.join(WORK, "install.log");
+    const psScript = buildWinInstallScript(installDir, ready.appPath, relaunch, logPath);
     const encoded = Buffer.from(psScript, "utf16le").toString("base64");
     const child = spawn(
       "powershell",
@@ -432,4 +453,4 @@ function start(getWin, getAppUrl) {
   };
 }
 
-module.exports = { start, _test: { newer, parseFeedYaml, releaseFromFeedYaml, canReplace, stage, swap, check, install, guardianBatteryActive, guardianStateDir, status: () => S, onState: (fn) => listeners.push(fn), setReady: (r) => { ready = r; } } };
+module.exports = { start, _test: { newer, parseFeedYaml, releaseFromFeedYaml, canReplace, buildWinInstallScript, stage, swap, check, install, guardianBatteryActive, guardianStateDir, status: () => S, onState: (fn) => listeners.push(fn), setReady: (r) => { ready = r; } } };

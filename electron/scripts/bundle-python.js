@@ -19,10 +19,12 @@ const SKIP = new Set(["test", "tests", "idlelib", "tkinter", "turtledemo", "__py
 function findSource() {
   if (process.env.XOD_BUNDLE_PYTHON) return process.env.XOD_BUNDLE_PYTHON;
   for (const uv of ["uv", path.join(process.env.HOME || "", ".local", "bin", "uv")]) {
-    try {
-      const exe = execFileSync(uv, ["python", "find", "3.12"], { encoding: "utf8" }).trim();
-      return WIN ? path.dirname(fs.realpathSync(exe)) : path.resolve(fs.realpathSync(exe), "..", "..");
-    } catch (e) { /* try the next */ }
+    for (const args of [["python", "find", "--managed-python", "3.12"], ["python", "find", "3.12"]]) {
+      try {
+        const exe = execFileSync(uv, args, { encoding: "utf8" }).trim();
+        return WIN ? path.dirname(fs.realpathSync(exe)) : path.resolve(fs.realpathSync(exe), "..", "..");
+      } catch (e) { /* try the next */ }
+    }
   }
   const managed = path.join(process.env.HOME || "", ".local", "share", "uv", "python");
   if (fs.existsSync(managed)) {
@@ -60,13 +62,14 @@ const py = exeIn(OUT);
 // uv marks its Pythons "externally managed"; this copy is Xod's own, so drop the marker.
 fs.rmSync(path.join(libIn(OUT), "EXTERNALLY-MANAGED"), { force: true });
 const reqs = path.join(__dirname, "..", "..", "requirements.txt");
-const sh = (args) => execFileSync(py, ["-B", ...args], { stdio: "inherit", env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: "1", PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } });
+const sh = (args) => execFileSync(py, ["-B", ...args], { stdio: "inherit", env: { ...process.env, PIP_DISABLE_PIP_VERSION_CHECK: "1", PYTHONNOUSERSITE: "1", PYTHONUTF8: "1", PYTHONDONTWRITEBYTECODE: "1" } });
 sh(["-m", "pip", "install", "--no-compile", "--only-binary=:all:", "-r", reqs]);
 // Media Studio's libraries are a one-time download on first use instead (app/services/media_packages.py),
 // which keeps Xod's download about a third smaller. pip stays, to fetch them.
 // imageio-ffmpeg is left out too: its ffmpeg is a GPL build, so it's fetched from PyPI on first use rather
 // than redistributed inside the app.
 sh(["-m", "pip", "uninstall", "-y", "torch", "diffusers", "accelerate", "peft", "sympy", "networkx", "mpmath", "imageio-ffmpeg"]);
+sh(["-m", "pip", "check"]);
 // Drop the packages' own test suites (never imported by the app).
 const sp = path.join(libIn(OUT), "site-packages");
 for (const name of fs.readdirSync(sp)) {

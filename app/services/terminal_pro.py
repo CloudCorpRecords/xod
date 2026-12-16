@@ -8,7 +8,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-import pty
+try:
+    import pty
+except ImportError:
+    pty = None  # Windows has no POSIX pty/termios
 import re
 import select
 import shlex
@@ -416,6 +419,8 @@ class PtyManager:
         self._lock = threading.Lock()
 
     def open(self, cwd: str = "", shell: str = "") -> Dict[str, Any]:
+        if pty is None:
+            raise RuntimeError("Interactive PTY sessions are not supported on Windows.")
         target_cwd = os.path.expanduser(cwd) if cwd else os.path.expanduser("~")
         if not os.path.isdir(target_cwd):
             target_cwd = os.path.expanduser("~")

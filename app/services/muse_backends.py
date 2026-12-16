@@ -324,7 +324,28 @@ _UIA_ROLES = {50000: "AXButton", 50026: "AXGroup", 50020: "AXStaticText", 50032:
 UIA_InvokePattern = 10000
 UIA_LegacyIAccessiblePattern = 10018
 UIA_ValuePattern = 10002
-UIA_ProcessIdProperty = 30010
+UIA_ProcessIdProperty = 30002
+
+_uia_mod_cache = None
+_uia_mod_lock = threading.Lock()
+
+
+def _uia_module():
+    """Return comtypes.gen.UIAutomationClient, generating it from UIAutomationCore.dll on demand."""
+    global _uia_mod_cache
+    if _uia_mod_cache is not None:
+        return _uia_mod_cache
+    with _uia_mod_lock:
+        if _uia_mod_cache is not None:
+            return _uia_mod_cache
+        import comtypes
+        import comtypes.client
+        try:
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+        _uia_mod_cache = comtypes.client.GetModule("UIAutomationCore.dll")
+        return _uia_mod_cache
 
 
 class _WinEl:
@@ -381,9 +402,14 @@ class WinAX:
 
     @staticmethod
     def _create_automation():
+        import comtypes
         import comtypes.client
-        from comtypes.gen.UIAutomationClient import CUIAutomation, IUIAutomation
-        return comtypes.client.CreateObject(CUIAutomation, interface=IUIAutomation)
+        try:
+            comtypes.CoInitialize()
+        except Exception:
+            pass
+        mod = _uia_module()
+        return comtypes.client.CreateObject(mod.CUIAutomation, interface=mod.IUIAutomation)
 
     def trusted(self) -> bool:
         return True  # UIA has no Accessibility grant; a higher-integrity Muse may still refuse (attr -> None)
@@ -397,6 +423,17 @@ class WinAX:
         found = root.FindFirst(2, cond)  # TreeScope_Children
         if found is None:
             raise RuntimeError(f"No Muse window found for pid {pid}")
+        # WinUI3/WebView2 Muse on Windows exposes a deep/cyclic UIA tree where walking
+        # from the window root can hit the 10s scan timeout and revisit history rows.
+        # Narrow directly to the "Needs review" Group when present (~50ms vs 10s+).
+        try:
+            c_name = uia.CreatePropertyCondition(30005, "Needs review")   # UIA_NamePropertyId
+            c_type = uia.CreatePropertyCondition(30003, 50026)            # UIA_GroupControlTypeId
+            nr = found.FindFirst(7, uia.CreateAndCondition(c_name, c_type))
+            if nr is not None:
+                return _WinEl(self, nr)
+        except Exception:
+            pass
         return _WinEl(self, found)
 
     def children_of(self, el: _WinEl) -> List[_WinEl]:
@@ -448,8 +485,8 @@ class WinAX:
                     continue
                 fn = getattr(pat, method, None)
                 if fn is None:  # a raw comtypes pattern pointer: ask it for the typed interface
-                    from comtypes.gen import UIAutomationClient
-                    fn = getattr(pat.QueryInterface(getattr(UIAutomationClient, iface_name)), method)
+                    mod = _uia_module()
+                    fn = getattr(pat.QueryInterface(getattr(mod, iface_name)), method)
                 fn()
                 return 0
             except Exception:
@@ -457,20 +494,33 @@ class WinAX:
         return -1
 
 
+_win_pid_cache: dict = {"at": 0.0, "pid": None}
+
+
 def _win_pid() -> Optional[int]:
-    try:
-        r = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq Claude.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        for line in (r.stdout or "").splitlines():
-            parts = [p.strip('"') for p in line.split('","')]
-            if len(parts) >= 2 and parts[1].isdigit():
-                return int(parts[1])
-    except Exception:
-        pass
-    return None
+    """Muse's pid on Windows (Muse.Root.exe or Muse.exe), cached a few seconds."""
+    now = time.monotonic()
+    if now - _win_pid_cache["at"] < PID_CACHE_SEC:
+        return _win_pid_cache["pid"]
+    pid = None
+    for image in ("Muse.Root.exe", "Muse.exe"):
+        try:
+            r = subprocess.run(
+                ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            for line in (r.stdout or "").splitlines():
+                parts = [p.strip('"') for p in line.split('","')]
+                if len(parts) >= 2 and parts[1].isdigit():
+                    pid = int(parts[1])
+                    break
+            if pid is not None:
+                break
+        except Exception:
+            pass
+    _win_pid_cache["at"], _win_pid_cache["pid"] = now, pid
+    return pid
 
 
 class WinObserver:
@@ -504,15 +554,39 @@ class WinObserver:
 
 def _make_structure_handler(on_event):
     import comtypes
-    from comtypes.gen.UIAutomationClient import IUIAutomationStructureChangedEventHandler
+    mod = _uia_module()
 
     class Handler(comtypes.COMObject):
-        _com_interfaces_ = [IUIAutomationStructureChangedEventHandler]
+        _com_interfaces_ = [mod.IUIAutomationStructureChangedEventHandler]
 
         def StructureChanged(self, sender, changeType):
             on_event()
 
     return Handler()
+
+
+def _win_find_hwnd(pid: int) -> Optional[int]:
+    try:
+        import ctypes
+        from ctypes import wintypes
+        user32 = ctypes.windll.user32
+        found = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _cb(hwnd, _lp):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            wpid = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value == pid:
+                found.append(int(hwnd))
+                return False
+            return True
+
+        user32.EnumWindows(_cb, 0)
+        return found[0] if found else None
+    except Exception:
+        return None
 
 
 class WinBackend:
@@ -527,6 +601,31 @@ class WinBackend:
     def observer(self, pid: int, on_event: Callable[[], None]):
         obs = WinObserver(pid, on_event)
         return None if obs.failed else obs
+
+    def bring_forward(self, pid: int) -> Optional[int]:
+        """Bring Muse's top-level window to the foreground; returns previous HWND for put_back."""
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            prev = int(user32.GetForegroundWindow() or 0)
+            hwnd = _win_find_hwnd(pid)
+            if not hwnd or hwnd == prev:
+                return None
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            return prev or None
+        except Exception:
+            return None
+
+    def put_back(self, prev: Optional[int]) -> None:
+        if not prev:
+            return
+        try:
+            import ctypes
+            ctypes.windll.user32.SetForegroundWindow(int(prev))
+        except Exception:
+            pass
 
 
 # ------------------------------------------------------------------ picking one
