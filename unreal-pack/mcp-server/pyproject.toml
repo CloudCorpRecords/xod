@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xod-unreal-mcp"
+version = "0.2.2"
+description = "MCP server exposing the Xod Unreal Pack: TreeBridge Blueprint-authoring verbs + verified editor helpers for Unreal Engine 5.9"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "mcp>=1.0",
+    "treebridge-helpers",
+]
+
+[project.scripts]
+xod-unreal-mcp = "xod_unreal_mcp.server:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["xod_unreal_mcp"]

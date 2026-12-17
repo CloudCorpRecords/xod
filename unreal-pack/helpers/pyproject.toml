@@ -1,0 +1,14 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "treebridge-helpers"
+version = "0.1.1"
+description = "Verified Python helpers for driving Unreal Editor through its MCP server (Xod Unreal Pack)"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = []
+
+[tool.setuptools]
+packages = ["treebridge_helpers"]

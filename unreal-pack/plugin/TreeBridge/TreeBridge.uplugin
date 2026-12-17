@@ -1,0 +1,18 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1-spike",
+	"FriendlyName": "TreeBridge",
+	"Description": "Verified Blueprint authoring verbs for AI-driven Unreal development. Every verb asserts and reads back; no silent success.",
+	"Category": "Editor",
+	"CreatedBy": "Tree (for Rene Turcios)",
+	"CanContainContent": false,
+	"IsBetaVersion": true,
+	"Modules": [
+		{
+			"Name": "TreeBridge",
+			"Type": "Editor",
+			"LoadingPhase": "Default"
+		}
+	]
+}
