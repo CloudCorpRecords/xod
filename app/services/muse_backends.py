@@ -387,6 +387,28 @@ class _WinEl:
         return self._ax.parent_of(self)
 
 
+class _EmptyWinEl:
+    """Placeholder root when Muse is open with no active approval cards (avoids walking huge UIA trees)."""
+
+    def role(self) -> str:
+        return "AXApplication"
+
+    def label(self) -> str:
+        return ""
+
+    def class_name(self) -> str:
+        return ""
+
+    def rect(self):
+        return None
+
+    def children(self) -> List["_WinEl"]:
+        return []
+
+    def parent(self):
+        return None
+
+
 class WinAX:
     """UI Automation with the same surface as MacAX. `automation`/`walker` can be
     injected (tests use a fake tree); otherwise comtypes' CUIAutomation is made lazily."""
@@ -428,15 +450,48 @@ class WinAX:
             return self._app_root if isinstance(self._app_root, _WinEl) else _WinEl(self, self._app_root)
         uia = self._uia()
         found = self.find_window(pid)
-        # WinUI3/WebView2 Muse on Windows exposes a deep/cyclic UIA tree where walking
-        # from the window root can hit the 10s scan timeout and revisit history rows.
-        # Narrow directly to the "Needs review" Group when present (~50ms vs 10s+).
+        # WinUI3/WebView2 Muse on Windows has a cyclic/repeating outer wrapper tree,
+        # while the inner WebView2 Document (ControlType=50030) is a clean single DOM
+        # (~0.04s to query vs 10s+ timeout walking the outer window).
         try:
-            c_name = uia.CreatePropertyCondition(30005, "Needs review")   # UIA_NamePropertyId
-            c_type = uia.CreatePropertyCondition(30003, 50026)            # UIA_GroupControlTypeId
-            nr = found.FindFirst(7, uia.CreateAndCondition(c_name, c_type))
+            doc = found.FindFirst(7, uia.CreatePropertyCondition(30003, 50030))  # UIA_DocumentControlTypeId
+            scope = doc if doc else found
+            c_nr = uia.CreateAndCondition(
+                uia.CreatePropertyCondition(30005, "Needs review"),   # UIA_NamePropertyId
+                uia.CreatePropertyCondition(30003, 50026),            # UIA_GroupControlTypeId
+            )
+            nr = scope.FindFirst(7, c_nr)
             if nr:
                 return _WinEl(self, nr)
+            if doc:
+                # No "Needs review" panel: check for an inline chat approval button inside the document.
+                c_btn = uia.CreateAndCondition(
+                    uia.CreatePropertyCondition(30003, 50000),        # UIA_ButtonControlTypeId
+                    uia.CreateOrCondition(
+                        uia.CreatePropertyCondition(30005, "Allow"),
+                        uia.CreateOrCondition(
+                            uia.CreatePropertyCondition(30005, "Allow once"),
+                            uia.CreatePropertyCondition(30005, "Allow for this task"),
+                        ),
+                    ),
+                )
+                btn = doc.FindFirst(7, c_btn)
+                if btn:
+                    # Climb up to the surrounding card group so card_info() sees title, text, and buttons.
+                    cur = btn
+                    for _ in range(3):
+                        par = self._walker.GetParentElement(cur)
+                        if not par:
+                            break
+                        cur = par
+                        try:
+                            if "approval request" in str(cur.CurrentName or "").lower():
+                                break
+                        except Exception:
+                            pass
+                    return _WinEl(self, cur)
+                # Idle Muse with no approval cards open: return empty root cleanly (~0.2s total).
+                return _EmptyWinEl()
         except Exception:
             pass
         return _WinEl(self, found)
@@ -462,7 +517,7 @@ class WinAX:
             return None
 
     def attr(self, el, name):
-        if not isinstance(el, _WinEl):
+        if not isinstance(el, (_WinEl, _EmptyWinEl)):
             return None
         if name == "AXRole":
             return el.role()
