@@ -110,6 +110,18 @@ def active_run_lock_status() -> Dict[str, Any]:
 def status() -> Dict[str, Any]:
     from app.services.storage import get_setting
     lock = active_run_lock_status()
+    muse_st: Dict[str, Any] = {"mode": "off", "on": False, "approved": 0}
+    try:
+        from app.services import muse_app
+        ms = muse_app.status() or {}
+        muse_st = {
+            "mode": ms.get("mode") or "off",
+            "on": bool(ms.get("on")),
+            "pressing_now": bool(ms.get("pressing_now")),
+            "approved": int(ms.get("approved") or 0),
+        }
+    except Exception:
+        pass
     return {
         "mode": current_mode(),
         "modes": list(MODES),
@@ -118,6 +130,7 @@ def status() -> Dict[str, Any]:
         "lock_reasons": lock["reasons"],
         "disclaimer": DISCLAIMER_TEXT,
         "disclaimer_accepted_at": float(get_setting(DISCLAIMER_AT_SETTING, "0") or 0),
+        "muse_auto_approve": muse_st,
     }
 
 
@@ -137,6 +150,15 @@ def set_mode(new_mode: str, confirmed_disclaimer: bool = False) -> Dict[str, Any
     set_setting(MODE_SETTING, m)
     if m in ("turbo", "xod"):
         set_setting(DISCLAIMER_AT_SETTING, str(time.time()))
+        # Turning on Turbo / Xod Mode also enables Muse app card auto-approve
+        # ("always") so one switch covers both Xod's own actions and Muse cards.
+        # Users can still adjust Muse auto-approve independently right below it.
+        try:
+            from app.services import muse_app
+            if muse_app.status().get("backend"):
+                muse_app.set_mode("always", by=f"{m}_mode")
+        except Exception:
+            pass
     try:
         from app.services import fleet_control
         fleet_control.audit({

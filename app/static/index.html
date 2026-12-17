@@ -289,11 +289,11 @@
             </button>
             <button data-amode="turbo" onclick="selectTopAutonomy('turbo')" class="w-full text-left px-2.5 py-2 rounded-lg border border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.06] transition-colors">
               <div class="text-[12px] font-semibold text-amber-200">Turbo</div>
-              <div class="text-[11px] text-zinc-400">Fast autonomous execution, safety rails off.</div>
+              <div class="text-[11px] text-zinc-400">Auto-approves Xod actions &amp; Muse app cards.</div>
             </button>
             <button data-amode="xod" onclick="selectTopAutonomy('xod')" class="w-full text-left px-2.5 py-2 rounded-lg border border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.06] transition-colors">
               <div class="text-[12px] font-semibold text-purple-200">Xod Mode</div>
-              <div class="text-[11px] text-zinc-400">Full unattended autonomy across apps &amp; web.</div>
+              <div class="text-[11px] text-zinc-400">Full unattended autonomy + Muse auto-approve.</div>
             </button>
           </div>
           <div id="topAutonomyConfirm" class="hidden p-2 rounded-lg bg-red-500/10 border border-red-500/30 space-y-1.5">
@@ -302,6 +302,18 @@
               <button onclick="confirmTopAutonomy()" class="px-2.5 py-1 rounded-md bg-red-500/80 hover:bg-red-500 text-white text-[11px] font-semibold">I accept, enable</button>
               <button onclick="cancelTopAutonomy()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 text-[11px]">Cancel</button>
             </div>
+          </div>
+          <div class="pt-2 border-t border-white/[0.08] space-y-1.5" id="topMuseAutoWrap">
+            <div class="flex items-center justify-between px-0.5">
+              <span class="text-[10.5px] uppercase tracking-wider text-zinc-400 font-semibold">Muse App Auto-Approve</span>
+              <span data-muse-badge class="text-[10.5px] text-zinc-400 font-medium">Off</span>
+            </div>
+            <div class="grid grid-cols-3 gap-1">
+              <button type="button" data-muse-mode="off" onclick="setMuseAutoMode('off')" class="px-2 py-1 rounded-md border border-white/[0.08] bg-white/[0.02] hover:bg-white/[0.07] text-[11px] font-medium text-zinc-300 transition-colors">Off</button>
+              <button type="button" data-muse-mode="away" onclick="setMuseAutoMode('away')" class="px-2 py-1 rounded-md border border-white/[0.08] bg-white/[0.02] hover:bg-white/[0.07] text-[11px] font-medium text-zinc-300 transition-colors">When away</button>
+              <button type="button" data-muse-mode="always" onclick="setMuseAutoMode('always')" class="px-2 py-1 rounded-md border border-white/[0.08] bg-white/[0.02] hover:bg-white/[0.07] text-[11px] font-medium text-emerald-200 transition-colors">Always</button>
+            </div>
+            <p class="text-[10.5px] text-zinc-500 leading-snug">Turbo turns this on automatically. Clicks Allow on Muse cards directly — no MCP setup needed.</p>
           </div>
         </div>
       </div>
@@ -463,6 +475,18 @@
               <button onclick="confirmTopAutonomy()" class="px-2.5 py-1 rounded-md bg-red-500/80 hover:bg-red-500 text-white text-[11px] font-semibold">I accept, enable</button>
               <button onclick="cancelTopAutonomy()" class="px-2 py-1 rounded-md bg-surface-700 hover:bg-surface-600 text-zinc-200 text-[11px]">Cancel</button>
             </div>
+          </div>
+          <div class="pt-2 border-t border-white/[0.06] space-y-1.5" id="settingsMuseAutoWrap">
+            <div class="flex items-center justify-between gap-2">
+              <p class="text-[10.5px] uppercase tracking-wider text-zinc-500 font-semibold">Muse App Auto-Approve</p>
+              <span data-muse-badge class="text-[11px] text-zinc-400 font-medium">Off</span>
+            </div>
+            <div class="grid grid-cols-3 gap-1.5">
+              <button type="button" data-muse-mode="off" onclick="setMuseAutoMode('off')" class="px-2 py-1 rounded-lg border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] text-[11.5px] font-medium text-zinc-300 transition-colors">Off</button>
+              <button type="button" data-muse-mode="away" onclick="setMuseAutoMode('away')" class="px-2 py-1 rounded-lg border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] text-[11.5px] font-medium text-zinc-300 transition-colors">When away</button>
+              <button type="button" data-muse-mode="always" onclick="setMuseAutoMode('always')" class="px-2 py-1 rounded-lg border border-white/[0.08] bg-white/[0.03] hover:bg-white/[0.08] text-[11.5px] font-medium text-emerald-200 transition-colors">Always</button>
+            </div>
+            <p class="text-[10.5px] text-zinc-500 leading-snug">Turbo turns this on automatically. Clicks Allow on Muse cards directly — no MCP setup needed.</p>
           </div>
         </section>
         <section class="p-3 rounded-xl bg-white/[0.025] border border-white/[0.06]">

@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.100
+
+- **Unified Turbo + Muse App Auto-Approve (`app/services/autonomy_modes.py`, `app/static/index.html`, `app/static/js/surfaces.js`)**:
+  - Enabling **Turbo** or **Xod Mode** now automatically turns on **Muse App Auto-Approve (`Always`)** so one switch covers both Xod's own actions and Muse approval cards.
+  - Added a visible **Muse App Auto-Approve (`Off` / `When away` / `Always`)** control directly inside both the top-right Autonomy menu and the Settings drawer, with a plain-English note that it works directly on the Muse window without MCP setup.
+- **Builder AI follow-up routing fix (`app/agent/builder.py`)**: Fixed `route_with_ai()` passing the `dict` returned by `llm_service.chat_completion()` directly to `re.search()` so follow-up fix requests ("ok please fix it") route straight to `Builder.change()` instead of falling through to the general agent.
+
 ## 1.1.99
 
 - **Builder self-debug & Visual QA fixes (`app/agent/builder.py`, `app/services/previews.py`, `app/static/js/preview.js`)**:

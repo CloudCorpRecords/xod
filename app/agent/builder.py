@@ -359,7 +359,8 @@ async def route_with_ai(query: str, messages: List[Dict[str, Any]], workspace: O
             max_tokens=80,
             think=False,
         )
-        m = re.search(r"\{[^{}]*\}", raw or "")
+        raw_text = (raw.get("content") or "") if isinstance(raw, dict) else str(raw or "")
+        m = re.search(r"\{[^{}]*\}", raw_text)
         if not m:
             return None
         action = str(json.loads(m.group(0)).get("action") or "none").strip().lower()

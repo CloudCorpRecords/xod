@@ -260,7 +260,53 @@
       if (box) box.classList.toggle("hidden", !showConfirm);
       if (txt && showConfirm) txt.textContent = msg;
     });
+
+    const muse = autonomyState.muse_auto_approve || {};
+    const mMode = muse.mode || "off";
+    const mLabel = mMode === "always"
+      ? (muse.approved > 0 ? `Always · ${muse.approved} approved` : "Always")
+      : mMode === "away" ? "When away" : "Off";
+    document.querySelectorAll("[data-muse-badge]").forEach((el) => {
+      el.textContent = mLabel;
+      el.className = "text-[10.5px] font-medium " + (
+        mMode === "always" ? "text-emerald-300" : mMode === "away" ? "text-amber-300" : "text-zinc-400"
+      );
+    });
+    document.querySelectorAll("[data-muse-mode]").forEach((btn) => {
+      const active = btn.dataset.museMode === mMode;
+      btn.classList.toggle("ring-1", active);
+      btn.classList.toggle("ring-emerald-400", active && mMode === "always");
+      btn.classList.toggle("ring-amber-400", active && mMode === "away");
+      btn.classList.toggle("ring-zinc-400", active && mMode === "off");
+      btn.classList.toggle("bg-white/[0.1]", active);
+    });
   }
+
+  window.setMuseAutoMode = async (mode) => {
+    try {
+      const res = await fetch("/api/crew/settings/auto-approve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (typeof showToast === "function") showToast(data.detail || "Could not update Muse auto-approve.");
+        return;
+      }
+      autonomyState.muse_auto_approve = {
+        mode: data.mode || mode,
+        on: !!data.on,
+        pressing_now: !!data.pressing_now,
+        approved: Number(data.approved || 0),
+      };
+      renderAutonomyUI();
+      const label = mode === "always" ? "Always" : mode === "away" ? "When away" : "Off";
+      if (typeof showToast === "function") showToast(`Muse App Auto-Approve: ${label}`);
+    } catch (_) {
+      if (typeof showToast === "function") showToast("Could not reach Xod to update Muse auto-approve.");
+    }
+  };
 
   async function refreshTopAutonomy() {
     try {
@@ -300,7 +346,10 @@
       const m = $("topAutonomyMenu");
       if (m) m.classList.add("hidden");
       const label = mode === "xod" ? "Xod Mode" : mode === "turbo" ? "Turbo" : "Standard";
-      if (typeof showToast === "function") showToast(`Autonomy Mode: ${label}`);
+      const museNote = (mode === "turbo" || mode === "xod") && data.muse_auto_approve && data.muse_auto_approve.mode === "always"
+        ? " (+ Muse Auto-Approve: Always)"
+        : "";
+      if (typeof showToast === "function") showToast(`Autonomy Mode: ${label}${museNote}`);
     } catch (_) {
       if (typeof showToast === "function") showToast("Could not reach Xod to switch mode.");
     }
