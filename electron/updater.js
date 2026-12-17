@@ -249,7 +249,14 @@ function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
   const dir = esc(installDir);
   const exe = esc(installerPath);
   const logFile = esc(logPath);
-  const argList = relaunch ? "@('/S', '--force-run')" : "@('/S')";
+  // oneClick:true + runAfterFinish:true in package.json: when the user clicks
+  // "Restart to update" (relaunch=true), run without /S so the one-click NSIS
+  // progress window is visible (no clicks needed) and relaunches Xod when done.
+  // Passing /S hides the 250 MB extraction for ~4-5 minutes, causing users to
+  // reopen the old Xod mid-install and abort the update.
+  const startCmd = relaunch
+    ? `$proc = Start-Process -FilePath '${exe}' -PassThru`
+    : `$proc = Start-Process -FilePath '${exe}' -ArgumentList @('/S') -PassThru`;
   return [
     `$log = '${logFile}'`,
     "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null",
@@ -271,7 +278,7 @@ function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
     "    Start-Sleep -Milliseconds 250",
     "  }",
     "}",
-    `$proc = Start-Process -FilePath '${exe}' -ArgumentList ${argList} -PassThru`,
+    startCmd,
     "$proc.WaitForExit()",
     '"$(Get-Date -Format o) installer exited with code $($proc.ExitCode)" | Out-File -FilePath $log -Append -Encoding utf8',
   ].join("\r\n");
@@ -299,7 +306,7 @@ function swap(relaunch) {
     // processes (and any external MCP processes running out of installDir) are gone: NSIS /S
     // fails silently if python.exe or DLLs in the install folder are file-locked.
     const installDir = path.dirname(app.getPath("exe"));
-    const logPath = path.join(WORK, "install.log");
+    const logPath = path.join(path.dirname(WORK), "updater-install.log");
     const psScript = buildWinInstallScript(installDir, ready.appPath, relaunch, logPath);
     const encoded = Buffer.from(psScript, "utf16le").toString("base64");
     const child = spawn(

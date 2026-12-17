@@ -65,14 +65,22 @@ test("generate_update_feeds.py emits valid latest-mac.yml and latest.yml and upd
 });
 
 test("buildWinInstallScript stops lingering installDir processes, waits for installer exit, and logs", () => {
-  const script = updater.buildWinInstallScript(
+  const relaunchScript = updater.buildWinInstallScript(
     "C:\\Users\\test\\AppData\\Local\\Programs\\xod-desktop",
     "C:\\Users\\test\\AppData\\Local\\Temp\\Xod\\updates\\Xod-1.1.95-x64-setup.exe",
     true,
-    "C:\\Users\\test\\AppData\\Local\\Temp\\Xod\\updates\\install.log"
+    "C:\\Users\\test\\AppData\\Local\\Temp\\Xod\\updater-install.log"
   );
-  assert.match(script, /Stop-Process -Id \$p\.ProcessId -Force/);
-  assert.match(script, /@\('\/S', '--force-run'\)/);
-  assert.match(script, /\$proc\.WaitForExit\(\)/);
-  assert.match(script, /\$proc\.ExitCode/);
+  assert.match(relaunchScript, /Stop-Process -Id \$p\.ProcessId -Force/);
+  assert.doesNotMatch(relaunchScript, /'\/S'/);
+  assert.match(relaunchScript, /\$proc\.WaitForExit\(\)/);
+  assert.match(relaunchScript, /\$proc\.ExitCode/);
+
+  const silentScript = updater.buildWinInstallScript(
+    "C:\\Users\\test\\AppData\\Local\\Programs\\xod-desktop",
+    "C:\\Users\\test\\AppData\\Local\\Temp\\Xod\\updates\\Xod-1.1.95-x64-setup.exe",
+    false,
+    "C:\\Users\\test\\AppData\\Local\\Temp\\Xod\\updater-install.log"
+  );
+  assert.match(silentScript, /@\('\/S'\)/);
 });

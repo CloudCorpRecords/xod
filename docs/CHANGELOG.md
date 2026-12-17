@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.98
+
+- **Windows visible one-click update (`electron/updater.js`)**: clicking "Restart to update" on Windows now launches the one-click NSIS installer with its progress window visible (instead of `/S` hiding a ~4-minute 250 MB extraction, which caused users to reopen the old version mid-install) and writes `updater-install.log` outside the cleared `updates/` folder.
+- **PC controls in Settings & Control Center (`app/services/control_center.py`, `app/static/js/control_center.js`, `app/static/js/pc-words.js`)**: shows **PC Computer Control** (`Desktop Capture`, `UI Automation`, `Microphone` — Ready) and **PC permissions & snapshots** on Windows instead of macOS Accessibility / Screen Recording controls.
+
 ## 1.1.97
 
 - **Windows Muse auto-approver parity (`app/services/muse_backends.py`, `app/services/muse_app.py`)**: targets Windows Muse (`Muse.Root.exe` / `Muse.exe`), fixes `UIA_ProcessIdProperty` (`30002`), initializes COM and generates `UIAutomationClient` on demand, scopes scans directly to the `Needs review` UIA group (avoiding WinUI3/WebView2 cyclic-tree timeouts), skips `Approvals history`, adds Windows `user32` window fronting + click fallback, and uses a 5-second backstop cadence on Windows.

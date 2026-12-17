@@ -17,6 +17,10 @@
     [/\byour Mac\b/g, "your PC"],
     [/macOS shows the orange mic dot/g, "Windows shows the mic icon"],
     [/\byour entire Mac\b/g, "your entire PC"],
+    [/\bMac permissions & snapshots\b/g, "PC permissions & snapshots"],
+    [/\bMac Permissions\b/g, "PC Permissions"],
+    [/\bMac permissions\b/g, "PC permissions"],
+    [/Accessibility, Screen Recording, Chrome & rollbacks\./g, "PC control, Chrome & rollbacks."],
     [/\bMac Locations\b/g, "PC Locations"],
     [/\bDownload to Mac\b/g, "Download to PC"],
     [/\bthe Trash\b/g, "the Recycle Bin"],
@@ -48,7 +52,7 @@
   }
   const SKIP = "script, style, textarea, input, .prose-custom, [data-no-pc-words]";
   const fix = (s) => RULES.reduce((t, [re, to]) => t.replace(re, to), s);
-  const touches = (s) => s && /Mac|Keychain|Finder|macOS|Cmd\+|Library|lsof|mdfind|Spotlight|Trash/.test(s);
+  const touches = (s) => s && /Mac|Keychain|Finder|macOS|Cmd\+|Library|lsof|mdfind|Spotlight|Trash|Accessibility/.test(s);
 
   function walk(root) {
     if (root.nodeType === 3) {

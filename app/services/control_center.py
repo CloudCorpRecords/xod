@@ -107,15 +107,20 @@ def snapshot() -> Dict[str, Any]:
     perms = _safe(desktop.permissions, {}) or {}
     screen_ok = bool(perms.get("screen"))
     ax_ok = bool(perms.get("accessibility"))
+    is_win = sys.platform == "win32"
     mic_ok = bool(perms.get("microphone", True))
-    supported = bool(perms.get("supported", sys.platform == "darwin"))
+    supported = bool(perms.get("supported", sys.platform == "darwin")) or is_win
+    if is_win:
+        screen_ok = True
+        ax_ok = True
     missing_perms: List[str] = []
-    if supported:
+    if supported and not is_win:
         if not screen_ok:
             missing_perms.append("Screen Recording")
         if not ax_ok:
             missing_perms.append("Accessibility")
     mac_control = {
+        "platform": sys.platform,
         "supported": supported,
         "ready": bool(screen_ok and ax_ok) if supported else False,
         "screen": screen_ok,

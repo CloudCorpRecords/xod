@@ -103,6 +103,7 @@
     const brain = data.brain || {};
     const mcp = data.mcp || {};
     const mac = data.mac_control || {};
+    const isWin = mac.platform === "win32" || /Windows/i.test(navigator.userAgent);
     const br = data.browser_sessions || {};
     const fleet = data.fleet || {};
     const autonomy = data.autonomy || { mode: "standard", locked: false, lock_reasons: [], disclaimer: "" };
@@ -137,7 +138,7 @@
         </div>`
       : `<div class="rounded-xl bg-emerald-500/10 border border-emerald-500/25 px-3.5 py-2.5 flex items-center gap-2 text-[12px] text-emerald-200">
           <span class="size-2 rounded-full bg-emerald-400"></span>
-          All systems healthy — Mac control, MCP tools, and AI brain are ready.
+          All systems healthy — ${isWin ? "PC" : "Mac"} control, MCP tools, and AI brain are ready.
         </div>`;
 
     const routeNote = route.total_tools
@@ -216,7 +217,7 @@
         <section class="md:col-span-2 rounded-xl bg-surface-850 border border-cyan-500/20 p-4 space-y-2.5">
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h4 class="text-[13px] font-semibold text-white">⚡ Xod Infra — Mac Token Speed Engine</h4>
+              <h4 class="text-[13px] font-semibold text-white">⚡ Xod Infra — ${isWin ? "PC" : "Mac"} Token Speed Engine</h4>
               <p class="text-[11px] text-zinc-400 mt-0.5">${esc(xiHw.chip || "Apple Silicon")} · ${esc(xiHw.ram_gb || 0)} GB Unified · ~${esc(xiHw.memory_bandwidth_gbps || 0)} GB/s (est. ${esc(xiHw.estimated_7b_4bit_tps || 0)} tok/s on 7B 4-bit)</p>
             </div>
             <div class="flex items-center gap-1.5">
@@ -224,7 +225,7 @@
             </div>
           </div>
           <div class="flex flex-wrap items-center gap-2 pt-0.5">
-            <button type="button" data-cc-xod-infra="tune" class="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/30 text-[12px] text-cyan-200 font-medium">Apply Mac Tuning (Flash Attn + Q8 KV)</button>
+            <button type="button" data-cc-xod-infra="tune" class="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/30 text-[12px] text-cyan-200 font-medium">Apply ${isWin ? "PC" : "Mac"} Tuning (Flash Attn + Q8 KV)</button>
             <button type="button" data-cc-xod-infra="bench" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-[12px] text-zinc-200">Run Live Tok/s Benchmark</button>
             <button type="button" data-cc-xod-infra="gateway" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-[12px] text-zinc-200">${xi.gateway_running ? "Open Dashboard (:8799)" : "Start OpenAI Gateway (:8799)"}</button>
           </div>
@@ -256,21 +257,23 @@
           </div>
         </section>
 
-        <!-- 2. Mac Computer Control -->
+        <!-- 2. Computer Control (PC / Mac) -->
         <section class="rounded-xl bg-surface-850 border border-white/[0.07] p-4 space-y-2.5">
           <div class="flex items-center justify-between">
-            <h4 class="text-[13px] font-semibold text-white">Mac Computer Control</h4>
+            <h4 class="text-[13px] font-semibold text-white">${isWin ? "PC Computer Control" : "Mac Computer Control"}</h4>
             ${pill(!!mac.ready, mac.ready ? "Ready" : "Permissions needed")}
           </div>
           <div class="flex flex-wrap gap-1.5">
-            ${pill(!!mac.screen, "Screen Recording")}
-            ${pill(!!mac.accessibility, "Accessibility")}
+            ${pill(!!mac.screen, isWin ? "Desktop Capture" : "Screen Recording")}
+            ${pill(!!mac.accessibility, isWin ? "UI Automation" : "Accessibility")}
             ${pill(!!mac.microphone, "Microphone")}
           </div>
-          <div class="pt-1 flex flex-wrap gap-2">
+          ${isWin
+            ? `<p class="text-[11.5px] text-zinc-400">Windows UI Automation and Desktop Capture are built in — no extra OS permissions needed.</p>`
+            : `<div class="pt-1 flex flex-wrap gap-2">
             <button type="button" data-cc-action="mac_permission" data-cc-target="screen" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-[12px] text-zinc-200">Screen Recording</button>
             <button type="button" data-cc-action="mac_permission" data-cc-target="accessibility" class="px-2.5 py-1 rounded-lg bg-surface-700 hover:bg-surface-600 text-[12px] text-zinc-200">Accessibility</button>
-          </div>
+          </div>`}
         </section>
 
         <!-- 3. Apps & MCPs + Smart Tool Routing -->
