@@ -671,11 +671,15 @@
           });
           const out = await res.json().catch(() => ({}));
           if (st) {
-            st.textContent = out.ok ? `Installed ${pid} successfully.` : (out.error || out.stderr || `Could not install ${pid}.`);
+            const errText = out.error || (out.detail && (out.detail.error || out.detail.stderr)) || out.stderr || `Could not install ${pid}.`;
+            st.textContent = out.ok ? `Installed ${pid} successfully.` : errText;
             st.className = `text-[11px] ${out.ok ? "text-emerald-300" : "text-red-300"}`;
           }
-          refreshControlCenter();
+          if (!out.ok) { btn.disabled = false; btn.textContent = "Install"; }
+          else { refreshControlCenter(); }
         } catch (e) {
+          btn.disabled = false;
+          btn.textContent = "Install";
           if (st) { st.textContent = String(e.message || e); st.className = "text-[11px] text-red-300"; }
         }
       });

@@ -493,7 +493,7 @@
   }
 
   function card(ev) {
-    const n = (ev.check?.errors?.length || 0) + (ev.check?.failed?.length || 0) + (ev.check?.blank ? 1 : 0);
+    const n = (ev.check?.errors?.length || 0) + (ev.check?.failed?.length || 0) + (ev.check?.dom_issues?.length || 0) + (ev.check?.visual_issues?.length || 0) + (ev.check?.blank ? 1 : 0);
     const el = document.createElement("div");
     el.className = "pv-card";
     el.innerHTML = `<div class="pv-card-icon"><i data-lucide="app-window" class="size-5"></i></div>

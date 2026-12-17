@@ -150,13 +150,52 @@ def safe_rel(path: str) -> Optional[str]:
     return p if Path(p).suffix.lower() in ALLOWED_EXT else None
 
 
-def extract_code(text: str) -> Optional[str]:
-    """The body of the (largest) fenced code block; tolerates a missing closing fence."""
-    blocks = re.findall(r"```[\w+-]*[^\n]*\n(.*?)(?:```|\Z)", text or "", re.S)
-    blocks = [b for b in blocks if b.strip()]
+_LANG_ALIASES = {
+    "html": "html", "htm": "html",
+    "js": "javascript", "javascript": "javascript", "mjs": "javascript", "jsx": "javascript",
+    "ts": "typescript", "typescript": "typescript", "tsx": "typescript",
+    "css": "css", "json": "json", "svg": "svg", "xml": "xml",
+}
+
+
+def _looks_like_html(code: str) -> bool:
+    s = (code or "").lstrip()
+    if not s:
+        return False
+    # Reject raw JS/CSS files even when they contain HTML template literals (e.g. `<h1>...</h1>`).
+    if re.match(r"^(/\*|//|\(\s*\(\)\s*=>|'use strict'|\"use strict\"|const\s+|let\s+|var\s+|function\s+|import\s+|export\s+|:root\s*\{)", s):
+        return False
+    return bool(re.match(r"^(<!doctype\s+html|<html\b|<head\b|<body\b|<meta\b|<style\b|<div\b|<main\b|<section\b|<!--)", s, re.I))
+
+
+def _looks_like_raw_js(code: str) -> bool:
+    if _looks_like_html(code):
+        return False
+    return bool(re.search(r"^\s*(/\*|//|\(\s*\(\)\s*=>|'use strict'|\"use strict\"|const\s+|let\s+|var\s+|function\s+|import\s+|export\s+)", code or ""))
+
+
+def extract_code(text: str, expected_lang: Optional[str] = None) -> Optional[str]:
+    """Extract the code body from fenced blocks, preferring blocks matching expected_lang."""
+    raw_blocks = re.findall(r"```([\w+-]*)[^\n]*\n(.*?)(?:```|\Z)", text or "", re.S)
+    blocks = [(_LANG_ALIASES.get(lang.strip().lower(), lang.strip().lower()), body) for lang, body in raw_blocks if body.strip()]
+    want = _LANG_ALIASES.get((expected_lang or "").strip().lower(), (expected_lang or "").strip().lower())
     if blocks:
-        return max(blocks, key=len).rstrip() + "\n"
+        if want == "html":
+            html_tagged = [b for tag, b in blocks if tag == "html" and _looks_like_html(b)]
+            if html_tagged:
+                return max(html_tagged, key=len).rstrip() + "\n"
+            any_html = [b for tag, b in blocks if tag not in ("javascript", "typescript", "css", "json") and _looks_like_html(b)]
+            if any_html:
+                return max(any_html, key=len).rstrip() + "\n"
+            return None
+        if want:
+            matching = [b for tag, b in blocks if tag == want]
+            if matching:
+                return max(matching, key=len).rstrip() + "\n"
+        return max((b for _, b in blocks), key=len).rstrip() + "\n"
     t = (text or "").strip()
+    if want == "html":
+        return t + "\n" if _looks_like_html(t) else None
     return t + "\n" if t.startswith(("<", "/", "import", "const", "let", "function", "(", "*", "body", ":root", "html")) else None
 
 
@@ -437,11 +476,15 @@ class Builder:
         # Whole files the model sent instead of edits (common with small models): take them as they are.
         for rel, body in extract_files(text).items():
             if rel not in new_files and rel not in changed and (app_dir / rel).is_file() and len(body) > 200:
+                if rel.endswith((".html", ".htm")) and not _looks_like_html(body):
+                    continue
                 async for ev in self._write(app_dir / rel, body[:MAX_FILE_CHARS]):
                     yield ev
                 changed.append(rel)
                 retry = [r for r in retry if r != rel]
         for rel, body in new_files.items():
+            if rel.endswith((".html", ".htm")) and not _looks_like_html(body):
+                continue
             async for ev in self._write(app_dir / rel, body[:MAX_FILE_CHARS]):
                 yield ev
             changed.append(rel)
@@ -452,10 +495,10 @@ class Builder:
             body = ""
             async for ev in self._stream_code(msgs, f"Rewriting {rel}"):
                 if ev["type"] == "_text":
-                    body = extract_code(ev["text"]) or ""
+                    body = extract_code(ev["text"], expected_lang=lang_of(rel)) or ""
                 else:
                     yield ev
-            if body.strip():
+            if body.strip() and (not rel.endswith((".html", ".htm")) or _looks_like_html(body)):
                 async for ev in self._write(app_dir / rel, body[:MAX_FILE_CHARS]):
                     yield ev
                 changed.append(rel)
@@ -473,6 +516,7 @@ class Builder:
             problems = (
                 result.get("errors", [])
                 + [f"Couldn't load {f}" for f in result.get("failed", [])]
+                + result.get("dom_issues", [])
                 + result.get("visual_issues", [])
             )
             if result.get("blank"):
@@ -551,14 +595,21 @@ class Builder:
                     text = ev["text"]
                 else:
                     yield ev
-            code = extract_code(text)
+            want_lang = lang_of(rel)
+            code = extract_code(text, expected_lang=want_lang)
+            if rel.endswith((".html", ".htm")) and code and not _looks_like_html(code):
+                code = None
             if not code:
-                # Reasoning models can spend their whole budget thinking on a large file;
-                # retry once with an explicit instruction to write concise code immediately.
+                # Reasoning models can spend their whole budget thinking on a large file,
+                # or accidentally echo a JS file when asked for index.html; retry explicitly.
+                html_hint = (
+                    " You MUST output complete HTML markup starting with <!DOCTYPE html><html> and loading any external script via <script src=\"...\"></script> — NEVER raw JavaScript."
+                    if rel.endswith((".html", ".htm")) else ""
+                )
                 retry_msgs = [
                     msgs[0],
                     {"role": "user", "content": msgs[1]["content"] +
-                     f"\n\nIMPORTANT: Keep your reasoning very brief and output the complete working `{rel}` immediately inside one ```{lang_of(rel)} code block."},
+                     f"\n\nIMPORTANT: Keep your reasoning very brief and output ONLY the complete working `{rel}` immediately inside one ```{want_lang} code block.{html_hint}"},
                 ]
                 yield {"type": "status", "content": f"Retrying {rel}…"}
                 text = ""
@@ -567,9 +618,11 @@ class Builder:
                         text = ev["text"]
                     else:
                         yield ev
-                code = extract_code(text)
+                code = extract_code(text, expected_lang=want_lang)
+                if rel.endswith((".html", ".htm")) and code and not _looks_like_html(code):
+                    code = None
             if not code:
-                raise RuntimeError(f"The model didn't write {rel}.")
+                raise RuntimeError(f"The model didn't write valid {rel}.")
             written[rel] = code[:MAX_FILE_CHARS]
             async for ev in self._write(app_dir / rel, written[rel]):
                 yield ev
@@ -893,7 +946,13 @@ class Builder:
         where = str(app_dir).replace(home, "~", 1)
         if len(where) > 48:      # the Files tab shows the full path
             where = f"{app_dir.parent.name}/{app_dir.name}"
-        problems = check.get("errors", []) + [f"couldn't load {f}" for f in check.get("failed", [])] + (["the page looked blank"] if check.get("blank") else [])
+        problems = (
+            check.get("errors", [])
+            + [f"couldn't load {f}" for f in check.get("failed", [])]
+            + check.get("dom_issues", [])
+            + check.get("visual_issues", [])
+            + (["the page looked blank"] if check.get("blank") else [])
+        )
         yield {"type": "build_done", "title": title, "path": str(app_dir), "url": url, "root": rid, "project": project,
                "files": files, "check": check, "mode": mode}
         lines = []

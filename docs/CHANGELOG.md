@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.99
+
+- **Builder self-debug & Visual QA fixes (`app/agent/builder.py`, `app/services/previews.py`, `app/static/js/preview.js`)**:
+  - `extract_code` is now language-aware and validates that `index.html` actually starts with HTML markup (rejecting raw JavaScript even when it contains HTML template literals), auto-retrying if the model outputs JS for an HTML file.
+  - `previews.check()` now runs deterministic DOM/canvas self-debug checks (detecting raw source code dumped as text and blank/single-color canvases) and feeds them straight into `_run_and_fix()`.
+  - Fixed backwards argument order in `vision.describe()` inside Visual QA (`previews.py`), added a cloud vision fallback (active vision model or Fireworks `glm-5p3-flash` when keyed), and made `visual_qa_ran` report honestly.
+- **Windows 1-click Superpowers & CLI installers (`app/services/terminal_pro.py`, `app/services/superpowers.py`, `app/services/remote_devices.py`, `app/static/js/control_center.js`)**:
+  - Added full `winget` support (`--accept-package-agreements --accept-source-agreements --silent`) with verified package IDs for Tailscale, GitHub CLI, Ollama, Media & Dev Pack (`ffmpeg`, `yt-dlp`, `rg`, `jq`), 1Password CLI, and Cloudflare Tunnel.
+  - Refreshes Windows registry `PATH` and standard WinGet / Program Files locations so freshly installed tools flip to **Installed** without restarting Xod, and preserves real install error messages in Control Center without immediately wiping them.
+
 ## 1.1.98
 
 - **Windows visible one-click update (`electron/updater.js`)**: clicking "Restart to update" on Windows now launches the one-click NSIS installer with its progress window visible (instead of `/S` hiding a ~4-minute 250 MB extraction, which caused users to reopen the old version mid-install) and writes `updater-install.log` outside the cleared `updates/` folder.

@@ -238,10 +238,86 @@ def _chrome() -> Optional[str]:
     return next((p for p in CHROME_BINARIES if p and os.path.exists(p)), None)
 
 
+async def _visual_qa(screenshot_b64: str, visual_request: str) -> Optional[str]:
+    """Inspect a live preview screenshot with a local vision model or cloud vision fallback."""
+    data_uri = f"data:image/png;base64,{screenshot_b64}"
+    qa_prompt = (
+        f"You are a strict UI QA tester inspecting a live screenshot of an app built for: {visual_request[:200]}\n"
+        "Check for real visual or functional bugs: raw source code or JavaScript/HTML text dumped onto the page instead of a rendered UI, "
+        "stuck loading screen, empty/blank game board with no active pieces, broken layout, overlapping/clipped text, or missing main UI.\n"
+        "If the UI looks properly rendered and working, reply ONLY: LOOKS GOOD\n"
+        "Otherwise list 1-3 short, concrete visual bugs (one per line)."
+    )
+    # 1. Local Ollama vision model (fixed argument order: image first, focus prompt second).
+    try:
+        from app.services import vision
+        if await vision.model():
+            reply = await asyncio.wait_for(vision.describe(data_uri, focus=qa_prompt, timeout=25.0), timeout=25.0)
+            if reply and reply.strip():
+                return reply.strip()
+    except Exception as e:
+        logger.debug(f"local visual QA skipped: {e}")
+
+    # 2. Cloud vision fallback: use active vision-capable cloud model, or Fireworks GLM / OpenAI when keyed.
+    try:
+        import httpx
+        from app.services.llm import llm_service
+        info = llm_service.get_endpoint_info()
+        prov = (info.get("provider") or "").lower()
+        model = info.get("model") or ""
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": qa_prompt},
+            {"type": "image_url", "image_url": {"url": data_uri}},
+        ]}]
+        # If Fireworks is active on text-only minimax-m3p1-flash, switch to Fireworks' vision model glm-5p3-flash.
+        if prov == "fireworks" and "minimax" in model.lower():
+            from app.services import key_profiles
+            api_key, _ = key_profiles.active_key("fireworks")
+            if api_key:
+                async with httpx.AsyncClient(timeout=25.0) as c:
+                    r = await c.post(
+                        "https://api.fireworks.ai/inference/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                        json={"model": "accounts/fireworks/models/glm-5p3-flash", "messages": messages,
+                              "temperature": 0.1, "max_tokens": 300},
+                    )
+                    if r.status_code == 200:
+                        txt = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                        if txt.strip():
+                            return txt.strip()
+        elif prov in ("openai", "anthropic", "gemini", "openrouter", "fireworks"):
+            msg = await asyncio.wait_for(
+                llm_service.chat_completion(messages, temperature=0.1, max_tokens=300, think=False),
+                timeout=25.0,
+            )
+            txt = (msg.get("content") or "").strip() if isinstance(msg, dict) else str(msg or "").strip()
+            if txt:
+                return txt
+        else:
+            # Local text-only model (e.g. Underkeel): check if Fireworks vision key is saved for QA.
+            from app.services import key_profiles
+            fw_key, _ = key_profiles.active_key("fireworks")
+            if fw_key:
+                async with httpx.AsyncClient(timeout=25.0) as c:
+                    r = await c.post(
+                        "https://api.fireworks.ai/inference/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {fw_key}", "Content-Type": "application/json"},
+                        json={"model": "accounts/fireworks/models/glm-5p3-flash", "messages": messages,
+                              "temperature": 0.1, "max_tokens": 300},
+                    )
+                    if r.status_code == 200:
+                        txt = ((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                        if txt.strip():
+                            return txt.strip()
+    except Exception as e:
+        logger.debug(f"cloud visual QA skipped: {e}")
+    return None
+
+
 async def check(url: str, seconds: float = 3.0, keys: bool = True, visual_request: Optional[str] = None) -> Dict[str, Any]:
     """Opens the page in a throwaway headless Chrome, interacts with visible buttons & keys like a
-    real user, checks uncaught/console/network errors and blank rendering, and (when visual_request
-    is provided) captures a live GUI screenshot and inspects it via the automatic vision helper."""
+    real user, checks uncaught/console/network errors, DOM/canvas sanity, and blank rendering, and
+    (when visual_request is provided) captures a live GUI screenshot and inspects it via vision QA."""
     import websockets
     chrome = _chrome()
     if not chrome:
@@ -249,10 +325,13 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True, visual_reques
     base = SERVER_BASE or "http://127.0.0.1:" + os.environ.get("XOD_PORT", "8000")
     full = url if url.startswith("http") else base + url
     prof = tempfile.mkdtemp(prefix="xod-check-")
+    popen_kw: Dict[str, Any] = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     proc = subprocess.Popen([chrome, "--headless=new", f"--user-data-dir={prof}", "--remote-debugging-port=0",
                              "--no-first-run", "--no-default-browser-check", "--disable-extensions", "--mute-audio",
                              "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--window-size=1024,700",
-                             "about:blank"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             "about:blank"], **popen_kw)
     errors: List[str] = []
     logs: List[str] = []
     failed: List[str] = []
@@ -284,6 +363,7 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True, visual_reques
             blank_id = None
             shot_id = None
             blank_val = False
+            dom_issues: List[str] = []
             end = time.time() + seconds + 6
             pressed = False
             loaded_at = None
@@ -296,8 +376,16 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True, visual_reques
                     msg = json.loads(raw)
                     meth, p = msg.get("method"), msg.get("params") or {}
                     if blank_id is not None and msg.get("id") == blank_id:
-                        blank_val = bool((msg.get("result", {}).get("result", {}) or {}).get("value"))
-                        if visual_request and not blank_val and not _dedupe(errors) and not failed:
+                        audit = (msg.get("result", {}).get("result", {}) or {}).get("value")
+                        if isinstance(audit, dict):
+                            blank_val = bool(audit.get("blank"))
+                            if audit.get("rawCode"):
+                                dom_issues.append("index.html rendered raw source code as plain text instead of an HTML UI (missing HTML markup / elements).")
+                            if audit.get("canvasBlank"):
+                                dom_issues.append("The game/app canvas rendered completely blank or single-color (nothing drawn on canvas).")
+                        else:
+                            blank_val = bool(audit)
+                        if visual_request and not blank_val and not dom_issues and not _dedupe(errors) and not failed:
                             shot_id = await send("Page.captureScreenshot", {"format": "png"})
                             blank_id = None
                             continue
@@ -344,25 +432,37 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True, visual_reques
                         await send("Input.dispatchMouseEvent", {"type": t, "x": 512, "y": 350, "button": "left", "clickCount": 1})
                 if loaded_at and blank_id is None and shot_id is None and time.time() - loaded_at > seconds:
                     blank_id = await send("Runtime.evaluate", {"returnByValue": True, "expression":
-                        "(() => { const b = document.body; if (!b) return true; const vis = [...b.querySelectorAll('canvas,svg,img,video,button,input,h1,h2,p,div')]"
-                        ".some(e => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 20; });"
-                        " return !vis && b.innerText.trim().length < 3; })()"})
+                        "(() => {"
+                        "  const b = document.body; if (!b) return {blank: true, rawCode: false, canvasBlank: false};"
+                        "  const uiEls = [...b.querySelectorAll('canvas,svg,img,video,button,input,select,textarea,main,section,header,form,table,div')]"
+                        "    .filter(e => { const r = e.getBoundingClientRect(); return r.width > 20 && r.height > 20; });"
+                        "  const txt = (b.innerText || '').trim();"
+                        "  const blank = uiEls.length === 0 && txt.length < 3;"
+                        "  const codeHead = /^(\\/\\*|\\/\\/|\\(\\s*\\(\\)\\s*=>|'use strict'|\"use strict\"|const\\s+|let\\s+|var\\s+|function\\s+|import\\s+|export\\s+|:root\\s*\\{)/.test(txt);"
+                        "  const firstText = (b.firstChild && b.firstChild.nodeType === 3) ? (b.firstChild.textContent || '').trim() : '';"
+                        "  const rawCode = (codeHead && txt.length > 80)"
+                        "    || (firstText.length > 80 && /(\\/\\*|\\(\\s*\\(\\)\\s*=>|document\\.getElementById|addEventListener|requestAnimationFrame|const\\s+\\w+\\s*=)/.test(firstText.slice(0, 1200)));"
+                        "  let canvasBlank = false;"
+                        "  const cvs = [...b.querySelectorAll('canvas')].filter(c => c.width > 0 && c.height > 0 && c.getBoundingClientRect().width > 20);"
+                        "  if (cvs.length > 0 && b.querySelectorAll('button,input').length === 0) {"
+                        "    try {"
+                        "      const c = cvs[0], ctx = c.getContext('2d');"
+                        "      if (ctx) {"
+                        "        const d = ctx.getImageData(0, 0, Math.min(c.width, 200), Math.min(c.height, 200)).data;"
+                        "        let first = [d[0], d[1], d[2], d[3]], same = true;"
+                        "        for (let i = 4; i < d.length; i += 64) { if (d[i]!==first[0]||d[i+1]!==first[1]||d[i+2]!==first[2]||d[i+3]!==first[3]) { same = false; break; } }"
+                        "        canvasBlank = same;"
+                        "      }"
+                        "    } catch (_) {}"
+                        "  }"
+                        "  return {blank, rawCode, canvasBlank};"
+                        "})()"})
 
             visual_issues: List[str] = []
+            qa_reply: Optional[str] = None
             if screenshot_b64 and visual_request:
                 try:
-                    from app.services import vision
-                    qa_prompt = (
-                        f"You are a strict UI QA tester inspecting a live screenshot of an app built for: {visual_request[:200]}\n"
-                        "Check for real visual or functional bugs: stuck loading screen, empty/blank game board with no active pieces, "
-                        "broken layout, overlapping/clipped text, or missing main UI.\n"
-                        "If the UI looks properly rendered and working, reply ONLY: LOOKS GOOD\n"
-                        "Otherwise list 1-3 short, concrete visual bugs (one per line)."
-                    )
-                    qa_reply = await asyncio.wait_for(
-                        vision.describe(qa_prompt, [f"data:image/png;base64,{screenshot_b64}"]),
-                        timeout=20.0,
-                    )
+                    qa_reply = await _visual_qa(screenshot_b64, visual_request)
                     if qa_reply and "LOOKS GOOD" not in qa_reply.upper():
                         for ln in qa_reply.splitlines():
                             clean = ln.strip().lstrip("-•*0123456789.) ").strip()
@@ -375,11 +475,11 @@ async def check(url: str, seconds: float = 3.0, keys: bool = True, visual_reques
 
             dedup_err = _dedupe(errors)[:12]
             dedup_fail = _dedupe(failed)[:12]
-            ok = not dedup_err and not dedup_fail and not blank_val and not visual_issues and loaded_at is not None
+            ok = not dedup_err and not dedup_fail and not blank_val and not dom_issues and not visual_issues and loaded_at is not None
             return {
                 "ran": True, "ok": ok, "errors": dedup_err, "failed": dedup_fail,
-                "blank": bool(blank_val), "visual_issues": visual_issues,
-                "visual_qa_ran": bool(screenshot_b64 and visual_request),
+                "blank": bool(blank_val), "dom_issues": dom_issues, "visual_issues": visual_issues,
+                "visual_qa_ran": bool(qa_reply),
                 "logs": _dedupe(logs)[:12],
                 "note": None if loaded_at else "The page didn't finish loading.",
             }

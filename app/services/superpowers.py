@@ -19,6 +19,14 @@ logger = logging.getLogger("xod.superpowers")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
 
 
+def _which(cmd: str) -> str:
+    try:
+        from app.services import terminal_pro
+        return shutil.which(cmd, path=terminal_pro._tool_path()) or ""
+    except Exception:
+        return shutil.which(cmd) or ""
+
+
 def _run(cmd: List[str], timeout: int = 12) -> subprocess.CompletedProcess:
     return subprocess.run(
         cmd,
@@ -63,7 +71,7 @@ def _check_tailscale() -> Dict[str, Any]:
 
 
 def _check_gh() -> Dict[str, Any]:
-    path = shutil.which("gh")
+    path = _which("gh")
     installed = bool(path)
     authed = False
     if path:
@@ -87,8 +95,9 @@ def _check_gh() -> Dict[str, Any]:
 
 
 def _check_ollama() -> Dict[str, Any]:
-    path = shutil.which("ollama")
-    installed = bool(path) or os.path.isdir("/Applications/Ollama.app")
+    path = _which("ollama")
+    win_ollama = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe") if sys.platform == "win32" else ""
+    installed = bool(path) or os.path.isdir("/Applications/Ollama.app") or (bool(win_ollama) and os.path.isfile(win_ollama))
     running = False
     if installed:
         try:
@@ -113,7 +122,7 @@ def _check_ollama() -> Dict[str, Any]:
 
 def _check_media_dev_pack() -> Dict[str, Any]:
     tools = ["ffmpeg", "yt-dlp", "rg", "jq"]
-    present = [t for t in tools if shutil.which(t)]
+    present = [t for t in tools if _which(t)]
     missing = [t for t in tools if t not in present]
     all_ok = len(missing) == 0
     return {
@@ -130,7 +139,7 @@ def _check_media_dev_pack() -> Dict[str, Any]:
 
 
 def _check_op() -> Dict[str, Any]:
-    installed = bool(shutil.which("op"))
+    installed = bool(_which("op"))
     return {
         "id": "op",
         "name": "1Password CLI",
@@ -144,7 +153,7 @@ def _check_op() -> Dict[str, Any]:
 
 
 def _check_cloudflared() -> Dict[str, Any]:
-    installed = bool(shutil.which("cloudflared"))
+    installed = bool(_which("cloudflared"))
     return {
         "id": "cloudflared",
         "name": "Cloudflare Tunnel",
@@ -188,18 +197,21 @@ async def install_superpower(power_id: str) -> Dict[str, Any]:
     if pid == "media_dev_pack":
         results = []
         for tool in ("ffmpeg", "yt-dlp", "rg", "jq"):
-            if not shutil.which(tool):
+            if not _which(tool):
                 results.append(await terminal_pro.install_cli_tool(tool, "auto"))
         ok = all(r.get("ok") for r in results) if results else True
-        return {"ok": ok, "power_id": pid, "results": results, "status": status()}
+        failed = [f"{r.get('tool')}: {r.get('error') or r.get('stderr') or 'failed'}" for r in results if not r.get("ok")]
+        return {"ok": ok, "power_id": pid, "results": results, **({"error": "; ".join(failed)[:300]} if failed else {}), "status": status()}
 
     if pid in ("tailscale", "gh", "ollama", "op", "cloudflared"):
         if pid in ("tailscale", "gh", "ffmpeg", "yt-dlp", "rg", "jq"):
             res = await terminal_pro.install_cli_tool(pid, "auto")
-            return {"ok": bool(res.get("ok")), "power_id": pid, "detail": res, "status": status()}
+            ok = bool(res.get("ok"))
+            err = "" if ok else (res.get("error") or (res.get("stderr") or "").strip().splitlines()[-1] if (res.get("stderr") or "").strip() else f"Could not install {pid}.")
+            return {"ok": ok, "power_id": pid, "detail": res, **({"error": err} if err else {}), "status": status()}
         # Fallback package manager install for ollama / op / cloudflared
-        brew = shutil.which("brew")
-        winget = shutil.which("winget") if sys.platform == "win32" else None
+        brew = _which("brew")
+        winget = _which("winget") if sys.platform == "win32" else ""
         cmd = None
         if brew:
             pkg = {"ollama": ["brew", "install", "--cask", "ollama"],
@@ -207,20 +219,28 @@ async def install_superpower(power_id: str) -> Dict[str, Any]:
                    "cloudflared": ["brew", "install", "cloudflared"]}[pid]
             cmd = pkg
         elif winget:
-            pkg = {"ollama": ["winget", "install", "-e", "--id", "Ollama.Ollama"],
-                   "op": ["winget", "install", "-e", "--id", "AgileBits.1Password.CLI"],
-                   "cloudflared": ["winget", "install", "-e", "--id", "Cloudflare.cloudflared"]}[pid]
+            pkg = {"ollama": [winget, "install", "-e", "--id", "Ollama.Ollama", "--accept-package-agreements", "--accept-source-agreements", "--silent"],
+                   "op": [winget, "install", "-e", "--id", "AgileBits.1Password.CLI", "--accept-package-agreements", "--accept-source-agreements", "--silent"],
+                   "cloudflared": [winget, "install", "-e", "--id", "Cloudflare.cloudflared", "--accept-package-agreements", "--accept-source-agreements", "--silent"]}[pid]
             cmd = pkg
         if not cmd:
             return {"ok": False, "power_id": pid, "error": "No supported package manager (Homebrew or winget) found.", "status": status()}
         try:
             import asyncio
             r = await asyncio.to_thread(_run, cmd, 300)
+            out_txt = (r.stdout or "")[-2000:]
+            err_txt = (r.stderr or "")[-2000:]
+            ok = r.returncode == 0 or (bool(winget) and (r.returncode in (-1978335189, 2316632107) or "already installed" in (out_txt + err_txt).lower()))
+            err_msg = ""
+            if not ok:
+                lines = (err_txt.strip() or out_txt.strip()).splitlines()
+                err_msg = lines[-1][:240] if lines else f"Installer exited with code {r.returncode}"
             return {
-                "ok": r.returncode == 0,
+                "ok": ok,
                 "power_id": pid,
-                "stdout": (r.stdout or "")[-2000:],
-                "stderr": (r.stderr or "")[-2000:],
+                "stdout": out_txt,
+                "stderr": err_txt,
+                **({"error": err_msg} if err_msg else {}),
                 "status": status(),
             }
         except Exception as e:

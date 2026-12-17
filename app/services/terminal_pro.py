@@ -31,43 +31,93 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)
 
 # Essential terminal CLI tools Xod checks and can install on demand
 TOOLCHAIN_CATALOG: Dict[str, Dict[str, str]] = {
-    "curl": {"brew": "curl", "category": "network", "desc": "HTTP/API client & downloader"},
-    "wget": {"brew": "wget", "category": "network", "desc": "Recursive file downloader"},
-    "http": {"brew": "httpie", "category": "network", "desc": "Human-friendly HTTP CLI (HTTPie)"},
-    "git": {"brew": "git", "category": "dev", "desc": "Version control"},
-    "gh": {"brew": "gh", "category": "dev", "desc": "GitHub CLI"},
-    "jq": {"brew": "jq", "category": "data", "desc": "JSON processor"},
-    "yq": {"brew": "yq", "category": "data", "desc": "YAML/JSON/XML processor"},
-    "rg": {"brew": "ripgrep", "category": "search", "desc": "Ultra-fast code search (ripgrep)"},
-    "fd": {"brew": "fd", "category": "search", "desc": "Fast file finder"},
-    "fzf": {"brew": "fzf", "category": "search", "desc": "Fuzzy finder"},
+    "curl": {"brew": "curl", "winget": "cURL.cURL", "category": "network", "desc": "HTTP/API client & downloader"},
+    "wget": {"brew": "wget", "winget": "JernejSimoncic.Wget", "category": "network", "desc": "Recursive file downloader"},
+    "http": {"brew": "httpie", "winget": "HTTPie.HTTPie", "category": "network", "desc": "Human-friendly HTTP CLI (HTTPie)"},
+    "git": {"brew": "git", "winget": "Git.Git", "category": "dev", "desc": "Version control"},
+    "gh": {"brew": "gh", "winget": "GitHub.cli", "category": "dev", "desc": "GitHub CLI"},
+    "jq": {"brew": "jq", "winget": "jqlang.jq", "category": "data", "desc": "JSON processor"},
+    "yq": {"brew": "yq", "winget": "MikeFarah.yq", "category": "data", "desc": "YAML/JSON/XML processor"},
+    "rg": {"brew": "ripgrep", "winget": "BurntSushi.ripgrep.MSVC", "category": "search", "desc": "Ultra-fast code search (ripgrep)"},
+    "fd": {"brew": "fd", "winget": "sharkdp.fd", "category": "search", "desc": "Fast file finder"},
+    "fzf": {"brew": "fzf", "winget": "junegunn.fzf", "category": "search", "desc": "Fuzzy finder"},
     "tree": {"brew": "tree", "category": "files", "desc": "Directory tree viewer"},
-    "bat": {"brew": "bat", "category": "files", "desc": "Syntax-highlighted cat"},
+    "bat": {"brew": "bat", "winget": "sharkdp.bat", "category": "files", "desc": "Syntax-highlighted cat"},
     "rsync": {"brew": "rsync", "category": "files", "desc": "Fast incremental file sync"},
-    "node": {"brew": "node", "category": "runtime", "desc": "Node.js runtime"},
-    "npm": {"brew": "node", "category": "runtime", "desc": "Node package manager"},
-    "bun": {"brew": "oven-sh/bun/bun", "category": "runtime", "desc": "Fast JS/TS runtime"},
-    "python3": {"brew": "python", "category": "runtime", "desc": "Python 3 runtime"},
-    "uv": {"brew": "uv", "category": "runtime", "desc": "Fast Python package & tool manager"},
-    "ffmpeg": {"brew": "ffmpeg", "category": "media", "desc": "Audio/video processing"},
-    "yt-dlp": {"brew": "yt-dlp", "category": "media", "desc": "Media downloader"},
-    "sqlite3": {"brew": "sqlite", "category": "data", "desc": "SQLite CLI"},
-    "docker": {"brew": "docker", "category": "infra", "desc": "Container CLI"},
+    "node": {"brew": "node", "winget": "OpenJS.NodeJS.LTS", "category": "runtime", "desc": "Node.js runtime"},
+    "npm": {"brew": "node", "winget": "OpenJS.NodeJS.LTS", "category": "runtime", "desc": "Node package manager"},
+    "bun": {"brew": "oven-sh/bun/bun", "winget": "Oven-sh.Bun", "category": "runtime", "desc": "Fast JS/TS runtime"},
+    "python3": {"brew": "python", "winget": "Python.Python.3.12", "category": "runtime", "desc": "Python 3 runtime"},
+    "uv": {"brew": "uv", "winget": "astral-sh.uv", "category": "runtime", "desc": "Fast Python package & tool manager"},
+    "ffmpeg": {"brew": "ffmpeg", "winget": "Gyan.FFmpeg", "category": "media", "desc": "Audio/video processing"},
+    "yt-dlp": {"brew": "yt-dlp", "winget": "yt-dlp.yt-dlp", "category": "media", "desc": "Media downloader"},
+    "sqlite3": {"brew": "sqlite", "winget": "SQLite.SQLite", "category": "data", "desc": "SQLite CLI"},
+    "docker": {"brew": "docker", "winget": "Docker.DockerDesktop", "category": "infra", "desc": "Container CLI"},
     "tmux": {"brew": "tmux", "category": "terminal", "desc": "Terminal multiplexer"},
-    "adb": {"brew": "android-platform-tools", "category": "mobile", "desc": "Android Debug Bridge"},
-    "tailscale": {"brew": "tailscale", "category": "network", "desc": "Tailscale mesh VPN CLI"},
+    "adb": {"brew": "android-platform-tools", "winget": "Google.PlatformTools", "category": "mobile", "desc": "Android Debug Bridge"},
+    "tailscale": {"brew": "tailscale", "winget": "Tailscale.Tailscale", "category": "network", "desc": "Tailscale mesh VPN CLI"},
+    "ollama": {"brew": "ollama", "winget": "Ollama.Ollama", "category": "ai", "desc": "Local AI model runner"},
+    "op": {"brew": "1password-cli", "winget": "AgileBits.1Password.CLI", "category": "security", "desc": "1Password CLI"},
+    "cloudflared": {"brew": "cloudflared", "winget": "Cloudflare.cloudflared", "category": "network", "desc": "Cloudflare Tunnel CLI"},
     "brew": {"brew": "", "category": "pkg", "desc": "Homebrew package manager"},
 }
 
 _SAFE_PKG_NAME_RE = re.compile(r"^[A-Za-z0-9@._/+-]{1,80}$")
+_WIN_WINGET_ALREADY_INSTALLED = (-1978335189, 2316632107)  # 0x8A15002B APPINSTALLER_CLI_ERROR_UPDATE_NOT_APPLICABLE
+
+
+def _windows_extra_paths() -> List[str]:
+    if os.name != "nt":
+        return []
+    extras: List[str] = []
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    prog_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    prog_x86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
+    for d in (
+        os.path.join(local_app, "Microsoft", "WinGet", "Links"),
+        os.path.join(local_app, "Microsoft", "WindowsApps"),
+        os.path.join(local_app, "Programs", "Ollama"),
+        os.path.join(prog_files, "GitHub CLI"),
+        os.path.join(prog_files, "Tailscale"),
+        os.path.join(prog_files, "cloudflared"),
+        os.path.join(prog_x86, "cloudflared"),
+        os.path.join(prog_files, "1Password CLI"),
+    ):
+        if d and os.path.isdir(d):
+            extras.append(d)
+    # Refresh user + machine PATH from registry so winget installs are visible without restarting Xod.
+    try:
+        import winreg
+        for hive, sub in (
+            (winreg.HKEY_CURRENT_USER, r"Environment"),
+            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ):
+            try:
+                with winreg.OpenKey(hive, sub) as k:
+                    val, _ = winreg.QueryValueEx(k, "Path")
+                    for part in str(val or "").split(os.pathsep):
+                        p = os.path.expandvars(part.strip())
+                        if p and os.path.isdir(p):
+                            extras.append(p)
+            except OSError:
+                pass
+    except Exception:
+        pass
+    return extras
 
 
 def _tool_path() -> str:
     try:
         from app.services.agent_clis import search_path
-        return search_path()
+        base = search_path()
     except Exception:
-        return os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+        base = os.environ.get("PATH", "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+    if os.name == "nt":
+        seen = {p.lower() for p in base.split(os.pathsep) if p}
+        added = [p for p in _windows_extra_paths() if p.lower() not in seen and not seen.add(p.lower())]
+        if added:
+            return base + os.pathsep + os.pathsep.join(added)
+    return base
 
 
 def _strip_ansi(s: str) -> str:
@@ -89,7 +139,7 @@ def toolchain_status() -> Dict[str, Any]:
             missing.append(name)
     managers = {
         m: bool(shutil.which(m, path=path_val))
-        for m in ("brew", "uv", "pip3", "npm", "pnpm", "bun", "cargo")
+        for m in ("winget", "brew", "uv", "pip3", "npm", "pnpm", "bun", "cargo")
     }
     return {
         "ok": True,
@@ -98,12 +148,12 @@ def toolchain_status() -> Dict[str, Any]:
         "installed": installed,
         "missing": missing,
         "managers": managers,
-        "shell": "/bin/zsh" if os.path.exists("/bin/zsh") else os.environ.get("SHELL", "/bin/sh"),
+        "shell": "powershell.exe" if os.name == "nt" else ("/bin/zsh" if os.path.exists("/bin/zsh") else os.environ.get("SHELL", "/bin/sh")),
     }
 
 
 async def install_cli_tool(tool_name: str, manager: str = "auto") -> Dict[str, Any]:
-    """Install a missing CLI tool via Homebrew, uv, or npm cleanly (no unverified curl|sh)."""
+    """Install a missing CLI tool via winget (Windows), Homebrew (macOS), uv, or npm cleanly."""
     raw = str(tool_name or "").strip()
     if not raw or not _SAFE_PKG_NAME_RE.match(raw):
         return {"ok": False, "error": f"Invalid tool/package name: {raw!r}"}
@@ -112,44 +162,73 @@ async def install_cli_tool(tool_name: str, manager: str = "auto") -> Dict[str, A
     env = dict(os.environ, PATH=path_val, HOMEBREW_NO_AUTO_UPDATE="1")
 
     meta = TOOLCHAIN_CATALOG.get(raw)
-    pkg = (meta.get("brew") if meta else "") or raw
+    winget_pkg = (meta.get("winget") if meta else "") or ""
+    brew_pkg = (meta.get("brew") if meta else "") or raw
 
     chosen = (manager or "auto").strip().lower()
     if chosen == "auto":
-        if shutil.which("brew", path=path_val):
-            chosen = "brew"
-        elif shutil.which("uv", path=path_val):
-            chosen = "uv"
-        elif shutil.which("npm", path=path_val):
-            chosen = "npm"
+        if os.name == "nt":
+            if shutil.which("winget", path=path_val):
+                chosen = "winget"
+            elif shutil.which("uv", path=path_val):
+                chosen = "uv"
+            elif shutil.which("npm", path=path_val):
+                chosen = "npm"
+            else:
+                return {"ok": False, "error": "winget is not available on this Windows PC (install App Installer from Microsoft Store)."}
         else:
-            return {"ok": False, "error": "No supported package manager (brew, uv, npm) found on PATH."}
+            if shutil.which("brew", path=path_val):
+                chosen = "brew"
+            elif shutil.which("uv", path=path_val):
+                chosen = "uv"
+            elif shutil.which("npm", path=path_val):
+                chosen = "npm"
+            else:
+                return {"ok": False, "error": "No supported package manager (brew, uv, npm) found on PATH."}
 
-    if chosen == "brew":
-        argv = ["brew", "install", pkg]
+    pkg = winget_pkg if chosen == "winget" else brew_pkg
+    if chosen == "winget":
+        winget_bin = shutil.which("winget", path=path_val) or "winget"
+        if winget_pkg:
+            argv = [winget_bin, "install", "-e", "--id", winget_pkg,
+                    "--accept-package-agreements", "--accept-source-agreements", "--silent"]
+        else:
+            pkg = raw
+            argv = [winget_bin, "install", raw,
+                    "--accept-package-agreements", "--accept-source-agreements", "--silent"]
+    elif chosen == "brew":
+        argv = ["brew", "install", brew_pkg]
     elif chosen == "uv":
-        argv = ["uv", "tool", "install", raw]
+        argv = [shutil.which("uv", path=path_val) or "uv", "tool", "install", raw]
     elif chosen == "npm":
-        argv = ["npm", "install", "-g", raw]
+        npm_bin = shutil.which("npm.cmd" if os.name == "nt" else "npm", path=path_val) or ("npm.cmd" if os.name == "nt" else "npm")
+        argv = [npm_bin, "install", "-g", raw]
     elif chosen == "pip":
-        argv = [shutil.which("pip3", path=path_val) or "pip3", "install", "--user", raw]
+        argv = [shutil.which("pip3", path=path_val) or shutil.which("pip", path=path_val) or "pip3", "install", "--user", raw]
     else:
         return {"ok": False, "error": f"Unsupported package manager: {chosen}"}
 
     t0 = time.time()
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
+        sub_kw: Dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": env,
+        }
+        if os.name == "nt":
+            sub_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = await asyncio.create_subprocess_exec(*argv, **sub_kw)
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=300)
         out = _strip_ansi(out_b.decode("utf-8", errors="replace"))[-4000:]
         err = _strip_ansi(err_b.decode("utf-8", errors="replace"))[-4000:]
         loc = shutil.which(raw, path=_tool_path())
+        ok = proc.returncode == 0 or (chosen == "winget" and (proc.returncode in _WIN_WINGET_ALREADY_INSTALLED or "already installed" in (out + err).lower()))
+        err_msg = ""
+        if not ok:
+            tail = (err.strip() or out.strip()).splitlines()
+            err_msg = tail[-1][:240] if tail else f"{chosen} exited with code {proc.returncode}"
         return {
-            "ok": proc.returncode == 0,
+            "ok": ok,
             "tool": raw,
             "package": pkg,
             "manager": chosen,
@@ -159,6 +238,7 @@ async def install_cli_tool(tool_name: str, manager: str = "auto") -> Dict[str, A
             "duration_sec": round(time.time() - t0, 2),
             "stdout": out,
             "stderr": err,
+            **({"error": err_msg} if err_msg else {}),
         }
     except asyncio.TimeoutError:
         return {"ok": False, "error": f"Install timed out after 300s ({chosen} {pkg})."}
