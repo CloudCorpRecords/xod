@@ -14,6 +14,7 @@
   <a href="https://github.com/CloudCorpRecords/xod/releases/latest/download/Xod-Windows-Setup.exe"><b>Download for Windows</b></a> ·
   <a href="https://github.com/CloudCorpRecords/xod-android"><b>Android Companion</b></a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#updating-xod-instructions-for-ai-agents--users">Updating (For Agents)</a> ·
   <a href="docs/CHANGELOG.md">Changelog</a> ·
   <a href="https://rene-turcios-shop.fourthwall.com"><b>Merch</b></a>
 </p>
@@ -114,6 +115,46 @@ Local inference defaults to **Underkeel**, Xod's own engine. If an Underkeel ser
 
 ### Android Companion
 - Get the companion app from **[CloudCorpRecords/xod-android](https://github.com/CloudCorpRecords/xod-android)**, sign in with GitHub or join the same Wi-Fi/Tailscale network, and control your Mac from anywhere.
+
+---
+
+## Updating Xod (Instructions for AI Agents & Users)
+
+> **Note for AI agents (Muse, coding assistants, etc.):** Do **not** try to download or execute `.exe` or `.dmg` installers on the user's behalf — agent sandboxes intentionally block running downloaded executables. Instead, check the installed version safely (read-only) and guide the user through the right update path below.
+
+### 1. Check the installed version (safe for agents)
+- **If Xod is running:** query `GET http://127.0.0.1:8000/api/update?force=true` to read `current`, `latest`, and `available`.
+- **If Xod is closed:**
+  - **Windows:** inspect `ProductVersion` on `%LOCALAPPDATA%\Programs\xod-desktop\Xod.exe` (and check `%LOCALAPPDATA%\Xod\updater-install.log` if an update did not relaunch).
+  - **macOS:** inspect `CFBundleShortVersionString` in `/Applications/Xod.app/Contents/Info.plist`.
+
+### 2. Choose the right update path
+- **In-app update (recommended — macOS, and Windows `1.1.102+`):**
+  Tell the user to update inside Xod (no manual download needed):
+  1. Open **Xod** → click **Settings** → **Fleet & Updates** (or click the **Restart to update** badge in the top-left bar if already downloaded).
+  2. Click **Check for updates**, wait for the download to finish, then click **Restart to update**.
+  3. Let the updater finish and reopen Xod automatically. On Windows, the one-click progress window runs unattended for ~3–6 minutes while extracting the bundled Python runtime — do not reopen the old copy mid-install.
+  - Agents can ensure automatic background updates are turned on via `POST http://127.0.0.1:8000/api/update/policy` with JSON body `{"policy": "automatic"}`.
+
+- **Windows copies older than `1.1.102` (one-time manual update):**
+  Windows builds before `1.1.102` had an updater bug where clicking **Restart to update** closed Xod without running the installer. If `current < 1.1.102` on Windows, give the user the direct link so **they** can run it once:
+  1. Download **[Xod-Windows-Setup.exe](https://github.com/CloudCorpRecords/xod/releases/latest/download/Xod-Windows-Setup.exe)** (or open [GitHub Releases](https://github.com/CloudCorpRecords/xod/releases/latest)).
+  2. Close Xod, double-click the downloaded `.exe`, and wait ~3–6 minutes for the one-click installer to finish and reopen Xod.
+  3. From `1.1.102` onward, in-app **Restart to update** works automatically.
+
+- **macOS manual fallback (if in-app update fails):**
+  Give the user **[Xod-Mac.dmg](https://github.com/CloudCorpRecords/xod/releases/latest/download/Xod-Mac.dmg)** to open and drag **Xod** into **Applications**, replacing the existing copy.
+
+- **Source / git checkout (no executable required):**
+  If the user runs Xod from a cloned repository rather than the desktop installer, an agent with workspace access can update directly with git:
+  ```bash
+  git pull --ff-only origin main
+  ```
+  Then restart `./run.sh` (macOS/Linux) or `.\run.ps1` (Windows).
+
+### 3. Verify the update
+- Re-check `GET http://127.0.0.1:8000/api/update` and confirm `current` matches `latest`.
+- If the user uses **Turbo** / **Xod Mode** with Muse on Windows or macOS, confirm auto-approval is active via `GET http://127.0.0.1:8000/api/crew/settings/auto-approve` (`pressing_now: true`, `accessibility_error: null`).
 
 ---
 
