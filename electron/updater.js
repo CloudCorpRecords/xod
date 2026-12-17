@@ -38,7 +38,8 @@ const FIRST_CHECK_MS = 8 * 1000;
 const CHECK_EVERY_MS = 3600 * 1000;
 const ON_FOCUS_AFTER_MS = 15 * 60 * 1000;
 const WIN = process.platform === "win32";
-const WORK = WIN ? path.join(os.tmpdir(), "Xod", "updates") : path.join(os.homedir(), "Library", "Caches", "Xod", "updates");
+const WIN_DATA = process.env.LOCALAPPDATA || os.tmpdir();
+const WORK = WIN ? path.join(WIN_DATA, "Xod", "updates") : path.join(os.homedir(), "Library", "Caches", "Xod", "updates");
 
 // What the page sees. state: idle | checking | uptodate | available | downloading | ready | installing | manual | error
 let S = { state: "idle", current: app.getVersion(), latest: null, name: null, page: null, progress: 0, stage: "", bytesDone: 0, bytesTotal: 0, error: null, checkedAt: 0, packaged: app.isPackaged };
@@ -245,43 +246,83 @@ async function stage(release, onProgress) {
 }
 
 function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
-  const esc = (s) => String(s || "").replace(/'/g, "''");
-  const dir = esc(installDir);
-  const exe = esc(installerPath);
-  const logFile = esc(logPath);
-  // oneClick:true + runAfterFinish:true in package.json: when the user clicks
-  // "Restart to update" (relaunch=true), run without /S so the one-click NSIS
-  // progress window is visible (no clicks needed) and relaunches Xod when done.
-  // Passing /S hides the 250 MB extraction for ~4-5 minutes, causing users to
-  // reopen the old Xod mid-install and abort the update.
-  const startCmd = relaunch
-    ? `$proc = Start-Process -FilePath '${exe}' -PassThru`
-    : `$proc = Start-Process -FilePath '${exe}' -ArgumentList @('/S') -PassThru`;
+  // Windows Script Host (wscript.exe //E:JScript) runs in the GUI subsystem:
+  // unlike powershell.exe, it NEVER dies silently under Node's DETACHED_PROCESS
+  // + stdio:"ignore" flags, needs no console window, survives Xod.exe exiting,
+  // and natively queries/terminates lingering installDir locks via WMI.
+  const dirLower = String(installDir || "").replace(/\\+$/, "").toLowerCase();
+  const dirPrefix = dirLower ? dirLower + "\\" : "";
+  const exePath = String(installerPath || "");
+  const xodExe = path.join(String(installDir || ""), "Xod.exe");
+  const args = relaunch ? "" : " /S";
+  const winStyle = relaunch ? 1 : 0; // 1 = show one-click NSIS progress bar; 0 = silent on quit
   return [
-    `$log = '${logFile}'`,
-    "New-Item -ItemType Directory -Force -Path (Split-Path -Parent $log) | Out-Null",
-    `"$(Get-Date -Format o) starting windows update: $('${exe}')" | Out-File -FilePath $log -Append -Encoding utf8`,
-    "$deadline = (Get-Date).AddSeconds(15)",
-    "$busy = @()",
-    "while ((Get-Date) -lt $deadline) {",
-    `  $busy = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${dir}', [System.StringComparison]::OrdinalIgnoreCase) })`,
-    "  if ($busy.Count -eq 0) { break }",
-    "  Start-Sleep -Milliseconds 500",
+    'var fso = new ActiveXObject("Scripting.FileSystemObject");',
+    'var sh = new ActiveXObject("WScript.Shell");',
+    'var wmi = GetObject("winmgmts:");',
+    `var logFile = ${JSON.stringify(String(logPath || ""))};`,
+    `var installDir = ${JSON.stringify(dirPrefix)};`,
+    `var installer = ${JSON.stringify(exePath)};`,
+    `var xodExe = ${JSON.stringify(xodExe)};`,
+    `var relaunch = ${relaunch ? "true" : "false"};`,
+    "function ensureParent(p) {",
+    "  try { var d = fso.GetParentFolderName(p); if (d && !fso.FolderExists(d)) fso.CreateFolder(d); } catch (e) {}",
     "}",
-    "if ($busy.Count -gt 0) {",
-    '  "$(Get-Date -Format o) stopping lingering installDir processes: $(($busy | ForEach-Object { \"$($_.Name):$($_.ProcessId)\" }) -join \", \")" | Out-File -FilePath $log -Append -Encoding utf8',
-    "  foreach ($p in $busy) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }",
-    "  $releaseDeadline = (Get-Date).AddSeconds(5)",
-    "  while ((Get-Date) -lt $releaseDeadline) {",
-    `    $left = @(Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith('${dir}', [System.StringComparison]::OrdinalIgnoreCase) })`,
-    "    if ($left.Count -eq 0) { break }",
-    "    Start-Sleep -Milliseconds 250",
+    "function log(msg) {",
+    "  try { ensureParent(logFile); var ts = fso.OpenTextFile(logFile, 8, true); ts.WriteLine(new Date().toUTCString() + \" \" + msg); ts.Close(); } catch (e) {}",
+    "}",
+    "function listBusy() {",
+    "  var out = [];",
+    "  try {",
+    '    var e = new Enumerator(wmi.ExecQuery("SELECT ProcessId, Name, ExecutablePath FROM Win32_Process WHERE ExecutablePath IS NOT NULL"));',
+    "    for (; !e.atEnd(); e.moveNext()) {",
+    "      var p = e.item();",
+    '      var ep = String(p.ExecutablePath || "").toLowerCase();',
+    "      if (ep.indexOf(installDir) === 0) out.push(p);",
+    "    }",
+    '  } catch (err) { log("wmi query error: " + err.message); }',
+    "  return out;",
+    "}",
+    'log("starting windows update: " + installer + (relaunch ? " (relaunch)" : " (silent)"));',
+    "if (!fso.FileExists(installer)) {",
+    '  log("ERROR: installer file missing: " + installer);',
+    "  WScript.Quit(2);",
+    "}",
+    "var busy = [];",
+    "for (var i = 0; i < 30; i++) {",
+    "  busy = listBusy();",
+    "  if (busy.length === 0) break;",
+    "  WScript.Sleep(500);",
+    "}",
+    "if (busy.length > 0) {",
+    "  var names = [];",
+    "  for (var j = 0; j < busy.length; j++) {",
+    '    names.push(busy[j].Name + ":" + busy[j].ProcessId);',
+    "    try { busy[j].Terminate(); } catch (e) {}",
+    "  }",
+    '  log("stopped lingering installDir processes: " + names.join(", "));',
+    "  for (var k = 0; k < 20; k++) {",
+    "    if (listBusy().length === 0) break;",
+    "    WScript.Sleep(250);",
     "  }",
     "}",
-    startCmd,
-    "$proc.WaitForExit()",
-    '"$(Get-Date -Format o) installer exited with code $($proc.ExitCode)" | Out-File -FilePath $log -Append -Encoding utf8',
-  ].join("\r\n");
+    "var rc = -1;",
+    "try {",
+    `  rc = sh.Run('"' + installer + '"${args}', ${winStyle}, true);`,
+    "} catch (err) {",
+    '  log("installer launch error: " + err.message);',
+    "  WScript.Quit(3);",
+    "}",
+    'log("installer exited with code " + rc);',
+    "if (relaunch && rc === 0) {",
+    "  WScript.Sleep(3000);",
+    "  var running = listBusy();",
+    "  if (running.length === 0 && fso.FileExists(xodExe)) {",
+    '    log("installer did not relaunch Xod; starting " + xodExe);',
+    "    sh.Run('\"' + xodExe + '\"', 1, false);",
+    "  }",
+    "}",
+  ].join("\r\n") + "\r\n";
 }
 
 // A detached script swaps the bundles after this process exits, then (optionally) opens Xod again.
@@ -289,6 +330,11 @@ function swap(relaunch) {
   if (!ready || installing) return false;
   if (!newer(ready.version, app.getVersion())) {
     log("swap refused (forward-only floor): staged", ready.version, "is not newer than installed", app.getVersion());
+    ready = null;
+    return false;
+  }
+  if (WIN && !fs.existsSync(ready.appPath)) {
+    log("swap refused: staged installer no longer exists:", ready.appPath);
     ready = null;
     return false;
   }
@@ -301,17 +347,20 @@ function swap(relaunch) {
   }
   installing = true;
   if (WIN) {
-    // Silent per-user install over the current one; --force-run opens Xod again afterwards.
-    // The installer replaces files in the install folder, so it must not start until Xod's own
-    // processes (and any external MCP processes running out of installDir) are gone: NSIS /S
-    // fails silently if python.exe or DLLs in the install folder are file-locked.
+    // Launch a detached WSH JScript shim (wscript.exe) that waits for Xod.exe to exit,
+    // terminates any lingering processes locking installDir (e.g. external app.mcp_server),
+    // runs the one-click NSIS installer, logs the exit code, and ensures Xod relaunches.
     const installDir = path.dirname(app.getPath("exe"));
-    const logPath = path.join(path.dirname(WORK), "updater-install.log");
-    const psScript = buildWinInstallScript(installDir, ready.appPath, relaunch, logPath);
-    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    const baseDir = path.dirname(WORK);
+    fs.mkdirSync(baseDir, { recursive: true });
+    const logPath = path.join(baseDir, "updater-install.log");
+    const scriptPath = path.join(baseDir, "apply-update.js");
+    const script = buildWinInstallScript(installDir, ready.appPath, relaunch, logPath);
+    fs.writeFileSync(scriptPath, script, "utf8");
+    const wscript = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe");
     const child = spawn(
-      "powershell",
-      ["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", encoded],
+      fs.existsSync(wscript) ? wscript : "wscript.exe",
+      ["//B", "//Nologo", "//E:JScript", scriptPath],
       { detached: true, stdio: "ignore", windowsHide: true }
     );
     child.unref();
@@ -342,6 +391,16 @@ fi
 function restartInto() {
   set({ state: "installing", progress: 1, stage: "installing" });
   if (swap(true)) { setTimeout(() => app.quit(), 300); return; }
+  if (!ready && rel) {
+    // Staged artifact vanished (e.g. OS temp cleanup); re-download and install automatically.
+    installAfterStage = true;
+    startStaging();
+    return;
+  }
+  if (!ready) {
+    set({ state: "error", stage: "", error: "The downloaded update was removed before it could install. Click Check for updates to try again." });
+    return;
+  }
   // The swap did not start (AGE-72 deferral): do not sit in "installing"
   // and do not quit into nothing. The update stays ready and installs on
   // a later quit.

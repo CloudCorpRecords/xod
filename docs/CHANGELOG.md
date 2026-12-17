@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.102
+
+- **Windows auto-updater root-cause fix (`electron/updater.js`)**:
+  - Replaced the detached `powershell.exe` launch (Windows PowerShell 5.1 exits immediately with code `0` without running any script under Node's `detached: true` + `stdio: "ignore"` + `windowsHide: true` / `DETACHED_PROCESS` flags) with a GUI-subsystem Windows Script Host JScript shim (`wscript.exe //B //Nologo //E:JScript` at `%LOCALAPPDATA%\Xod\apply-update.js`) that reliably survives `Xod.exe` exiting, clears lingering processes locking the install folder via WMI, runs the one-click NSIS installer, logs exit codes to `%LOCALAPPDATA%\Xod\updater-install.log`, and explicitly relaunches `Xod.exe` if needed.
+  - Moved Windows update staging from `%TEMP%\Xod\updates` to `%LOCALAPPDATA%\Xod\updates` so OS temp cleanup cannot delete a staged installer before restart, and automatically re-stages if a staged file disappears before swap.
+
 ## 1.1.101
 
 - **58× faster Windows Muse idle scan (`app/services/muse_backends.py`)**: scopes Windows UIA queries inside the WebView2 `Document` (`ControlType=50030`) instead of the cyclic WinUI3 outer wrapper, eliminating the 10-second idle scan timeout and false `"Can't reach the Muse app's approvals"` banner (even on older laptops).
