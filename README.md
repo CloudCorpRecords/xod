@@ -106,7 +106,7 @@ Most AI apps stop at text. **Xod is the auto-approver and tool layer for the age
 2. Open Xod — it bundles its own Python runtime, detects local models (**Underkeel** — Xod's own engine, first and default — **Built-in MLX**, **LM Studio**, **Ollama**) or cloud BYOK keys (**Fireworks**, **OpenAI**, **Anthropic**, **Gemini**, **OpenRouter**), and auto-updates from GitHub.
 3. Click **Control** in the top bar to enable **Screen Recording** & **Accessibility** for Mac computer control and connect your apps/MCPs.
 
-> **First launch note:** If macOS shows an unverified developer prompt, open **System Settings → Privacy & Security → Open Anyway** once.
+> **First launch note:** If macOS shows an unverified developer prompt, or tells you to move Xod to Trash, do not delete it. Open **System Settings → Privacy & Security → Open Anyway** once. Full step by step: see the Mac Gatekeeper question in the [FAQ](#faq).
 
 Local inference defaults to **Underkeel**, Xod's own engine. If an Underkeel server is already running on your Mac, Xod discovers it by name and uses it; otherwise Xod can start and supervise one for you. See **Engines** below.
 
@@ -122,6 +122,59 @@ Local inference defaults to **Underkeel**, Xod's own engine. If an Underkeel ser
 ---
 
 ## FAQ
+
+### Is Xod on Hugging Face? Is Xod a model?
+
+No, and that is on purpose. Xod is not an AI model, so there is nothing to put on Hugging Face.
+
+Xod is a harness and auto approver for AI agents. The model (Muse, or a local model through Underkeel, Ollama, or LM Studio) does the thinking. Xod sits around it and handles approvals, tools, permissions, your signed-in Chrome, and your computer, within the rules you set, so the agent can keep working instead of stopping for every approval card.
+
+Download the app from the links at the top of this README, not from a model hub.
+
+### Mac: macOS says Xod is from an unverified developer, tells me to move it to Trash, or will not open it. Is Xod broken?
+
+No. Do not delete it. This is macOS Gatekeeper. Xod is a small open source app, and until it is fully notarized by Apple, macOS warns about it on first launch the same way it warns about many independent apps. The source code is all in this repo, so you can check exactly what you are running.
+
+Fix it once, it takes about 30 seconds:
+
+1. Drag **Xod** into **Applications** first, and open it from there, not from Downloads or from inside the DMG.
+2. If macOS blocks the open, go to **System Settings, Privacy & Security**.
+3. Scroll down to the **Security** section. You should see a line saying Xod was blocked. Click **Open Anyway**.
+4. Confirm with **Open**, and enter your Mac password or Touch ID if it asks.
+5. Xod opens normally from then on. You only do this once per install.
+
+If you do not see Open Anyway: try opening Xod from Applications once more, then check Privacy & Security again. The button only appears after a blocked launch.
+
+Note: there is no safe one click bypass for this. Apple requires those steps to be done by you, in Settings, which is why Xod cannot just do it for you yet.
+
+### Mac: Xod asks for Screen Recording and Accessibility. Why, and how do I turn them on?
+
+Xod needs these to do its one job: see an agent approval card on screen and press the button for you. Without them it can chat, but it cannot approve anything or control other apps.
+
+1. Open Xod, click **Control** in the top bar, and follow the prompts. Or go to **System Settings, Privacy & Security**.
+2. In **Accessibility**, turn on both **Xod** and **Xod Partner**. Partner is the helper that actually presses the buttons, so Xod alone is not enough.
+3. In **Screen Recording**, turn on **Xod** (and Xod Partner if it is listed).
+4. Quit Xod and reopen it from **Applications** after changing these, so macOS applies them.
+
+Everything stays on your machine. Xod has no telemetry. See Local-First Privacy & Security below.
+
+### Windows: SmartScreen says "Windows protected your PC" when I run the installer. What do I do?
+
+Do not cancel. This is the Windows version of the same warning: a new, small open source installer that Windows does not recognize yet.
+
+1. On the SmartScreen popup, click **More info**.
+2. Click **Run anyway**.
+3. The installer runs at user level, no admin password needed, and takes a few minutes. Let it finish and reopen Xod on its own, do not reopen the old copy while it is installing.
+
+### Xod opened, but my agent is just sitting there not moving. What should I check first?
+
+Work through this short list, in order. Most stalls are one of these:
+
+1. **Is an approval waiting?** If Xod approvals are set to Away while you are at the computer, it will not press. Set Muse approvals to **Always** in Xod Settings while you test.
+2. **Are both Accessibility switches on?** Check Xod and Xod Partner, per the Mac question above. If you just updated Xod, do the reset fix in the next question.
+3. **Is the agent actually signed in and open?** Muse (or your agent) needs to be open, and Chrome needs to be open and signed in to the sites you want it to use. Xod works in your real signed-in Chrome, it does not log in for you.
+4. **Did the card expire?** Trigger a fresh approval card and give it a few seconds. An expired card will not be pressed.
+5. **Still stuck?** Open an Issue with your Xod version, Mac or Windows, and a screenshot of the status in Xod Settings. That screenshot tells us more than a description.
 
 ### Mac: I approved Xod and let it manage Muse, but Xod is not approving my Muse cards. How do I fix it?
 
