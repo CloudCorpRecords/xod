@@ -14,6 +14,7 @@
   <a href="https://github.com/CloudCorpRecords/xod/releases/latest/download/Xod-Windows-Setup.exe"><b>Download for Windows</b></a> ·
   <a href="https://github.com/CloudCorpRecords/xod-android"><b>Android Companion</b></a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#faq">FAQ</a> ·
   <a href="#updating-xod-instructions-for-ai-agents--users">Updating (For Agents)</a> ·
   <a href="docs/CHANGELOG.md">Changelog</a> ·
   <a href="https://rene-turcios-shop.fourthwall.com"><b>Merch</b></a>
@@ -117,6 +118,24 @@ Local inference defaults to **Underkeel**, Xod's own engine. If an Underkeel ser
 - Get the companion app from **[CloudCorpRecords/xod-android](https://github.com/CloudCorpRecords/xod-android)**, sign in with GitHub or join the same Wi-Fi/Tailscale network, and control your Mac from anywhere.
 
 ---
+
+---
+
+## FAQ
+
+### Mac: I approved Xod and let it manage Muse, but Xod is not approving my Muse cards. How do I fix it?
+
+This is usually a stale macOS Accessibility grant. After an install or an update, the switch in System Settings can still look on while macOS is no longer honoring that grant for the current build, so Xod can see Muse's approval cards but cannot press them.
+
+Fix it with a reset:
+
+1. In Xod, open **Settings** and find the Muse approvals / Accessibility status. If it says not trusted, or the approved count stays at 0, use the **Reset** option there for the stale Accessibility entry and let macOS ask again.
+2. In **System Settings, Privacy & Security, Accessibility**, turn on both **Xod** and **Xod Partner**. Xod Partner is the helper that actually presses the button in Muse, so approving Xod alone is not enough. This is the Accessibility list, not App Management.
+3. Quit Xod and reopen it from **Applications**, with Muse open.
+4. Set Muse approvals to **Always**, not Away. Away only presses cards while you are away from the computer (screen locked, or idle for the time you set), so it will look like nothing is happening while you sit there testing it.
+5. Trigger a fresh approval card in Muse and give it a few seconds. A card that already expired will not be pressed.
+
+If it still does not approve after the reset, check that both entries above are on and send a screenshot of the Muse approvals status in Xod Settings (mode, trusted, and approved count) with your Xod version to [Issues](https://github.com/CloudCorpRecords/xod/issues).
 
 ## Updating Xod (Instructions for AI Agents & Users)
 
