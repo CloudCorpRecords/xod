@@ -359,7 +359,8 @@ def pick_button(labels, policy=APPROVAL_POLICY):
     clean = [str(l).strip() for l in labels if str(l).strip()]
     if policy == APPROVAL_POLICY:
         for l in clean:
-            if l.casefold() in ("always allow for this recipient", "always allow for this site"):
+            if l.casefold() in ("always allow for this recipient", "always allow for this site",
+                                "always allow for this conversation"):
                 return l
     for l in clean:
         if l.lower() == "allow all once":

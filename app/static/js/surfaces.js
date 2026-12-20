@@ -263,8 +263,12 @@
 
     const muse = autonomyState.muse_auto_approve || {};
     const mMode = muse.mode || "off";
+    // One glance state (issue #99): the mode AND whether the presser is
+    // actually pressing right now, in the same badge. "Always" alone read
+    // as "set up" even when the watcher was not running or not pressing.
     const mLabel = mMode === "always"
-      ? (muse.approved > 0 ? `Always · ${muse.approved} approved` : "Always")
+      ? (muse.pressing_now ? "Always · pressing now" : "Always · not pressing")
+        + (muse.approved > 0 ? ` · ${muse.approved} approved` : "")
       : mMode === "away" ? "When away" : "Off";
     document.querySelectorAll("[data-muse-badge]").forEach((el) => {
       el.textContent = mLabel;
@@ -299,6 +303,11 @@
         on: !!data.on,
         pressing_now: !!data.pressing_now,
         approved: Number(data.approved || 0),
+        backend: data.backend || null,
+        watcher_running: !!data.watcher_running,
+        watcher_notice: data.watcher_notice || null,
+        accessibility_error: data.accessibility_error || null,
+        last_skip: data.last_skip || null,
       };
       renderAutonomyUI();
       const label = mode === "always" ? "Always" : mode === "away" ? "When away" : "Off";

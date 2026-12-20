@@ -456,3 +456,37 @@ test("a staged copy that never becomes readable fails as a read failure, never a
   assert.ok(!calls.includes("swap"), "no swap was attempted");
   assert.equal(treeManifest(app), before, "the install was not touched");
 });
+
+test("resourcesProblems: a complete Windows resources tree passes (issue #97)", () => {
+  const root = tmpdir();
+  const res = path.join(root, "resources");
+  for (const rel of ["backend/app/main.py", "python/python.exe",
+                     "python/Lib/encodings/__init__.py", "python/Lib/site-packages/uvicorn/__init__.py"]) {
+    const p = path.join(res, ...rel.split("/"));
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, "x");
+  }
+  assert.deepEqual(B.resourcesProblems(res, "win32"), []);
+});
+
+test("resourcesProblems: the killed-installer shape is named, not silent (issue #97)", () => {
+  const root = tmpdir();
+  const res = path.join(root, "resources");
+  fs.mkdirSync(path.join(res, "backend", "app"), { recursive: true });
+  fs.writeFileSync(path.join(res, "backend", "app", "main.py"), "x");
+  fs.mkdirSync(path.join(res, "python"), { recursive: true });
+  fs.writeFileSync(path.join(res, "python", "python.exe"), "x");
+  const problems = B.resourcesProblems(res, "win32");
+  assert.ok(problems.some((p) => p.includes("encodings")), `encodings named: ${problems}`);
+  assert.ok(problems.some((p) => p.includes("uvicorn")), `uvicorn named: ${problems}`);
+});
+
+test("resourcesProblems: the macOS layout markers (issue #97)", () => {
+  const root = tmpdir();
+  const res = path.join(root, "resources");
+  fs.mkdirSync(path.join(res, "backend", "app"), { recursive: true });
+  fs.writeFileSync(path.join(res, "backend", "app", "main.py"), "x");
+  const problems = B.resourcesProblems(res, "darwin");
+  assert.ok(problems.some((p) => p.includes("python")), `the Python runtime is named: ${problems}`);
+  assert.ok(!problems.some((p) => p.includes("backend")), `the backend is present: ${problems}`);
+});

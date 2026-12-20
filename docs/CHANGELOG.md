@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.1.103
+
+- **Turbo really lands Muse Auto-Approve on Always, and the presser state is visible (issue #99)** (`app/services/autonomy_modes.py`, `app/static/js/surfaces.js`):
+  - The Turbo/Xod Mode → Muse auto-approve coupling no longer skips silently when the status read shows no desktop watcher backend, and a failure is logged and recorded in the mode-change audit instead of swallowed. The autonomy status now carries the effective presser state (backend, watcher running, watcher notice, accessibility error, last skipped card), and the Autonomy menu badge reads "Always · pressing now" / "Always · not pressing" so setup is one glance, not a settings dig.
+- **Windows watcher sees Muse's send-a-message cards, and skips explain themselves (issue #98)** (`app/services/muse_backends.py`, `app/services/muse_app.py`, `partner/partner_ax.py`, `app/static/js/crew.js`):
+  - The Windows UIA backend's inline-card search only looked for Allow-family buttons, so a send-a-message action card (Send / Always allow for this conversation / Don't send) with no "Needs review" panel was invisible to the watcher and sat unpressed. The search now also matches "Send" and "Always allow for this conversation", and both button pickers (Xod's and the Partner's frozen port, kept in parity) treat the conversation-scoped Always allow like the recipient/site-scoped ones.
+  - When Xod sees a card and deliberately does not press it, the most recent skip and its reason are kept in the auto-approve status (`last_skip`) and shown in the Crew settings note, instead of leaving the user to guess from a screenshot.
+- **Pre-1.1.102 Windows copies get in-app hand-update guidance (issue #100)** (`app/services/updates.py`, `app/static/js/updates.js`):
+  - `/api/update` now flags `manual_update_required` for a Windows build older than 1.1.102 with a newer release out, with the release-page link and the hand-install steps. The version popover and the Settings updates line show them (open the release page, double-click Xod-Windows-Setup.exe, no admin, installs over the old copy, the installer can look quiet for 10+ minutes and that is normal, Xod reopens on its own, and an AI agent cannot run the installer for you), and the broken in-app update button is not offered for that update.
+- **Installer patience line + incomplete-install detection (issue #97)** (`electron/build/installer.nsh`, `electron/package.json`, `electron/bootstrap.js`):
+  - The Windows installer's window now carries a plain line for the whole run: unpacking can take 10 minutes or more on older PCs, it is not frozen, leave the window open until Xod starts.
+  - The bootstrap now checks the bundled resources next to app.asar (backend entry point, the Python runtime, its standard library and packages) on every packaged launch. A half-extracted install — the shape a killed installer leaves behind — goes down the existing repair path with the missing pieces named, instead of launching into a backend that dies silently on its first import. The standalone `bootstrap.js check` reports the same problems.
+
 ## 1.1.102
 
 - **Windows auto-updater root-cause fix (`electron/updater.js`)**:

@@ -14,8 +14,11 @@ Safety & Harness Integrity Invariants:
 3. No agent, MCP, or Harness tool is allowed to change autonomy mode — only the human
    through the local desktop UI.
 """
+import logging
 import time
 from typing import Any, Dict, List
+
+logger = logging.getLogger("xod.autonomy_modes")
 
 MODES = ("standard", "turbo", "xod")
 MODE_SETTING = "xod_autonomy_mode"
@@ -119,6 +122,15 @@ def status() -> Dict[str, Any]:
             "on": bool(ms.get("on")),
             "pressing_now": bool(ms.get("pressing_now")),
             "approved": int(ms.get("approved") or 0),
+            # The effective presser state, so the UI can show in one place
+            # WHY cards are or are not being pressed (issue #99: users set
+            # Turbo, saw nothing about the presser, and could not tell
+            # whether Always had actually taken).
+            "backend": ms.get("backend"),
+            "watcher_running": bool(ms.get("watcher_running")),
+            "watcher_notice": ms.get("watcher_notice"),
+            "accessibility_error": ms.get("accessibility_error"),
+            "last_skip": ms.get("last_skip"),
         }
     except Exception:
         pass
@@ -148,17 +160,24 @@ def set_mode(new_mode: str, confirmed_disclaimer: bool = False) -> Dict[str, Any
 
     from app.services.storage import set_setting
     set_setting(MODE_SETTING, m)
+    muse_link: Dict[str, Any] = {}
     if m in ("turbo", "xod"):
         set_setting(DISCLAIMER_AT_SETTING, str(time.time()))
         # Turning on Turbo / Xod Mode also enables Muse app card auto-approve
         # ("always") so one switch covers both Xod's own actions and Muse cards.
         # Users can still adjust Muse auto-approve independently right below it.
+        # Issue #99: this coupling used to be skipped silently whenever the
+        # status read showed no desktop backend, and any failure was swallowed
+        # without a trace, so Turbo could report success while auto-approve
+        # stayed off or on "away" and cards just sat there. Always attempt it,
+        # and record the outcome where the user and support can see it.
         try:
             from app.services import muse_app
-            if muse_app.status().get("backend"):
-                muse_app.set_mode("always", by=f"{m}_mode")
-        except Exception:
-            pass
+            muse_app.set_mode("always", by=f"{m}_mode")
+            muse_link = {"muse_auto_approve": muse_app.mode()}
+        except Exception as e:
+            muse_link = {"muse_auto_approve_error": str(e)[:200]}
+            logger.warning(f"autonomy: {m} mode set, but Muse auto-approve could not be set to always: {e}")
     try:
         from app.services import fleet_control
         fleet_control.audit({
@@ -166,6 +185,7 @@ def set_mode(new_mode: str, confirmed_disclaimer: bool = False) -> Dict[str, Any
             "mode": m,
             "confirmed_disclaimer": bool(confirmed_disclaimer),
             "decision": "applied",
+            **muse_link,
         })
     except Exception:
         pass

@@ -465,13 +465,23 @@ class WinAX:
                 return _WinEl(self, nr)
             if doc:
                 # No "Needs review" panel: check for an inline chat approval button inside the document.
+                # The names are the primary buttons muse_app._pick_button knows how to press.
+                # "Send" and "Always allow for this conversation" are the buttons on Muse's
+                # send-a-message action cards (issue #98): without them here, that card type
+                # was invisible to the Windows watcher and sat unpressed with no explanation.
                 c_btn = uia.CreateAndCondition(
                     uia.CreatePropertyCondition(30003, 50000),        # UIA_ButtonControlTypeId
                     uia.CreateOrCondition(
                         uia.CreatePropertyCondition(30005, "Allow"),
                         uia.CreateOrCondition(
                             uia.CreatePropertyCondition(30005, "Allow once"),
-                            uia.CreatePropertyCondition(30005, "Allow for this task"),
+                            uia.CreateOrCondition(
+                                uia.CreatePropertyCondition(30005, "Allow for this task"),
+                                uia.CreateOrCondition(
+                                    uia.CreatePropertyCondition(30005, "Send"),
+                                    uia.CreatePropertyCondition(30005, "Always allow for this conversation"),
+                                ),
+                            ),
                         ),
                     ),
                 )

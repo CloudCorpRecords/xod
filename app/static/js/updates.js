@@ -27,7 +27,8 @@
   async function serverStatus(force) {
     try {
       const u = await (await fetch("/api/update" + (force ? "?force=1" : ""))).json();
-      pol = { policy: u.policy, automatic: u.automatic, last_updated: u.last_updated };
+      pol = { policy: u.policy, automatic: u.automatic, last_updated: u.last_updated,
+              manual_required: !!u.manual_update_required, manual_update: u.manual_update || null };
       return { state: u.available ? "manual" : u.latest ? "uptodate" : "idle", current: u.current, latest: u.latest, page: u.url,
                enabled: u.enabled, checkedAt: u.latest ? Date.now() : 0, browser: true };
     } catch (e) {
@@ -41,6 +42,14 @@
     const toggle = document.getElementById("autoUpdateToggle");
     if (toggle && pol) toggle.checked = automatic();
     if (!el) return;
+    if (pol && pol.manual_required) {
+      // Issue #100: a pre-1.1.102 Windows copy cannot update itself in-app.
+      // Say exactly that, and the one hand install that fixes it, instead of
+      // the usual automatic-updates line this copy cannot act on.
+      const floor = (pol.manual_update && pol.manual_update.floor) || "1.1.102";
+      el.textContent = `This copy needs a one-time hand update: Windows copies older than ${floor} cannot update inside the app. Open the release page, double-click Xod-Windows-Setup.exe (no admin needed, it installs over your old copy), let it finish even if it looks quiet for 10 minutes or more, and Xod reopens on its own. After that, updates are automatic again.`;
+      return;
+    }
     if (!automatic()) {
       el.textContent = "Off — Xod won't update itself. Turn automatic updates on below and Xod handles them on its own.";
       return;
@@ -223,13 +232,22 @@
     }
 
     const notesLink = st.page ? `<a href="${esc(st.page)}" target="_blank" rel="noopener" class="text-zinc-400 hover:text-white text-[11px]">Release notes</a>` : "";
+    // Issue #100: the hand-update guidance takes over the popover's status
+    // area for a pre-1.1.102 Windows copy; the in-app updater cannot land
+    // this one, and the popover is where the version lives.
+    const manualBlock = (pol && pol.manual_required) ? `
+      <div class="rounded-lg bg-amber-500/10 border border-amber-400/30 p-2.5">
+        <div class="flex items-center gap-2 text-amber-200 font-medium"><i data-lucide="alert-circle" class="size-3.5 shrink-0"></i><span>This copy needs a one-time hand update</span></div>
+        <div class="mt-1 text-[11px] text-zinc-300">Windows copies older than ${esc((pol.manual_update && pol.manual_update.floor) || "1.1.102")} cannot update inside the app. Download Xod-Windows-Setup.exe from the release page and double-click it: no admin needed, it installs over your old copy, it can look quiet for 10 minutes or more (that is normal, do not reopen Xod while it runs), and Xod reopens on its own when it is done. Your AI agent cannot run the installer for you. After this one install, updates happen inside the app.</div>
+        <a href="${esc((pol.manual_update && pol.manual_update.url) || "https://github.com/CloudCorpRecords/xod/releases/latest")}" target="_blank" rel="noopener" class="block w-full mt-2 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-semibold text-[12px] text-center transition-colors">Open the release page</a>
+      </div>` : "";
     pop.innerHTML = `
       <div class="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-white/[0.08]">
         <span class="font-semibold text-zinc-100">Xod ${cur}</span>
         ${autoBadge}
       </div>
-      ${statusHtml}
-      ${primaryBtn}
+      ${manualBlock || statusHtml}
+      ${manualBlock ? "" : primaryBtn}
       <div class="mt-3 pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
         <button data-xv="check" class="inline-flex items-center gap-1 text-[11px] text-zinc-300 hover:text-white transition-colors"><i data-lucide="refresh-cw" class="size-3"></i><span>Check now</span></button>
         <div class="flex items-center gap-2.5">

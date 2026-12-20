@@ -332,6 +332,7 @@
     if (note) {
       const bits = [];
       if (st.approval_notice) bits.push(st.approval_notice);
+      if (st.last_skip) bits.push(`Last card not pressed (${st.last_skip.type || "Muse"}): ${st.last_skip.reason}`);
       if (st.accessibility_error) bits.push(st.accessibility_error);
       else if (st.on && st.awake_held) bits.push("Staying awake while this is on, so the computer doesn't lock mid-job.");
       if (st.on && st.locked) bits.push("Screen is locked: cards are still read; a press while locked is unproven.");

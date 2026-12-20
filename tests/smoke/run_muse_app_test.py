@@ -134,6 +134,8 @@ def main():
           and muse_app._pick_button(["Allow", "Send"]) == "Send"
           and muse_app._pick_button(["Deny", "Don't send"]) is None
           and muse_app._pick_button(["Always allow everything", "Allow"]) == "Allow")
+    check("a send-a-message card: the conversation-scoped Always allow is the pick (issue #98)",
+          muse_app._pick_button(["Send", "Always allow for this conversation", "Don't send"]) == "Always allow for this conversation")
     check("global permanent grants lose to one-time approval",
           muse_app._pick_button(["Always allow for all sites", "Allow once"]) == "Allow once"
           and muse_app._pick_button(["Always allow for every recipient", "Send"]) == "Send"
@@ -190,6 +192,9 @@ def main():
     check("the summary counts by type, lists always-allowed and the not-pressed",
           s["count"] == 1 and s["by_type"] == {"Gmail": 1} and s["always_allowed"] == ["hiring@example.com"]
           and any("Browser" in n and "Deny" in n for n in s["not_pressed"]), str(s))
+    check("the last skipped card and its reason are kept for status (issue #98)",
+          (muse_app.status().get("last_skip") or {}).get("reason") == "only a Deny button",
+          str(muse_app.status().get("last_skip")))
 
     print("M6 the observer: bursts become one scan, off stops it, a new pid re-attaches")
     import time as _time
@@ -620,6 +625,83 @@ def main():
         muse_escalate._state["live"].update(saved_live)
         muse_escalate._state["stats"].clear()
         muse_escalate._state["stats"].update(saved_stats)
+
+    print("M15 Windows: an inline send-a-message card with no 'Needs review' panel (issue #98)")
+    class FindRaw(Raw):
+        def __init__(self, name, ctype, kids=(), pid=None):
+            super().__init__(name, ctype, kids)
+            self.pid = pid
+        def _matches(self, cond):
+            kind = cond[0]
+            if kind == "and":
+                return self._matches(cond[1]) and self._matches(cond[2])
+            if kind == "or":
+                return self._matches(cond[1]) or self._matches(cond[2])
+            _, prop, val = cond
+            if prop == 30002:
+                return self.pid == val
+            if prop == 30003:
+                return self.CurrentControlType == val
+            if prop == 30005:
+                return self.CurrentName == val
+            return False
+        def _desc(self):
+            out = []
+            for k in self.kids:
+                out.append(k)
+                out.extend(k._desc())
+            return out
+        def FindFirst(self, scope, cond):
+            cands = list(self.kids) if scope == 2 else [self] + self._desc()
+            for el in cands:
+                if el._matches(cond):
+                    return el
+            return None
+    class FakeAutomation:
+        def __init__(self, root):
+            self._root = root
+            self.ControlViewWalker = Walker()
+        def GetRootElement(self):
+            return self._root
+        def CreatePropertyCondition(self, prop, val):
+            return ("prop", prop, val)
+        def CreateAndCondition(self, a, b):
+            return ("and", a, b)
+        def CreateOrCondition(self, a, b):
+            return ("or", a, b)
+    def wire_tree(raw):
+        for i, k in enumerate(raw.kids):
+            k.parent_raw = raw
+            k.next_sib = raw.kids[i + 1] if i + 1 < len(raw.kids) else None
+            wire_tree(k)
+    def send_card_tree(with_always):
+        btns = [FindRaw("Send", 50000)]
+        if with_always:
+            btns.append(FindRaw("Always allow for this conversation", 50000))
+        btns.append(FindRaw("Don't send", 50000))
+        card = FindRaw("Approval request for Messenger", 50026,
+                       [FindRaw("Allow Puff to send this message in Messenger?", 50020)] + btns)
+        doc = FindRaw("", 50030, [card])
+        win_raw = FindRaw("Muse", 50032, [doc], pid=777)
+        desk = FindRaw("", 50037, [win_raw])
+        wire_tree(desk)
+        return desk, btns
+    muse_app.set_enabled(True)
+    saved_locked, saved_idle = power.is_locked, power.idle_seconds
+    power.is_locked, power.idle_seconds = (lambda: False), (lambda: 3600.0)
+    for with_always, want in ((True, "Always allow for this conversation"), (False, "Send")):
+        muse_app._save_pending(set())
+        desk, btns = send_card_tree(with_always)
+        winax = muse_backends.WinAX(automation=FakeAutomation(desk), walker=Walker())
+        saved_ax, saved_pid = muse_app._ax_api, muse_app._muse_pid
+        muse_app._ax_api, muse_app._muse_pid = lambda: winax, lambda: 777
+        got = muse_app._scan(True)["approved"]
+        muse_app._ax_api, muse_app._muse_pid = saved_ax, saved_pid
+        pressed = [b for b in btns if b.invoked]
+        check(f"Windows watcher finds the inline Send card (scoped always present: {with_always}) and presses {want}",
+              len(got) == 1 and got[0]["button"] == want and len(pressed) == 1 and pressed[0].CurrentName == want,
+              str(got)[:200])
+    power.is_locked, power.idle_seconds = saved_locked, saved_idle
 
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")

@@ -14,6 +14,7 @@ off, set_enabled(True) returns it to automatic.
 import json
 import os
 import re
+import sys
 import time
 from typing import Any, Dict, Optional, Tuple
 
@@ -23,7 +24,32 @@ from app.version import VERSION
 
 REPO = "CloudCorpRecords/xod"
 LATEST = f"https://api.github.com/repos/{REPO}/releases/latest"
+RELEASES_PAGE = f"https://github.com/{REPO}/releases/latest"
 CHECK_EVERY = 24 * 3600
+
+# Issue #100: Windows builds older than 1.1.102 carry the updater bug where
+# "Restart to update" closed Xod without running the installer, so those
+# copies can never update themselves in-app. The one fix is a one-time hand
+# install; the app has to say so itself, in the update surface, instead of
+# leaving the user on a silently dead updater (and their AI agent cannot run
+# the installer for them: agents are blocked from running installers).
+MANUAL_UPDATE_FLOOR = (1, 1, 102)
+MANUAL_UPDATE_STEPS = [
+    "Open the release page and download Xod-Windows-Setup.exe.",
+    "Double-click the setup file. No admin password is needed, and it installs over your old copy; your data is not touched.",
+    "The installer can look quiet for 10 minutes or more on an older computer while it unpacks. That is normal: let it finish, and do not reopen Xod while it runs.",
+    "Xod reopens on its own when the update is done. After this one hand update, future updates install inside the app as normal.",
+    "Your AI agent cannot run the installer for you: agents are blocked from running installers, so this one double-click has to be yours.",
+]
+
+
+def manual_update_required(platform: Optional[str] = None, current: Optional[str] = None,
+                           available: bool = False) -> bool:
+    """True when this copy is a pre-floor Windows build with a newer release
+    out: the in-app updater cannot land it, a hand install is the only way."""
+    platform = sys.platform if platform is None else platform
+    current = VERSION if current is None else current
+    return bool(available and platform == "win32" and _ver(current) < MANUAL_UPDATE_FLOOR)
 
 POLICY_AUTOMATIC = "automatic"
 POLICY_OFF = "off"
@@ -111,4 +137,9 @@ async def status(force: bool = False) -> Dict[str, Any]:
     if latest:
         out.update(latest=latest, url=cached.get("url"), name=cached.get("name"),
                    available=_ver(latest) > _ver(VERSION))
+    out["platform"] = sys.platform
+    out["manual_update_required"] = manual_update_required(available=bool(out["available"]))
+    if out["manual_update_required"]:
+        out["manual_update"] = {"floor": ".".join(str(n) for n in MANUAL_UPDATE_FLOOR),
+                                 "url": RELEASES_PAGE, "steps": list(MANUAL_UPDATE_STEPS)}
     return out

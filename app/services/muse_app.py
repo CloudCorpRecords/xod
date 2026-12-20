@@ -266,6 +266,7 @@ def status() -> Dict[str, Any]:
     out = {"on": enabled(), "mode": m, "paused_until": until or None, "away_minutes": away_minutes(),
            "pressing_now": active(), "changed": _state.get("changed"),
            "approved": _state["count"], "last": _state["last"],
+           "last_skip": _state.get("last_skip"),
            "accessibility_error": _state.get("error") if enabled() else None,
            "dry_run": DRY_RUN, "backend": (_backends.backend().name if _backends.backend() else None)}
     try:
@@ -439,13 +440,14 @@ def _candidate_buttons(labels: List[str]) -> List[str]:
 
 
 def _pick_button(labels: List[str], strict_nearby: bool = False) -> Optional[str]:
-    """Prefer recipient/site Always allow, then one-time/task approvals, then the primary
+    """Prefer recipient/site/conversation Always allow, then one-time/task approvals, then the primary
     action on a connector action card (Reply on a send card, Create on an event card).
     When strict_nearby=True (climbing outside a card group), only explicit approval verbs
     are eligible so chat-composer chrome can never be pressed."""
     clean = [str(l).strip() for l in labels if str(l).strip()]
     for l in clean:
-        if l.casefold() in ("always allow for this recipient", "always allow for this site"):
+        if l.casefold() in ("always allow for this recipient", "always allow for this site",
+                            "always allow for this conversation"):
             return l
     for l in clean:
         if l.lower() == "allow all once":
@@ -1322,6 +1324,13 @@ def _log(card: Dict[str, Any]) -> bool:
         return False
     _state["last"] = {"what": what, "at": time.time(), "pressed": bool(card.get("pressed")),
                       "button": card.get("button"), "type": card.get("type")}
+    if not card.get("pressed") and card.get("reason"):
+        # Issue #98: a card Xod saw and deliberately did not press used to
+        # leave the user guessing ("Xod is broken"). Keep the most recent
+        # skip, with its reason, where status() and the Settings note can
+        # show it.
+        _state["last_skip"] = {"what": what, "type": card.get("type"),
+                               "reason": card.get("reason"), "at": time.time()}
     if card.get("pressed"):
         _state["count"] += 1
     logger.info(f"Muse app approval {'allowed' if card.get('pressed') else 'seen, not pressed'}: {what[:160]}")

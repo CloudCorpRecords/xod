@@ -60,6 +60,20 @@ try:
         check("Turbo mode bypasses Sentinel holds", hit is None, str(hit))
         check("Turbo mode does NOT inject Xod Mode soul prompt", "XOD MODE (AUTONOMOUS SOUL ACTIVE)" not in soul.prompt_note())
 
+        # 4b. Issue #99: Turbo must land Muse auto-approve on Always even
+        # where there is no desktop watcher backend (this Linux test host),
+        # and the returned status must expose the effective presser state.
+        from app.services import muse_app as _muse_app
+        _muse_app.set_mode("off")
+        st_turbo2 = autonomy_modes.set_mode("turbo", confirmed_disclaimer=True)
+        check("Turbo turns Muse auto-approve to Always even with no desktop watcher backend (issue #99)",
+              st_turbo2["muse_auto_approve"]["mode"] == "always", str(st_turbo2["muse_auto_approve"]))
+        check("autonomy status exposes the effective presser state (issue #99)",
+              "pressing_now" in st_turbo2["muse_auto_approve"]
+              and "watcher_running" in st_turbo2["muse_auto_approve"]
+              and "backend" in st_turbo2["muse_auto_approve"], str(st_turbo2["muse_auto_approve"]))
+        _muse_app.set_mode("always")
+
         # 5. Xod Mode removes all rails AND injects autonomous soul prompt
         st_xod = autonomy_modes.set_mode("xod", confirmed_disclaimer=True)
         check("Xod Mode activates with confirmed disclaimer", st_xod["mode"] == "xod" and autonomy_modes.is_xod_mode())

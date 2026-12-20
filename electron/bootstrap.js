@@ -403,6 +403,46 @@ function decide(asarPath) {
 }
 
 // ---------------------------------------------------------------------------
+// Bundled-resources completeness (issue #97, 2026-12-20). The launch verdict
+// above walks app.asar, but the backend lives OUTSIDE the archive, in
+// resources the installer writes next to it: the backend code
+// (resources/backend/app) and the bundled Python runtime (resources/python).
+// A Windows install whose installer was killed mid-extraction — the field
+// case: the installer looks frozen for 10+ minutes on an older machine, the
+// user closes it — can leave a perfect app.asar over a half-written Python
+// (the support case was missing Lib/encodings and site-packages/uvicorn),
+// and the old verdict said "launch": main.js started, the backend died on
+// its first import, and the user got a silent dead app. These markers are
+// the files whose absence proves the extraction never finished; when any
+// is missing the verdict is the same repair path as a broken package,
+// whose Windows route is exactly a clean reinstall over the top.
+// ---------------------------------------------------------------------------
+
+function resourcesProblems(resourcesPath, platform = process.platform) {
+  const problems = [];
+  const need = (rel, what) => {
+    if (!fs.existsSync(path.join(resourcesPath, ...rel.split("/")))) {
+      problems.push(`${what} is missing (${rel})`);
+    }
+  };
+  const needAny = (rels, what) => {
+    if (!rels.some((rel) => fs.existsSync(path.join(resourcesPath, ...rel.split("/"))))) {
+      problems.push(`${what} is missing (${rels.join(" or ")})`);
+    }
+  };
+  need("backend/app/main.py", "the backend code");
+  if (platform === "win32") {
+    need("python/python.exe", "the bundled Python runtime");
+    need("python/Lib/encodings", "the bundled Python standard library");
+    need("python/Lib/site-packages/uvicorn", "the bundled Python packages");
+  } else if (platform === "darwin") {
+    needAny(["python/bin/python3.12", "python/bin/python3"], "the bundled Python runtime");
+    need("python/lib/python3.12/site-packages/uvicorn", "the bundled Python packages");
+  }
+  return problems;
+}
+
+// ---------------------------------------------------------------------------
 // Repair. Every side effect goes through an io object so the whole pipeline
 // is testable offline. The contract the pipeline keeps:
 //   - nothing outside the work dir is written until a staged replacement has
@@ -798,6 +838,13 @@ async function cli(argv) {
   console.log(`  archive: ${asarPath}`);
   console.log(`  version: ${verdict.version || "unknown"}`);
   if (verdict.action === "launch") {
+    const resProblems = resourcesProblems(path.dirname(asarPath));
+    if (resProblems.length) {
+      console.log("✋ This install is incomplete (the package is fine, the bundled resources are not):");
+      for (const p of resProblems) console.log(`  ${p}`);
+      console.log("  This is what an installer closed before it finished leaves behind; a reinstall over the top repairs it.");
+      return 1;
+    }
     console.log("✓ The package is complete: every relative require resolves inside the archive.");
     return 0;
   }
@@ -828,7 +875,22 @@ function electronEntry() {
     return;
   }
   const asarPath = path.join(process.resourcesPath, "app.asar");
-  const verdict = decide(asarPath);
+  let verdict = decide(asarPath);
+  if (verdict.action === "launch") {
+    // The archive is whole; the resources next to it may not be (issue
+    // #97: an installer killed mid-extraction). An incomplete install gets
+    // the repair path, not a backend that dies silently on its first import.
+    const resProblems = resourcesProblems(process.resourcesPath, process.platform);
+    if (resProblems.length) {
+      verdict = {
+        ...verdict,
+        action: "repair",
+        problems: [...(verdict.problems || []), ...resProblems],
+        reasons: [`the install is incomplete: ${resProblems[0]}. This is what an installer ` +
+          "closed before it finished leaves behind"],
+      };
+    }
+  }
   const dataDir = xodDataDir();
   if (verdict.action === "launch") {
     // Prove the healthy launch in the data dir: a repair swap script may
@@ -896,6 +958,7 @@ if (typeof module !== "undefined" && module.exports) {
     AsarArchive,
     checkAsar,
     decide,
+    resourcesProblems,
     decideStaged,
     waitForStagedAsar,
     findAsar,
