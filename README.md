@@ -166,6 +166,18 @@ Do not cancel. This is the Windows version of the same warning: a new, small ope
 2. Click **Run anyway**.
 3. The installer runs at user level, no admin password needed, and takes a few minutes. Let it finish and reopen Xod on its own, do not reopen the old copy while it is installing.
 
+### Can my AI agent install or update Xod for me?
+
+No, and that is a limit on the agent, not a bug in Xod. Muse and other agents are blocked by their own sandbox from downloading and running installers, the same way they cannot change Windows Settings or macOS System Settings for you. Asking the agent again will not change that answer.
+
+What an agent can do: check your installed version, open the release page on your screen, and walk you through it step by step. The one double click on the installer has to be yours. You only do it by hand once: copies on 1.1.102 and newer update inside the app after that (see Updating Xod below).
+
+### Windows: the installer looks frozen. Is it stuck?
+
+Probably not. The one click installer extracts a full bundled Python runtime, and on a slower or older machine that stretch can run 10 minutes or more with no progress bar and long quiet stretches where it looks like nothing is happening. It is just unpacking.
+
+Let it finish. Do not reopen Xod while it runs, and do not run the installer a second time. It needs no admin password, it installs over your old copy, and Xod reopens on its own when it is done. A finished install is about 780 MB in the install folder. If Xod has not reopened after 20 minutes, open it yourself and check the version in Settings, Fleet & Updates.
+
 ### Xod opened, but my agent is just sitting there not moving. What should I check first?
 
 Work through this short list, in order. Most stalls are one of these:
@@ -189,6 +201,17 @@ Fix it with a reset:
 5. Trigger a fresh approval card in Muse and give it a few seconds. A card that already expired will not be pressed.
 
 If it still does not approve after the reset, check that both entries above are on and send a screenshot of the Muse approvals status in Xod Settings (mode, trusted, and approved count) with your Xod version to [Issues](https://github.com/CloudCorpRecords/xod/issues).
+
+### Windows: I set Turbo, but Xod is not auto approving my Muse cards. How do I fix it?
+
+Turbo is only half of it. On Windows the Muse presser needs all of these at once:
+
+1. **Version 1.1.102 or newer.** Check Settings, Fleet & Updates. Windows copies older than 1.1.102 have the updater bug (see Updating Xod below), so do the one time hand update first. An older copy can show Turbo on and still never press a card.
+2. **Muse App Auto Approve set to Always.** It is in Xod Settings, right under Autonomy Mode. Selecting Turbo is supposed to switch it on automatically, so check that Always is the one lit up, not When away. When away only presses while you are away from the computer, so it looks broken while you sit there testing it.
+3. **Xod open and on screen.** The Windows presser reads the Muse window to find the card. Keep Xod open next to Muse, not minimized, and keep the Muse card visible on screen.
+4. **Use a fresh card, and give it a few seconds.** Trigger a new approval in Muse after changing the settings. A card that already expired will not be pressed.
+
+A verified working setup (Windows, 1.1.102) reports auto approve on, mode Always, and pressing active, with no accessibility error. If yours still does not press, send a screenshot of that same Settings screen (Autonomy Mode, Muse App Auto Approve, and the version at the bottom) with your Xod version to [Issues](https://github.com/CloudCorpRecords/xod/issues). That one screenshot shows all four checks at once.
 
 ## Updating Xod (Instructions for AI Agents & Users)
 
