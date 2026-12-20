@@ -1,7 +1,7 @@
 {
   "name": "xod-desktop",
   "productName": "Xod",
-  "version": "1.1.102",
+  "version": "1.1.103",
   "description": "Desktop shell for Xod, a local-first AI research and computer agent.",
   "author": {
     "name": "Xod Contributors",
@@ -124,6 +124,7 @@
     },
     "nsis": {
       "oneClick": true,
+      "include": "build/installer.nsh",
       "perMachine": false,
       "allowElevation": false,
       "deleteAppDataOnUninstall": false,
