@@ -54,7 +54,12 @@ async def until(fn, secs=15):
 async def main():
     from app.services import crew
     from app.services.muse_native import uuid7, MuseHost, MuseError
+    from app.services.storage import set_setting
     from app.agent import tools
+    # The auto-approve switch defaults to on out of the box (services/muse_app.py mode()), so in this
+    # sandbox it would decide K2's requests itself. K2 exercises the manual path (the job waits for
+    # you); K2b switches it on explicitly. Start from off.
+    set_setting("muse_auto_approve", "off")
     work = TMP / "proj"
     work.mkdir()
 
@@ -141,15 +146,26 @@ async def main():
     check("…and logged in the approvals history", any("npm test" in (h.get("title") or "") and h.get("decision") == "allowed by Xod" for h in hist), str(hist[:2])[:300])
 
     real_scan = muse_app._scan
-    calls = []
+    presses = []
     fake_scan = {"running": True, "approved": [{"title": "Approval request for Browser", "pressed": True,
                  "what": "Allow Tree to upload this file using Browser? Tree wants to upload a file to jobs.lever.co."}]}
-    muse_app._scan = lambda press, skip_ids=None: (calls.append(press), fake_scan)[1]
+    fake_id = muse_app._card_id(fake_scan["approved"][0])
+
+    def stub_scan(press, skip_ids=None):
+        # The queue pass re-enumerates after each press, passing pressed ids in skip_ids; the real
+        # scan then no longer reports the card. Mirror that, and count actual presses only.
+        if fake_id in (skip_ids or set()):
+            return {"running": True, "approved": []}
+        if press:
+            presses.append(press)
+        return fake_scan
+
+    muse_app._scan = stub_scan
     try:
         cards = await muse_app.scan_once()
     finally:
         muse_app._scan = real_scan
-    check("the Muse app: Xod presses Allow on its Needs review cards", cards and calls == [True], str(calls)[:200])
+    check("the Muse app: Xod presses Allow on its Needs review cards", cards and presses == [True], str(presses)[:200])
     hist = agent_log.approvals(20)
     check("…and logs each one with what it asked", any("jobs.lever.co" in (h.get("title") or "") and h.get("decision") == "allowed by Xod" and h.get("app") == "Muse app" for h in hist), str(hist[:2])[:300])
     check("…counted on the switch's status", muse_app.status()["approved"] == 1 and "lever" in muse_app.status()["last"]["what"])
