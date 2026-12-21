@@ -131,7 +131,7 @@ async def main():
           and "texty:7b" in State.unloads, f"{d2} {State.unloads}")
 
     out, statuses = await turn("Who is this invoice from, and what's the total?")
-    check("an attached image becomes words before the turn is planned", "Looking at the image…" in statuses
+    check("an attached image becomes words before the turn is planned", any(s.startswith("Looking at image") for s in statuses)
           and any("Northwind Plumbing" in t and "described by Xod's vision model" in t for t in State.chat_texts), str(statuses))
     check("…and no image is sent to the chat model that can't see", not any("image_url" in t for t in State.chat_texts))
     check("…the answer comes from it", "Northwind" in out, out[:200])

@@ -1716,6 +1716,14 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         """Only fall back to web_search on planner parse failure when the query
         genuinely looks like an external/web lookup — never for 'hi' or chitchat."""
         q = (query or "").strip()
+        # A turn whose image was already turned into words by the vision model
+        # (services/vision.py as_text) carries the answer in the query itself:
+        # never web-search it. The description's own dates and prices otherwise
+        # trip _FRESH_RE (a described invoice's "2026" reads as a fresh-facts
+        # question), so a planner that replies in plain text instead of JSON
+        # sent "who is this invoice from?" to a web search for the description.
+        if "described by Xod's vision model" in q:
+            return False
         if not q or cls._TRIVIAL_CHAT_RE.match(q) or cls._LOCAL_ACTION_RE.search(q):
             return False
         words = q.split()
