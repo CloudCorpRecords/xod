@@ -259,7 +259,12 @@ async def main():
     print("M5 the approval card")
     from types import SimpleNamespace
     hub = mcp_client.MCPHub()
-    hub.conns["mac"] = SimpleNamespace(name="mac", client=True, tools=[tools["messages_send"]])
+    # Since the Nov 17 MCP refactor, hub.call first checks the saved connection entry (a server
+    # with none is "disabled or removed") and then the conn's needs_sign_in flag; a real conn
+    # built by the hub has both. Give the stand-in the same: a saved entry at trust "ask" (so the
+    # call waits for your OK) and needs_sign_in False.
+    mcp_client._save_config({"mac": {"enabled": True, "trust": "ask"}})
+    hub.conns["mac"] = SimpleNamespace(name="mac", client=True, needs_sign_in=False, tools=[tools["messages_send"]])
     r = await hub.call("mcp__mac__messages_send", {"to": "Sam", "text": "hi"})
     check("the card says what will happen, not \"deleted\"", r.get("needs_approval") and "deleted" not in r["message"]
           and "send messages with This Mac" in r["message"], r.get("message"))
