@@ -68,6 +68,10 @@ def peer(host, ip, online=True, user=1, os_="linux"):
 async def main():
     from app.services import xod_network as xn
     from app.services.storage import set_setting
+    # Fleet auto-approve defaults to 'act' (rubber-stamp, services/fleet_control.py mode()), so a
+    # handed-over task would be stamped before it could wait. N5 exercises the manual path (the
+    # task waits for your OK), so this sandbox starts from off.
+    set_setting("fleet_auto_approve", "off")
     xn.cli = lambda: str(FAKE)
     opened = []
     xn.webbrowser.open = lambda url: opened.append(url)
@@ -100,7 +104,7 @@ async def main():
     check("…another account's is marked shared", [x["same_account"] for x in f["xods"] if x["host"] == "friend-pc"] == [False])
     check("…devices without Xod are only counted", f["others"] == 2, str(f["others"]))
     state(running=True, peers=[peer("laptop", "127.0.0.1", online=False)])
-    f = await xn.find()
+    f = await xn.find(force=True)   # find() caches for a few seconds; the world just changed
     check("a Xod seen before shows as offline later", [(x["host"], x["online"]) for x in f["xods"]] == [("laptop", False)], str(f))
 
     print("N4 the tool and the API")
@@ -114,6 +118,7 @@ async def main():
     from app.services.mcp_client import mcp_hub
     task_queue._kick = lambda: None           # queue it, don't run it
     state(running=True, peers=[peer("laptop", "127.0.0.1")])
+    xn._FIND_CACHE.update(ts=0.0, data=None)  # N3's forced find cached "laptop is offline"; the world changed again
     who = TMP / "who.json"
     who.write_text(json.dumps({"Node": {"ComputedName": "intruder"}, "UserProfile": {"ID": 2}}))
     r = await tools.execute_tool("xod_machines", {"action": "send_task", "machine": "laptop", "task": "list my downloads"})
