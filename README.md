@@ -1,12 +1,24 @@
 <p align="center">
-  <img src="docs/media/moon.gif" width="320" alt="Xod — Moonlit Study companion">
+  <img src="docs/media/moon.gif" width="140" alt="Xod">
 </p>
 
 <h1 align="center">Xod</h1>
 
 <p align="center">
   <b>The auto-approver for AI agents.</b><br>
-  Xod is not just another agent. It's the layer you add to the agents you already use — it reviews and approves their tasks, and gives them your signed-in Chrome, your Mac apps, your files, and — if you plug one in — your Android phone.
+  You set the policy, outside the model. Xod auto-approves inside it.
+</p>
+
+<p align="center">
+  <img src="docs/media/auto-approve.gif" width="600" alt="A Claude Code permission card appears inside Xod, Xod approves it, and the job runs to done">
+</p>
+
+<p align="center">
+  <i>A Claude Code job running inside Xod. The card appears, Xod approves it against your rules, the tests pass. Nobody clicked Allow.</i>
+</p>
+
+<p align="center">
+  Add Xod to Muse (or any agent) and the permission cards stop stopping the work. Xod reviews each request, approves what your policy allows, and logs every decision. It also gives your agents your signed-in Chrome, your apps, and your files, so approved work actually gets done. Local-first, no telemetry.
 </p>
 
 <p align="center">
@@ -28,9 +40,9 @@
   <img alt="Local First" src="https://img.shields.io/badge/local--first-no%20telemetry-93d17f?style=flat-square">
 </p>
 
-<br>
-
-![Xod Moonlit Study interface](docs/screenshots/answer.png)
+<p align="center">
+  Install in one line: <code>npm install -g xod-agent</code>
+</p>
 
 ---
 
@@ -92,6 +104,8 @@ Most AI apps stop at text. **Xod is the auto-approver and tool layer for the age
 ---
 
 ## See It in Action
+
+![Xod Moonlit Study interface](docs/screenshots/answer.png)
 
 | Hands-Free Voice ([video](docs/media/xod-conversation.mp4)) | Live Companion & Tools ([3-min film](docs/media/xod-launch.mp4)) |
 |---|---|
