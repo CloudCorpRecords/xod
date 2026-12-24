@@ -67,6 +67,8 @@ Links that always give the newest version: [Xod-Mac.dmg]({base}/latest/download/
 {body}
 
 Files are checked against `SHA256SUMS.txt` before the updater installs them.
+
+If Xod saves you clicks, a star helps other builders find it: https://github.com/CloudCorpRecords/xod
 """
 
 
