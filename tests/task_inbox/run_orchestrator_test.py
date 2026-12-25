@@ -566,7 +566,7 @@ async def a15_waits_for_step_jobs(q):
     res = items[0].get("result") or ""
     check("the result drops the overruled hedge and states what Xod observed",
           not re.search(r"can.t (tell|verify|confirm|check)", res.lower()) and "observed" in res.lower(), res[:300])
-    check("the job ran exactly once", len(JOBS_STARTED) - n0 == 1 and log.read_text().split() == ["one"])
+    check("the job ran exactly once", len(JOBS_STARTED) - n0 == 1 and log.read_text(encoding="utf-8-sig").split() == ["one"])
     twice = O._job_problems([{"name": "Step 8", "command": "echo x >> f", "cwd": "/t", "status": "completed", "exit_code": 0},
                              {"name": "Append step8", "command": "echo x >> f", "cwd": "/t", "status": "completed", "exit_code": 0}])
     check("the same command run twice in a step is reported as a duplicated side effect",

@@ -198,6 +198,12 @@ When the task asks for several INDEPENDENT look-ups or research jobs (reading on
 changing anything), put them in ONE step that runs them in parallel:
   {{"text": "short name of the combined job", "parallel": ["job one, fully self-contained", "job two, ..."]}}
 Each parallel job must carry every detail it needs; it will not see the task or the other jobs.
+For a requested fleet, split independent read-only checks into 2 to 8 distinct briefs in parallel.
+Ask only for requested fields. Do not invent additional deliverables, identifiers or lookups.
+For read-only answers, include the requested output and calculations in the parallel step's text.
+Its coordinator already writes the combined answer. Do not add another step just to report it.
+Keep changes, sign-ins, browser control and any dependent synthesis in subsequent sequential steps.
+Never claim to launch agents in a text step. Use the parallel field for actual delegation.
 
 Answer with JSON only: {{"steps": ["step one", {{"text": "...", "parallel": ["...", "..."]}}, "step three", ...]}}"""
 
@@ -477,9 +483,20 @@ def _parse_steps(raw: str) -> List[Any]:
     data = parse_llm_json(raw)
     steps = data.get("steps") if isinstance(data, dict) else data if isinstance(data, list) else None
     out: List[Any] = []
-    for s in steps or []:
+    if not isinstance(steps, list):
+        return []
+    for s in steps:
         if isinstance(s, dict) and isinstance(s.get("parallel"), list):
-            jobs = [str(j).strip() for j in s["parallel"] if str(j).strip()][:MAX_PARALLEL]
+            jobs = []
+            for entry in s["parallel"]:
+                if isinstance(entry, dict) and set(entry) == {"task"}:
+                    entry = entry["task"]
+                if isinstance(entry, str) and entry.strip() and entry.strip() not in jobs:
+                    jobs.append(entry.strip())
+            if not jobs and s.get("text"):
+                out.append(str(s["text"]).strip())
+            if len(jobs) > MAX_PARALLEL:
+                return []  # preserve the complete request instead of dropping excess work
             if len(jobs) >= 2:
                 out.append({"text": str(s.get("text") or "; ".join(jobs))[:300], "parallel": jobs})
             elif jobs:
@@ -498,9 +515,69 @@ def _parse_steps(raw: str) -> List[Any]:
     return out[:MAX_STEPS]
 
 
-async def default_planner(request: str) -> List[str]:
+_FLEET_REQUEST = re.compile(
+    r"^(?:please\s+)?(?:(?:can|could|would) you\s+)?(?:please\s+)?"
+    r"(?:(?:launch|deploy|use|spin up|run|start|dispatch|spawn)\s+"
+    r"(?:(?:a|an|the|your|\d+|two|three|four|five|six|seven|eight)\s+)?"
+    r"(?:fleet|swarm|(?:parallel\s+)?(?:sub[- ]?)?(?:agents|workers))\b"
+    r"|(?:read[- ]only\s+)?fleet\s*:|(?:research|check|compare|investigate|review)\b[^\n]*\bin parallel\b)",
+    re.I)
+
+
+def requests_fleet(request: str) -> bool:
+    return bool(_FLEET_REQUEST.match(request.strip()))
+
+
+def _listed_fleet(request: str) -> List[Any]:
+    """Explicit read-only bullet lists already supply independent worker briefs."""
+    lines = [line.strip() for line in request.strip().splitlines() if line.strip()]
+    if not lines or not re.fullmatch(r"(?:read[- ]only\s+)?fleet:", lines[0], re.I):
+        return []
+    if not 2 <= len(lines) - 1 <= MAX_PARALLEL:
+        return []
+    jobs = []
+    for line in lines[1:]:
+        match = re.fullmatch(r"(?:[-*•]|\d+[.)])\s+((?:read|research|find|look up|compare|review|inspect|summarize|check)\s+.+)", line, re.I)
+        if not match or len(line) > 2000 or match[1] in jobs:
+            return []
+        jobs.append(match[1])
+    return [{"text": "Independent read-only checks", "parallel": jobs}]
+
+
+def _combine_read_only_report(request: str, steps: List[Any]) -> List[Any]:
+    """Let the coordinator produce a final chat answer from its own workers' results."""
+    if not (len(steps) == 2 and isinstance(steps[0], dict) and steps[0].get("parallel")
+            and isinstance(steps[1], str) and requests_fleet(request)
+            and re.search(r"\b(?:read[- ]only|no writes)\b", request, re.I)):
+        return steps
+    report = steps[1].strip()
+    if not re.match(r"^(?:report|summari[sz]e|reply with|answer with|present)\b", report, re.I):
+        return steps
+    if re.search(r"\b(?:save|write|send|email|publish|post|upload|export|attach|create|edit|modify|delete|"
+                 r"run|execute|verify|check|browse|search|open|download|update|install|submit|notify|"
+                 r"deliver|message|append|share|slack|pdf|spreadsheet)\b|https?://|@",
+                 request + "\n" + report, re.I):
+        return steps
+    return [{**steps[0], "text": steps[0]["text"] + "\nCombined answer requested: " + report}]
+
+
+async def default_planner(request: str) -> List[Any]:
+    listed = _listed_fleet(request)
+    if listed:
+        return listed
     raw_steps = _parse_steps(await _ask_model(PLAN_PROMPT.format(request=request, max_steps=MAX_STEPS)))
-    return _sanitize_and_shape_steps(request, raw_steps)
+    if requests_fleet(request) and not any(isinstance(s, dict) and s.get("parallel") for s in raw_steps):
+        # One bounded repair before execution. Never retry a tool or replay a side effect.
+        try:
+            repaired = _parse_steps(await _ask_model(
+                PLAN_PROMPT.format(request=request, max_steps=MAX_STEPS)
+                + "\nYour previous plan lacked structured parallel work. Return a complete plan with a "
+                  "parallel array if independent read-only checks exist. Preserve all deliverables."))
+            if any(isinstance(s, dict) and s.get("parallel") for s in repaired):
+                raw_steps = repaired
+        except Exception:
+            logger.warning("Fleet plan repair unavailable, retaining original plan")
+    return _combine_read_only_report(request, _sanitize_and_shape_steps(request, raw_steps))
 
 
 async def default_replanner(request: str, done: List[Dict[str, Any]], remaining: List[Dict[str, Any]],
@@ -962,6 +1039,7 @@ async def _run_parallel(q: Any, task_id: str, step: Dict[str, Any], instructions
     for f in (task_memory(task_id) or {}).get("facts") or []:
         facts.append(f"From memory: {f['text']} (learned from: {f['source']}, {f['learned']})")
     jobs = [{"task": j, "facts": facts} for j in step["parallel"]]
+    q._update(task_id, now=f"Running {len(jobs)} read-only checks")
     q._progress(task_id, f"⚡ Fanning out {len(jobs)} parallel read-only jobs")
     # A fan-out interrupted earlier (a restart) keeps the jobs its workers already finished.
     prev = [w for w in workers.list_workers(task_id) if w["role"] == "coordinator" and w["brief"] == step["text"]
@@ -986,6 +1064,8 @@ async def _run_parallel(q: Any, task_id: str, step: Dict[str, Any], instructions
                 pass
             return "", steps, True, None
     result = run.result()
+    q._update(task_id, steps=steps + len(jobs),
+              now=f"Reviewed {len(jobs)} worker results")
     step["coordinator"] = result["coordinator"]
     step["workers"] = result["workers"]
     step["failures"] = result["failures"]
@@ -1275,6 +1355,7 @@ async def run_stepwise(q: Any, task_id: str) -> None:
         await _search_memory_first(q, task_id, task["request"])
         items, version, instr = load_plan(task_id)
         if not items:
+            q._update(task_id, now="Planning the steps")
             q._progress(task_id, "• Planning the steps")
             try:
                 texts = await planner(task["request"])
@@ -1286,6 +1367,9 @@ async def run_stepwise(q: Any, task_id: str) -> None:
                 texts = [task["request"]]
                 honest = "planning returned nothing usable, so the task runs as one step"
             items = [_item(t) for t in texts]
+            if requests_fleet(task["request"]) and not any(i.get("parallel") for i in items):
+                honest = "No independent read-only jobs planned. Running sequentially."
+                q._progress(task_id, honest)
             if honest:
                 items[0]["note"] = honest
             version = save_plan(task_id, items, instr, bump=True, why="first plan")
@@ -1331,7 +1415,9 @@ async def run_stepwise(q: Any, task_id: str) -> None:
             save_plan(task_id, items, instr)
             n_live = sum(1 for i in items if i["status"] != "cancelled")
             k = next((n for n, i in enumerate([i for i in items if i["status"] != "cancelled"], 1) if i["id"] == step["id"]), 0)
-            q._progress(task_id, f"• Step {k}/{n_live}: {step['text'][:150]}")
+            current = f"Step {k}/{n_live}: {step['text'][:150]}"
+            q._update(task_id, now=current)
+            q._progress(task_id, f"• {current}")
             from app.services import task_queue as TQ
             gate_problems = TQ._supplied_input_problems(task["request"], step["text"])
             if gate_problems:
@@ -1407,6 +1493,13 @@ async def run_stepwise(q: Any, task_id: str) -> None:
                 save_plan(task_id, items, instr)
                 q._progress(task_id, f"⏸ Step {k} interrupted by your instruction")
                 continue
+            try:   # instructions found inside content this step read: recorded by code, reported, never followed
+                from app.services import sentinel
+                flags = sentinel.flags_for(f"task:{task_id}", step["started_at"] or began)
+                if flags:
+                    step["flags"] = [{"quote": f["quote"], "tool": f["tool"], "addresses": f["targets"][:5]} for f in flags]
+            except Exception:
+                pass
             if _paused_on_person(q, task_id, items, instr, step, report, began, mark):
                 return
             jobs, cut = await _await_step_jobs(q, task_id, step.get("started_at") or began)
@@ -1477,13 +1570,6 @@ async def run_stepwise(q: Any, task_id: str) -> None:
                     step_files = scoped
             if step_files:
                 step["artifacts"] = step_files
-            try:   # instructions found inside content this step read: recorded by code, reported, never followed
-                from app.services import sentinel
-                flags = sentinel.flags_for(f"task:{task_id}", step["started_at"] or began)
-                if flags:
-                    step["flags"] = [{"quote": f["quote"], "tool": f["tool"], "addresses": f["targets"][:5]} for f in flags]
-            except Exception:
-                pass
             cleaned_report, plan_update_directive = _extract_plan_update(report or "")
             res_cap = 6000 if _is_large_context() else 4000
             if problems:
@@ -1625,7 +1711,7 @@ def _paused_on_person(q: Any, task_id: str, items: List[Dict[str, Any]], instr: 
         step["blocker"] = f"waiting for your OK ({label})"
         save_plan(task_id, items, instr)
         q._update(task_id, note=f"Waiting for your OK ({label})", status="waiting",
-                  waiting_kind="approval", pending_json=held, result=report,
+                  waiting_kind="approval", pending_json=held, result=(report or "") + _flag_section([step]),
                   waiting_detail={"label": label, "message": msg},
                   now="Waiting for your OK", next_action=None)
         from app.services import task_queue as TQ

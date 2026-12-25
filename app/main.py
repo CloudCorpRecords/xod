@@ -559,7 +559,10 @@ async def get_task(task_id: str):
 async def create_task(req: NewTaskRequest):
     from app.services.task_queue import task_queue
     try:
-        return {"success": True, "task": task_queue.create(req.request, origin=req.origin or "user")}
+        from app.services.orchestrator import requests_fleet
+        origin = req.origin or "user"
+        mode = "stepwise" if origin == "user" and requests_fleet(req.request) else None
+        return {"success": True, "task": task_queue.create(req.request, origin=origin, mode=mode)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

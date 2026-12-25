@@ -128,7 +128,7 @@ async def fake_agent(brief, wid):
     rec = RUNS.setdefault(wid, {"brief": brief, "start": time.time(), "end": None})
     job = brief.split("JOB:\n", 1)[1].split("\n", 1)[0].strip()
     await asyncio.sleep(0.3)
-    paths = re.findall(r"(/[\w./-]*shard-\d+\.txt)", job)
+    paths = re.findall(re.escape(str(WS)) + r"[/\\]shard-\d+\.txt", job)
     if FAIL_MARK["name"] and any(FAIL_MARK["name"] in p for p in paths):
         yield {"type": "tool_result", "name": "computer_read_file",
                "data": {"success": False, "error": f"EACCES: {FAIL_MARK['name']} unreadable"}}

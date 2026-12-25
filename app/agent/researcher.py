@@ -3403,7 +3403,7 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
             if not _origin.startswith(("task:", "worker:")) and packs.tool_allowed("xod_task"):
                 extra += [
                     "7. Background tasks (the chat stays free while they run):",
-                    "   - xod_task: For a job with several steps or that will take more than a minute, START it here instead of "
+                    "   - xod_task: For explicit requests to launch parallel agents or a fleet, or a job with several steps or that will take more than a minute, START it here instead of "
                     "doing it in this reply: it returns at once with a task id; tell the person the id and that they can keep "
                     "talking. Args: {\"action\": \"start\", \"request\": \"the whole job in their words, every detail\"}. "
                     "When they refer to running work (\"make it X instead\", \"pause that\", \"stop it\"): {\"action\": \"steer\", "

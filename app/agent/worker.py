@@ -903,6 +903,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                            "Small jobs: just do them yourself.")
     except Exception as e:
         logger.debug(f"team off: {e}")
+    if decision.get("local_file_worker"):
+        tools = [t for t in tools if t["function"]["name"] in {
+            "computer_read_file", "computer_list_directory", "computer_find_files", "locate_files"}]
+        team_note = "\nThis is a read-only local file check. Only use the supplied file tools."
     allowed = {t["function"]["name"] for t in tools}
     from app import platform_info
     now = time.strftime("%A %B %d, %Y, %I:%M %p")

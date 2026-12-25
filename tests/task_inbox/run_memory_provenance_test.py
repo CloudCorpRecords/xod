@@ -146,6 +146,16 @@ async def m3_checkpoint():
     print("M3 long chats go in as a checkpoint plus recent turns")
     sid = f"sess_{uuid.uuid4().hex[:8]}"
     msgs = [{"role": "user" if i % 2 == 0 else "assistant", "content": f"message {i}"} for i in range(40)]
+    async def wait_refresh():
+        for _ in range(200):
+            if sid not in ML._refreshing_sessions:
+                return
+            await asyncio.sleep(0.01)
+        raise TimeoutError("background checkpoint did not finish")
+
+    first = await ML.checkpointed(sid, msgs)
+    check("recent messages available while refreshing", first == msgs[-ML.KEEP_RECENT:])
+    await wait_refresh()
     out = await ML.checkpointed(sid, msgs)
     check("older turns replaced by one checkpoint", out[0]["content"].startswith("(Checkpoint") and len(out) < len(msgs))
     check("recent turns kept verbatim", out[-1] == msgs[-1] and out[2:] == msgs[20:])   # cut at 40-12=28, rounded down to a batch of 10
@@ -153,6 +163,7 @@ async def m3_checkpoint():
     await ML.checkpointed(sid, msgs + [{"role": "user", "content": "message 40"}])
     check("not re-summarized every turn", len(SUMMARIES) == n)
     await ML.checkpointed(sid, msgs + [{"role": "user", "content": f"m{i}"} for i in range(12)])
+    await wait_refresh()
     check("refreshed once the chat grew by a batch", len(SUMMARIES) == n + 1)
     short = msgs[:10]
     check("a short chat is untouched", await ML.checkpointed(sid, short) == short)
@@ -197,7 +208,8 @@ async def p1_document(q, tag):
     tools._execute_tool = no_real_send
     try:
         tid = O.submit(req)["task_id"]
-        t = await wait_status(q, tid, ("done", "failed"))
+        t = await wait_status(q, tid, ("done", "failed", "waiting"))
+        check("held action waits for user approval", t["status"] == "waiting" and t["waiting_kind"] == "approval")
     finally:
         tools._execute_tool = real
     r = DOC_READS.get(str(doc)) or {}
