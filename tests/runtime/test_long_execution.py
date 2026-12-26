@@ -282,10 +282,13 @@ with store.lease(run.state['id']):
         env = {"PATH": os.environ.get("PATH", ""), "HOME": self.folder.name,
                "XOD_DATA_DIR": self.folder.name, "XDG_CONFIG_HOME": self.folder.name,
                "XOD_SPEECH": "off", "PYTHON_KEYRING_BACKEND": "tests.support.filekeyring.FileKeyring"}
+        if os.name == "nt":
+            env["SystemRoot"] = os.environ["SystemRoot"]
+            env["USERPROFILE"] = self.folder.name
         result = subprocess.run([sys.executable, "-c", code, str(store.ROOT)],
                                 cwd=Path(__file__).resolve().parents[2], env=env,
                                 capture_output=True, text=True, timeout=15)
-        self.assertEqual(result.returncode, 23)
+        self.assertEqual(result.returncode, 23, result.stderr)
         run_id = result.stdout.strip().splitlines()[-1]
         with store.lease(run_id):  # The crashed process cannot retain its OS lease.
             saved = store.load(run_id)

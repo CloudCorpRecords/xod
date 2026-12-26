@@ -581,10 +581,13 @@ async def warmer_loop() -> None:
     pass is minutes of CLI time and must never block the server."""
     if os.environ.get("XOD_INBOX", "").lower() == "off":
         return                          # checks then only run when asked; tests use this
+    from app.services import run_mode
     await asyncio.sleep(20)             # let the server finish starting
     while True:
         try:
-            for src in load_sources():
+            for src in (() if run_mode.background_active() else load_sources()):
+                if run_mode.background_active():
+                    break
                 d = read_digest(src["key"])
                 age = _iso_age_seconds((d or {}).get("checked_at"))
                 if age is None or age > WARM_MAX_AGE_SECONDS:

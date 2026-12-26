@@ -9,7 +9,7 @@ import logging
 from typing import List, Dict, Any, Optional, AsyncGenerator, Tuple, Callable
 from app.config import settings
 from app.services import ollama_context
-from app.services.runtime_limits import inference
+from app.services.runtime_limits import inference, slot
 from app.services.model_hub import CLOUD_DEFAULTS, cloud_base_url
 from app.services import run_observability as run_obs
 
@@ -20,6 +20,40 @@ logger = logging.getLogger("llm")
 LLM_TIMEOUT = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
+
+
+def _account_error(body: str) -> Optional[str]:
+    try:
+        error = json.loads(body).get("error")
+    except (AttributeError, TypeError, ValueError):
+        return None
+    if isinstance(error, dict):
+        for code in ("billing_not_active", "insufficient_quota", "billing_hard_limit_reached"):
+            if code in (error.get("code"), error.get("type")):
+                return code
+    return None
+
+
+def _retry_delay(response: httpx.Response, attempt: int) -> Optional[float]:
+    """Honor a provider's backoff without leaving an agent hanging for minutes."""
+    from email.utils import parsedate_to_datetime
+    import math
+    if response.status_code == 429 and _account_error(response.text):
+        return None
+    raw = response.headers.get("retry-after", "")
+    delay = 1.5 * attempt
+    if raw:
+        try:
+            delay = float(raw)
+        except ValueError:
+            try:
+                delay = parsedate_to_datetime(raw).timestamp() - time.time()
+            except (ValueError, TypeError, OverflowError, OSError):
+                pass
+    if not math.isfinite(delay):
+        delay = 1.5 * attempt
+    return max(0.25, delay) if delay <= 30 else None
+
 
 # Reasoning models (Gemma 4, Qwen 3, DeepSeek R1...) spend part of max_tokens
 # thinking before they answer. Structured JSON steps need room for both.
@@ -514,6 +548,15 @@ def _temperature_rejected(payload: Dict[str, Any], info: Dict[str, Any], status:
     return True
 
 
+async def _adapt_request(payload, info, status, body):
+    """Apply at most one provider compatibility adjustment per retry."""
+    return (_tools_effort_rejected(payload, info, status, body)
+            or _effort_rejected(payload, info, status, body)
+            or _budget_param_rejected(payload, info, status, body)
+            or _temperature_rejected(payload, info, status, body)
+            or await ollama_context.retry_after_error(payload, info, status, body))
+
+
 def plain_error(info: Dict[str, Any], status: Optional[int] = None, body: str = "") -> str:
     """What went wrong with the model, in words a person can act on (not "LLM error 401: {json}")."""
     who = PROVIDER_NAMES.get(info.get("provider", ""), info.get("provider") or "The model")
@@ -524,6 +567,8 @@ def plain_error(info: Dict[str, Any], status: Optional[int] = None, body: str = 
     if status in (401, 403):
         return (f"{who} refused the API key (it may be wrong or expired). Paste a new one in Settings, or pick another "
                 "model from the top bar.")
+    if status in (402, 429) and _account_error(body) == "billing_not_active":
+        return f"{who} reports inactive API billing. Check billing for this API account or choose another provider."
     if status in (402, 429):
         return f"{who} says the account is over its limit or out of credit right now. Try again later, or pick another model."
     try:
@@ -964,6 +1009,11 @@ class LLMService:
         return url.replace("/v1", "").rstrip("/")
 
     async def _underkeel_status_json(self, root_url: str, force: bool = False):
+        # Pollers arriving before the first answer should share its cached result.
+        async with slot("underkeel-status", 1):
+            return await self._read_underkeel_status(root_url, force)
+
+    async def _read_underkeel_status(self, root_url: str, force: bool):
         """The engine's /api/status JSON, coalesced. Several UI surfaces poll status
         on their own timers and together they asked the engine every 1.6 seconds all
         day (2026-12-10); one answer now serves them all for a few seconds. Idle is
@@ -971,6 +1021,7 @@ class LLMService:
         numbers move), and force=True always asks: a load's read-back must be the
         server's word now, never a cached one. None when nothing answering counts."""
         import time as _time
+        generation = getattr(self, "_uk_generation", 0)
         cache = getattr(self, "_uk_status_cache", None)
         if not force and cache and cache[0] == root_url:
             st = cache[2]
@@ -985,7 +1036,8 @@ class LLMService:
                     st = res.json()
         except Exception as e:
             logger.debug(f"Underkeel status check error: {e}")
-        self._uk_status_cache = (root_url, _time.time(), st)
+        if generation == getattr(self, "_uk_generation", 0):
+            self._uk_status_cache = (root_url, _time.time(), st)
         return st
 
     def forget_underkeel_status(self) -> None:
@@ -993,6 +1045,7 @@ class LLMService:
         local_servers / model_budget): the coalesced status is spent. Without this
         the chat path after an unload saw the cached resident model and never
         loaded the pick again -- the underkeel provider suite caught it."""
+        self._uk_generation = getattr(self, "_uk_generation", 0) + 1
         self._uk_status_cache = None
 
     async def get_underkeel_status(self, with_models: bool = True, force: bool = False) -> Dict[str, Any]:
@@ -1011,7 +1064,8 @@ class LLMService:
         loaded = st.get("loaded_model")
         exec_path = st.get("execution_path") or None
         is_busy = bool(st.get("busy"))
-        cached_models = getattr(self, "_underkeel_models_cache", None) or []
+        cached_models = (getattr(self, "_underkeel_models_cache", None) or []
+                         if getattr(self, "_underkeel_models_root", None) == root_url else [])
         models: List[Dict[str, Any]] = []
         if with_models:
             if is_busy and cached_models:
@@ -1042,6 +1096,7 @@ class LLMService:
                                     "source": m.get("source"),
                                 })
                             if models:
+                                self._underkeel_models_root = root_url
                                 self._underkeel_models_cache = [dict(m) for m in models]
                 except Exception as e:
                     logger.debug(f"Underkeel model list error: {e}")
@@ -1114,6 +1169,12 @@ class LLMService:
         }
 
     async def load_underkeel_model(self, model_key: str) -> Dict[str, Any]:
+        from app.services.inference_control import require_enabled
+        async with slot("underkeel-residency", 1):
+            require_enabled()
+            return await self._load_underkeel_model(model_key)
+
+    async def _load_underkeel_model(self, model_key: str) -> Dict[str, Any]:
         """Loads a model into the Underkeel server through the server's own
         /api/models/load, gated by the memory budget (FIX C) at the model's real
         size. This is the explicit load the picker drives (feature #3): picking a
@@ -1208,11 +1269,14 @@ class LLMService:
             "underkeel", model_key,
             row.get("size_gb") if row else st.get("weight_gb"), "underkeel_load")
         underkeel_engine.underkeel_engine.model = model_key
-        if settings.llm_provider == "underkeel":
-            settings.llm_model = model_key
+        # Residency is engine state. Only the settings writer owns the selected route.
         return {"success": True, "message": f"Successfully loaded {model_key}!"}
 
     async def unload_underkeel_model(self) -> Dict[str, Any]:
+        async with slot("underkeel-residency", 1):
+            return await self._unload_underkeel_model()
+
+    async def _unload_underkeel_model(self) -> Dict[str, Any]:
         """Unloads the model resident in the Underkeel server, through its own
         /api/models/unload. The server itself keeps running (whoever owns it —
         Xod or the standalone service — keeps owning it)."""
@@ -1488,7 +1552,7 @@ class LLMService:
                 return cloud, None
             engine_start = underkeel_engine.underkeel_engine.started_at
             resident = (st or {}).get("loaded_model")
-            if not resident or str(resident).lower() != str(info["model"]).lower():
+            if not resident or underkeel_base_name(str(resident)).lower() != underkeel_base_name(str(info["model"])).lower():
                 # The answering server (an adopted one, usually) holds another
                 # model — or none, the state a deliberate OFF leaves behind.
                 # Load the picked model explicitly through the server's own
@@ -1687,17 +1751,12 @@ class LLMService:
                     run_obs.response_received(res)
                     if res.status_code in RETRYABLE_STATUS and attempt < MAX_ATTEMPTS and not is_specialist:
                         logger.warning(f"LLM HTTP {res.status_code}, retrying ({attempt}/{MAX_ATTEMPTS})")
-                        await asyncio.sleep(1.5 * attempt)
-                        continue
-                    if res.status_code != 200 and _tools_effort_rejected(payload, info, res.status_code, res.text):
-                        continue
-                    if res.status_code != 200 and _effort_rejected(payload, info, res.status_code, res.text):
-                        continue
-                    if res.status_code != 200 and _budget_param_rejected(payload, info, res.status_code, res.text):
-                        continue
-                    if res.status_code != 200 and _temperature_rejected(payload, info, res.status_code, res.text):
-                        continue
-                    if res.status_code != 200 and await ollama_context.retry_after_error(payload, info, res.status_code, res.text):
+                        delay = _retry_delay(res, attempt)
+                        if delay is not None:
+                            await asyncio.sleep(delay)
+                            continue
+                    if (res.status_code != 200 and attempt < MAX_ATTEMPTS and not is_specialist
+                            and await _adapt_request(payload, info, res.status_code, res.text)):
                         continue
                     if res.status_code != 200:
                         error = ollama_context.friendly_error(info, res.status_code, res.text) or plain_error(info, res.status_code, res.text)
@@ -1751,7 +1810,7 @@ class LLMService:
                     from app.services.local_engine import local_engine
                     engine_start = local_engine.started_at
                     continue
-                except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError) as e:
+                except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError) as e:
                     last_err = e
                     if attempt < MAX_ATTEMPTS and not is_specialist:
                         logger.warning(f"LLM {type(e).__name__}, retrying ({attempt}/{MAX_ATTEMPTS})")
@@ -1971,25 +2030,24 @@ class LLMService:
 
         restarted = False
         async with httpx.AsyncClient(timeout=XOD_TIMEOUT if info["provider"] == "xod" else LLM_TIMEOUT) as client:
+            backoff = None
             for attempt in range(1, MAX_ATTEMPTS + 1):
+                if backoff is not None:
+                    # Wait after releasing the connection and inference slot.
+                    await asyncio.sleep(backoff)
+                    backoff = None
                 try:
                     async with _open_stream(client, url, payload, headers, info) as response:
                         if response.status_code != 200:
                             err_body = await response.aread()
-                            if _tools_effort_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if _effort_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if _budget_param_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if _temperature_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if await ollama_context.retry_after_error(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
+                            if (attempt < MAX_ATTEMPTS and await _adapt_request(
+                                    payload, info, response.status_code, err_body.decode("utf-8", "ignore"))):
                                 continue
                             if response.status_code in RETRYABLE_STATUS and attempt < MAX_ATTEMPTS:
                                 logger.warning(f"LLM HTTP {response.status_code}, retrying ({attempt}/{MAX_ATTEMPTS})")
-                                await asyncio.sleep(1.5 * attempt)
-                                continue
+                                backoff = _retry_delay(response, attempt)
+                                if backoff is not None:
+                                    continue
                             yield {"type": "error", "content": ollama_context.friendly_error(info, response.status_code, err_body.decode("utf-8", "ignore"))
                                    or plain_error(info, response.status_code, err_body.decode('utf-8', 'ignore'))}
                             return
@@ -2209,25 +2267,24 @@ class LLMService:
 
         restarted = False
         async with httpx.AsyncClient(timeout=XOD_TIMEOUT if info["provider"] == "xod" else LLM_TIMEOUT) as client:
+            backoff = None
             for attempt in range(1, MAX_ATTEMPTS + 1):
+                if backoff is not None:
+                    # Wait after releasing the connection and inference slot.
+                    await asyncio.sleep(backoff)
+                    backoff = None
                 try:
                     async with _open_stream(client, url, payload, headers, info) as response:
                         if response.status_code != 200:
                             err_body = await response.aread()
-                            if _tools_effort_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if _effort_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if _budget_param_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if _temperature_rejected(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
-                                continue
-                            if await ollama_context.retry_after_error(payload, info, response.status_code, err_body.decode("utf-8", "ignore")):
+                            if (attempt < MAX_ATTEMPTS and await _adapt_request(
+                                    payload, info, response.status_code, err_body.decode("utf-8", "ignore"))):
                                 continue
                             if response.status_code in RETRYABLE_STATUS and attempt < MAX_ATTEMPTS:
                                 logger.warning(f"LLM HTTP {response.status_code}, retrying ({attempt}/{MAX_ATTEMPTS})")
-                                await asyncio.sleep(1.5 * attempt)
-                                continue
+                                backoff = _retry_delay(response, attempt)
+                                if backoff is not None:
+                                    continue
                             yield {"type": "error", "content": ollama_context.friendly_error(info, response.status_code, err_body.decode("utf-8", "ignore"))
                                    or plain_error(info, response.status_code, err_body.decode('utf-8', 'ignore'))}
                             return

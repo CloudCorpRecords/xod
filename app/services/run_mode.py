@@ -16,6 +16,7 @@ applies when the server next starts (it says so); headless applies at the next a
 import json
 import os
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -41,7 +42,8 @@ LIGHT_BROWSER_IDLE_MINUTES = 3
 
 def _read() -> Dict[str, Any]:
     try:
-        return json.loads(PREFS.read_text(encoding="utf-8"))
+        data = json.loads(PREFS.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -57,6 +59,8 @@ def get() -> Dict[str, Any]:
     p = _read()
     env_h, env_l = _env("XOD_HEADLESS"), _env("XOD_LIGHTWEIGHT")
     return {
+        "background": bool(p.get("background", True)),
+        "light_background": bool(p.get("lightBackground", False)),
         "headless": env_h if env_h is not None else bool(p.get("headless")),
         "lightweight": env_l if env_l is not None else bool(p.get("lightweight")),
         "saved": {"headless": bool(p.get("headless")), "lightweight": bool(p.get("lightweight"))},
@@ -65,7 +69,9 @@ def get() -> Dict[str, Any]:
     }
 
 
-def set(headless: Optional[bool] = None, lightweight: Optional[bool] = None) -> Dict[str, Any]:
+def set(headless: Optional[bool] = None, lightweight: Optional[bool] = None,
+        background: Optional[bool] = None, light_background: Optional[bool] = None,
+        told_background: Optional[bool] = None) -> Dict[str, Any]:
     """Saves the switch. Keeps every other preference in desktop.json as it was."""
     with _lock:
         p = _read()
@@ -73,8 +79,12 @@ def set(headless: Optional[bool] = None, lightweight: Optional[bool] = None) -> 
             p["headless"] = bool(headless)
         if lightweight is not None:
             p["lightweight"] = bool(lightweight)
+        for key, value in (("background", background), ("lightBackground", light_background),
+                           ("toldBackground", told_background)):
+            if value is not None:
+                p[key] = value
         PREFS.parent.mkdir(parents=True, exist_ok=True)
-        tmp = PREFS.with_suffix(".json.tmp")
+        tmp = PREFS.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(json.dumps(p, indent=1), encoding="utf-8")
         tmp.replace(PREFS)
     return get()
@@ -96,9 +106,24 @@ def skip(loop: str) -> bool:
     return loop in OPTIONAL_LOOPS and lightweight_active()
 
 
+# The desktop renews every 20 seconds. Recover automatically if the shell exits.
+_quiet_until = 0.0
+
+
+def desktop_state(sleeping: bool) -> None:
+    global _quiet_until
+    _quiet_until = time.monotonic() + 65 if sleeping else 0.0
+
+
+def background_active() -> bool:
+    return time.monotonic() < _quiet_until
+
+
 def server_status() -> Dict[str, Any]:
     g = get()
     running_light = lightweight_active()
     return {**g, "server_lightweight": running_light,
-            "skipped_now": sorted(OPTIONAL_LOOPS) if running_light else [],
+            "background_active": background_active(),
+            "skipped_now": sorted(OPTIONAL_LOOPS) if running_light else
+                           ["autoconnect", "inbox_warm", "soul_life"] if background_active() else [],
             "pending_restart": g["lightweight"] != running_light}

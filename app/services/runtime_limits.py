@@ -47,6 +47,9 @@ async def inference(info):
     from urllib.parse import urlparse
     host = urlparse(info.get("base_url", "")).hostname
     local = host in ("localhost", "127.0.0.1", "::1") or (
-        not host and info.get("provider") in ("xod", "ollama", "lm_studio", "local", "specialist"))
+        not host and info.get("provider") in ("xod", "ollama", "lm_studio", "local", "underkeel", "specialist"))
     async with slot("local-inference" if local else "remote-inference", 1 if local else worker_limit()):
+        # A request may have waited behind another worker, or a provider retry.
+        from app.services.inference_control import require_enabled
+        require_enabled()
         yield

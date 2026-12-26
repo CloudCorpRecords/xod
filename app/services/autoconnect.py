@@ -461,10 +461,12 @@ def state() -> Dict[str, Any]:
 async def loop() -> None:
     if os.environ.get("XOD_AUTOCONNECT", "").lower() == "off":
         return                      # checks then only run when asked (POST /api/autoconnect/check); tests use this
+    from app.services import run_mode
     await asyncio.sleep(3)          # let the server finish starting
     while True:
         try:
-            await check()
+            if not run_mode.background_active():
+                await check()
         except Exception as e:
             logger.warning(f"Autoconnect check failed: {e}")
         await asyncio.sleep(CHECK_EVERY)

@@ -169,8 +169,9 @@ def binary_path() -> Optional[str]:
         if cand and Path(cand).is_file():
             return cand
     home = Path.home()
-    for cand in (home / "underkeel-main" / "target" / "release" / "underkeel",
-                 home / ".underkeel" / "bin" / "underkeel",
+    name = "underkeel.exe" if os.name == "nt" else "underkeel"
+    for cand in (home / "underkeel-main" / "target" / "release" / name,
+                 home / ".underkeel" / "bin" / name,
                  Path("/usr/local/bin/underkeel"), Path("/opt/homebrew/bin/underkeel")):
         if cand.is_file():
             return str(cand)
@@ -178,6 +179,23 @@ def binary_path() -> Optional[str]:
 
 
 _STORES = ("~/.underkeel/models", "~/.lmstudio/models", "~/.cache/gguf-models")
+
+
+def models_folder() -> str:
+    """Use an existing install's model store consistently across list, serve and pull."""
+    from app.services.storage import get_setting
+    folder = os.environ.get("UNDERKEEL_MODELS") or get_setting("underkeel_models_dir", "")
+    if folder and Path(folder).is_absolute() and Path(folder).is_dir():
+        return str(folder)
+    return ""
+
+
+def launch_options() -> Dict[str, Any]:
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    folder = models_folder()
+    if folder:
+        options["env"] = {**os.environ, "UNDERKEEL_MODELS": folder}
+    return options
 
 
 def _model_file_gb(model: str) -> Optional[float]:
@@ -190,7 +208,9 @@ def _model_file_gb(model: str) -> Optional[float]:
     if not want:
         return None
     best: Optional[float] = None
-    for store in _STORES:
+    for store in (models_folder(), *_STORES):
+        if not store:
+            continue
         d = Path(store).expanduser()
         if not d.is_dir():
             continue
@@ -399,7 +419,7 @@ class UnderkeelEngine:
         SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(SERVER_LOG, "wb") as log:     # the child keeps its own handle; a fresh log each start
             self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log,
-                                         cwd=str(Path.home()))
+                                         cwd=str(Path.home()), **launch_options())
         self.model = model
         deadline = time.time() + 240
         while time.time() < deadline:

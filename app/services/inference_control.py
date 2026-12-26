@@ -3,7 +3,6 @@ import asyncio
 import json
 import re
 import subprocess
-import sys
 import shutil
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -24,7 +23,7 @@ _pulling = False
 async def underkeel_models(download=False):
     """Use the installed runtime's own registry without starting a model server."""
     global _pulling
-    from app.services.underkeel_engine import binary_path
+    from app.services.underkeel_engine import binary_path, launch_options
     from app.services.llm import llm_service
     exe = binary_path()
     if download and not exe:
@@ -37,7 +36,7 @@ async def underkeel_models(download=False):
         _pulling = True
     try:
         if exe:
-            options = {"creationflags": subprocess.CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+            options = launch_options()
             if download:
                 result = await asyncio.to_thread(subprocess.run, [exe, "pull", STARTER],
                                                  capture_output=True, timeout=900, **options)
@@ -47,9 +46,10 @@ async def underkeel_models(download=False):
             local = listed.stdout.decode("utf-8", "replace").split("BUILT-IN PULL ALIASES")[0]
             models = re.findall(r"^  (\S.*?)\s+\d+(?:\.\d+)? GB\s+", local, re.M)
             if models:
-                return {"success": True, "models": models}
+                return {"success": True, "models": list(dict.fromkeys(models))}
         status = await llm_service.get_underkeel_status(force=True)
-        return {"success": True, "models": status.get("models") or []}
+        models = [m.get("key") if isinstance(m, dict) else m for m in status.get("models") or []]
+        return {"success": True, "models": list(dict.fromkeys(m for m in models if isinstance(m, str) and m))}
     except (OSError, subprocess.TimeoutExpired):
         return {"success": False, "error": "Underkeel did not respond. Check the installation in Health."}
     finally:

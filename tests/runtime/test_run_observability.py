@@ -25,6 +25,14 @@ from app.agent import worker
 import httpx
 
 
+def tearDownModule():
+    # Windows keeps SQLite files locked until the last connection is closed.
+    import gc
+    from app.services import storage
+    storage._close_settings_reader()
+    gc.collect()
+
+
 class ObservabilityTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         event_log.LOG.unlink(missing_ok=True)

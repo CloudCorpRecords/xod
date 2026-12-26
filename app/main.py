@@ -670,7 +670,21 @@ if os.environ.get("XOD_TEST_HOOKS") == "1":
         return {"killed": worker_id}
 
 
+class DesktopActivity(BaseModel):
+    sleeping: bool
+
+
+@app.post("/api/mode/activity")
+async def desktop_activity(req: DesktopActivity):
+    from app.services import run_mode
+    run_mode.desktop_state(req.sleeping)
+    return {"background_active": run_mode.background_active()}
+
+
 class ModeChange(BaseModel):
+    background: Optional[bool] = None
+    light_background: Optional[bool] = None
+    told_background: Optional[bool] = None
     headless: Optional[bool] = None
     lightweight: Optional[bool] = None
 
@@ -685,7 +699,8 @@ async def get_run_mode():
 @app.post("/api/mode")
 async def set_run_mode(req: ModeChange):
     from app.services import run_mode
-    run_mode.set(headless=req.headless, lightweight=req.lightweight)
+    run_mode.set(headless=req.headless, lightweight=req.lightweight, background=req.background,
+                 light_background=req.light_background, told_background=req.told_background)
     return run_mode.server_status()
 
 

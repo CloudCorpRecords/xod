@@ -1,3 +1,4 @@
+import atexit
 import os
 import json
 import time
@@ -22,6 +23,15 @@ def get_db_connection() -> sqlite3.Connection:
 
 
 _read_local = threading.local()
+
+
+@atexit.register
+def _close_settings_reader():
+    """Release the main thread's cached SQLite handle before temporary profiles close."""
+    conn = getattr(_read_local, "conn", None)
+    if conn is not None:
+        _read_local.conn = None
+        conn.close()
 
 
 def _settings_read(sql: str, args: tuple = ()):

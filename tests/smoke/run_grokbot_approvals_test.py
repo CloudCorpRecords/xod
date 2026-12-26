@@ -59,6 +59,17 @@ def raschka_card(**kw):
     return g.Card(**base)
 
 
+def test_same_tick():
+    from unittest.mock import patch
+    with patch.object(time, "time_ns", return_value=1):
+        cards = [raschka_card(thread_id=f"batch-{n}") for n in range(32)]
+    check("identical text in the same clock tick has independent decisions",
+          len({card.card_id for card in cards}) == len(cards))
+
+
+test_same_tick()
+
+
 def six_card_batch():
     """The screenshot batch: 3 quote posts + 3 replies."""
     cards = []

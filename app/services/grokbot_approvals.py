@@ -96,6 +96,7 @@ Seams for tests (module-level, same pattern as muse_review._shot_fn):
                          the destination, or None when unreadable
 """
 import hashlib
+import secrets
 import json
 import logging
 import os
@@ -219,11 +220,9 @@ class Card:
         if self.kind not in APPROVE_BUTTON:
             raise ValueError(f"unknown grokbot card kind '{self.kind}'")
         if not self.card_id:
-            seed = "|".join([self.kind, self.text,
-                             self.source.url if self.source else "",
-                             str(time.time_ns())])
-            self.card_id = "grok-" + hashlib.sha256(
-                seed.encode()).hexdigest()[:16]
+            # Identical cards can arrive in one clock tick, even on different threads.
+            # Decisions are per card, not per text, timestamp or destination.
+            self.card_id = "grok-" + secrets.token_hex(8)
 
     @property
     def approve_button(self) -> str:

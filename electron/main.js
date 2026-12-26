@@ -55,10 +55,22 @@ const PREFS_FILE = path.join(DATA_DIR, "desktop.json");
 function loadPrefs() {
   try { return { background: true, lightBackground: false, ...JSON.parse(fs.readFileSync(PREFS_FILE, "utf8")) }; } catch (e) { return { background: true, lightBackground: false }; }
 }
-function savePrefs() {
-  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(PREFS_FILE, JSON.stringify(prefs, null, 1)); } catch (e) { /* not fatal */ }
+// The backend merges patches with desktop.json. Never write a stale copy over Settings.
+async function updatePrefs(patch) {
+  const r = await post(appUrl + "/api/mode", patch);
+  if (!r || r.status !== 200) {
+    dialog.showErrorBox("Xod settings", "Could not save the change. Check that the Xod server is running.");
+  }
+  if (tray && !tray.isDestroyed()) tray.setContextMenu(trayMenu(lastCounts));
 }
-let prefs = loadPrefs();
+
+let quietDesktop = false;
+let activitySent = Promise.resolve();
+function setQuietDesktop(sleeping) {
+  quietDesktop = sleeping;
+  activitySent = activitySent.catch(() => {}).then(() =>
+    post(appUrl + "/api/mode/activity", { sleeping: quietDesktop }));
+}
 
 // Xod's Accessibility grant belongs to this process, the app's GUI main. The Python backend is a
 // child this process spawns, and macOS does not attribute the app's grant to it, so the backend's
@@ -106,7 +118,8 @@ let hiddenStartPending = startedHidden;
 // the window to the server this launch started (see mode.js). "Quit Xod, keep the server
 // running" sets detachServer: this shell then leaves without stopping the server it
 // started, and the next launch (window or headless) attaches to it the usual way.
-const HEADLESS = resolveMode(process.argv, process.env, prefs).headless;
+const HEADLESS = resolveMode(process.argv, process.env, loadPrefs()).headless;
+const QUIET_LOGIN = startedHidden && shouldShedOnClose(loadPrefs()) && !process.argv.includes("--window");
 let detachServer = false;
 
 if (!app.requestSingleInstanceLock()) app.quit();
@@ -526,6 +539,7 @@ function showSplash() {
 let keepHiddenOnce = false;     // the memory watchdog recreated a hidden window: it stays hidden
 
 function showMain() {
+  if (quietDesktop) setQuietDesktop(false);
   mainWindow = trackWindow(new BrowserWindow({
     width: 1440, height: 920, minWidth: 900, minHeight: 600, show: false,
     title: "Xod", backgroundColor: "#0f1222", autoHideMenuBar: WIN,
@@ -544,21 +558,24 @@ function showMain() {
   // a hidden window keeps its renderer (and its polling) alive, a closed one does not.
   // Everything the page showed lives in the server, so "Open Xod" rebuilds it as it was.
   mainWindow.on("close", (e) => {
+    const prefs = loadPrefs();
     if (quitting || !prefs.background || !tray) return;
     if (process.platform === "darwin" && app.dock) app.dock.hide();
     if (!prefs.toldBackground) {
-      prefs.toldBackground = true;
-      savePrefs();
+      void updatePrefs({ told_background: true });
       if (Notification.isSupported()) {
         new Notification({ title: "Xod is still running",
           body: `It keeps working on your tasks in the ${process.platform === "darwin" ? "menu bar" : "tray"}. Quit it from there.` }).show();
       }
     }
-    if (shouldShedOnClose(prefs)) return;     // let it close: the renderer goes away with it
+    if (shouldShedOnClose(prefs)) return;
     e.preventDefault();
     mainWindow.hide();
   });
-  mainWindow.on("closed", () => { mainWindow = null; });
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+    if (!quitting && tray && shouldShedOnClose(loadPrefs())) setQuietDesktop(true);
+  });
 }
 
 // ------------------------------------------------------------------ tray (menu bar on a Mac)
@@ -589,6 +606,7 @@ function museMenu() {
 
 let lastCounts = null;
 function trayMenu(counts) {
+  const prefs = loadPrefs();
   const waiting = (counts && counts.waiting) || 0, working = ((counts && counts.working) || 0) + ((counts && counts.queued) || 0);
   let atLogin = false;
   try { atLogin = app.getLoginItemSettings().openAtLogin; } catch (e) { /* unsupported */ }
@@ -598,15 +616,24 @@ function trayMenu(counts) {
     ...(working ? [{ label: `${working} task${working === 1 ? "" : "s"} running`, enabled: false }] : []),
     { type: "separator" },
     ...museMenu(),
-    { label: "Keep running when the window is closed", type: "checkbox", checked: !!prefs.background,
-      click: (item) => { prefs.background = item.checked; savePrefs(); } },
-    { label: "Lightweight background (fully close the window)", type: "checkbox", checked: !!prefs.lightBackground,
-      click: (item) => { prefs.lightBackground = item.checked; savePrefs(); } },
+    { label: "Run in background on close", type: "checkbox", checked: !!prefs.background,
+      click: async (item) => {
+        await updatePrefs({ background: item.checked, light_background: item.checked });
+        if (!item.checked) showWindow();
+        else if (shouldShedOnClose(loadPrefs()) && mainWindow && !mainWindow.isVisible()) mainWindow.close();
+        else if (!mainWindow && shouldShedOnClose(loadPrefs())) setQuietDesktop(true);
+      } },
+    { label: "Release window memory in background", type: "checkbox", checked: !!prefs.lightBackground,
+      enabled: !!prefs.background, click: async (item) => {
+        await updatePrefs({ light_background: item.checked });
+        if (shouldShedOnClose(loadPrefs()) && mainWindow && !mainWindow.isVisible()) mainWindow.close();
+        if (!mainWindow) setQuietDesktop(shouldShedOnClose(loadPrefs()));
+      } },
     // The same switch as Settings and `xod mode` (app/services/run_mode.py): saved in desktop.json.
     { label: "Start headless next time (no window; use the terminal or Open Xod)", type: "checkbox", checked: !!loadPrefs().headless,
-      click: (item) => { prefs = { ...loadPrefs(), headless: item.checked }; savePrefs(); } },
+      click: (item) => updatePrefs({ headless: item.checked }) },
     { label: "Lightweight server (applies when Xod restarts)", type: "checkbox", checked: !!loadPrefs().lightweight,
-      click: (item) => { prefs = { ...loadPrefs(), lightweight: item.checked }; savePrefs(); } },
+      click: (item) => updatePrefs({ lightweight: item.checked }) },
     { label: "Start Xod when I log in", type: "checkbox", checked: atLogin, enabled: loginItemsWork(),
       click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked, args: ["--hidden"] }) },
     { type: "separator" },
@@ -625,6 +652,7 @@ function createTray() {
     tray.on("click", () => { if (process.platform !== "darwin") showWindow(); });
     // What's going on, at a glance: tasks waiting for an OK, or running.
     const refresh = async () => {
+      if (quietDesktop) setQuietDesktop(true);
       const r = await get(`${appUrl}/api/tasks/counts`, 3000);
       let counts = null;
       try { counts = r && r.status === 200 ? JSON.parse(r.body) : null; } catch (e) { /* not answering: skip */ }
@@ -816,20 +844,22 @@ app.whenReady().then(async () => {
   if (process.platform === "darwin") {
     captureBridge = startCaptureBridge({ dataDir: DATA_DIR, appVersion: app.getVersion() });
   }
-  if (!HEADLESS) showSplash();
+  if (!HEADLESS && !QUIET_LOGIN) showSplash();
   try {
     appUrl = await startServer();
     startLiveness();          // the activity timer's review supervises the backend from here (see LivenessReview)
     createTray();
-    if (HEADLESS) {
+    if (HEADLESS || (QUIET_LOGIN && tray)) {
+      if (shouldShedOnClose(loadPrefs())) setQuietDesktop(true);
       // No window was ever made, so there is nothing to show or to keep hidden: the
       // window arrives when the person asks for it (tray, dock, a second launch).
       hiddenStartPending = false;
       if (process.platform === "darwin" && app.dock) app.dock.hide();
     } else {
+      if (!tray) hiddenStartPending = false;
       showMain();
       if (startedHidden && splash && !splash.isDestroyed()) splash.close();
-      if (startedHidden && process.platform === "darwin" && app.dock) app.dock.hide();
+      if (startedHidden && tray && process.platform === "darwin" && app.dock) app.dock.hide();
     }
     registerTalkShortcut();
     startMemoryWatchdog();
@@ -850,7 +880,7 @@ app.whenReady().then(async () => {
 
 app.on("activate", () => showWindow());
 // Hiding to the tray doesn't close the window, so this only happens with the tray off (or missing).
-app.on("window-all-closed", () => { if (!prefs.background || !tray) app.quit(); });
+app.on("window-all-closed", () => { if (!loadPrefs().background || !tray) app.quit(); });
 app.on("before-quit", (e) => {
   quitting = true;
   stopLiveness();

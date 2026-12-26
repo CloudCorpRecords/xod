@@ -714,8 +714,12 @@ async def muse(force: Optional[str] = None, asked: bool = False) -> Optional[Dic
 
 async def life_loop(idle_minutes: float = 12, every_seconds: float = 300) -> None:
     """Runs in the background: when you've been away a while, it does something for itself."""
+    from app.services import run_mode
     await asyncio.sleep(90)
     while True:
+        if run_mode.background_active():
+            await asyncio.sleep(every_seconds)
+            continue
         try:
             s = load()
             day = _daily(s)

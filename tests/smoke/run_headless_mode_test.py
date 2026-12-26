@@ -68,7 +68,7 @@ saved = json.loads((TMP / "desktop.json").read_text())
 check("headless saved", saved["headless"] is True and run_mode.get()["headless"] is True)
 check("the desktop's other preferences are kept", saved["background"] and saved["lightBackground"] and saved["toldBackground"])
 r = subprocess.run(["node", "-e", "const {resolveMode}=require('./electron/mode');"
-                    f"const p=JSON.parse(require('fs').readFileSync('{TMP / 'desktop.json'}','utf8'));"
+                    f"const p=JSON.parse(require('fs').readFileSync({json.dumps(str(TMP / 'desktop.json'))},'utf8'));"
                     "console.log(resolveMode([],{},p).headless)"], cwd=str(ROOT), capture_output=True, text=True)
 check("the desktop shell reads the same switch", r.stdout.strip() == "true", r.stderr[:200])
 out = cli("mode", "headless", "off", url="http://127.0.0.1:1")

@@ -800,7 +800,7 @@ def browser_idle_minutes() -> int:
         raw = os.environ.get("XOD_BROWSER_IDLE_MINUTES", "")
     try:
         from app.services import run_mode
-        default = run_mode.LIGHT_BROWSER_IDLE_MINUTES if run_mode.lightweight_active() else 10
+        default = run_mode.LIGHT_BROWSER_IDLE_MINUTES if (run_mode.lightweight_active() or run_mode.background_active()) else 10
     except Exception:
         default = 10
     try:
