@@ -398,6 +398,7 @@ async function loadConfig() {
     const res = await fetch("/api/config");
     const data = await res.json();
     currentConfig = data;
+    document.documentElement.classList.toggle("xe-paused", !!data.inference_paused);
     renderKeyCardStates(data);
 
     // Update TrustMRR Status Badge
@@ -470,6 +471,11 @@ async function loadConfig() {
     document.getElementById("inputLlmModel").value = data.llm_model || "google/gemma-4-12b-qat";
     window.xodModelConfig = data.model_configuration;
     handleProviderChange(false);
+    if (window.xodProviderDraft) {
+      document.getElementById("selectLlmProvider").value = window.xodProviderDraft;
+      window.xodProviderDraft = null;
+      handleProviderChange(true);
+    }
     updateLlmModelPriceLine();
     const autoBox = document.getElementById("checkboxLlmAutoModel");
     if (autoBox) autoBox.checked = Boolean(data.llm_auto_model);
@@ -3616,6 +3622,7 @@ async function handleChatSubmit(e) {
         if (line.startsWith("data: ")) {
           try {
             const event = JSON.parse(line.substring(6));
+            if (event.type === "done" && /^\s*\/engine\b/i.test(finalExpandedQuery || "")) loadConfig();
             handleResearchEvent(event, assistantBubble);
             trackStreamEvent(event);
           } catch (jsonErr) {

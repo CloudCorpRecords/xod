@@ -16,6 +16,8 @@ from app.services.storage import get_setting, set_setting, get_all_settings, has
 class Settings(BaseModel):
     trustmrr_api_key: str = ""
     you_api_key: str = ""
+    inference_paused: bool = False
+    fixed_inference: bool = False
     llm_provider: str = "underkeel"
     llm_base_url: str = "http://127.0.0.1:11435/v1"
     llm_model: str = "phi4:mini"
@@ -62,6 +64,8 @@ def load_synced_settings() -> Settings:
             setattr(s, field, env_val)
             set_setting(field, env_val)
 
+    s.fixed_inference = get_setting("fixed_inference", "0") == "1"
+    s.inference_paused = get_setting("inference_paused", "0") == "1"
     s.host = os.getenv("HOST", "127.0.0.1")
     s.port = int(os.getenv("PORT", "8000"))
     s.cache_ttl_seconds = int(os.getenv("CACHE_TTL_SECONDS", "300"))

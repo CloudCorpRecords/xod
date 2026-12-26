@@ -401,6 +401,9 @@ def validate_choice(provider: str, model: str, base_url: str = "", how: str = "y
     # person's own pick (how="you") is the explicit opt-in and is recorded as
     # such after the switch succeeds (below).
     from app.services import inference_policy
+    from app.config import settings
+    if how == "auto" and settings.inference_paused:
+        return {"success": False, "error": "Automatic selection is paused."}
     if how == "auto" and provider in inference_policy.LOCAL_PROVIDERS and not inference_policy.allowed():
         return {"success": False, "error": "Local inference is off; Xod won't pick a model on this "
                                            "computer by itself. Add a cloud API key, or turn on "

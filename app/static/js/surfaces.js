@@ -53,6 +53,8 @@
   window.openSettingsPanel = () => {
     if (window.surfaceHighlight) window.surfaceHighlight("settings");
     openDrawer("settingsPanel");
+    window.XodEngine?.refresh();
+    if (window.lucide) lucide.createIcons();
     renderPlayground();
     syncBrainMirror();
     refreshTopAutonomy();

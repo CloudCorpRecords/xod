@@ -188,6 +188,8 @@ def _human_error(raw: str) -> str:
 async def run(provider: str, model: str, base_url: str = "", sees: Optional[bool] = None,
               progress=lambda step: None) -> Dict[str, Any]:
     """Tests one model; returns (and keeps) the result."""
+    from app.services.inference_control import require_enabled
+    require_enabled()
     info = _endpoint(provider, model, base_url)
     checks: Dict[str, Dict[str, Any]] = {}
     notes: List[str] = []

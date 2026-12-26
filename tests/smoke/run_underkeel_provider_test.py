@@ -359,7 +359,20 @@ async def main() -> None:
         fakebin.write_text(f"#!{sys.executable}\n" + FAKE)
         fakebin.chmod(0o755)
         set_setting("underkeel_path", str(fakebin))
-        st = await eng.ensure_running("phi4:mini")
+        if os.name == "nt":
+            # Windows does not execute a Python shebang. Launch just this fixture
+            # with the test interpreter, preserving the real process lifecycle.
+            from unittest.mock import patch
+            import subprocess
+            launch = subprocess.Popen
+            def start_fixture(cmd, *args, **kwargs):
+                if cmd[0] == str(fakebin):
+                    cmd = [sys.executable, *cmd]
+                return launch(cmd, *args, **kwargs)
+            with patch.object(subprocess, "Popen", start_fixture):
+                st = await eng.ensure_running("phi4:mini")
+        else:
+            st = await eng.ensure_running("phi4:mini")
         check("ensure_running starts the server when absent", (st or {}).get("loaded_model") == "phi4:mini")
         check("the started server is ours", eng.ours_running() is True)
         await eng.stop()

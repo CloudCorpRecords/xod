@@ -777,6 +777,11 @@ function renderComposerModelMenu() {
 }
 
 window.toggleComposerModelMenu = function toggleComposerModelMenu(ev) {
+  if (document.documentElement.classList.contains("xe-paused")) {
+    ev?.stopPropagation();
+    window.openSettingsPanel();
+    return;
+  }
   if (ev && ev.stopPropagation) ev.stopPropagation();
   const menu = document.getElementById("composerModelMenu");
   if (!menu) return;

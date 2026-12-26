@@ -240,6 +240,9 @@ def _chrome() -> Optional[str]:
 
 async def _visual_qa(screenshot_b64: str, visual_request: str) -> Optional[str]:
     """Inspect a live preview screenshot with a local vision model or cloud vision fallback."""
+    from app.config import settings
+    if settings.inference_paused:
+        return None
     data_uri = f"data:image/png;base64,{screenshot_b64}"
     qa_prompt = (
         f"You are a strict UI QA tester inspecting a live screenshot of an app built for: {visual_request[:200]}\n"
@@ -259,6 +262,8 @@ async def _visual_qa(screenshot_b64: str, visual_request: str) -> Optional[str]:
         logger.debug(f"local visual QA skipped: {e}")
 
     # 2. Cloud vision fallback: use active vision-capable cloud model, or Fireworks GLM / OpenAI when keyed.
+    if settings.fixed_inference and settings.llm_provider not in ("fireworks", "openai", "anthropic", "gemini", "groq", "openrouter"):
+        return None
     try:
         import httpx
         from app.services.llm import llm_service

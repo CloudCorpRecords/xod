@@ -298,6 +298,9 @@ async def _usable(provider: str, model: str, servers: List[Dict[str, Any]]) -> O
 async def check() -> Dict[str, Any]:
     """One look around, fixing what can be fixed. Safe to call any time; calls don't overlap."""
     global _lock, _servers, _apps, _notes, _last_check, _last_problem
+    from app.services.inference_control import paused
+    if paused():
+        return state()
     if _lock is None:
         _lock = asyncio.Lock()
     async with _lock:

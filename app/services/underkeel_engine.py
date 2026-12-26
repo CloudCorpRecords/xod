@@ -335,6 +335,8 @@ class UnderkeelEngine:
         """Underkeel answering, starting it if it isn't (and it wasn't turned off).
         Returns its status. Raises RuntimeError with the honest reason when it can't."""
         self.last_used = time.time()
+        from app.services.inference_control import require_enabled
+        require_enabled()
         if user_off():
             raise RuntimeError(OFF_MESSAGE)
         st = await self.probe()

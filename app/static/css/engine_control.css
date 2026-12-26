@@ -1,0 +1,43 @@
+#engineControl {
+  --xe-line:rgba(161,161,170,.21);
+  border:1px solid var(--xe-line);border-radius:16px;padding:15px;
+  color:#f4f4f5;background:linear-gradient(135deg,rgba(89,125,171,.09),rgba(127,127,144,.035));
+  font-size:13px;line-height:1.45;
+}
+#engineControl [hidden],#engineControl p:empty{display:none!important}
+#engineControl .xe-heading,#engineControl .xe-actions{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#engineControl .xe-heading{justify-content:space-between}
+#engineControl strong{font-size:15px;font-weight:600}
+#engineControl [data-xe=badge]{background:#46d3b515;border-radius:6px;color:#7ae7c7;font-size:11px;padding:3px 8px}
+#engineControl [data-xe=badge].xe-off{background:#94a3b822;color:#cbd5e1}
+#engineControl p{font-size:12px;color:#b5becb;margin-top:7px;overflow-wrap:anywhere}
+#engineControl .xe-modes{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:5px;margin:14px 0 10px}
+#engineControl button,#engineControl input,#engineControl select{
+  color:inherit;background:rgba(130,146,170,.055);border:1px solid var(--xe-line);border-radius:9px;
+  padding:8px 10px;font-size:12px;min-width:0;line-height:1.4;transition:background .15s ease
+}
+#engineControl button{cursor:pointer}
+#engineControl button:hover{background:#94a3b81f}
+#engineControl button:disabled{opacity:.55;cursor:wait}
+#engineControl button:focus-visible,#engineControl input:focus-visible,#engineControl select:focus-visible{outline:2px solid #98bfff;outline-offset:2px}
+#engineControl .xe-modes button{display:grid;place-items:center;gap:6px;padding:11px 1px;color:#c4cbd8;font-size:11.5px}
+#engineControl .xe-modes svg{width:18px;height:18px}
+#engineControl [aria-pressed=true]{border-color:#8ab5f6;background:#549cff20;color:#c3dbff!important}
+#engineControl .xe-primary{background:#b6d6ff;color:#112541;border-color:transparent;font-weight:600}
+#engineControl .xe-primary:hover{background:#d0e4ff}
+#engineControl label{display:block;font-size:12px;color:#cbd5e1;margin-top:10px}
+#engineControl input,#engineControl select{display:block;width:100%;margin-top:5px;color:#f4f4f5;background:#161a21;font-size:13px}
+#engineControl .xe-actions{margin-top:11px}
+#engineControl .xe-check{display:flex;align-items:center;gap:8px}
+#engineControl .xe-check input{width:16px;height:16px;margin:0;accent-color:#9ec8ff}
+#engineControl [data-xe=message]{color:#83dfc6}
+#engineControl .xe-error{color:#ffc482!important}
+#engineControl details{margin-top:13px;border-top:1px solid var(--xe-line);padding-top:11px}
+#engineControl summary{font-size:12px;cursor:pointer;color:#d1d7e2}
+#engineControl dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:7px 14px;font-size:12px;margin:12px 0}
+#engineControl dt{color:#a8b3c5}
+#engineControl dd{text-align:right;overflow-wrap:anywhere}
+.xe-paused #composerModelLabel{font-size:0!important}
+.xe-paused #composerModelLabel:after{content:"AI off";font-size:12px}
+.xe-paused #settingsPanel #legacyEngine{display:none}
+@media(max-width:380px){#engineControl .xe-modes{grid-template-columns:repeat(2,minmax(0,1fr))}}

@@ -122,6 +122,13 @@ def _local(b: Dict[str, Any]) -> bool:
 async def tiers() -> Dict[str, Dict[str, Any]]:
     """Which brain each tier uses now: the one set by hand if it's still here, else the automatic pick."""
     from app.config import settings
+    if settings.fixed_inference:
+        # The current engine is already known. Do not rescan servers for every handoff.
+        brain = {"id": _bid(settings.llm_provider, settings.llm_model), "kind": "model",
+                 "provider": settings.llm_provider, "model": settings.llm_model,
+                 "base_url": settings.llm_base_url, "in_use": ["chat"], "size_gb": None,
+                 "where": "this computer" if settings.llm_provider in ("underkeel", "xod", "local", "ollama", "lm_studio") else "online"}
+        return {tier: {**brain, "auto": False} for tier in TIERS}
     bs = await brains()
     by_id = {b["id"]: b for b in bs}
     chat = next((b for b in bs if "chat" in b["in_use"]), None) or {

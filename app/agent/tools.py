@@ -3951,9 +3951,9 @@ TOOL_DEFINITIONS.append({
                         "person the id and that they can keep talking. When the person refers to a running task (\"actually "
                         "make it X\", \"stop that\", \"hold on\"), use steer: kind redirect changes the target (completed steps "
                         "are kept), steer adds an instruction, pause, resume, cancel. A steer is queued until the task applies "
-                        "it; say queued, not done. status shows one task's plan, or lists active tasks."),
+                        "it; say queued, not done. status shows tasks. engine inspects this harness and its worker settings."),
         "parameters": {"type": "object", "properties": {
-            "action": {"type": "string", "enum": ["start", "steer", "status"]},
+            "action": {"type": "string", "enum": ["start", "steer", "status", "engine"]},
             "request": {"type": "string", "description": "For start: the whole job in the person's words, with every exact detail"},
             "task": {"type": "string", "description": "For steer and status: the task id"},
             "kind": {"type": "string", "enum": ["pause", "resume", "steer", "redirect", "cancel", "note"]},
@@ -3968,6 +3968,11 @@ def _xod_task_tool(a: Dict[str, Any]) -> Dict[str, Any]:
     from app.services import activity, orchestrator
     from app.services.task_queue import task_queue
     act = str(a.get("action") or "status").lower().strip()
+    if act == "engine":
+        from app.services.inference_control import view
+        state = view()
+        return {"success": True, "provider": state["current"]["provider"], "model": state["current"]["model"],
+                **{k: state[k] for k in ("paused", "workers", "same_model", "local_allowed", "managed", "automatic")}}
     if act == "start":
         if str(activity.origin.get() or "").startswith("task:"):
             return {"success": False, "error": "You are already working inside a task; do this step yourself instead of starting another task."}

@@ -751,6 +751,10 @@ class LLMService:
         routed turn), resolve the model through the benchmark + cost selector
         (services/auto_model.py) instead of the saved model name. Any failure
         leaves the resolved endpoint untouched."""
+        from app.services.inference_control import require_enabled
+        require_enabled()
+        if settings.fixed_inference and not endpoint_override:
+            return self.get_endpoint_info()
         if endpoint_override or tier or not info:
             return info
         try:
@@ -1332,6 +1336,8 @@ class LLMService:
     # ------------------------------------------------------------------
     def _budget_cloud_endpoint(self) -> Optional[Dict[str, Any]]:
         """The configured cloud endpoint a budget-refused local chat reroutes to, or None."""
+        if settings.fixed_inference or settings.inference_paused:
+            return None
         try:
             tiers = self.get_available_tiers()
             if tiers.get("cloud_ready") and tiers.get("cloud_options"):
@@ -1428,6 +1434,8 @@ class LLMService:
         On a refusal with a cloud model configured, returns the cloud endpoint
         instead (the chat runs there); with no cloud, the refusal raises so the
         caller sees the honest reason. Returns (info, engine_start)."""
+        from app.services.inference_control import require_enabled
+        require_enabled()
         engine_start: Optional[float] = None
         provider = info["provider"]
         # Cloud-first policy (services/inference_policy.py, R11): with local
@@ -1619,7 +1627,7 @@ class LLMService:
             pass
         info = endpoint_override or (self.resolve_endpoint_for_tier(tier) if tier else self.get_endpoint_info())
         info = await self._apply_auto_model(info, endpoint_override, tier)
-        if task and think is False and not endpoint_override:
+        if task and think is False and not endpoint_override and not settings.fixed_inference:
             from app.services.specialists import active_endpoint_for
             specialist_ep = active_endpoint_for(task)
             if specialist_ep:
@@ -1770,6 +1778,8 @@ class LLMService:
         The model server keeps what it read, so a later request that starts with the same messages only has
         to read what's new: reading the prompt is most of the wait on a Mac (~120 tokens/s for a 12B model).
         Local servers only; never recorded as training data. Returns False if it didn't happen."""
+        if settings.inference_paused:
+            return False
         from app.services import llm_routing
         route = llm_routing.current()
         if route and route.endpoint:

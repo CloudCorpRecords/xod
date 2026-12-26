@@ -107,6 +107,9 @@ def cloud_endpoint() -> Optional[Dict[str, Any]]:
 
 def note_failure(reason: str) -> Optional[str]:
     """Called when a step fails even after self-repair. Returns a status line if this turn now escalates."""
+    from app.config import settings as config
+    if config.inference_paused or config.fixed_inference:
+        return None
     r = current()
     if not r or r.endpoint:
         return None

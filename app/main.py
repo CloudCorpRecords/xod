@@ -2746,6 +2746,19 @@ async def chat_endpoint(request: ChatRequest):
         from app.services import activity
         activity.origin.set(f"chat:{session_id}")   # tool calls in this reply are logged against this chat
         from app.services import llm_routing
+        from app.services import inference_control
+        response = None
+        if (not request.source and request.messages and request.messages[-1].get("role") == "user"
+                and isinstance(last_msg, str) and not request.attached_document and not request.voice
+                and last_msg.strip().lower().startswith("/engine")):
+            response = await inference_control.command(last_msg)
+        if response is not None or inference_control.paused():
+            response = response or inference_control.PAUSED
+            add_message(session_id=session_id, role="assistant", content=response)
+            for ev in ({"type": "session_info", "session_id": session_id, "is_new": is_new_session},
+                       {"type": "content", "content": response}, {"type": "done"}):
+                yield f"data: {json.dumps(ev)}\n\n"
+            return
         cloud_ep = llm_routing.cloud_endpoint() if request.route == "cloud" else None
         if request.route == "cloud" and not cloud_ep:
             yield f"data: {json.dumps({'type': 'error', 'content': 'No cloud model is set up. Add an API key in Settings first.'})}\n\n"
@@ -3005,6 +3018,7 @@ async def get_config():
         "llm_base_url": settings.llm_base_url,
         "llm_model": settings.llm_model,
         "model_configuration": setup_wizard.configuration(),
+        "inference_paused": settings.inference_paused,
         "llm_auto_model": auto_model_enabled(),
         "allow_local_inference": inference_policy.allowed(),
         "inference": inference_policy.route_state(),
@@ -4661,6 +4675,39 @@ async def load_underkeel_model(req: ModelActionRequest):
 async def unload_underkeel_model():
     """Unloads the model resident in the Underkeel server (the server keeps running)."""
     return await llm_service.unload_underkeel_model()
+
+class EngineAction(BaseModel):
+    action: str
+    provider: str = ""
+    model: str = ""
+    base_url: str = ""
+
+
+@app.get("/api/inference/control")
+async def inference_control_view():
+    from app.services.inference_control import view
+    return await asyncio.to_thread(view)
+
+
+@app.get("/api/inference/underkeel/models")
+async def inference_underkeel_models():
+    from app.services.inference_control import underkeel_models
+    return await underkeel_models()
+
+
+@app.post("/api/inference/underkeel/starter")
+async def inference_underkeel_starter(req: EngineAction):
+    from app.services.inference_control import underkeel_models
+    if req.action != "download":
+        raise HTTPException(status_code=400, detail="Choose Download to install the starter model.")
+    return await underkeel_models(download=True)
+
+
+@app.post("/api/inference/control")
+async def inference_control_change(req: EngineAction):
+    from app.services.inference_control import change
+    return await change(req.action, req.provider, req.model, req.base_url)
+
 
 @app.get("/api/inference/stats")
 async def inference_stats():

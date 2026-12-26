@@ -238,6 +238,8 @@ class LocalEngine:
         """Starts the engine with this model (or switches to it). Raises with a clear message if it can't.
         Ready means started *and* answering (started_at is set then): a request that arrives while
         another is still starting the engine waits for it instead of being refused."""
+        from app.services.inference_control import require_enabled
+        require_enabled()
         if not is_apple_silicon():
             raise RuntimeError(INTEL_MESSAGE)
         self.last_used = time.time()

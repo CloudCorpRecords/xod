@@ -138,6 +138,9 @@ def decision() -> Dict[str, Any]:
 def allowed() -> bool:
     """May Xod run or route inference on this computer / a family device?"""
     ensure_migrated()
+    from app.config import settings
+    if settings.inference_paused:
+        return False
     return _get(SETTING_KEY) == "1"
 
 
@@ -183,7 +186,9 @@ def route_state() -> Dict[str, Any]:
         route = "none"
     if route in ("local", "device") and not allowed() and setup_state() == "needs_cloud_key":
         route = "none"           # the saved default would go local, but the policy says it may not
-    return {"allow_local_inference": _get(SETTING_KEY) == "1",
+    if settings.inference_paused:
+        route = "none"
+    return {"paused": settings.inference_paused, "allow_local_inference": allowed(),
             "allow_local_inference_source": _get(SOURCE_KEY),
             "active_route": route,
             "provider": provider, "model": settings.llm_model or "",

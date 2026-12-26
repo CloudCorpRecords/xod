@@ -2152,6 +2152,8 @@ User Query / Intent:
 
 Provide a concise 2-3 sentence executive diagnosis and assessment. Be crisp, factual, and direct."""
 
+            from app.services.inference_control import require_enabled
+            require_enabled()
             endpoint = llm_service.resolve_endpoint_for_tier("local")
             if endpoint.get("provider") == "ollama":   # same model Ollama already has loaded, not a second copy
                 from app.services.ollama_context import long_context_model

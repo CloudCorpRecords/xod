@@ -123,6 +123,9 @@ def _b64(image: str, max_side: int = 1024) -> Optional[str]:
 
 async def describe(image: str, focus: str = "", timeout: float = 120) -> Optional[str]:
     """What the image shows, in words, from the vision model (None if there's none, or it failed)."""
+    from app.config import settings
+    if settings.inference_paused:
+        return None
     vm = await model()
     data = _b64(image or "")
     if not vm or not data:

@@ -69,7 +69,8 @@ def local_only() -> bool:
 
 
 def serve_enabled() -> bool:
-    return _setting(SERVE_SETTING, "on") != "off"
+    from app.config import settings
+    return not settings.inference_paused and _setting(SERVE_SETTING, "on") != "off"
 
 
 # ---------------------------------------------------------------- signing

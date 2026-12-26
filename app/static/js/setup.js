@@ -112,7 +112,11 @@
       </div>
       ${s.mac.issues.map((i) => `<p class="text-[12px] text-amber-300 mt-2">${esc(i)}</p>`).join("")}
 
-      <h2 class="text-white text-lg font-semibold mt-6">Pick Xod's brain</h2>
+      <h2 class="text-white text-lg font-semibold mt-6">How do you want to use Xod?</h2>
+      <div class="flex flex-wrap gap-2 mt-3">
+        <button data-setup="engines" class="task-btn">Underkeel, local or cloud</button>
+        <button data-setup="approvals" class="task-btn">Approvals only · leave AI off</button>
+      </div>
       <p class="text-[13px] text-zinc-400 mt-1">${keyFirst ? "Your API key works right away. The local options below run on your " + (s.mac.windows ? "PC" : "Mac") + " and stay private. " : opts.length || (hub && hub.models.length) ? `Everything below runs on your ${s.mac.windows ? "PC" : "Mac"} and stays private. ` : "No model found on this computer yet. "}You can change it any time in Settings.</p>
       <div class="space-y-2.5 mt-3">${opts.map(option).join("")}</div>
       ${otherServers()}
@@ -424,6 +428,20 @@
     if (!b || !b.closest("#setupWizard")) return;
     const act = b.dataset.setup;
     if (act === "close") return close();
+    if (act === "engines") { close(); return window.openSettingsPanel(); }
+    if (act === "approvals") {
+      b.disabled = true;
+      try {
+        const res = await fetch("/api/inference/control", {method:"POST",
+          headers:{"Content-Type":"application/json"}, body:JSON.stringify({action:"off"})});
+        if (!res.ok || !(await res.json()).success) throw new Error();
+        await fetch("/api/setup/complete", {method:"POST"});
+        close();
+        window.openSettingsPanel();
+      } catch (_) { showToast("Couldn't pause inference. Try again in Settings."); }
+      finally { b.disabled=false; }
+      return;
+    }
     if (act === "settings") { close(); return openSettingsModal(); }
     if (act === "back") { clearInterval(pollTimer); await reload(); stepChoose(); return watchHub(); }
     if (act === "ol-install" || act === "ol-start") {
