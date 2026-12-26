@@ -498,6 +498,28 @@ _STOPWORDS = {"which", "would", "about", "there", "their", "please", "select", "
 _YES_NO = {"yes", "no", "y", "n", "true", "false"}
 
 
+def _displayed_total(page: str, goal: str) -> str:
+    """Evaluate one unambiguous, displayed currency sum for a requested draft."""
+    from decimal import Decimal
+    if not (re.search(r"\b(?:draft|review)\b", goal, re.I)
+            and re.search(r"\b(?:calculate\w*|compute\w*|sum|net total)\b", goal, re.I)):
+        return ""
+    amount = r"\$(\d{1,8}(?:\.\d{1,2})?)(?![\d.,%])"
+    term = r"\s*([+\-−])\s*(?:[a-zA-Z]+ ){0,3}" + amount
+    values = []
+    for line in page.splitlines():
+        line = " ".join(line.replace("**", "").split())
+        if len(line) > 200 or not re.fullmatch(r"(?:[a-zA-Z]+ ){0,3}" + amount + "(?:" + term + "){1,6}", line):
+            continue
+        total = Decimal(re.search(amount, line)[1])
+        for sign, number in re.findall(term, line):
+            total += Decimal(number) if sign == "+" else -Decimal(number)
+        values.append(total)
+    if len(values) == 1 and values[0] >= 0:
+        return format(values[0], ".2f")
+    return ""
+
+
 def _value_is_grounded(value: str, question: str, profile: Dict[str, Any], goal: str, harvested: str = "") -> bool:
     """
     True if a form value can be traced to the user's profile, request, or chat replies.
@@ -3680,11 +3702,40 @@ class BrowserSandboxService:
                     "screenshot_uri": self.latest_screenshot_uri
                 }
 
+    async def search_gmail(self, query: str) -> Dict[str, Any]:
+        """Wait for Gmail to hydrate, confirm focus, then verify the search route."""
+        if not query.strip():
+            return {"success": False, "error": "Empty mail search."}
+        tab = self.active_tab_id
+        async def check(expr):
+            return tab and tab == self.active_tab_id and (await self.evaluate_js(
+                "location.origin==='https://mail.google.com' && (" + expr + ")")).get("result")
+        box = "document.querySelector('input[name=q]')"
+        for _ in range(20):
+            if await check(f"document.readyState==='complete' && {box}?.offsetWidth && document.querySelector('[role=main]')!=null"):
+                break
+            await asyncio.sleep(.35)
+        else:
+            return {"success": False, "error": "Gmail inbox unavailable. Verify the account and sign-in."}
+        typed = await self.type_text("input[name=q]", query, press_enter=False)
+        if not typed.get("success") or not await check(f"document.activeElement==={box} && {box}.value==={json.dumps(query)}"):
+            return {"success": False, "error": "Gmail search lost focus. Inspect the tab."}
+        await self.press_key("Enter")
+        for _ in range(20):
+            if await check("location.hash.startsWith('#search/') && decodeURIComponent(location.hash.slice(8).replaceAll('+',' '))==="
+                           + json.dumps(query) + " && !!document.querySelector('[role=main]')"):
+                return {"success": True, "pressed_enter": True, "search_verified": True}
+            await asyncio.sleep(.35)
+        return {"success": False, "error": "Gmail did not confirm this query. Inspect search results before acting."}
+
     async def type_text(self, selector: str, text: str, press_enter: bool = False, clear_first: bool = True) -> Dict[str, Any]:
         """
         Fills text into an input field or textarea, safely bypassing React prototype value
         setter overrides, with optional Enter key submission.
         """
+        if (press_enter and clear_first and selector in ("input[name=q]", 'input[name="q"]')
+                and self.current_url.startswith("https://mail.google.com/")):
+            return await self.search_gmail(text)
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
@@ -5512,6 +5563,12 @@ class BrowserSandboxService:
                                "Never press its buttons or fill its fields. Get what's still needed from another site, or "
                                "finish with what you have and say plainly that this site was blocked.")
             page_chunk = page_md[page_offset: page_offset + MISSION_PAGE_CHUNK]
+            # Clean markdown strips asides, which can contain the price breakdown.
+            draft_total = ""
+            if re.search(r"\b(?:calculate\w*|compute\w*|sum|net total)\b", goal, re.I):
+                draft_total = _displayed_total(await self._page_text_snapshot(), goal)
+            recent_clicks = [s.get("target") for s in mission_record["steps"][-6:] if s.get("action") == "click"]
+            cycle = len(recent_clicks) >= 4 and recent_clicks[-4:-2] == recent_clicks[-2:]
             more_text = len(page_md) > page_offset + MISSION_PAGE_CHUNK
             tabs_block = await self._tabs_block()
             tips = load_site_tips(site)
@@ -5582,6 +5639,8 @@ class BrowserSandboxService:
                 f"PLAN: {json.dumps(mission_record['plan']) if mission_record['plan'] else '(none yet: write one)'}\n"
                 f"NOTES: {json.dumps(mission_record['notes']) if mission_record['notes'] else '(none)'}\n\n"
                 + (f"TIPS FROM PAST VISITS TO {site} (may be outdated; trust the current page over these):\n- " + "\n- ".join(tips) + "\n\n" if tips else "")
+                + ("You are repeating a navigation cycle. Use the evidence already gathered to work on the current form, or report the specific missing fact. Do not repeat that cycle.\n" if cycle else "")
+                + (f"Calculated from the visible currency expression: USD {draft_total}. Use only for a requested draft total.\n" if draft_total else "")
                 + f"SAVED LOGIN for {site}: {_describe_saved_login(self.current_url)}\n\n"
                 f"STEP: {len(mission_record['steps']) + 1} of {max_steps}\n"
                 f"CURRENT URL: {self.current_url}\nPAGE TITLE: {self.current_title}\n"
@@ -5855,7 +5914,11 @@ class BrowserSandboxService:
                     and not _is_password_field(element):
                 value = str(plan.get("text", ""))
                 question = await self._field_question(index)
-                if not _value_is_grounded(value, question, profile, goal, harvested="\n".join(harvested_parts)):
+                from decimal import Decimal
+                verified_total = (draft_total and re.fullmatch(r"(?:net |draft )?total(?: in usd| usd)?", question.strip(), re.I)
+                                  and re.fullmatch(r"\d{1,9}(?:\.\d{1,2})?", value)
+                                  and Decimal(value) == Decimal(draft_total))
+                if not verified_total and not _value_is_grounded(value, question, profile, goal, harvested="\n".join(harvested_parts)):
                     dataset_recorder.label(step_example, -1, f"invented a value for '{question[:60]}'")
                     ask = (f"The form on **{_page_name(self.current_title, self.current_url)}** asks: "
                            f"**\"{question or label or 'a field'}\"**. I don't know your answer, so I didn't fill it in. "
@@ -5924,10 +5987,13 @@ class BrowserSandboxService:
                     press_enter = bool(plan.get("press_enter", False))
                     if press_enter and not allow_submit and not _looks_like_search_box(element) and not _looks_like_list_entry_box(element):
                         press_enter = False
-                    step_res = await self.interact_by_index(
-                        index=index, action="type", text=str(plan.get("text", "")),
-                        press_enter=press_enter,
-                    )
+                    if press_enter and _looks_like_search_box(element) and self.current_url.startswith("https://mail.google.com/"):
+                        step_res = await self.search_gmail(str(plan.get("text", "")))
+                    else:
+                        step_res = await self.interact_by_index(
+                            index=index, action="type", text=str(plan.get("text", "")),
+                            press_enter=press_enter,
+                        )
                 elif action == "select":
                     step_res = await self.interact_by_index(index=index, action="select", text=str(plan.get("text", "")))
                 elif action == "choose":

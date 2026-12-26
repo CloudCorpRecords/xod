@@ -22,6 +22,28 @@ def page(url, key="a"):
 
 
 async def checks():
+    from app.services.browser_sandbox import _displayed_total
+    import unittest.mock as mock
+    draft = "Calculate a net total for this draft"
+    formula = "Freight $102 + Fuel fee $8 \u2212 Discount $15"
+    assert _displayed_total(formula, draft) == "95.00"
+    assert _displayed_total("$0.10 + $0.20", draft) == "0.30"
+    assert not _displayed_total(formula + "\n" + formula, draft)
+    assert not _displayed_total(formula, "Open a survey")
+    assert not _displayed_total("$5 + $10 * 2", draft)
+    assert not _displayed_total("$10 - $20", draft)
+    check = BrowserSandboxService()
+    check.active_tab_id = "t"
+    check.current_url = "https://mail.google.com/mail/u/0/"
+    check.type_text = mock.AsyncMock(return_value={"success": True})
+    check.press_key = mock.AsyncMock()
+    check.evaluate_js = mock.AsyncMock(side_effect=[{"result": True}, {"result": False}])
+    assert not (await check.search_gmail("survey"))["success"]
+    check.press_key.assert_not_called()
+    check.evaluate_js = mock.AsyncMock(return_value={"result": True})
+    assert (await check.search_gmail("survey"))["search_verified"]
+    check.press_key.assert_awaited_once_with("Enter")
+    print("PASS decimal draft totals, ambiguous math, Gmail focus loss and verified search")
     for bad in ("file:///c:/", "javascript:alert(1)", "https://github.com@evil.test", "data:,hello",
                 "https://foo.test\\@example.com", "bad input", "https://a.test:70000"):
         try:
