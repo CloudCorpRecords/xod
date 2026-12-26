@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.1.104
+
+- **Fleet dispatch: run read-only jobs across several workers at once** (`app/services/orchestrator.py`, `app/services/workers.py`, `app/agent/worker.py`):
+  - The task inbox can now dispatch 2 to 8 independent read-only jobs to up to 3 workers at the same time, with a same-model workers toggle in Agent settings. Local reads are bounded, and a worker that stops early keeps the evidence it already gathered instead of losing the job's progress.
+- **Engine controls, persistent approvals-only mode and self-service diagnostics** (`app/services/inference_control.py`, `app/services/inference_policy.py`, `app/services/llm_routing.py`, `app/services/local_engine.py`, `app/services/underkeel_engine.py`, `app/static/js/engine_control.js`):
+  - A new engine control surface covers inference control, policy and routing across the local engine and Underkeel, with the model switcher in the same place. Approvals-only mode now persists across restarts, diagnostics can be run from inside the app, and the vision fallback fix from after the 1.1.103 release is included.
+- **Browser tasks route by destination and session, and agent checks verify themselves** (`app/services/browser_choice.py`, `app/services/browser_ops.py`, `app/services/browser_sandbox.py`, `app/services/desktop.py`):
+  - Xod picks the browser by where a task is going and which session it belongs to, and can discover the tabs already open on the desktop. Gmail searches are verified, and requested draft totals are checked against the visible arithmetic before a result is reported.
+- **Connection picker in the model deck** (`app/static/js/model_switcher.js`, `app/static/css/connection_picker.css`, `app/static/index.html`):
+  - The top model pill now opens a connection picker with mode choices and connection links, with full keyboard and screen-reader states, instead of a plain model list.
+
 ## 1.1.103
 
 - **Turbo really lands Muse Auto-Approve on Always, and the presser state is visible (issue #99)** (`app/services/autonomy_modes.py`, `app/static/js/surfaces.js`):
