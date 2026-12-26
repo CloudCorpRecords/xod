@@ -3,6 +3,7 @@
 // with a live progress bar while swapping tapes. Below it: clean one-click model rows, grouped
 // by serving device (This computer · local, or any answering network device).
 let modelSwitcher = null;
+
 let modelSwitcherQuery = "";
 let modelSwitcherDevice = null;
 let modelSwitcherFilter = "chat"; // "chat" | "all" | "fast" | "vision" | "cloud"
@@ -216,24 +217,237 @@ function _syncTopBrainPill(r) {
   }
 }
 
-function toggleTopModelDeck(ev) {
-  if (ev && ev.stopPropagation) ev.stopPropagation();
+// The header is a connection picker. The full catalog stays in Settings.
+const connectionPicker = (() => {
   const pop = document.getElementById("topModelDeckPopover");
-  if (!pop) return;
-  const opening = pop.classList.contains("hidden");
-  pop.classList.toggle("hidden");
-  if (opening) {
-    modelSwitcherQuery = "";
-    modelSwitcherDevice = null;
-    loadModelSwitcher();
+  const trigger = document.getElementById("topBrainBtn");
+  let turn = 0, saving = false, state, quick, mode, sources, chosen;
+  const visible = () => pop && !pop.classList.contains("hidden");
+  const isOff = () => document.documentElement.classList.contains("xe-paused");
+  const control = "/api/inference/control";
+  const cloud = c => c.device_id === "online" || c.group === "Online" || c.where === "online";
+  const valid = id => !!id && !_EMBED_MODEL_RE.test(id) && !/(^|[-/])(tts|whisper|moderation|rerank|dall-e|gpt-image|transcribe)(-|$)/i.test(id);
+  const $ = id => pop.querySelector("[data-pick="+id+"]");
+  async function api(url, body) {
+    const response = await fetch(url, body ? {
+      method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)
+    } : {cache:"no-store",signal:AbortSignal.timeout(14000)});
+    if (!response.ok) throw Error("Couldn't reach the engine ("+response.status+").");
+    const data = await response.json();
+    if (data.success === false) throw Error(data.error || "The selection was not saved.");
+    return data;
   }
+  function pill(r) {
+    const text = document.getElementById("topBrainLabel");
+    const tag = document.getElementById("topBrainRuntime");
+    const dot = document.getElementById("topBrainDot");
+    if (!text || modelSwitcherLoading) return;
+    const current = r?.choices?.find(c => c.current);
+    if (!isOff() && !current) return;
+    text.textContent = isOff() ? "AI off" : (current.label || current.model);
+    if (dot) dot.style.background = isOff() || current?.missing ? "#8992a6" : "#8dd39b";
+    if (tag) {
+      tag.textContent = isOff() ? "" : current.missing ? "Unavailable" : cloud(current) ? "Cloud" : "Local";
+      tag.style.display = isOff() ? "none" : "inline-block";
+    }
+  }
+  function options(el, items) {
+    el.replaceChildren(...items.map(([value,label]) => new Option(label,value)));
+  }
+  function choices() {
+    const groups = new Map();
+    const devices = new Map((quick.serving_devices || []).map(d => [d.id,d]));
+    function add(p, url, name, id, label, active=false) {
+      const key = p+"|"+url;
+      if (!groups.has(key)) groups.set(key,{key,provider:p,url,name,models:new Map()});
+      const group=groups.get(key);
+      if (valid(id)) group.models.set(id,label || id);
+      if (active) group.selected=id;
+      return group;
+    }
+    for (const c of quick.choices || []) {
+      if (c.missing || c.online===false || c.state==="blocked" || !valid(c.model)) continue;
+      if (devices.get(c.device_id)?.online===false) continue;
+      const remote = c.device_id?.startsWith("source:");
+      if (remote && !devices.has(c.device_id)) continue;
+      for (const e of c.engines?.length ? c.engines : [c]) {
+        const p=state.providers.find(s=>s.provider===e.provider);
+        if (!p || p.ready===false || e.state==="blocked" || !valid(e.model)) continue;
+        const kind=remote?"local":cloud(c)||p.mode==="cloud"?"cloud":"local";
+        if (kind!==mode || (mode==="local" && state.local_allowed===false)) continue;
+        const url=c.base_url || "";
+        const name=remote ? devices.get(c.device_id).label+" · Network" : url ? c.engine_label || c.group : p.label;
+        add(e.provider,url,name,e.model,c.engines?.length ? e.model : c.group==="Online" ? e.model.split("/").pop() : c.label, e.current);
+      }
+    }
+    if(mode==="cloud") for(const p of state.providers){
+      if(p.mode==="cloud" && p.ready===true) add(p.provider,"",p.label,p.model);
+    }
+    if(mode==="local" && state.installed && state.local_allowed!==false && !groups.has("underkeel|")){
+      const uk=state.providers.find(p=>p.provider==="underkeel");
+      if(uk?.downloads?.length) for(const id of uk.downloads) add("underkeel","","Underkeel",id);
+    }
+    return [...groups.values()].sort((a,b)=>a.name.localeCompare(b.name));
+  }
+  function note(message, bad=false) {
+    $("note").textContent=message;
+    $("note").classList.toggle("cp-error",bad);
+  }
+  function showModels(group) {
+    if (!group || group!==chosen) return;
+    const rows=[...group.models.entries()].sort((a,b)=>a[1].localeCompare(b[1]));
+    options($("model"),rows);
+    const saved=state.providers.find(p=>p.provider===group.provider)?.model;
+    const preferred=group.selected || saved;
+    if(group.models.has(preferred)) $("model").value=preferred;
+    $("model").disabled=!rows.length;
+    $("apply").disabled=!rows.length;
+    $("apply").textContent=mode==="local" ? "Use local model" : "Use cloud model";
+    note(!rows.length ? "No chat models available. Check this connection." :
+      mode==="cloud" ? "Requests go to "+group.name+". Usage charges may apply." :
+      group.url ? "Requests go to the selected server." : "Runs on this computer.");
+  }
+  async function providerChanged() {
+    const ticket=++turn;
+    const group=chosen=sources[Number($("provider").value)];
+    if (!group) return;
+    if (mode!=="cloud" || group.url || group.provider==="custom") return showModels(group);
+    $("apply").textContent="Use cloud model";
+    $("model").disabled=$("apply").disabled=true;
+    options($("model"),[["","Checking models…"]]);
+    note("Checking "+group.name+"…");
+    let fallback=false;
+    try {
+      const data=await api("/api/llm/models?provider="+encodeURIComponent(group.provider));
+      if(ticket!==turn) return;
+      const ids=(data.models||[]).filter(m=>valid(m.id));
+      if(ids.length){
+        group.models.clear();
+        for(const m of ids) group.models.set(m.id,m.name && m.name!==m.id ? m.name.replace(/\s+\([^)]*(?:Ctx|\$|\/1M)[^)]*\).*$/i,"") : m.id.split("/").pop());
+      } else fallback=true;
+    } catch {fallback=true;}
+    if(ticket!==turn) return;
+    showModels(group);
+    if(fallback) note("Live list unavailable. Showing configured models.",true);
+  }
+  function pick(id) {
+    if(saving) return;
+    $("source").textContent=id==="cloud"?"Provider":"Engine or device";
+    ++turn; mode=id; chosen=null;
+    pop.querySelectorAll("[data-mode]").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.mode===mode)));
+    $("fields").hidden=mode==="off";
+    $("apply").disabled=false;
+    $("apply").hidden=false;
+    if(mode==="off"){
+      $("apply").textContent="Turn AI off";
+      $("apply").hidden=state.paused;
+      note(state.paused?"AI is off. Choose Cloud or Local to start again.":"Pause new AI requests. Existing work may finish. Keys and approvals stay unchanged.");
+      return;
+    }
+    sources=choices();
+    $("fields").hidden=!sources.length;
+    $("apply").hidden=!sources.length;
+    if(!sources.length){
+      note(mode==="cloud"?"No cloud providers connected. Add a key in Settings.":
+        state.local_allowed===false?"Local inference is disabled in Settings.":"No local models found. Start an engine or download a model, then refresh.");
+      return;
+    }
+    options($("provider"),sources.map((s,i)=>[String(i),s.name]));
+    $("provider").selectedIndex=Math.max(0,sources.findIndex(s=>s.selected || (s.provider===state.current.provider && (!s.url || s.url===state.current.base_url))));
+    providerChanged();
+  }
+  async function apply(){
+    if(saving || $("apply").disabled) return;
+    const off=mode==="off";
+    if(!off && !chosen?.models.has($("model").value)) return;
+    const body=off?{action:"off"}:{action:"select",provider:chosen.provider,model:$("model").value,base_url:chosen.url};
+    ++turn; saving=true;
+    pop.querySelectorAll("button,select").forEach(el=>el.disabled=true);
+    note(off?"Pausing AI…":"Applying model…");
+    try {
+      const result=await api(control,body);
+      document.documentElement.classList.toggle("xe-paused",off);
+      pill(quick);
+      close();
+      showToast(result.warning || result.message || "Saved.");
+
+      window.XodEngine?.refresh();
+      if(typeof loadConfig==="function") Promise.resolve(loadConfig()).catch(()=>{});
+      loadModelSwitcher();
+    }catch(err){
+      pop.querySelectorAll("button,select").forEach(el=>el.disabled=false);
+      note(err.message,true);
+    }finally{saving=false;}
+  }
+  function close(){
+    ++turn;
+    pop.classList.add("hidden");trigger?.setAttribute("aria-expanded","false");
+  }
+  async function open(){
+    if(!pop || saving) return;
+    const ticket=++turn;
+    pop.classList.remove("hidden");trigger?.setAttribute("aria-expanded","true");
+    pop.innerHTML='<div class="cp" role="status">Checking connections…</div>';
+    try{
+      const [s,r]=await Promise.all([api(control),api("/api/models/quick")]);
+      if(ticket!==turn || !visible())return;
+      state=s; quick=r; modelSwitcher=r;
+
+      const uk=s.providers.find(p=>p.provider==="underkeel");
+      if(uk && s.installed && s.local_allowed!==false && !(r.choices||[]).some(c=>c.provider==="underkeel" && !c.missing)){
+        api("/api/inference/underkeel/models").then(data=>{
+          if(state!==s || !visible())return;
+          uk.downloads=data.models || [];
+          if(mode==="local" && !saving && !chosen && uk.downloads.length)pick("local");
+          else if(mode==="local" && chosen && uk.downloads.length && !sources.some(g=>g.provider==="underkeel")){
+            const group=choices().find(g=>g.provider==="underkeel");
+            if(group){$("provider").add(new Option(group.name,String(sources.length)));sources.push(group);}
+          }
+        }).catch(()=>{});
+      }
+      document.documentElement.classList.toggle("xe-paused",s.paused);
+      _syncTopBrainPill(r);
+      const current=(r.choices||[]).find(c=>c.current && !c.missing);
+      const configured=s.providers.find(p=>p.provider===s.current.provider);
+      const active=s.paused?"off":(current?cloud(current):configured?.mode==="cloud")?"cloud":"local";
+      pop.innerHTML='<div class="cp"><div class="cp-title"><strong>AI connection</strong><button data-pick="refresh">Refresh</button></div>'+
+        '<div class="cp-modes" role="group" aria-label="AI connection">'+
+        ["Cloud","Off","Local"].map(n=>'<button data-mode="'+n.toLowerCase()+'">'+n+'</button>').join("")+'</div>'+
+        '<div data-pick="fields"><label><span data-pick="source"></span><select data-pick="provider"></select></label><label>Model<select data-pick="model"></select></label></div>'+
+        '<p data-pick="note" role="status"></p><button data-pick="apply"></button>'+
+        '<div class="cp-links"><button data-pick="models">Manage models</button><button data-pick="settings">Keys &amp; providers</button></div></div>';
+      pop.querySelectorAll("[data-mode]").forEach(b=>b.onclick=()=>pick(b.dataset.mode));
+      $("provider").onchange=providerChanged;
+      $("apply").onclick=apply;
+      $("refresh").onclick=open;
+      $("models").onclick=()=>{close();window.openModelsPanel?.();};
+      $("settings").onclick=()=>{close();openSettingsModal();};
+      pick(active);
+    } catch(error){
+      if(ticket!==turn)return;
+      pop.innerHTML='<div class="cp">Couldn’t check connections. <button data-pick="retry">Retry</button></div>';
+      $("retry").onclick=open;
+    }
+  }
+  if(pop){
+    pop.addEventListener("keydown",ev=>{if(ev.key==="Escape"){ev.stopPropagation();close();trigger?.focus();}});
+    new MutationObserver(()=>pill(modelSwitcher)).observe(document.documentElement,{attributes:true,attributeFilter:["class"]});
+  }
+  return {open,close,pill,visible};
+})();
+
+
+function toggleTopModelDeck(ev) {
+  ev?.stopPropagation();
+  if(connectionPicker.visible())connectionPicker.close();
+  else connectionPicker.open();
 }
 
 document.addEventListener("click", (e) => {
   const pop = document.getElementById("topModelDeckPopover");
   const wrap = document.getElementById("topBrainWrap");
   if (pop && !pop.classList.contains("hidden") && wrap && !wrap.contains(e.target)) {
-    pop.classList.add("hidden");
+    connectionPicker.close();
   }
 });
 
@@ -246,7 +460,6 @@ if (document.readyState === "loading") {
 
 async function loadModelSwitcher() {
   const containers = [
-    document.getElementById("topModelDeckPopover"),
     document.getElementById("modelSwitcherPanel"),
   ].filter(Boolean);
   if (!modelSwitcher) {
@@ -258,6 +471,7 @@ async function loadModelSwitcher() {
     const res = await fetch("/api/models/quick", { signal: ctrl.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     modelSwitcher = await res.json();
+
   } catch (e) {
     if (!modelSwitcher) {
       containers.forEach((p) => {
@@ -427,7 +641,6 @@ function renderModelSwitcher(keepFocus = false) {
   const r = modelSwitcher;
   _syncTopBrainPill(r);
   const targets = [
-    document.getElementById("topModelDeckPopover"),
     document.getElementById("modelSwitcherPanel"),
   ].filter((el) => el && !el.classList.contains("hidden"));
   if (!targets.length || !r) return;
@@ -805,6 +1018,7 @@ document.addEventListener("click", (e) => {
 const _origSyncTopBrainPill = _syncTopBrainPill;
 _syncTopBrainPill = function (r) {
   _origSyncTopBrainPill(r);
+  connectionPicker.pill(r);
   syncComposerModelPill(r);
 };
 

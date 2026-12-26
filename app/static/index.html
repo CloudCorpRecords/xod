@@ -64,6 +64,7 @@
   <link rel="stylesheet" href="/static/css/engine_control.css?v=1">
   <link rel="stylesheet" href="/static/css/style.css?v=moonlit75">
   <link rel="stylesheet" href="/static/css/whimsy.css?v=moonlit86">
+  <link rel="stylesheet" href="/static/css/connection_picker.css?v=pick3">
 </head>
 <body class="bg-surface-900 text-zinc-100 flex flex-col h-screen overflow-hidden font-sans antialiased selection:bg-brand-600 selection:text-white relative">
   <!-- ============================================================== -->
@@ -194,7 +195,7 @@
     <!-- Top Bar Active/Loaded Model Pill (no overflow-hidden so dropdown popover is never clipped) -->
     <div class="flex-1 flex items-center justify-center gap-1.5 min-w-0 px-1">
       <div class="relative min-w-0 max-w-full" id="topBrainWrap">
-        <button id="topBrainBtn" onclick="toggleTopModelDeck(event)" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-surface-800/90 hover:bg-surface-700 border border-white/[0.08] text-[12px] transition-colors max-w-full w-auto overflow-hidden whitespace-nowrap" title="Active AI model — click to switch">
+        <button id="topBrainBtn" aria-controls="topModelDeckPopover" aria-expanded="false" onclick="toggleTopModelDeck(event)" class="flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-surface-800/90 hover:bg-surface-700 border border-white/[0.08] text-[12px] transition-colors max-w-full w-auto overflow-hidden whitespace-nowrap" title="Active AI model — click to switch">
           <span id="topBrainDot" class="size-2 rounded-full bg-zinc-500 shrink-0"></span>
           <span id="topBrainLabel" class="truncate text-zinc-200 font-medium min-w-0">Checking…</span>
           <span id="topBrainRuntime" class="hidden 2xl:inline-block text-[10px] px-1.5 py-0.5 rounded bg-white/[0.07] text-zinc-300 shrink-0"></span>
@@ -5049,7 +5050,7 @@
   <script src="/static/js/agent_setup.js?v=moonlit75"></script>
   <script src="/static/js/scorecard.js?v=moonlit75"></script>
   <script src="/static/js/abilities.js?v=moonlit75"></script>
-  <script src="/static/js/model_switcher.js?v=engines1"></script>
+  <script src="/static/js/model_switcher.js?v=pick3"></script>
   <script src="/static/js/resources.js?v=1"></script>
   <script src="/static/js/onepassword.js?v=moonlit76"></script>
   <script src="/static/js/surfaces.js?v=engines1"></script>
