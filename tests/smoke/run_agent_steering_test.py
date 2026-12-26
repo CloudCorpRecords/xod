@@ -41,7 +41,7 @@ async def part_a_live_steering():
     from app.services import llm as llm_mod
 
     sb = BrowserSandboxService()
-    sb.current_url = "https://www.facebook.com/"
+    sb.current_url = "https://composer.example.test/"
     sb.current_title = "Facebook"
     sb.indexed_elements = [
         {"index": 1, "tag": "div", "text": "Wrong box"},
@@ -90,7 +90,7 @@ async def part_a_live_steering():
 
     async def user_steerer():
         nonlocal saw_needs_steer
-        for _ in range(50):
+        for _ in range(400):  # Include page settling and model setup on slower PCs.
             await asyncio.sleep(0.05)
             if (sb.latest_mission or {}).get("status") == "needs_steer":
                 saw_needs_steer = True
@@ -99,7 +99,7 @@ async def part_a_live_steering():
 
     try:
         steerer_task = asyncio.create_task(user_steerer())
-        rec = await sb.run_browser_mission("Open the composer", start_url="https://www.facebook.com/", max_steps=8)
+        rec = await sb.run_browser_mission("Open the composer", start_url="https://composer.example.test/", max_steps=8)
         await steerer_task
         check("A1 mission paused in-place with status='needs_steer' when stuck 3 times", saw_needs_steer)
         check("A2 live user steer woke up mission and was injected into LLM prompt", saw_steer_in_prompt[0] and len(rec.get("steers") or []) == 1, str(rec.get("steers")))

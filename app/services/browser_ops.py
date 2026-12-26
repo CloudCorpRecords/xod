@@ -604,7 +604,7 @@ _NAMED_CHROME_PROFILE_RE = re.compile(
 _NAMED_CHROME_RE = re.compile(
     r"\b(?:open|launch|in|inside|using|use|through|via|with) (?:the )?(?:google )?chrome\b(?!\s+(?:web store|store|settings|extensions|devtools))", re.I)
 _NAMED_APP_RE = re.compile(
-    r"\b(?:open|launch|use|using|in|inside|switch to) (?:the |my )?(safari|firefox|brave|opera|chromium|microsoft edge|arc)\b"
+    r"\b(?:open|launch|use|using|in|inside|switch to) (?:the |my )?(safari|firefox|brave|opera|chromium|(?:microsoft )?edge|arc)\b"
     r"|\bmy (safari|firefox|brave|opera|chromium)\b"
     r"|\b(safari|firefox|brave)\b[^.\n]{0,60}\bsigned in\b", re.I)
 _NAMED_PROFILE_RE = re.compile(r"\bmy (?:regular |main |primary )?browser profile\b", re.I)
@@ -616,6 +616,8 @@ def named_surface(query: str) -> Optional[str]:
     q = query or ""
     if not q.strip() or _NAMED_QUESTION_RE.match(q) or _NAMED_EXCLUDE_RE.search(q):
         return None
+    if re.search(r"\b(?:in|use|using|open|launch|via|with|through|switch to) (?:my |the )?default browser\b", q, re.I):
+        return "your default browser"
     m = _NAMED_SESSION_RE.search(q)
     if m:
         svc = m.group(1) or m.group(2)
@@ -638,7 +640,7 @@ def named_surface(query: str) -> Optional[str]:
     m = _NAMED_APP_RE.search(q)
     if m:
         app = (m.group(1) or m.group(2) or m.group(3)).title()
-        return "Microsoft Edge" if app == "Microsoft Edge" else app
+        return "Microsoft Edge" if app in ("Edge", "Microsoft Edge") else app
     if _NAMED_PROFILE_RE.search(q):
         return "your browser profile"
     return None

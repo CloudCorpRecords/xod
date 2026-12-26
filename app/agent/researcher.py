@@ -2815,53 +2815,13 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
 
-        # When "Prefer my signed-in Chrome tabs" is enabled and desktop control is ready,
-        # route logged-in personal/social sites (Facebook, Instagram, X, LinkedIn, Gmail, etc.)
-        # directly to the user's real signed-in Google Chrome instead of a blank Playwright profile
-        # that would needlessly ask for passwords.
+        from app.services.browser_choice import goal_site, needs_session
         prefer_chrome = get_setting("prefer_live_chrome", "1") != "0"
-        explicit_chrome = bool(re.search(
-            r"\b(google chrome|my chrome|in chrome|open chrome|already logged in|already signed in)\b",
-            f"{goal} {start_url or ''}",
-            re.IGNORECASE,
-        ))
-        signed_in_target = explicit_chrome or bool(re.search(
-            r"\b(facebook|instagram|linkedin|twitter|x\.com|gmail|threads|tiktok|logged in)\b",
-            f"{goal} {start_url or ''}",
-            re.IGNORECASE,
-        ))
-        if prefer_chrome and signed_in_target and not resuming:
-            # SOTA Tier 1: Try direct CDP adoption on the user's real signed-in Chrome first.
-            # Direct CDP gives exact DOM/ARIA/Shadow-DOM + before->after DOM diffs + instant tab reuse
-            # without fighting other agents for screen focus or guessing pixel coordinates.
-            adopted_cdp = False
-            try:
-                adopt = await sandbox.adopt_user_chrome()
-                if adopt.get("success"):
-                    adopted_cdp = True
-                    target_hint = start_url or self._guess_site_for_goal(goal)
-                    if target_hint:
-                        await sandbox.find_or_open_site_tab(target_hint, adopt_first=False)
-                        start_url = "current"
-            except Exception:
-                adopted_cdp = False
+        target_hint = start_url or goal_site(goal)
+        personal = needs_session(goal, target_hint)
+        explicit_private = bool(re.search(r"\b(sandbox|built[- ]in browser|public web|incognito|private window)\b", goal, re.I))
+        use_session = prefer_chrome and personal and not explicit_private and bool(target_hint)
 
-            # SOTA Tier 2: If Chrome has no CDP port, drive the real signed-in Chrome via screen control.
-            if not adopted_cdp:
-                try:
-                    from app.services import desktop
-                    if desktop.status().get("ready") or explicit_chrome:
-                        chrome_goal = f"Use Google Chrome (where the user is already signed in — do not ask for passwords unless Chrome itself shows a login screen). {goal}"
-                        if start_url:
-                            chrome_goal += f" Start at {start_url}."
-                        async for ev in self._stream_named_surface(chrome_goal, "Google Chrome"):
-                            yield ev
-                        return
-                except Exception:
-                    pass
-
-        if not resuming or allow_submit:
-            sandbox.pending_submit = None
 
         title = "Sending it" if allow_submit else ("Picking up where I left off" if resuming else "Doing it in the browser")
         yield {"type": "plan", "title": title, "steps": [
@@ -2898,6 +2858,32 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                    f"({_claim.get('reason') or 'held by another task'}), so I didn't start. Nothing was done; ask again in a moment."}
             return
 
+        # Changing the active browser or tab is itself a browser operation.
+        if not resuming and (start_url or "").lower() not in ("current", "__current__"):
+            if sandbox.claimed_tab_id:
+                _resources.release(_claim["claim_id"])
+                yield {"type": "content", "content": "The browser is pinned to another run. I left its tab alone."}
+                return
+            if use_session:
+                yield {"type": "status", "content": "Checking for a matching browser tab…"}
+                selection = await sandbox.find_or_open_site_tab(target_hint)
+                if not selection.get("success"):
+                    _resources.release(_claim["claim_id"])
+                    if selection.get("next_tool") == "desktop_task":
+                        desktop_goal = goal + (f" Start at {start_url}." if start_url else "")
+                        async for ev in self._stream_named_surface(desktop_goal, "your browser"):
+                            yield ev
+                    else:
+                        yield {"type": "content", "content": selection.get("error") or "Could not select the intended tab."}
+                    return
+                start_url = "current"
+                yield {"type": "status", "content": ("Reused your matching Chrome tab." if selection["reused_existing_tab"]
+                                                       else "Opened a separate Chrome tab.") + " Checking the page."}
+            elif sandbox.browser_mode == "user_chrome":
+                sandbox.detach_user_chrome()
+
+        if not resuming or allow_submit:
+            sandbox.pending_submit = None
         task = asyncio.create_task(sandbox.run_browser_mission(
             goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit
         ))
@@ -2936,18 +2922,19 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         # If the blank Playwright sandbox hit a login wall and the user prefers signed-in Chrome,
         # hand off to real Google Chrome instead of asking the user for passwords.
         if (
-            prefer_chrome
+            prefer_chrome and not explicit_private and not resuming and not allow_submit
+            and sandbox.browser_mode == "sandbox"
             and result.get("status") == "needs_input"
             and re.search(r"log\s*in|sign\s*in|password|credential", str(result.get("final_answer") or ""), re.IGNORECASE)
         ):
             try:
                 from app.services import desktop
                 if desktop.status().get("ready"):
-                    yield {"type": "status", "content": "Switching to your signed-in Google Chrome…"}
-                    chrome_goal = f"Use Google Chrome (where the user is already signed in — only ask for login if Chrome itself isn't signed in). {goal}"
+                    yield {"type": "status", "content": "Checking desktop browsers for an existing session…"}
+                    chrome_goal = f"Check desktop browsers for a matching tab. Verify the account first. {goal}"
                     if start_url:
                         chrome_goal += f" Start at {start_url}."
-                    async for ev in self._stream_named_surface(chrome_goal, "Google Chrome"):
+                    async for ev in self._stream_named_surface(chrome_goal, "your browser"):
                         yield ev
                     return
             except Exception:
@@ -3309,7 +3296,8 @@ TOOL ECOSYSTEM:
    - trustmrr_screen_deals: Screen live vetted acquisition deals. Args: {{"category": "..."}}
 
 4. Autonomous Browser & User's Signed-In Chrome:
-   - browser_find_tab: FIRST choice for Facebook, X, LinkedIn, Instagram, Gmail, or any site the user is already signed into on Chrome. Auto-adopts their real signed-in Chrome when available and switches straight to an already-open tab (or opens it there). Args: {{"site_or_url": "facebook|x|linkedin|instagram|gmail|https://..."}}
+   - browser_find_tab: For an existing Chrome session use the exact URL or site name. Inspect the selected page with browser_observe and verify the account. Follow next_tool when the connection is unavailable. For public research prefer web_search or web_scrape. For a specific desktop browser use desktop_task. Args: {{"site_or_url": "gmail"}}
+   - browser_run: Batch known steps on the selected page. Use wait, extract and assert to verify results. Observe again on failure. Never replay a submission. Args: {{"steps":[{{"action":"wait","target":"main"}},{{"action":"extract","name":"page"}}]}}
    - browser_adopt: Safely attach to the user's real signed-in Chrome over CDP (never hijacks other agents). Args: {{}}
    - browser_tabs: List, open, switch, close, or claim any browser tab by id, index, URL, or title. Args: {{"action": "list|new|switch|close", "target_url_contains": "..."}}
    - browser_navigate: Navigate to a webpage. Args: {{"url": "https://..."}}

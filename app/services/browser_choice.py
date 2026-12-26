@@ -1,0 +1,126 @@
+"""Browser routing helpers. Tab metadata is untrusted and never proves account identity."""
+import asyncio
+import json
+import os
+import re
+from urllib.parse import urlsplit
+
+SITES = {
+    "facebook": "www.facebook.com/", "x": "x.com/home", "linkedin": "www.linkedin.com/feed/",
+    "instagram": "www.instagram.com/", "threads": "www.threads.net/", "reddit": "www.reddit.com/",
+    "gmail": "mail.google.com/", "youtube": "www.youtube.com/", "github": "github.com/",
+    "drive": "drive.google.com/", "docs": "docs.google.com/", "calendar": "calendar.google.com/",
+    "outlook": "outlook.live.com/", "notion": "www.notion.so/", "slack": "app.slack.com/",
+    "tiktok": "www.tiktok.com/",
+}
+SITES.update(fb=SITES["facebook"], twitter=SITES["x"], ig=SITES["instagram"])
+
+
+def destination(raw):
+    raw = (raw or "").strip()
+    alias = SITES.get(raw.lower())
+    url = "https://" + alias if alias else raw if "://" in raw else "https://" + raw
+    p = urlsplit(url)
+    host = p.hostname or ""
+    if (p.scheme not in ("https", "http") or not host or p.username is not None
+            or "\\" in url or re.search(r"[\x00-\x20\x7f]", url) or "%" in host
+            or ("." not in host and ":" not in host and host != "localhost")
+            or p.port == 0):
+        raise ValueError("Use an HTTP(S) URL, domain or known site name.")
+    return url, bool(alias or ("://" not in raw and not p.path and not p.query and not p.fragment))
+
+
+def score(target, candidate):
+    url, site = target
+    a = urlsplit(url)
+    try:
+        b = urlsplit(candidate or "")
+        if b.username is not None or a.scheme != b.scheme or a.port != b.port or "\\" in candidate:
+            return 0
+        if a.hostname != b.hostname:
+            if not site or a.hostname.removeprefix("www.") != (b.hostname or "").removeprefix("www."):
+                return 0
+        if (a.path or "/", a.query, a.fragment) == (b.path or "/", b.query, b.fragment):
+            return 2
+        return int(site)
+    except (ValueError, TypeError):
+        return 0
+
+
+def best_tabs(target, tabs, excluded=()):
+    ranked = [(score(target, t.get("url")), t) for t in tabs
+              if t.get("type") == "page" and t.get("id") and t["id"] not in excluded]
+    top = max((n for n, _ in ranked), default=0)
+    return top, [t for n, t in ranked if n == top and n]
+
+
+def goal_site(goal):
+    link = re.search(r"https?://[^\s<>]+", goal, re.I)
+    if link:
+        return link.group().rstrip(").,;!?'\"]")
+    domain = re.search(r"\b(?:[\w-]+\.)+(?:com|io|ai|co|org|net|dev|app|so)\b(?:/[^\s<>]*)?", goal, re.I)
+    if domain:
+        return domain.group().rstrip(").,;!?'\"]")
+    m = re.search(r"\b(google (?:drive|calendar|docs)|gmail|facebook|instagram|linkedin|twitter|threads|reddit|youtube|github|outlook|notion|slack|tiktok)\b", goal, re.I)
+    return m.group().lower().split()[-1] if m else ""
+
+
+def needs_session(goal, target):
+    """Prefer isolated browsing for public reading, even after an account task."""
+    from app.services.surface_policy import policy_for_url
+    if not target:
+        return False
+    try:
+        policy = policy_for_url(destination(target)[0]) or {}
+    except ValueError:
+        return False
+    if policy.get("allowed_browser") == "user_chrome" or policy.get("never_login"):
+        return True
+    return bool(re.search(
+        r"\b(inbox|signed[- ]in|logged[- ]in|account|dashboard|profile|post (?:to|on)|send|gmail|"
+        r"my (?:[\w.-]+ ){0,2}(?:mail|messages?|orders?|calendar|drive|docs|projects?|repos?|issues?|"
+        r"notifications?|github|linkedin|instagram|outlook|slack|notion|subscriptions?|bookmarks?))\b",
+        goal, re.I))
+
+
+def ports(sandbox_port):
+    configured = os.getenv("XOD_USER_CHROME_PORT", "")
+    candidates = [int(configured)] if configured.isdigit() and 0 < int(configured) < 65536 else []
+    candidates.extend(range(9222, 9227))
+    try:
+        import psutil
+        candidates.extend(c.laddr.port for c in psutil.net_connections(kind="tcp")
+                          if c.status == psutil.CONN_LISTEN and c.laddr and c.laddr.ip in ("127.0.0.1", "::1")
+                          and 9220 <= c.laddr.port <= 9299)
+    except Exception:
+        pass
+    return [p for p in dict.fromkeys(candidates) if p != sandbox_port]
+
+
+async def choose_chrome(sb, target):
+    """Compare all pages (identity previews truncate both URLs and tab lists)."""
+    async def inspect(port):
+        try:
+            info = await sb.identify_chrome(port)
+            exe = (info.get("exe") or "").replace("\\", "/").split("/")[-1].lower()
+            if (info.get("kind") != "user_chrome" or not info.get("pid")
+                    or exe not in ("chrome", "chrome.exe", "google chrome", "google chrome.app", "google-chrome")):
+                return None
+            tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1.5))
+            rank, _ = best_tabs(target, tabs, sb.reader_tabs)
+            return rank, port
+        except Exception:
+            return None
+
+    candidates = await asyncio.to_thread(ports, sb.sandbox_port)
+    results = [r for r in await asyncio.gather(*(inspect(p) for p in candidates)) if r]
+    if not results:
+        return None
+    rank = max(results)[0]
+    best = [p for n, p in results if n == rank]
+    configured = os.getenv("XOD_USER_CHROME_PORT", "")
+    if configured.isdigit() and int(configured) in best:
+        return int(configured)
+    if len(best) > 1:
+        raise ValueError("Multiple Chrome profiles match. Select a profile in the desktop browser first.")
+    return best[0]

@@ -1543,8 +1543,22 @@ TOOL_DEFINITIONS = [
     {
         "type": "function",
         "function": {
+            "name": "browser_run",
+            "description": "Check the selected tab in one call. Ordered wait (target CSS), scroll, extract (name) and assert (expect selector/text_contains/title_contains/url_contains) steps. Stops at the first failure. Use browser_observe to recover.",
+            "parameters": {"type": "object", "properties": {
+                "steps": {"type": "array", "minItems": 1, "maxItems": 12, "items": {"type": "object",
+                    "properties": {"action": {"type": "string", "enum": ["wait", "scroll", "extract", "assert"]},
+                                   "target": {"type": "string"}, "direction": {"type": "string"},
+                                   "name": {"type": "string"}, "expect": {"type": "object", "properties": {
+                                       k: {"type": "string"} for k in ("selector", "text_contains", "title_contains", "url_contains")}}},
+                    "required": ["action"]}}}, "required": ["steps"]}
+        }
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "browser_find_tab",
-            "description": "Automatically adopts the user's real signed-in Chrome when available and switches straight to an already-open tab for a site (e.g. 'facebook', 'x', 'linkedin', 'instagram', 'gmail', or any domain/URL), or opens a new tab there. Use this FIRST before posting on socials or acting in an already-logged-in session.",
+            "description": "Find the matching desktop Chrome session and reuse the intended page or open a separate tab. Set adopt_first=false to stay in the current browser. Check account identity with browser_observe before acting.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -5076,6 +5090,32 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
                 max_steps=arguments.get("max_steps", 25)
             )
 
+        elif name == "browser_run":
+            from app.services.browser_run import run_browser_steps
+            steps = arguments.get("steps")
+            if not isinstance(steps, list) or not 1 <= len(steps) <= 12:
+                return {"success": False, "error": "Provide 1 to 12 checks."}
+            checks = []
+            for step in steps:
+                if not isinstance(step, dict) or step.get("action") not in ("wait", "scroll", "extract", "assert"):
+                    return {"success": False, "error": "Use wait, scroll, extract or assert."}
+                check = {k: step[k] for k in ("action", "target", "direction", "name") if isinstance(step.get(k), str)}
+                if step["action"] == "assert":
+                    expect = step.get("expect")
+                    if not isinstance(expect, dict) or not expect or any(
+                            k not in ("selector", "text_contains", "title_contains", "url_contains")
+                            or not isinstance(v, str) or not v for k, v in expect.items()):
+                        return {"success": False, "error": "Specify a selector or text, title or URL expectation."}
+                    check["expect"] = expect
+                checks.append(check)
+            if browser_sandbox_service.claimed_tab_id or not browser_sandbox_service.active_tab_id:
+                return {"success": False, "error": "Select a free tab first.", "next_tool": "browser_find_tab"}
+            result = await run_browser_steps(browser_sandbox_service, checks, max_recoveries=1)
+            result["success"] = result.get("status") == "completed"
+            if not result["success"]:
+                result["next_tool"] = "browser_observe"
+            return result
+
         elif name == "browser_find_tab":
             return await browser_sandbox_service.find_or_open_site_tab(
                 site_or_url=arguments["site_or_url"],
@@ -5993,7 +6033,7 @@ def _select_builtin_tools(query: str, persona: str = "ultimate_researcher", max_
         "post on", "post to", "drag", "dropdown", "steer", "parallel",
     ]):
         affinities.extend([
-            "browser_find_tab", "browser_adopt", "browser_detach", "browser_tabs",
+            "browser_find_tab", "browser_run", "browser_adopt", "browser_detach", "browser_tabs",
             "browser_observe", "browser_interact", "browser_select", "browser_drag",
             "browser_extract_data", "browser_fill_form", "browser_smart_inspect",
             "browser_dismiss_overlays", "browser_unstuck", "browser_restart",

@@ -250,7 +250,7 @@ def _win_display() -> Dict[str, float]:
 
 _WIN_APP_NAMES = {"chrome.exe": "Google Chrome", "msedge.exe": "Microsoft Edge", "explorer.exe": "File Explorer",
                   "windowsterminal.exe": "Windows Terminal", "wt.exe": "Windows Terminal", "notepad.exe": "Notepad",
-                  "xod.exe": "Xod", "code.exe": "Visual Studio Code", "firefox.exe": "Firefox",
+                  "xod.exe": "Xod", "code.exe": "Visual Studio Code", "firefox.exe": "Firefox", "brave.exe": "Brave", "opera.exe": "Opera",
                   "powershell.exe": "PowerShell", "pwsh.exe": "PowerShell", "cmd.exe": "Command Prompt",
                   "systemsettings.exe": "Settings", "winword.exe": "Word", "excel.exe": "Excel",
                   "powerpnt.exe": "PowerPoint", "outlook.exe": "Outlook", "teams.exe": "Teams", "slack.exe": "Slack",
@@ -505,12 +505,12 @@ def _win_uia_prop(el, prop_id: int):
             pass
 
 
-def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0) -> Tuple[List[Dict[str, Any]], List[str]]:
     # The front window's controls from UI Automation, in the same shape elements() returns on a Mac.
     # Any failure degrades to no controls: the screenshot and window list still work.
     found: List[Dict[str, Any]] = []
     texts: List[str] = []
-    hwnd = _win_hwnd_for_app(app)
+    hwnd = tabs_hwnd or _win_hwnd_for_app(app)
     if not hwnd:
         return found, texts
     uia = walker = root = None
@@ -538,12 +538,14 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0) -> 
                 continue
             rect = _win_uia_prop(el, 30001)                          # BoundingRectangle
             ctype = _win_uia_prop(el, 30003)                         # ControlType
+            if tabs_hwnd and ctype == 50030:  # Do not search page content for browser tabs.
+                continue
             name = _win_uia_prop(el, 30005) or ""
             name = re.sub(r"\s+", " ", str(name).strip())[:80]
             frame = None
             if isinstance(rect, list) and len(rect) == 4 and rect[2] > 1 and rect[3] > 1:
                 frame = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
-            if frame is not None:
+            if frame is not None and (not tabs_hwnd or ctype == 50017):
                 if ctype in WIN_TEXT_TYPES:
                     value = _win_uia_prop(el, 30045)                 # Value pattern value
                     text = name or (str(value).strip()[:300] if ctype == 50030 and value else "")
@@ -633,6 +635,7 @@ def _win_focused_is_password() -> bool:
 
 _WIN_APP_EXES = {"notepad": "notepad.exe", "calculator": "calc.exe", "paint": "mspaint.exe",
                  "file explorer": "explorer.exe", "explorer": "explorer.exe", "google chrome": "chrome.exe",
+                 "firefox": "firefox.exe", "brave": "brave.exe", "opera": "opera.exe",
                  "chrome": "chrome.exe", "microsoft edge": "msedge.exe", "edge": "msedge.exe",
                  "windows terminal": "wt.exe", "terminal": "wt.exe", "powershell": "powershell.exe",
                  "command prompt": "cmd.exe", "visual studio code": "code.exe", "word": "winword.exe",

@@ -689,16 +689,16 @@ _KNOWN_SITES = {
 
 
 def _guess_start_url(goal: str) -> str:
-    m = re.search(r"https?://\S+", goal)
-    if m:
-        return m.group(0).rstrip(").,:;!?'\"]>")      # "(http://site/page):" → http://site/page
-    m = re.search(r"\b([a-z0-9-]+\.(?:com|io|ai|co|org|net|dev|app))\b", goal, re.I)
-    if m:
-        return f"https://{m.group(1)}"
+    from app.services.browser_choice import goal_site, destination
+    site = goal_site(goal)
+    if site and ("." in site or "://" in site):
+        return destination(site)[0]
     low = goal.lower()
     for key, url in _KNOWN_SITES.items():
         if key in low:
             return url
+    if site:
+        return destination(site)[0]
     return f"https://html.duckduckgo.com/html/?q={urllib.parse.quote_plus(goal)}"
 
 
@@ -1074,6 +1074,9 @@ class BrowserSandboxService:
             kind = "xod_sandbox"
         elif any(m in udd_low for m in other_agent_markers) or is_headless:
             kind = "other_agent_chrome"
+        elif not proc_info.get("pid") or os.path.basename(proc_info.get("exe") or "").lower() not in (
+                "chrome", "chrome.exe", "google chrome", "google chrome.app", "google-chrome"):
+            kind = "unknown"
         else:
             kind = "user_chrome"
 
@@ -1083,7 +1086,8 @@ class BrowserSandboxService:
             "port": target_port,
             "kind": kind,
             "is_headless": is_headless,
-            "signed_in_profile": kind == "user_chrome" and not is_headless,
+            "signed_in_profile": kind == "user_chrome" and not is_headless,  # legacy profile type
+            "account_verified": False,
             "pid": proc_info.get("pid"),
             "exe": proc_info.get("exe") or "",
             "user_data_dir": udd,
@@ -1211,73 +1215,54 @@ class BrowserSandboxService:
         }
 
     async def find_or_open_site_tab(self, site_or_url: str, adopt_first: bool = True) -> Dict[str, Any]:
-        """Jumps straight to an already-open tab for a social/web site (e.g. facebook, x, linkedin,
-        gmail, or any domain/URL) — automatically adopting the user's real signed-in Chrome first
-        when available so Xod reuses their existing logged-in session instead of logging in again."""
-        raw = str(site_or_url or "").strip()
-        if not raw:
-            return {"success": False, "error": "site_or_url is required"}
-
-        site_aliases = {
-            "facebook": ("facebook.com", "https://www.facebook.com/"),
-            "fb": ("facebook.com", "https://www.facebook.com/"),
-            "x": ("x.com", "https://x.com/home"),
-            "twitter": ("x.com", "https://x.com/home"),
-            "linkedin": ("linkedin.com", "https://www.linkedin.com/feed/"),
-            "instagram": ("instagram.com", "https://www.instagram.com/"),
-            "ig": ("instagram.com", "https://www.instagram.com/"),
-            "threads": ("threads.net", "https://www.threads.net/"),
-            "reddit": ("reddit.com", "https://www.reddit.com/"),
-            "gmail": ("mail.google.com", "https://mail.google.com/"),
-            "youtube": ("youtube.com", "https://www.youtube.com/"),
-            "github": ("github.com", "https://github.com/"),
-        }
-        low = raw.lower()
-        if low in site_aliases:
-            domain, open_url = site_aliases[low]
-        elif "://" in raw:
-            parsed = urllib.parse.urlparse(raw)
-            domain = (parsed.netloc or "").lower().removeprefix("www.")
-            open_url = raw
-        else:
-            domain = low.removeprefix("www.").split("/")[0]
-            open_url = f"https://{raw}" if "." in raw else f"https://www.{raw}.com/"
-
-        adopted_now = False
-        if adopt_first and self.browser_mode != "user_chrome":
-            try:
-                adopt_res = await self.adopt_user_chrome()
-                adopted_now = bool(adopt_res.get("success"))
-            except Exception:
-                adopted_now = False
-
-        listed = await self.manage_tabs("list")
-        tabs = listed.get("tabs") or []
-        match = next(
-            (t for t in tabs if t.get("type") == "page" and domain and domain in (t.get("url") or "").lower()),
-            None,
-        )
-        if match:
-            sw = await self.manage_tabs("switch", target_id=match["id"])
-            return {
-                "success": bool(sw.get("success")),
-                "reused_existing_tab": True,
-                "adopted_now": adopted_now,
-                "browser_mode": self.browser_mode,
-                "tab_id": match["id"],
-                "url": match.get("url"),
-                "title": match.get("title"),
-            }
-        opened = await self.manage_tabs("new", url=open_url)
-        return {
-            "success": bool(opened.get("success")),
-            "reused_existing_tab": False,
-            "adopted_now": adopted_now,
-            "browser_mode": self.browser_mode,
-            "tab_id": opened.get("active_tab_id"),
-            "url": open_url,
-            "title": (opened.get("tab") or {}).get("title", ""),
-        }
+        """Select a site without navigating an unrelated tab or guessing a profile."""
+        from app.services.browser_choice import best_tabs, choose_chrome, destination
+        from app.services.surface_policy import check_browser_allowed
+        if self.claimed_tab_id:
+            return {"success": False, "error": "Browser has a pinned task. Wait for its release."}
+        try:
+            target = destination(site_or_url)
+            adopted = False
+            if adopt_first and self.browser_mode != "user_chrome":
+                port = await choose_chrome(self, target)
+                if port is None:
+                    return {"success": False, "error": "No verified desktop Chrome connection.",
+                            "next_tool": "desktop_task", "reason": "Use the requested desktop browser and verify the account."}
+                blocked = check_browser_allowed(target[0], "user_chrome")
+                if blocked:
+                    return {"success": False, "error": blocked}
+                result = await self.adopt_user_chrome(port=port)
+                if not result.get("success"):
+                    return {"success": False, "error": "Chrome changed during discovery. Inspect desktop windows again."}
+                adopted = True
+            blocked = check_browser_allowed(target[0], self.browser_mode)
+            if blocked:
+                return {"success": False, "error": blocked}
+            listed = await self.manage_tabs("list")
+            if not listed.get("success"):
+                return {"success": False, "error": listed.get("error") or "Could not list tabs."}
+            _, hits = best_tabs(target, listed.get("tabs", []), self.reader_tabs)
+            if len(hits) > 1:
+                return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
+                        "next_tool": "browser_tabs", "matches": [t["id"] for t in hits]}
+            if hits:
+                tab = hits[0]
+                blocked = check_browser_allowed(tab["url"], self.browser_mode)
+                if blocked:
+                    return {"success": False, "error": blocked}
+                result = await self.manage_tabs("switch", target_id=tab["id"])
+            else:
+                result = await self.manage_tabs("new", url=target[0])
+                tab = result.get("tab") or {}
+            if not result.get("success") or not tab.get("id") or self.active_tab_id != tab["id"]:
+                return {"success": False, "error": result.get("error") or "Tab selection failed. Recheck tabs."}
+            if hits and not best_tabs(target, [{"id": tab["id"], "type": "page", "url": self.current_url}])[0]:
+                return {"success": False, "error": "Tab changed during selection. Inspect again."}
+            return {"success": True, "reused_existing_tab": bool(hits), "adopted_now": adopted,
+                    "browser_mode": self.browser_mode, "tab_id": tab["id"], "url": self.current_url,
+                    "title": self.current_title, "next_tool": "browser_observe", "account_verified": False}
+        except (ValueError, RuntimeError, OSError) as exc:
+            return {"success": False, "error": str(exc), "next_tool": "desktop_task"}
 
     def set_workspace_path(self, path: Optional[str]):
         """Sets active workspace path for automated file downloads."""
@@ -1481,6 +1466,8 @@ class BrowserSandboxService:
                 if t.get("id") == self.active_tab_id and t.get("webSocketDebuggerUrl"):
                     return t["webSocketDebuggerUrl"]
 
+        if self.browser_mode == "user_chrome" and self.active_tab_id:
+            raise RuntimeError("Selected desktop tab disappeared. Select the intended tab again.")
         tabs = [t for t in tabs if t.get("id") not in self.reader_tabs]
         for t in tabs:
             if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
@@ -5353,7 +5340,7 @@ class BrowserSandboxService:
         # report, before anything is navigated or typed.
         from app.services import surface_policy as _sp
         identity_checked_hosts: set = set()
-        _policy_target = start_url or _guess_start_url(goal)
+        _policy_target = self.current_url if resume_here else (start_url or _guess_start_url(goal))
         if _policy_target:
             _blocked = _sp.check_browser_allowed(_policy_target, self.browser_mode)
             if _blocked:
@@ -5369,7 +5356,12 @@ class BrowserSandboxService:
             await self._wait_for_page_ready(timeout=4.0)
             history.append(f"0. (resumed on the page that was already open: {self.current_title} {self.current_url})")
         if target_nav_url:
-            nav = await self.navigate(target_nav_url)
+            if self.browser_mode == "user_chrome":
+                nav = await self.find_or_open_site_tab(target_nav_url, adopt_first=False)
+            else:
+                nav = await self.navigate(target_nav_url)
+            if not nav.get("success"):
+                return await finish("failed", nav.get("error") or "Could not open starting page.")
             await self._wait_for_page_ready()
             record("navigate", bool(nav.get("success")), f"Opened starting page {target_nav_url}", target_nav_url)
 

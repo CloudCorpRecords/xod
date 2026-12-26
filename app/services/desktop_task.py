@@ -60,6 +60,79 @@ Rules:
 Reply with only the JSON object."""
 
 
+WIN_BROWSERS = {"Google Chrome": "chrome.exe", "Microsoft Edge": "msedge.exe",
+                "Firefox": "firefox.exe", "Brave": "brave.exe", "Opera": "opera.exe", "Arc": "arc.exe"}
+
+
+def _default_windows_browser():
+    import winreg
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                            r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice") as key:
+            handler = winreg.QueryValueEx(key, "ProgId")[0].lower()
+    except OSError:
+        return ""
+    for prefix, app in (("chromehtml", "Google Chrome"), ("msedgehtm", "Microsoft Edge"),
+                        ("firefoxurl", "Firefox"), ("bravehtml", "Brave"), ("operastable", "Opera")):
+        if handler.startswith(prefix):
+            return app
+    return ""
+
+
+def _registered_browser(exe):
+    import os
+    import winreg
+    for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            path = winreg.QueryValue(root, "Software\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" + exe)
+            if os.path.isfile(os.path.expandvars(path.strip('"'))):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _windows_tab_hint(goal):
+    """Read only tab-strip labels. Return matching hints, never other tabs or page content."""
+    from app.services.browser_choice import goal_site, destination
+    from app.services.browser_ops import named_surface
+    target = goal_site(goal)
+    if not target:
+        return ""
+    try:
+        from urllib.parse import urlsplit
+        host = urlsplit(destination(target)[0]).hostname.removeprefix("www.")
+    except ValueError:
+        return ""
+    token = {"mail.google.com": "gmail", "docs.google.com": "google docs",
+             "drive.google.com": "google drive", "calendar.google.com": "google calendar",
+             "app.slack.com": "slack"}.get(host, host.split(".")[0])
+    if len(token) < 3:
+        return ""
+    requested = named_surface(goal)
+    if requested == "your default browser" and desktop.WIN:
+        requested = _default_windows_browser()
+    hits = []
+    deadline = time.monotonic() + 1.6
+    for win in desktop._win_windows_raw():
+        name = win.get("app")
+        if name not in WIN_BROWSERS or (requested in WIN_BROWSERS and name != requested):
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        labels, _ = desktop._win_elements(tabs_hwnd=win["_hwnd"], budget=min(.55, remaining))
+        for el in labels:
+            if el.get("role") == "TabItem" and re.search(r"\b" + re.escape(token) + r"\b", el.get("label", ""), re.I):
+                hits.append(name)
+    if not hits:
+        return ""
+    counts = ", ".join(f"{name} ({hits.count(name)})" for name in dict.fromkeys(hits))
+    return (f"\nPossible {host} tabs by title: {counts}. Respect the requested browser and profile. "
+            "Use open_app and inspect its TabItem controls. Verify the address and account before acting. "
+            "If several accounts fit, ask which to use.")
+
+
 def _available_browsers(windows: List[Dict[str, Any]]) -> List[str]:
     """Return available browsers on this computer, noting which are already open vs installed."""
     import os
@@ -85,9 +158,12 @@ def _available_browsers(windows: List[Dict[str, Any]]) -> List[str]:
             elif os.path.exists(path):
                 out.append(f"{name} (installed)")
     elif sys.platform == "win32":
-        for name in ("Google Chrome", "Microsoft Edge", "Brave", "Firefox", "Arc", "Opera"):
-            if any(name.lower() in a for a in open_apps):
+        import shutil
+        for name, exe in WIN_BROWSERS.items():
+            if name.lower() in open_apps or exe.lower() in open_apps:
                 out.append(f"{name} (open)")
+            elif shutil.which(exe) or _registered_browser(exe):
+                out.append(f"{name} (installed)")
     return out
 
 
@@ -203,6 +279,13 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
     history: List[str] = []
     sees = await vision.main_sees()
     helper = None if sees is not False else await vision.model()
+    tab_hint = ""
+    default_browser = _default_windows_browser() if desktop.WIN else ""
+    if desktop.WIN:
+        try:
+            tab_hint = await asyncio.wait_for(asyncio.to_thread(_windows_tab_hint, goal), timeout=2)
+        except Exception:
+            logger.debug("Desktop tab hints unavailable", exc_info=True)
     outcome: Dict[str, Any] = {}
     fail_counts: Dict[str, int] = {}
     last_failure = ""
@@ -288,6 +371,8 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
                       f"\n\nSTEP {step} of {max_steps}\nFRONT APP: {seen['app']}" + (" (a terminal: use read_terminal / send_terminal)" if seen["terminal"] else "") +
                       (f"\nAVAILABLE BROWSERS: {', '.join(browsers)}" if browsers else "") +
                       (f"\nCHROME OPEN TABS (reuse existing tabs instead of opening duplicates):\n" + "\n".join(f"  - {t}" for t in chrome_tabs) if chrome_tabs else "") +
+                      (f"\nWINDOWS DEFAULT HTTPS BROWSER: {default_browser}. Honor an explicit browser first." if default_browser else "") +
+                      (tab_hint if step <= 3 else "") +
                       delta_line +
                       f"\nWINDOWS: {json.dumps([{k: w[k] for k in ('app', 'title')} for w in seen['windows'][:18]])}\n"
                       f"SCREENSHOT SIZE: {seen['size'][0]}x{seen['size'][1]}\n"
