@@ -299,6 +299,12 @@ class AgenticResearcher:
         # "Find me FDE jobs", "only remote ones", "apply to 2 and 5": real openings from companies' own
         # job boards, and applications as tasks that stop for an OK before submitting.
         if not has_image and not has_document:
+            from app.services import application_reply
+            answer = await application_reply.consume(user_query)
+            if answer:
+                yield {"type": "content", "content": answer}
+                yield {"type": "done"}
+                return
             from app.agent import jobs as job_lane
             jd = job_lane.route(route_query, messages)
             if jd:

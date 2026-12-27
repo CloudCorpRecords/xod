@@ -15,7 +15,7 @@ _TTL = 3600
 # Run in an isolated world. Never return the raw page or field values. Repeat
 # the snapshot synchronously after the asynchronous hash, just before click.
 _CHECK = r"""
-async function(index, expected) {
+async function(index, expected, field) {
   const button = this;
   const selector = '[data-xod-idx="' + index + '"]';
   const snapshot = () => {
@@ -25,6 +25,14 @@ async function(index, expected) {
         button.closest('[hidden],[inert]') || !button.getClientRects().length ||
         getComputedStyle(button).visibility !== 'visible') return null;
     const controls = Array.from(document.querySelectorAll('input,select,textarea,[contenteditable]'));
+    if (field) {
+      const label = e => e.labels?.length === 1 ? e.labels[0].innerText.trim() : null;
+      if (!button.matches('input,textarea') || !['text','textarea'].includes(button.type) ||
+          button.readOnly || button.value || label(button) !== field.label ||
+          controls.filter(e => label(e) === field.label).length !== 1 ||
+          /password|one.time|credit.card|signature|ssn|social.security|secret|token|verification.code/i.test(
+            [field.label,button.name,button.placeholder,button.autocomplete,button.id].join(' '))) return null;
+    }
     if (controls.length > 300 || controls.some(e => e.type === 'file' && e.files.length)) return null;
     const values = controls.map(e => [e.tagName,e.type,e.id,e.name,e.value,e.checked,e.disabled,
       e.isContentEditable ? e.innerText : null, e.form?.id, e.getAttribute('form'),
@@ -35,7 +43,7 @@ async function(index, expected) {
     return JSON.stringify([location.href, document.title, text, values,
       button.tagName, button.id, button.name, button.type, button.value, button.innerText,
       button.getAttribute('aria-label'), button.getAttribute('role'), button.href,
-      button.formAction, button.formMethod, button.formTarget,
+      button.placeholder, button.autocomplete, button.formAction, button.formMethod, button.formTarget,
       form?.id, form?.action, form?.method, form?.target, form?.enctype]);
   };
   const before = snapshot();
@@ -45,13 +53,21 @@ async function(index, expected) {
   if (snapshot() !== before) return null;
   if (!expected) return hash;
   if (expected !== hash) return null;
+  if (field) {
+    if (!field.value || (button.maxLength >= 0 && field.value.length > button.maxLength)) return null;
+    button.value = field.value;
+    button.dispatchEvent(new Event('input', {bubbles:true}));
+    button.dispatchEvent(new Event('change', {bubbles:true}));
+    await new Promise(resolve => setTimeout(resolve, 150));
+    return button.isConnected && button.value === field.value && button.validity.valid;
+  }
   button.click();
   return true;
 }
 """
 
 
-async def _check(sb, index, expected=None):
+async def _check(sb, index, expected=None, *, field=None):
     async with sb._lock:
         ws_url = await sb._get_active_tab_ws_url()
         tab = sb.active_tab_id
@@ -74,7 +90,8 @@ async def _check(sb, index, expected=None):
             if expected and any(expected[k] != v for k, v in identity.items()):
                 return None
             result = await send("Runtime.callFunctionOn", objectId=obj, functionDeclaration=_CHECK,
-                                arguments=[{"value": index}, {"value": expected["hash"] if expected else None}],
+                                arguments=[{"value": index}, {"value": expected["hash"] if expected else None},
+                                           {"value": field}],
                                 awaitPromise=True, returnByValue=True)
             value = result["result"].get("value")
             if expected:

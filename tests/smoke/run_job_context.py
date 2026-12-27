@@ -51,7 +51,8 @@ class Form(BaseHTTPRequestHandler):
         <label>Location<input type="text" name="location"></label>
         <label>Years of experience<input type="number" name="years"></label>
         <label>Work authorization<input type="text" name="authorization"></label>
-        <button type="submit">Submit application</button></form>""")
+        """ + (b'<label>Earliest start date<textarea name="start"></textarea></label>' if "--multi" in sys.argv else b"")
+        + b'<button type="submit">Submit application</button></form>')
 
     def do_POST(self):
         posts.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
@@ -131,6 +132,36 @@ async def run():
                 response.raise_for_status()
                 result = sb.latest_mission
                 assert result, response.text[-400:]
+                if "--reply" in sys.argv:
+                    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+                    sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+                    assert getattr(sb, "application_question", None), result["final_answer"]
+                    from app.services import application_reply, activity
+                    pending = sb.application_question
+                    assert pending[0] == "chat:" + sid
+                    for text in ("yes", "submit it", "go ahead", "12345", "what does that mean?"):
+                        assert application_reply._answer(text, pending[3]) is None
+                    other = activity.origin.set("chat:" + second)
+                    try:
+                        assert await application_reply.consume('Use "wrong account"') is None
+                        assert sb.application_question is pending
+                    finally:
+                        activity.origin.reset(other)
+                    if "--change" in sys.argv:
+                        await sb.evaluate_js("const i=document.querySelector('[name=authorization]');i.replaceWith(i.cloneNode())")
+                    answer = "I am authorized to work in the United States."
+                    response = await client.post("/api/chat", json={"session_id":sid,
+                        "messages":[{"role":"user","content":answer}]})
+                    print("Reply", response.text[-480:])
+                    assert "memory_pending" not in response.text and answer not in response.text
+                    if "--multi" in sys.argv:
+                        assert "Earliest start date" in response.text
+                        response = await client.post("/api/chat", json={"session_id":sid,
+                            "messages":[{"role":"user","content":'Use "Two weeks after an offer"'}]})
+                        assert "memory_pending" not in response.text
+                    assert sb.application_question is None
+                    assert await application_reply.consume(answer) is None
+                    assert ("original field" if "--change" in sys.argv else "same draft") in response.text
         else:
             result = await sb.run_browser_mission(goal, start_url=url, max_steps=8)
         elements = (await sb.observe(max_results=20)).get("elements", [])
@@ -140,14 +171,17 @@ async def run():
             assert values == [""] * 5 and not posts and result["status"] == "needs_input"
             print("PASS withdrawal or declined plan blocked before first field")
             return
-        assert values == ["Riley Park", "riley@example.test", "Portland", "7", ""], values
+        last = answer if "--reply" in sys.argv and "--change" not in sys.argv else ""
+        if "--multi" in sys.argv:
+            assert [e.get("value") for e in elements if e["tag"] == "textarea"] == ["Two weeks after an offer"]
+        assert values == ["Riley Park", "riley@example.test", "Portland", "7", last], values
         assert len(decisions) == 1 and result["status"] == "needs_input" and not posts
         assert len(result["application_sources"]) == 4
         storage.add_message(second, "user", "My email is another@example.test")
         assert "email" not in job_context.collect({},goal)[0]
         user_memory.forget_all()
         assert not job_context.collect({},goal)[0]
-        print("PASS two chats plus saved memory, four verified Chrome fields, unknown answer blank, no submission")
+        print("PASS two chats plus saved memory, verified Chrome fields, no invented answers, no submission")
     finally:
         sb.close()
         server.shutdown()

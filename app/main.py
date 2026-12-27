@@ -2814,7 +2814,9 @@ async def chat_endpoint(request: ChatRequest):
         said = last_msg if isinstance(last_msg, str) else ""
         learn_wanted, learn_turn, local_model = False, None, True
         try:
-            learn_wanted = user_memory.worth_a_look(said) or bool(user_memory.FORGET_ALL_RE.match(said))
+            from app.services import application_reply
+            learn_wanted = (bool(user_memory.FORGET_ALL_RE.match(said)) or
+                            (user_memory.worth_a_look(said) and not application_reply.is_form_answer(said)))
             from app.services.llm import LOCAL_PROVIDERS as _LOCAL_PROVIDERS
             local_model = llm_service.get_endpoint_info().get("provider") in _LOCAL_PROVIDERS and not route.endpoint
             if learn_wanted and not local_model:

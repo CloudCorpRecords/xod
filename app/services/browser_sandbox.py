@@ -5265,6 +5265,7 @@ class BrowserSandboxService:
             self._mission_lock = asyncio.Lock()
         async with self._mission_lock:
             previous = self.latest_mission
+            self.application_question = None
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
@@ -6033,12 +6034,15 @@ class BrowserSandboxService:
                         messages = [{"role": "user", "content": choices[0]}]
                     elif re.search(r"\b(?:draft|leave (?:it )?open|do not submit|don.t submit)\b", goal, re.I):
                         labels = ", ".join(key.replace("_", " ") for _, key, _ in fields)
-                        questions = [(el.get("label") or "").strip() for el in elements
+                        questions = [((el.get("label") or "").strip(), el.get("index")) for el in elements
                                      if el.get("tag") in ("input", "textarea", "select")
                                      and not el.get("value") and not el.get("is_disabled")]
-                        question = next((q for q in questions if re.fullmatch(r"[\w ,?*()-]{2,80}", q)), "")
-                        followup = (f"What should I enter for “{question}”?" if question
-                                    else "Please review the draft.")
+                        from app.services import application_reply
+                        questions = [(q, i) for q, i in questions if re.fullmatch(r"[\w ,?*()-]{2,80}", q)]
+                        followup = await application_reply.stage(self, mission_record, questions)
+                        if not followup:
+                            followup = (f"Please review “{questions[0][0]}” on the draft." if questions
+                                        else "Please review the draft.")
                         return await finish("needs_input", f"I checked {labels} on the application. "
                                             f"{followup} Nothing was submitted.")
                     else:
