@@ -175,8 +175,8 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
         return None
     if _INSTALL_RE.search(match_q) or _DEV_RE.search(match_q):
         return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
-    from app.agent import reconciliation
-    if reconciliation.plan(q) or reconciliation.question(q):
+    from app.agent import crash_report, reconciliation
+    if reconciliation.plan(q) or reconciliation.question(q) or crash_report.question(q):
         return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
     from app.agent.tabular_evidence import lookup_question
     lookup = lookup_question(q)
@@ -1175,7 +1175,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     if comparison:
         query = goal
     elif kind == "computer":
-        comparison = reconciliation.question(query)
+        from app.agent import crash_report
+        comparison = reconciliation.question(query) or crash_report.question(query)
     team_note = ""
     try:
         from app.services import team
@@ -1371,7 +1372,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 review = comparison_review.review if comparison_review else recovery.review_export
                 await export.prepare(query, partial(review, llm_service.chat_completion))
                 if comparison_review and comparison_review.used:
-                    yield {"type": "status", "content": f"Cloud unavailable. Checked the comparison plan locally with {comparison_review.used['model']}."}
+                    yield {"type": "status", "content": f"Cloud unavailable. Checked the {comparison.review_label} locally with {comparison_review.used['model']}."}
                 if recovery.endpoint and not was_local and not export.error:
                     yield {"type": "status", "content": f"Cloud unavailable. Continuing locally with {recovery.endpoint['model']}."}
                 if run:
@@ -1382,7 +1383,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                          + f"Reopened {export.output} and verified the saved contents.")
                 if comparison:
                     comparison.offer_repair()
-                    proof = "Verified totals against two complete, unchanged input files."
+                    proof = comparison.proof
                 answer = export.error or export.summary(export.body)
                 verdict = {"done": export.verified, "proof": proof if export.verified else "",
                            "missing": export.error, "needs_person": bool(comparison and (comparison.needs_columns or comparison.repair))}

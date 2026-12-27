@@ -94,6 +94,7 @@ def _format(value):
 
 
 class Reconciliation(Export):
+    review_label = "comparison plan"
     refresh_on_change = False
 
     def bind(self, execute, workspace):
@@ -177,7 +178,7 @@ class Reconciliation(Export):
                        or [e.get("args") for e in r.get("evidence", []) if e.get("ok")
                            and e.get("tool") == "computer_read_file"] != [{"filepath": path}]
                        for r, path in zip(results, self.inputs))):
-            self.error = "Could not verify both workers' input files. No report written."
+            self.error = "Could not verify all workers' input files. No report written."
             return
         for path in self.inputs:
             self.observe("computer_read_file", path, self.reads[path])
@@ -236,7 +237,7 @@ class Reconciliation(Export):
         except Exception:
             self.error = "Model review was unavailable. No report written."
             return
-        self.error = "The model could not confirm the comparison plan. No report written."
+        self.error = f"The model could not confirm the {self.review_label}. No report written."
 
 
 _AMOUNTS = {"amount", "total", "amount_paid", "net_amount", "gross_amount"}
@@ -275,13 +276,45 @@ def question(query):
             return task
 
 
-class ComparisonQuestion(Reconciliation):
+class ReadOnlyQuestion(Reconciliation):
+    """Verified local reads and post-review checks with no write capability."""
+    needs_columns = False
+    repair = None
+    proof = "Verified totals against two complete, unchanged input files."
+    review_label = "comparison plan"
+
+    def offer_repair(self):
+        pass
+
+    def bind(self, execute, workspace):
+        scoped = super().bind(execute, workspace)
+
+        async def read(name, args):
+            if (self.error or name != "computer_read_file" or set(args) != {"filepath"}
+                    or args["filepath"] not in self.inputs):
+                return {"success": False, "error": "Only the named input files may be read."}
+            result = await scoped(name, args)
+            if isinstance(result, dict) and result.get("success") is False and not any(
+                    result.get(k) for k in ("refused", "needs_approval", "embedded_instructions")):
+                from app.agent.record_export import transient_read
+                if result.get("file_missing") is True or transient_read(result):
+                    self.unavailable = args["filepath"]
+            return result
+        return read
+
+    def calls(self, step):
+        return [] if self.error or self.verified else self.read_calls(step)
+
+    def observe(self, name, path, res):
+        super().observe(name, path, res)
+        self.verified = bool(self.body and not self.error and self.confirmed == set(self.inputs))
+
+
+class ComparisonQuestion(ReadOnlyQuestion):
     """Use the verified table pipeline without granting a write operation."""
     entity = ""
-    needs_columns = False
     expected_sources = None
     selection = ()
-    repair = None
     retained = None
 
     def offer_repair(self):
@@ -303,29 +336,6 @@ class ComparisonQuestion(Reconciliation):
 
     def fingerprints(self):
         return [hashlib.sha256(self.sources[path].encode()).hexdigest() for path in self.inputs]
-
-    def bind(self, execute, workspace):
-        scoped = super().bind(execute, workspace)
-
-        async def read(name, args):
-            if (self.error or name != "computer_read_file" or set(args) != {"filepath"}
-                    or args["filepath"] not in self.inputs):
-                return {"success": False, "error": "Only the two input files may be read."}
-            result = await scoped(name, args)
-            if isinstance(result, dict) and result.get("success") is False and not any(
-                    result.get(k) for k in ("refused", "needs_approval", "embedded_instructions")):
-                from app.agent.record_export import transient_read
-                if result.get("file_missing") is True or transient_read(result):
-                    self.unavailable = args["filepath"]
-            return result
-        return read
-
-    def calls(self, step):
-        return [] if self.error or self.verified else self.read_calls(step)
-
-    def observe(self, name, path, res):
-        super().observe(name, path, res)
-        self.verified = bool(self.body and not self.error and self.confirmed == set(self.inputs))
 
     async def prepare(self, goal, complete):
         try:

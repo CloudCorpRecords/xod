@@ -265,7 +265,10 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
     from app.agent.tools import TOOL_DEFINITIONS
     from app import platform_info
     tools = [d for d in TOOL_DEFINITIONS if d["function"]["name"] in worker.TOOLS]
-    lookup = _file_lookup(task)
+    # Only internal, tool-bound batches may read source files this way.
+    source_job = joint_read and re.fullmatch(
+        r"Read ([\w][\w.-]*\.(?:py|log|txt))\. Return the file for joint analysis\.", task, re.I)
+    lookup = bool(source_job) or _file_lookup(task)
     if lookup:
         tools = [d for d in tools if d["function"]["name"] in {
             "computer_read_file", "computer_list_directory", "computer_find_files", "locate_files"}]
@@ -296,7 +299,9 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
             e["new"] = False
         calls, content, err = [], "", ""
         offered = tools
-        direct = _direct_read(task) if lookup and len(log) == read_retries else None
+        direct = None
+        if lookup and len(log) == read_retries:
+            direct = source_job[1] if source_job else _direct_read(task)
         if lookup and not log and not direct:
             offered = [d for d in tools if d["function"]["name"] == "computer_read_file"]
         messages = convo + ([{"role": "user", "content": "(Note from Xod) " + " ".join(hints)}] if hints else [])
