@@ -1362,7 +1362,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     for step in range(max(0, step_limit)):
         if run:
             run.check()
-            convo[:] = run.fit(convo, tools)
+            # A verified comparison sends a separate compact work_check prompt.
+            # Its tool ledger is persisted, never sent for inference. Run.admit
+            # still fits every actual request including retries before dispatch.
+            if not comparison:
+                convo[:] = run.fit(convo, tools)
             run.sync(convo, log)
             run.state["steps"] += 1
             run.persist()

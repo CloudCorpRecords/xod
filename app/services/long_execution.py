@@ -1,4 +1,4 @@
-"""Opt-in cloud run budgets, checkpoint lifecycle and request admission.
+"""Opt-in local and cloud run budgets, checkpoint lifecycle and request admission.
 
 One context variable is inherited by fleet workers: retries and done-checks
 consume the SAME request/input allowance. Provider credentials are not copied
@@ -26,6 +26,7 @@ RANGES = {"context_tokens": (8192, 2_000_000), "output_tokens": (512, 16384),
           "safety_tokens": (1024, 32768), "max_steps": (1, 500),
           "max_requests": (1, 1000), "max_seconds": (10, 14400),
           "max_input_tokens": (8192, 50_000_000)}
+LOCAL = ("underkeel", "xod", "lm_studio", "ollama", "local")
 REMOTE = ("openai", "anthropic", "gemini", "groq", "fireworks", "openrouter", "custom")
 
 
@@ -57,10 +58,12 @@ def save(changes):
             raise ValueError(f"{key} must be an integer from {low} to {high}")
     if not isinstance(cfg["model"], str) or len(cfg["model"]) > 200:
         raise ValueError("Invalid model identifier")
-    if cfg["provider"] not in ("", *REMOTE):
-        raise ValueError("Long execution supports cloud providers only")
+    if cfg["provider"] not in ("", *REMOTE, *LOCAL):
+        raise ValueError("Unknown long execution provider")
+    if cfg["enabled"] and cfg["provider"] in LOCAL and not matches(cfg, endpoint()):
+        raise ValueError("Select this local model on this computer before configuring its limits")
     if cfg["enabled"] and (not cfg["model"].strip() or not cfg["provider"]):
-        raise ValueError("Select the exact cloud provider/model and supply its context limit")
+        raise ValueError("Select the exact provider/model and supply its context limit")
     if cfg["context_tokens"] and cfg["context_tokens"] <= cfg["output_tokens"] + cfg["safety_tokens"] + 2048:
         raise ValueError("Context must leave room for input, output and the safety reserve")
     set_setting("long_execution", json.dumps(cfg))
@@ -76,9 +79,12 @@ def endpoint():
 
 def matches(cfg, info):
     host = urlparse(info.get("base_url") or "").hostname or ""
-    return (info.get("provider") in REMOTE and
-            host not in ("localhost", "127.0.0.1", "::1", "0.0.0.0") and
-            (cfg["provider"], cfg["model"]) == (info.get("provider"), info.get("model")))
+    if (cfg["provider"], cfg["model"]) != (info.get("provider"), info.get("model")):
+        return False
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    if cfg["provider"] in LOCAL:
+        return loopback
+    return cfg["provider"] in REMOTE and not loopback and host not in ("", "0.0.0.0")
 
 
 def _workspace(decision):
@@ -199,7 +205,7 @@ class Run:
         from app.agent.long_context import groups
         groups(payload["messages"])
         if not matches(self.cfg, info):
-            raise Pause("The dispatched model differs from this run's configured cloud profile")
+            raise Pause("The dispatched model differs from this run's configured model profile")
         output = max(payload.get("max_tokens", 0), payload.get("max_completion_tokens", 0))
         if output > self.cfg["output_tokens"]:
             raise Pause("Provider retry requested more output than the configured reserve")
@@ -238,7 +244,7 @@ def managed(fn):
         run = None
         try:
             if not cfg["enabled"] or not matches(cfg, endpoint()):
-                raise Pause("Configure and enable long execution for this exact cloud model in Agent > Team")
+                raise Pause("Configure and enable long execution for this exact model in Agent > Team")
             # Own the checkpoint before inspecting it. A losing contender
             # must never persist a stale snapshot over the active run.
             run_id = decision.get("checkpoint_id") or uuid.uuid4().hex

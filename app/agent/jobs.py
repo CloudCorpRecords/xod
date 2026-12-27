@@ -47,6 +47,16 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     q = (query or "").strip()
     if not q or len(q) > 600 or re.search(r"https?://", q):
         return None                   # "apply to … <url>" is a browser task, not a search
+    launch = re.fullmatch(
+        r"(?:(?:please|can you|could you|go|ahead and|start|just) )*"
+        r"(?:(?:do|handle|prepare|fill out|start) (?:my |some |the )?job applications|"
+        r"apply (?:to|for) (?:some )?jobs)(?: for me)?"
+        r"(?:[ ,]+(?:using|use|from) (?:what you know (?:about me )?from )?(?:my|our|previous|earlier|other) "
+        r"(?:(?:previous|earlier|other|past) )?(?:chats|conversations))?[.!?]*", q, re.I)
+    targeted = re.fullmatch(r"(?:please |can you |go )*apply (?:to|for) (?:some )?"
+                            r"([a-z][a-z +#-]{2,55} (?:jobs|roles|positions)(?: (?:in|near) [a-z -]{2,35})?)(?: for me)?[.!?]*", q, re.I)
+    if launch or (targeted and not re.search(r"\b(?:not|never|except|without|or|and|don't)\b", q, re.I)):
+        return {"mode": "applications", "target": targeted[1] if targeted else ""}
     follow = _last_jobs_turn(messages) and job_hunt.last()
     if follow and DO_ALL_RE.search(q) and not re.search(r"\b\d{1,3}\b", q):
         return {"mode": "do_all"}
@@ -197,7 +207,17 @@ def _card(result: Dict[str, Any]) -> Dict[str, Any]:
 async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str, Any], execute_tool,
                  spoken: bool = False) -> AsyncGenerator[Dict[str, Any], None]:
     mode = decision["mode"]
-    if mode == "find":
+    original_request = query
+    if mode == "applications":
+        import asyncio
+        from app.services import job_context
+        target = decision.get("target") or await asyncio.to_thread(job_context.target, query)
+        if not target:
+            yield {"type": "content", "content": "What kind of job should I apply for? For example, say “Apply for remote Python developer jobs.”"}
+            yield {"type": "done"}
+            return
+        query = "Find " + target
+    if mode in ("find", "applications"):
         spec = job_hunt.understand(query)
         expanded = f" ({spec['acronym']})" if spec.get("acronym") else ""
         yield {"type": "plan", "title": f"Finding {spec['role']}{expanded} jobs", "steps": [
@@ -222,6 +242,28 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                "summary": f"{len(result['jobs'])} open roles at {result.get('companies', 0)} companies ({result.get('boards_checked', 0)} boards checked)",
                "data": {"success": True, "count": len(result["jobs"])}}
         yield {"type": "plan_step", "step_id": 3, "status": "completed"}
+        if mode == "applications" and result.get("jobs"):
+            # Ranking treats preferences as soft signals. For draft applications
+            # enforce the requested location, work arrangement and seniority.
+            score = job_hunt.title_matcher(spec["role"], spec.get("aliases", []))
+            chosen, seen = [], set()
+            for row in result["jobs"]:
+                link = row.get("apply_url") or row.get("url") or ""
+                if (not link.startswith("https://") or link in seen or row.get("practice") or score(row.get("title")) < .85
+                        or (spec.get("remote") and not row.get("remote"))
+                        or (spec.get("location") and spec["location"].casefold() not in (row.get("location") or "").casefold())
+                        or (spec.get("seniority") and spec["seniority"] not in row["title"].lower())):
+                    continue
+                seen.add(link)
+                chosen.append(row)
+                if len(chosen) == 3:
+                    break
+            if chosen:
+                yield _card(result)
+                yield {"type": "status", "content": f"Preparing {len(chosen)} matching drafts for review."}
+                async for ev in _do_all(result, selected=chosen, request=original_request):
+                    yield ev
+                return
         async for ev in _present(result, spoken, first=True):
             yield ev
         return
@@ -285,25 +327,40 @@ def _line(t: Dict[str, Any]) -> str:
     return f"- **{t['company']}**: {t['title']}" + (f"  \n  _\"{why[:150].rsplit(' ', 1)[0]}…\"_" if why else "")
 
 
-async def _do_all(result: Dict[str, Any]) -> AsyncGenerator[Dict[str, Any], None]:
+async def _do_all(result: Dict[str, Any], *, selected=None, request="") -> AsyncGenerator[Dict[str, Any], None]:
     """"Just do all": fill in the profile from the résumé, save it, and apply to the jobs waiting for it (or the list shown)."""
     jobs = result.get("jobs") or []
-    waiting = [j for j in jobs if j.get("id") in set(_pending)]
-    chosen = waiting or jobs[:10]
+    waiting = [] if selected is not None else [j for j in jobs if j.get("id") in set(_pending)]
+    chosen = selected if selected is not None else waiting or jobs[:10]
     yield {"type": "plan", "title": "Doing it all", "steps": [
         {"id": 1, "title": "Find your résumé and fill in your profile", "tools": ["job_profile"], "status": "in_progress"},
         {"id": 2, "title": f"Start {len(chosen)} application{'s' if len(chosen) != 1 else ''}", "tools": [], "status": "pending"}]}
     status = profile_status()
     r: Dict[str, Any] = {"fields": {}, "from": {}, "choices": []}
-    if not status["ready"] or not waiting:
+    if not status["ready"] or (not waiting and selected is None):
         yield {"type": "tool_call", "name": "job_profile", "args": {"from": "your résumé"}, "id": "jobs_fill"}
         r = await fill_profile(save=True)
+        extra = {}
+        if request:
+            from app.services import job_context
+            from app.services.browser_sandbox import load_user_profile
+            import asyncio
+            extra, sources = await asyncio.to_thread(job_context.collect, load_user_profile(), request)
+            if extra:
+                # A request to use past chats is not a request to permanently
+                # copy those details into the profile used by unrelated sites.
+                r["fields"].update(extra)
+                r["from"].update(sources)
+                r["note"] = "Found missing details for these applications in earlier chats."
         yield {"type": "tool_result", "name": "job_profile", "id": "jobs_fill", "summary": r.get("note") or "",
                "data": {"success": bool(r["fields"]), "filled": sorted(r["fields"])}}
         status = profile_status()
+        if extra:
+            missing = [k for k in status["missing"] if k not in extra]
+            status = {"ready": not missing, "missing": missing}
     yield {"type": "plan_step", "step_id": 1, "status": "completed" if status["ready"] else "failed"}
     if not status["ready"]:
-        yield {"type": "job_profile_needed", "missing": status["missing"], "ids": [j["id"] for j in chosen], "suggested": {},
+        yield {"type": "job_profile_needed", "missing": status["missing"], "ids": [j["id"] for j in chosen], "suggested": r["fields"] if request else {},
                "from": r["from"], "choices": r["choices"], "note": r.get("note")}
         yield {"type": "content", "content": f"{r.get('note') or ''} I still need {', '.join(NEED.get(m, m) for m in status['missing'])}, so I opened "
                                              "**your job profile** for that part. Everything else is filled in.\n\n" + MARK}
@@ -313,9 +370,10 @@ async def _do_all(result: Dict[str, Any]) -> AsyncGenerator[Dict[str, Any], None
         yield {"type": "content", "content": f"{r.get('note') or 'Your job profile is ready.'} Search for jobs and I'll apply.\n\n" + MARK}
         yield {"type": "done"}
         return
-    _pending.clear()
+    if selected is None:
+        _pending.clear()
     yield {"type": "status", "content": f"Writing answers for each job from your résumé…"}
-    tasks = await apply(chosen)
+    tasks = await apply(chosen, request=request) if request else await apply(chosen)
     yield {"type": "plan_step", "step_id": 2, "status": "completed"}
     lines = [(r["note"] if r["fields"] else "Your job profile was ready.") + " You can change it any time in **your job profile**.",
              f"\n**Started {len(tasks)} application{'s' if len(tasks) != 1 else ''}** in Tasks" + ("" if waiting else " (the top of the list)") + ":"]
@@ -327,18 +385,20 @@ async def _do_all(result: Dict[str, Any]) -> AsyncGenerator[Dict[str, Any], None
     yield {"type": "done"}
 
 
-async def apply(jobs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+async def apply(jobs: List[Dict[str, Any]], *, request="") -> List[Dict[str, Any]]:
     """One task per job (up to 10), each with answers written for that job first (services/job_tailor.py)."""
     from app.services import job_tailor
     from app.services.browser_sandbox import load_user_profile
     from app.services.task_queue import task_queue
+    from app.services import job_context
+    recall = " Use my earlier chats for missing application details." if job_context._CHAT.search(request) else ""
     jobs = jobs[:10]
     answers = await job_tailor.kits(jobs, load_user_profile())
     out = []
     for j, a in zip(jobs, answers):
         url = j.get("apply_url") or j.get("url")
         t = task_queue.create(f"Apply to the {j['title']} role at {j['company']}: {url} . Fill the application with my profile and upload my "
-                              f"résumé, answer questions from my profile, and stop for my OK before submitting." + job_tailor.for_request(j, a),
+                              f"résumé, answer questions from my profile, and stop for my OK before submitting." + recall + job_tailor.for_request(j, a),
                               title=f"Apply: {j['title'][:50]} at {j['company']}")
         out.append({"task_id": t["id"], "title": j["title"], "company": j["company"], "url": url,
                     "answers": a, "answers_file": job_tailor.save(j, a)})

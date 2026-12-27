@@ -202,17 +202,18 @@
       <input type="number" data-long="${key}" min="${min}" max="${max}" step="1"
         value="${esc(String(c[key] || fallback || ""))}" style="display:block;width:100%;padding:6px;background:transparent;border:1px solid #52525b;border-radius:6px"></label>`;
     return `<section style="margin-top:24px;border-top:1px solid #3f3f46;padding-top:16px">
-      <h3>Long-running cloud execution</h3>
-      <p class="xa-faint">Opt in for one exact cloud model. This can use many paid requests. Limits are user-configured, not provider-verified.
-      Token admission uses a conservative UTF-8 byte estimate including tools, not an exact tokenizer. No dollar-cost cap is implied.</p>
+      <h3>Long-running execution</h3>
+      <p class="xa-faint">Choose the active local model or a cloud model. Enter the context window your server supports.
+      Xod uses a conservative UTF-8 byte estimate including tools. Limits are user-configured and not provider-verified. Cloud requests may incur charges.
+      No dollar-cost cap is set by these limits.</p>
       <form data-long-form>
       <label class="xa-toggle"><input type="checkbox" data-long-enabled ${c.enabled ? "checked" : ""}> Enable for this provider and model</label>
       <label class="xa-sub">Provider <select data-long-provider>
-        <option value="">Choose a cloud provider</option>
-        ${["openai", "anthropic", "gemini", "groq", "fireworks", "openrouter", "custom"].map(p =>
+        <option value="">Choose a provider</option>
+        ${["underkeel", "ollama", "lm_studio", "local", "xod", "openai", "anthropic", "gemini", "groq", "fireworks", "openrouter", "custom"].map(p =>
           `<option value="${p}" ${c.provider === p ? "selected" : ""}>${p}</option>`).join("")}</select></label>
       <label class="xa-sub" style="display:block;margin-top:8px">Exact model ID
-        <input data-long-model maxlength="200" value="${esc(c.model || "")}" placeholder="Your configured cloud model ID"></label>
+        <input data-long-model maxlength="200" value="${esc(c.model || "")}" placeholder="Your configured model ID"></label>
       ${number("context_tokens", "Operating context ceiling, tokens (check provider support first)", 0, 8192, 2000000)}
       ${number("output_tokens", "Output reserve per request, tokens", 4096, 512, 16384)}
       ${number("safety_tokens", "Additional context safety reserve, tokens", 4096, 1024, 32768)}

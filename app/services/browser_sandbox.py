@@ -5376,6 +5376,14 @@ class BrowserSandboxService:
         self.latest_mission = mission_record
         self.pending_draft_export = None
         profile = load_user_profile()
+        from app.services import job_context
+        job_extra = {}
+        job_pending = []
+        job_layout = None
+        job_page = None
+        job_application = job_context.application(goal) and not allow_submit and not draft_turn
+        if job_application:
+            job_extra, _ = await asyncio.to_thread(job_context.collect, profile, goal)
         # AGE-115: page text this mission has actually read, kept so the
         # form-answer gate can ground values the mission itself harvested
         # from the user's own pages during this task (see _value_is_grounded).
@@ -5997,7 +6005,47 @@ class BrowserSandboxService:
             # a second copy of the same form and lose partially filled data.
             mail_form = bool(mail_request and not mail_phase and re.search(r"\bdraft\b", goal, re.I)
                              and not compact_local and not repair_plan and not llm_failures)
-            if ((compact_local or draft_turn or repair_plan or mail_form) and not plan
+            job_menu = False
+            job_eligible = (job_application and not mail_request and not page_traps and not walled and not plan
+                            and not self._mission_steers and not mission_record["steers"]
+                            and not self.pending_submit and not last_failed and not last_no_change)
+            job_eligible = job_eligible and self.current_url == _policy_target and self.current_url in goal
+            if job_page and (not job_eligible or observed_page != job_page):
+                return await finish("needs_input", "The application changed. Check the open draft before continuing.")
+            if job_eligible:
+                fields = job_context.entries(elements, {**profile, **job_extra})
+                layout = [(el["index"], key, value) for el, key, value in fields]
+                if job_layout is not None and job_layout != layout:
+                    return await finish("needs_input", "The application fields changed. Please review the draft.")
+                if fields:
+                    if job_page is None:
+                        job_page = observed_page
+                    if observed_page != job_page or any(
+                            el.get("value") and el["value"] != value for el, _, value in fields):
+                        return await finish("needs_input", "The application changed or has conflicting details. Please review it.")
+                    choices = job_context.menu(fields)
+                    if job_layout is not None and job_pending != (choices[1] if choices else []):
+                        return await finish("needs_input", "An entry changed since I checked it. Please review the draft.")
+                    if choices:
+                        job_menu = True
+                        if job_pending:
+                            plan = job_pending.pop(0)
+                        messages = [{"role": "user", "content": choices[0]}]
+                    elif re.search(r"\b(?:draft|leave (?:it )?open|do not submit|don.t submit)\b", goal, re.I):
+                        labels = ", ".join(key.replace("_", " ") for _, key, _ in fields)
+                        questions = [(el.get("label") or "").strip() for el in elements
+                                     if el.get("tag") in ("input", "textarea", "select")
+                                     and not el.get("value") and not el.get("is_disabled")]
+                        question = next((q for q in questions if re.fullmatch(r"[\w ,?*()-]{2,80}", q)), "")
+                        followup = (f"What should I enter for “{question}”?" if question
+                                    else "Please review the draft.")
+                        return await finish("needs_input", f"I checked {labels} on the application. "
+                                            f"{followup} Nothing was submitted.")
+                    else:
+                        # Continue the regular upload and review workflow after the contact fields.
+                        job_application = False
+                        job_page = None
+            if ((compact_local or draft_turn or repair_plan or mail_form) and not plan and not job_menu
                     and (not think or retry_menu or repair_plan) and not send_shot and not page_traps and not walled
                     and not allow_submit and not last_failed and not last_no_change):
                 choices = browser_choices.menu(goal, elements, harvested_parts, mission_record["steps"],
@@ -6056,7 +6104,7 @@ class BrowserSandboxService:
                     llm_reply = await draft_model(
                         messages=messages,
                         temperature=0.1,
-                        max_tokens=((8 if repair_plan or mail_form else 2) if choices else
+                        max_tokens=((8 if repair_plan or mail_form or job_menu else 2) if choices else
                                     MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS),
                         think=None if think and not choices else False,
                         task="browser_step",
@@ -6064,8 +6112,15 @@ class BrowserSandboxService:
                     )
                 finally:
                     engine_notice.reset(notice)
-                plan = (browser_choices.decode(llm_reply.get("content"), choices[1])
-                        if choices else parse_llm_json(llm_reply.get("content", "")))
+                if job_menu:
+                    if not re.fullmatch(r"\s*yes[.!]?\s*", str(llm_reply.get("content") or ""), re.I):
+                        return await finish("needs_input", "I couldn't confirm the field matches. Please review the application.")
+                    job_pending = list(choices[1])
+                    job_layout = layout
+                    plan = job_pending.pop(0)
+                else:
+                    plan = (browser_choices.decode(llm_reply.get("content"), choices[1])
+                            if choices else parse_llm_json(llm_reply.get("content", "")))
                 if proposal:
                     if plan != proposal.pending[0]:
                         return await finish("needs_input", "I couldn't confirm all draft entries. I left them blank.")
@@ -6353,7 +6408,18 @@ class BrowserSandboxService:
                 verified_total = (draft_total and re.fullmatch(r"(?:net |draft )?total(?: in usd| usd)?", question.strip(), re.I)
                                   and re.fullmatch(r"\d{1,9}(?:\.\d{1,2})?", value)
                                   and Decimal(value) == Decimal(draft_total))
-                if not verified_total and not _value_is_grounded(value, question, profile, goal, harvested="\n".join(harvested_parts)):
+                grounding = profile
+                if job_menu:
+                    latest, sources = await asyncio.to_thread(job_context.collect, profile, goal)
+                    mapped = [(key, expected) for el, key, expected in job_context.entries(
+                        fresh.get("elements") or [], {**profile, **latest}) if el["index"] == index]
+                    if len(mapped) != 1 or mapped[0][1] != value or self._mission_steers:
+                        return await finish("needs_input", "Your application details changed. Please review the current draft.")
+                    key = mapped[0][0]
+                    grounding = {**profile, key: value}
+                    if key in sources:
+                        mission_record.setdefault("application_sources", {})[key] = sources[key]
+                if not verified_total and not _value_is_grounded(value, question, grounding, goal, harvested="\n".join(harvested_parts)):
                     dataset_recorder.label(step_example, -1, f"invented a value for '{question[:60]}'")
                     ask = (f"The form on **{_page_name(self.current_title, self.current_url)}** asks: "
                            f"**\"{question or label or 'a field'}\"**. I don't know your answer, so I didn't fill it in. "

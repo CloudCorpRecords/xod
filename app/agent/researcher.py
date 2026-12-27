@@ -302,7 +302,7 @@ class AgenticResearcher:
             from app.agent import jobs as job_lane
             jd = job_lane.route(route_query, messages)
             if jd:
-                async for ev in job_lane.stream(user_query, messages, jd, execute_tool, spoken=spoken):
+                async for ev in job_lane.stream(route_query, messages, jd, execute_tool, spoken=spoken):
                     yield ev
                 return
 

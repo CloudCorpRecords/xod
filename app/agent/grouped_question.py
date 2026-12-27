@@ -121,7 +121,10 @@ class Ranking(ReadOnlyQuestion):
         try:
             answer = await complete(messages=[{"role": "user", "content": prompt}],
                                     temperature=0, max_tokens=8, think=False, task="work_check")
-        except Exception:
+        except Exception as exc:
+            from app.services.long_execution import Pause, ContextFull
+            if isinstance(exc, (Pause, ContextFull)):
+                raise
             self.error = "The model was unavailable to select a calculation. Please retry."
             return
         raw = answer.get("content") if isinstance(answer, dict) else None

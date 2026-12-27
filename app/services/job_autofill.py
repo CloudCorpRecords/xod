@@ -49,7 +49,8 @@ def identity() -> Dict[str, List[str]]:
         pass
     try:
         from app.services import user_memory
-        for f in user_memory.facts():
+        memory = user_memory.load()
+        for f in memory["facts"] if memory["settings"].get("recall", True) else []:
             t = f.get("text") or ""
             if f.get("key") == "name":
                 names.append(re.sub(r"(?i)^\s*name is\s+", "", t).strip(" ."))
@@ -410,6 +411,10 @@ async def autofill(current: Optional[Dict[str, Any]] = None, files: Optional[Lis
 
 def _known(out: Dict[str, Any], current: Dict[str, Any], who: Dict[str, List[str]]) -> None:
     """Your name and email from what Xod already knows, when the résumé didn't fill them."""
+    from app.services import job_context
+    extra, provenance = job_context.collect({**current, **out["fields"]})
+    out["fields"].update(extra)
+    out["from"].update(provenance)
     full = next((n for n in who["names"] if " " in n), "")
     for k, v in (("full_name", full), ("email", (who["emails"] or [""])[0])):
         if v and k not in out["fields"] and not str(current.get(k) or "").strip():

@@ -494,7 +494,15 @@ def _quiet_thinking(payload: Dict[str, Any], info: Dict[str, Any], think: Option
         if p in ("fireworks", "custom", "openai", "openrouter") and (p, info["model"]) not in _no_effort:
             payload["reasoning_effort"] = "low"
         _bk = "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
-        payload[_bk] = int(payload.get(_bk) or 1024) + CLOUD_THINK_HEADROOM
+        requested = int(payload.get(_bk) or 1024)
+        extra = CLOUD_THINK_HEADROOM
+        from app.services.long_execution import active
+        run = active.get()
+        if run:
+            # Optional thinking must fit inside the user's output reserve.
+            # Leave an oversized explicit request intact so admission rejects it.
+            extra = min(extra, max(0, run.cfg["output_tokens"] - requested))
+        payload[_bk] = requested + extra
 
 
 def _effort_rejected(payload: Dict[str, Any], info: Dict[str, Any], status: int, body: str) -> bool:

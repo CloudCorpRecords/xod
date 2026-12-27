@@ -205,7 +205,41 @@ class LongExecution(unittest.IsolatedAsyncioTestCase):
         saved = store.load(run.state["id"])
         self.assertEqual(next(iter(saved["pending"].values()))["state"], "started")
 
-    def test_settings_reject_unknown_capacity_invalid_numbers_and_local_provider(self):
+    def test_reasoning_overhead_respects_output_reserve(self):
+        from app.services.llm import _quiet_thinking
+        run = execution.Run({**CFG, "output_tokens": 2048}, "chat:budget", {"goal": "Rank"})
+        token = execution.active.set(run)
+        try:
+            for key in ("max_tokens", "max_completion_tokens"):
+                payload = {key: 8}
+                _quiet_thinking(payload, INFO, False)
+                self.assertLessEqual(payload[key], 2048)
+                self.assertGreaterEqual(payload[key], 8)
+                payload = {key: 2049, "messages": [{"role":"user","content":"Rank"}]}
+                _quiet_thinking(payload, INFO, False)
+                with self.assertRaises(execution.Pause):
+                    run.admit(INFO, payload)
+        finally:
+            execution.active.reset(token)
+
+    def test_local_budget_is_bound_to_active_endpoint_and_compacts(self):
+        from app.services import storage, longform_context
+        local = dict(provider="underkeel", model="llama3.2:1b", base_url="http://127.0.0.1:9010/v1")
+        with patch.object(storage, "set_setting"), patch.object(execution, "endpoint", return_value=local):
+            cfg = execution.save(dict(enabled=True, provider=local["provider"], model=local["model"],
+                                      context_tokens=16384, output_tokens=2048, safety_tokens=2048))
+            with patch.object(execution, "load", return_value=cfg):
+                self.assertEqual(longform_context.history_budget(), 6144)
+                run = execution.Run(cfg, "chat:local", {"goal": "Review these files"})
+                payload = {"messages": transcript(12, 1600), "max_tokens": 1024}
+                run.admit(local, payload)
+                self.assertGreater(run.state["compactions"], 0)
+                self.assertLessEqual(context.estimate(payload["messages"], None), 13312)
+                for override in ({"model":"another"}, {"base_url":"https://example.test/v1"}):
+                    with self.assertRaises(execution.Pause):
+                        run.admit({**local, **override}, payload)
+
+    def test_settings_reject_unknown_capacity_invalid_numbers_and_inactive_local_provider(self):
         from app.services import storage
         with patch.object(execution, "load", return_value=dict(execution.DEFAULTS)), \
              patch.object(storage, "set_setting") as save:

@@ -70,6 +70,12 @@ async def test():
         from app.services import capabilities
         capabilities._chat_model = AsyncMock(return_value={"model":"scripted", "server":"test", "tools":True})
 
+    if "--limits" in sys.argv:
+        from app.services import long_execution, run_checkpoint
+        info = llm.llm_service.get_endpoint_info()
+        long_execution.save(dict(enabled=True, provider=info["provider"], model=info["model"],
+                                 context_tokens=16384, output_tokens=2048, safety_tokens=2048,
+                                 max_requests=6))
     folder = Path(tmp.name) / "example"
     folder.mkdir()
     tables = ["north.csv", "south.tsv", "west.csv"]
@@ -97,7 +103,11 @@ async def test():
         if "--change" in sys.argv and len(reviews) == 2:
             (folder / tables[1]).write_text("changed")
         if LOCAL or CLOUD:
-            result = await original(messages=messages, **kwargs)
+            try:
+                result = await original(messages=messages, **kwargs)
+            except Exception as exc:
+                print("Request stopped", type(exc).__name__)
+                raise
             assert result["_provider"] == ("underkeel" if LOCAL else "fireworks")
             print("Decision", result["_provider"], str(result["content"])[:60])
             return result
@@ -155,6 +165,10 @@ async def test():
         assert "Ash" not in answer and ("changed during review" if "--change" in sys.argv else "specify the group") in answer
         print("PASS unverified answer withheld")
         return
+    if "--limits" in sys.argv:
+        record = run_checkpoint.recent()[0]
+        print("Run limits", record["status"], record["requests"], record["compactions"], record.get("reason"))
+        assert record["status"] == "completed" and 2 <= record["requests"] <= 6
     assert len(reviews) == 2 and sorted(calls) == sorted(tables*2)
     assert f"{len(tables)*801} rows" in answer
     if "--other" in sys.argv:

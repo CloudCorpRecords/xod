@@ -2843,7 +2843,8 @@ async def chat_endpoint(request: ChatRequest):
             # chunked into the long-form store first, so compacting the middle loses nothing for good.
             try:
                 from app.services import longform_context
-                chat_messages = await longform_context.fit_budget(session_id, chat_messages)
+                chat_messages = await longform_context.fit_budget(
+                    session_id, chat_messages, budget_tokens=longform_context.history_budget())
             except Exception as e:
                 logger.debug(f"longform fit: {e}")
             async with aclosing(researcher.run_research_stream(

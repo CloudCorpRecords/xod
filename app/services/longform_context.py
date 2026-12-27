@@ -232,6 +232,20 @@ def _digest(middle: List[Dict[str, Any]], budget_tokens: int) -> str:
     return "\n".join(lines)
 
 
+def history_budget():
+    """Recompute on every turn so a model swap cannot reuse a larger context."""
+    from app.services import long_execution
+    from app.services.llm import LOCAL_PROVIDERS
+    info = long_execution.endpoint()
+    cfg = long_execution.load()
+    if cfg.get("enabled") and long_execution.matches(cfg, info):
+        available = cfg["context_tokens"] - cfg["output_tokens"] - cfg["safety_tokens"]
+        return min(DEFAULT_HISTORY_BUDGET, max(256, available // 2))
+    if info.get("provider") in LOCAL_PROVIDERS:
+        return min(DEFAULT_HISTORY_BUDGET, max(256, int(info.get("context_length") or 8192) // 2))
+    return DEFAULT_HISTORY_BUDGET
+
+
 async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
                      budget_tokens: int = DEFAULT_HISTORY_BUDGET) -> List[Dict[str, Any]]:
     """Fits a chat history to a token budget without hard truncation. Under budget: unchanged.
@@ -268,6 +282,16 @@ async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
     # Instant extractive digest (0 ms): never stall a live user turn 15-30s waiting on a
     # synchronous LLM summarization call before the first token can even start.
     summary = _digest(middle, budget_tokens)
+    if summarizer is not _default_summarizer:
+        import asyncio
+        try:
+            custom = await asyncio.wait_for(summarizer(middle, ""), timeout=1.0)
+            if isinstance(custom, str) and custom.strip():
+                summary = custom.strip()[:int(budget_tokens * DIGEST_FRACTION) * 4]
+        except Exception:
+            logger.debug("Using extractive context digest", exc_info=True)
+    preserved = sum(estimate_tokens(_content_text(m.get("content"))) for m in head + tail)
+    summary = summary[:max(0, budget_tokens - preserved - 64) * 4]
     note = {"role": "user", "content": "(Earlier conversation compacted to fit; the full text is "
             f"kept in long-form context and can be recalled.)\n{summary}"}
     ack = {"role": "assistant", "content": "Understood; continuing from that summary."}

@@ -237,7 +237,10 @@ class Reconciliation(Export):
             if re.fullmatch(r"\s*yes[.!]?\s*", review.get("content") or "", re.I):
                 self.body = body
                 return
-        except Exception:
+        except Exception as exc:
+            from app.services.long_execution import Pause, ContextFull
+            if isinstance(exc, (Pause, ContextFull)):
+                raise
             self.error = "Model review was unavailable. No report written."
             return
         self.error = f"The model could not confirm the {self.review_label}. No report written."
