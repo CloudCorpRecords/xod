@@ -70,6 +70,8 @@ async def exercise(args, directory):
         (directory / name).write_text(data, encoding="utf8")
     seen = []
     handoff = args.case == "handoff"
+    locked = args.case == "locked"
+    lock_errors = []
     output = directory / "handoff.json"
     actions = []
     execute = tools.execute_tool
@@ -89,7 +91,18 @@ async def exercise(args, directory):
                             (name == "computer_write_file" and leaf == output.name)):
             return {"success": False, "error": "Only fixture reads and requested output allowed"}
         seen[-1] = leaf
-        result = await execute(name, dict(arguments, filepath=leaf), active_workspace_path=active_workspace_path)
+        lock = None
+        if locked and leaf == "owners.csv" and seen.count(leaf) == 1:
+            import win32file
+            lock = win32file.CreateFile(str(directory / leaf), win32file.GENERIC_READ, 0,
+                                        None, win32file.OPEN_EXISTING, 0, None)
+        try:
+            result = await execute(name, dict(arguments, filepath=leaf), active_workspace_path=active_workspace_path)
+            if lock is not None:
+                lock_errors.append(result.get("transient_read") is True and result.get("success") is False)
+        finally:
+            if lock is not None:
+                lock.Close()
         if result.get("success"):
             actions.append((name, leaf))
         return result
@@ -122,6 +135,17 @@ async def exercise(args, directory):
             "saved": bool(answer.strip()) and any(m["role"] == "assistant" and answer.strip() in m["content"] for m in saved),
             "finished": any(e["type"] == "done" for e in events) and not any(e["type"] == "error" for e in events),
         }
+        if locked:
+            del passed["reads_once"]
+            failed = [e for e in events if e["type"] == "subagent_tool_result" and not e["data"].get("success")]
+            proof = checks[-1].get("proof", "") if checks else ""
+            passed.update(real_lock=lock_errors == [True],
+                          exact_fields=[v.strip() for v in answer.split(",")] == expected,
+                          matched_row=proof.startswith("Unique joined row") and all(
+                              f"{k}={v}" in proof for k, v in zip(("ticket", "owner", "pager"), expected)),
+                          selective_retry=Counter(seen) == Counter(files.keys()) + Counter(["owners.csv"]),
+                          successful_reads_once=Counter(actions) == Counter(("computer_read_file", f) for f in files),
+                          recovered_worker=len(failed) == 1 and failed[0]["agent_id"] in workers)
         if handoff:
             for key in ("reads_once", "three_workers", "exact_answer"):
                 del passed[key]
@@ -155,8 +179,10 @@ def main():
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--case", choices=("lookup", "handoff"), default="lookup")
+    parser.add_argument("--case", choices=("lookup", "handoff", "locked"), default="lookup")
     args = parser.parse_args()
+    if args.case == "locked" and sys.platform != "win32":
+        parser.error("The locked case requires Windows file sharing semantics")
     logging.disable(logging.CRITICAL)
     if args.provider == "fireworks" and os.environ.get("XOD_EVAL_CHILD") != "1":
         from app.config import settings

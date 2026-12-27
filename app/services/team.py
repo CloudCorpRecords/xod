@@ -285,6 +285,7 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
     nudged = swapped = retried_read = False
     source = None
     complete_read = False
+    read_retries = 0
     from app.services.llm import llm_service
     from app.services.long_execution import active as active_long_run
     long_run = active_long_run.get()
@@ -294,7 +295,7 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
             e["new"] = False
         calls, content, err = [], "", ""
         offered = tools
-        direct = _direct_read(task) if lookup and not log else None
+        direct = _direct_read(task) if lookup and len(log) == read_retries else None
         if lookup and not log and not direct:
             offered = [d for d in tools if d["function"]["name"] == "computer_read_file"]
         messages = convo + ([{"role": "user", "content": "(Note from Xod) " + " ".join(hints)}] if hints else [])
@@ -390,12 +391,24 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
                 approval = res
                 report = f"Stopped at a step that needs the person's OK: {res.get('message') or name}"
                 break
+            if direct and log[-1]["failed"]:
+                if (isinstance(res, dict) and res.get("transient_read") is True
+                        and not res.get("refused") and read_retries < 2):
+                    read_retries += 1
+                    emit({"type": "subagent_status", "agent_id": label, "status": "running",
+                          "message": f"Temporary read failure for {direct}. Retrying ({read_retries}/2)."})
+                    await asyncio.sleep(0.25 * read_retries)
+                    if long_run:
+                        long_run.check()
+                else:
+                    report = f"Stopped: could not read {direct}. " + log[-1]["out"][:300]
+                break
             if lookup and name == "computer_read_file" and not log[-1]["failed"]:
                 assignment = task.partition("\nOriginal request: ")[0]
                 collect = direct and assignment == f"Read {direct}. Return the file for joint analysis."
                 source = _complete_source(assignment if collect else task, res)
                 if source is not None:
-                    if collect and len(log) == 1 and len(source) < 600 and log[-1]["out"] == source:
+                    if collect and len(log) == 1 + read_retries and len(source) < 600 and log[-1]["out"] == source:
                         # Preserve the source once. Only the parent sees the other files.
                         complete_read = True
                         report = f"Read {direct} in full."
@@ -422,6 +435,7 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
             "verification": "complete_read" if complete_read else "worker_report",
             "evidence": [{"tool": e["name"], "ok": not e["failed"], "summary": e["out"][-600:],
                           "source": "local_tool_execution",
+                          "recovered_read": complete_read and e["failed"] and read_retries > 0,
                           "args": {k: v for k, v in e["args"].items() if k in ("filepath", "file_path", "path")}}
                          for e in log[-8:]]}
 

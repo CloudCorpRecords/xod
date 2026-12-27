@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import os
 import platform
 import shutil
@@ -1453,7 +1454,24 @@ class SystemControlService:
                 return {"success": False, "error": f"Path is not a regular file: {filepath}"}
 
             size = p.stat().st_size
-            raw_text = p.read_text(encoding="utf-8", errors="replace")
+            try:
+                raw_text = p.read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                transient = exc.errno in (errno.EBUSY, errno.EAGAIN, errno.ETIMEDOUT)
+                if WIN and isinstance(exc, PermissionError):
+                    # CRT open maps sharing violations and ACL denials to the same
+                    # errno. Probe read access without excluding other handles.
+                    try:
+                        import win32file
+                        handle = win32file.CreateFile(str(p), win32file.GENERIC_READ,
+                            win32file.FILE_SHARE_READ | win32file.FILE_SHARE_WRITE | win32file.FILE_SHARE_DELETE,
+                            None, win32file.OPEN_EXISTING, 0, None)
+                        handle.Close()
+                    except Exception as probe:
+                        transient = getattr(probe, "winerror", None) in (32, 33)
+                if transient:
+                    return {"success": False, "error": str(exc), "transient_read": True}
+                raise
             all_lines = raw_text.splitlines()
             total_lines = len(all_lines)
 

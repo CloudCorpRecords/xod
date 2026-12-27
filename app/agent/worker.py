@@ -609,7 +609,8 @@ def _step_goal(goal: str) -> str:
 def _delegated_tool_log(result):
     return [{"name": e["tool"], "args": e.get("args") or {}, "fp": "",
              "failed": not e.get("ok"), "out": str(e.get("summary") or ""),
-             "exit": None, "new": True, "delegated_by": result.get("agent")}
+             "exit": None, "new": True, "delegated_by": result.get("agent"),
+             "recovered_read": result.get("verification") == "complete_read" and e.get("recovered_read") is True}
             for e in result.get("evidence") or []
             if isinstance(e, dict) and e.get("source") == "local_tool_execution"
             and e.get("tool") in TOOLS]
@@ -672,6 +673,20 @@ def _table_prompt(goal, table):
 def _read_evidence(goal, log, final):
     if not final.strip() or not _parallel_request(goal) or not re.search(r"\bread[- ]only\b", goal, re.I):
         return None
+    # Only a later success on the same path by the same worker supersedes
+    # a transient failure. Keep all attempts in the original audit log.
+    if any(e.get("recovered_read") for e in log):
+        successful = set()
+        kept = []
+        for e in reversed(log):
+            if e.get("name") == "computer_read_file" and e.get("delegated_by"):
+                key = (e["delegated_by"], e["args"].get("filepath"))
+                if not e.get("failed"):
+                    successful.add(key)
+                elif e.get("recovered_read") and key in successful:
+                    continue
+            kept.append(e)
+        log = kept[::-1]
     if any(e.get("failed") or e.get("name") not in ("team_delegate", "computer_read_file") for e in log):
         return None
     evidence = [(e["args"].get("filepath"), e.get("out")) for e in log if e["name"] == "computer_read_file"]
@@ -1153,6 +1168,13 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 {"role": "user", "content": goal + read_correction + "\nWorker results:\n"
                  + json.dumps(summarize_reads, ensure_ascii=False)}]
             if isinstance(summarize_reads, dict) and "lookups" in summarize_reads:
+                from app.agent.tabular_evidence import projection_gap
+                candidate = []
+                projection_gap(summarize_reads, goal, "", candidate=candidate)
+                # Avoid a model copying IDs between rows. Still require the
+                # independent verifier, and let it request fresh synthesis.
+                if candidate and not read_correction:
+                    content = ", ".join(candidate)
                 call_msgs = [{"role": "user", "content": _table_prompt(goal, summarize_reads) + read_correction
                               + "\nReturn only the requested values, in order. No explanation."}]
             summarize_reads = None
@@ -1168,7 +1190,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 "Give independent reads separate workers. Do not duplicate work or relax approval requirements."
                 + (" Begin each task with 'Read <filename>.' Use the filename exactly as supplied. "
                    "Use the standard tier and no outside agents." if file_team else ""))}]
-        if not calls:
+        if not calls and not content:
             async for ev in llm_service.deliberate_stream(messages=call_msgs, tools=offered, tool_choice="auto", temperature=0.1,
                                                         max_tokens=run.cfg["output_tokens"] if run else 1500):
                 if ev.get("type") == "deliberation_complete":
@@ -1289,7 +1311,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 read_paths = {e["args"].get("filepath") for r in results for e in _delegated_tool_log(r)
                               if e["name"] == "computer_read_file" and not e["failed"]}
                 if planned_reads and named == read_paths and all(r.get("verification") == "complete_read" for r in results):
-                    summarize_reads = {e["args"]["filepath"]: e["out"] for r in results for e in _delegated_tool_log(r)}
+                    summarize_reads = {e["args"]["filepath"]: e["out"] for r in results for e in _delegated_tool_log(r) if not e["failed"]}
                     table = _linked_lookup(goal, summarize_reads)
                     if table:
                         yield {"type": "status", "content": f"Matched {table['rows']} rows across {len(named)} files."}
@@ -1324,6 +1346,19 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 answer = "**Waiting for your OK** on the team's approval card. No further steps were run."
                 left = "waited for teammate approval"
                 break
+            if planned_reads and any(not r.get("success") for r in results):
+                # An explicit read plan has already tried the exact paths. Do not
+                # let synthesis guess missing rows or reissue the entire batch.
+                read = {e["args"].get("filepath") for r in results for e in _delegated_tool_log(r)
+                        if e["name"] == "computer_read_file" and not e["failed"]}
+                missing = sorted(named - read)
+                if missing:
+                    left = "Could not read " + ", ".join(missing)
+                    answer = left + ". Check that the files exist, are accessible and are no longer locked."
+                    if named & read:
+                        answer += " Successfully read " + ", ".join(sorted(named & read)) + "."
+                    verdict = {"done": False, "needs_person": True, "missing": left}
+                    break
         for i, tc in enumerate(calls[:4]):
             name = tc.get("function", {}).get("name", "")
             raw = tc.get("function", {}).get("arguments") or "{}"

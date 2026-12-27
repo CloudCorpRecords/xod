@@ -27,6 +27,13 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         table = {"rows": 2, "csv": "case,type,state,agent,phone\nA,urgent,open,Bea,003\nB,urgent,closed,Xi,002"}
         lines = "B,Xi,002\nA,Bea,003"
         self.assertEqual(select_candidate(table, goal, lines), "A,Bea,003")
+        from app.agent.tabular_evidence import projection_gap
+        candidate = []
+        projection_gap(table, goal, "", candidate=candidate)
+        self.assertEqual(candidate, ["A", "Bea", "003"])
+        candidate.clear()
+        projection_gap(table, goal.replace("is open", "is not open"), "", candidate=candidate)
+        self.assertFalse(candidate)
         headed = "Based on the data, here are the results:\n\nCase ID, Agent, Phone\n" + lines
         self.assertEqual(select_candidate(table, goal, headed), "A,Bea,003")
         for bad in (headed.replace("Case ID", "Wrong ID"), headed.replace("B,Xi", "Xi,B"),
@@ -44,7 +51,7 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
                         dict(name="computer_read_file", args={"filepath": path}, out=text, failed=False)])
         checker = AsyncMock(return_value={"content": '{"done":true,"proof":"matches"}'})
         with patch.object(worker.llm_service, "chat_completion", checker):
-            for answer in ("A, Bea, -", "A, Bea, 001", "B, Xi, 002", "A, Bea, 003. B, Xi, 002"):
+            for answer in ("A, Bea, -003", "a, Bea, 003", "A, Bea, -", "A, Bea, 001", "B, Xi, 002", "A, Bea, 003. B, Xi, 002"):
                 self.assertFalse((await worker.done_check(goal, log, answer))["done"])
             checker.assert_not_awaited()
             self.assertTrue((await worker.done_check(goal, log, "A, Bea, 003"))["done"])
@@ -253,6 +260,60 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([r["summary"] for r in events[-1]["results"]], list(files.values()))
         for conditional in ("Read note.txt. Only after approval.", "Read note.txt. Get line 3.", "Read ../note.txt."):
             self.assertIsNone(team._direct_read(conditional))
+
+    def test_only_matching_recovery_preserves_read_evidence(self):
+        from app.agent.worker import _read_evidence
+        goal = "Have two workers read east.txt and west.txt in parallel. Read only."
+        delegate = {"name": "team_delegate"}
+        east = dict(name="computer_read_file", args={"filepath": "east.txt"}, out="123", delegated_by="sub1")
+        west = dict(name="computer_read_file", args={"filepath": "west.txt"}, out="456", delegated_by="sub2")
+        failure = dict(west, failed=True, recovered_read=True, out="busy")
+        log = [delegate, east, delegate, failure, west]
+        self.assertEqual(_read_evidence(goal, log, "456"), [("east.txt", "123"), ("west.txt", "456")])
+        for bad in (dict(failure, recovered_read=False), dict(failure, delegated_by="sub1"),
+                    dict(failure, args=east["args"])):
+            self.assertIsNone(_read_evidence(goal, log[:3] + [bad, west], "456"))
+        self.assertIsNone(_read_evidence(goal, log[:3] + [west, failure], "456"))
+
+    async def test_file_retries_are_bounded_and_respect_approval(self):
+        job = {"task": "Read north.txt. Return the file for joint analysis."}
+        route = {"model": "fixture", "provider": "underkeel", "where": "this computer"}
+        busy = {"success": False, "error": "busy", "transient_read": True}
+        ok = {"success": True, "filepath": "north.txt", "content": "42"}
+        denied = {"success": False, "error": "access denied"}
+        for responses, success, approval in (
+            ([busy, busy, ok], True, False), ([busy] * 3, False, False),
+            ([denied], False, False), ([dict(busy, refused=True)], False, False),
+            ([busy, dict(busy, needs_approval=True)], False, True),
+        ):
+            read = AsyncMock(side_effect=responses)
+            with patch.object(team, "tiers", AsyncMock(return_value={"standard": route})), patch.object(
+                    team, "endpoint", return_value=None):
+                events = [e async for e in team.delegate_many([job], read)]
+            result = events[-1]["results"][0]
+            self.assertEqual(read.await_count, len(responses))
+            self.assertEqual(result["success"], success)
+            self.assertEqual(result["needs_approval"], approval)
+            self.assertEqual(result["verification"] == "complete_read", success)
+            self.assertEqual([e["ok"] for e in result["evidence"]], [r["success"] for r in responses])
+            ids = [e["id"] for e in events if e["type"] == "subagent_tool_call"]
+            self.assertEqual(len(set(ids)), len(responses))
+            self.assertEqual(ids, [e["id"] for e in events if e["type"] == "subagent_tool_result"])
+
+    async def test_closing_during_read_backoff_cancels_retry(self):
+        job = {"task": "Read north.txt. Return the file for joint analysis."}
+        read = AsyncMock(return_value={"success": False, "transient_read": True, "error": "busy"})
+        route = {"model": "fixture", "provider": "underkeel", "where": "this computer"}
+        with patch.object(team, "tiers", AsyncMock(return_value={"standard": route})), patch.object(
+                team, "endpoint", return_value=None):
+            batch = team.delegate_many([job], read)
+            async for event in batch:
+                if "Retrying" in event.get("message", ""):
+                    await batch.aclose()
+                    break
+            else:
+                self.fail("No retry status")
+        self.assertEqual(read.await_count, 1)
 
     def test_only_complete_single_sources_finish_lookup(self):
         data = {"success": True, "filepath": "north.txt", "content": "record"}

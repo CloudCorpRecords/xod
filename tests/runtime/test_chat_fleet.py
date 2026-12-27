@@ -73,6 +73,40 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
         answer = "".join(e["content"] for e in events if e["type"] == "content")
         self.assertEqual(answer.split(worker.MARK)[0].strip(), "501")
 
+    async def test_persistent_lock_does_not_replay_batch_or_invent_answer(self):
+        workspace = profile / "busy"
+        workspace.mkdir(exist_ok=True)
+        team.save(enabled=True, same_model_workers=True, max_parallel=2)
+        run_mode.desktop_state(True)
+        self.addCleanup(run_mode.desktop_state, False)
+        ready = dict(os="fixture", shell="fixture", home=str(profile), languages=[], online=False,
+                     free_gb=100, admin=False, notes=[], blockers=[])
+        ready["package managers"] = []
+        seen = []
+
+        async def scoped(name, arguments, active_workspace_path=None):
+            filename = arguments["filepath"]
+            seen.append(filename)
+            if filename == "west.txt":
+                return {"success": False, "error": "busy", "transient_read": True}
+            return {"success": True, "filepath": filename, "content": "123"}
+
+        query = "Have two workers read east.txt and west.txt in parallel and tell me both values. Read only."
+        with (patch.object(settings, "fixed_inference", True), patch.object(settings, "inference_paused", False),
+              patch.object(researcher, "execute_tool", scoped), patch.object(worker, "readiness", AsyncMock(return_value=ready)),
+              patch.object(llm_service, "deliberate_stream", side_effect=AssertionError("unexpected synthesis")) as model,
+              patch.object(llm_service, "chat_completion", AsyncMock(return_value={"content": "{}"}))):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
+                                                               "active_workspace_path": str(workspace)})
+        events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+        self.assertCountEqual(seen, ["east.txt"] + ["west.txt"] * 3)
+        model.assert_not_called()
+        answer = "".join(e["content"] for e in events if e["type"] == "content")
+        self.assertIn("Could not read west.txt", answer)
+        self.assertIn("Successfully read east.txt", answer)
+        self.assertIn('"waiting": true', answer)
+
     async def test_selected_workspace_and_saved_response(self):
         workspace = profile / "project"
         workspace.mkdir(exist_ok=True)

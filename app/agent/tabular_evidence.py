@@ -94,7 +94,7 @@ def select_candidate(table, goal, answer):
     return selected[0].strip()
 
 
-def projection_gap(table, goal, answer, *, receipts=None, columns=None):
+def projection_gap(table, goal, answer, *, receipts=None, columns=None, candidate=None):
     """Veto inconsistent single-record lookups. Never certify the entire task here."""
     clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
     if not clause:
@@ -136,14 +136,17 @@ def projection_gap(table, goal, answer, *, receipts=None, columns=None):
     expected = [matches[0][key] for key in fields]
     if not all(re.fullmatch(r"[\w -]{1,100}", val) and words(val) for val in expected):
         return ""
+    if candidate is not None and len(criteria) >= 2 and len(fields) >= 2:
+        candidate.extend(expected)
     if columns is not None:
         columns.extend(fields)
-    if words(answer) != words(" ".join(expected)):
+    # Retain signs, case and punctuation in identifiers and numeric strings.
+    # Tokenizing with words() alone treats -003 and 003 as the same value.
+    if [v.strip() for v in answer.split(",")] != expected:
         return ("The response does not match the single source row for " +
                 ", ".join(f"{k}={v}" for k, v in criteria.items()) +
                 ". Return only these columns in order: " + ", ".join(fields) + ".")
-    if (receipts is not None and len(criteria) >= 2 and len(fields) >= 2
-            and [v.strip() for v in answer.split(",")] == expected):
+    if receipts is not None and len(criteria) >= 2 and len(fields) >= 2:
         # Only record the fields needed to substantiate the answer. The model
         # must still independently accept it and the file receipts must pass.
         receipts.append("Unique joined row matching " +
