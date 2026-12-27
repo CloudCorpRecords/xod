@@ -59,7 +59,7 @@ CORE_CHARS = 1400          # the always-on block stays concise: it's read on eve
 SECRET_RE = re.compile(r"\b(password|passcode|pin\b|api[ _-]?key|secret|token|ssn|social security|credit card|card number|"
                        r"cvv|routing number|account number|seed phrase|private key)\b|\b(?:\d[ -]?){13,19}\b|\b(sk|fw|ghp|xox[bp])[-_][A-Za-z0-9]{12,}", re.I)
 # Talk about oneself, one's devices/projects/decisions (worth one small model call to look for lasting facts).
-ABOUT_ME_RE = re.compile(r"\b(i'?m|i am|i'?ve|i'?ll be|i'?d (rather|prefer)|"
+ABOUT_ME_RE = re.compile(r"\b(i['’]?m|i am|i['’]?ve|i'?ll be|i'?d (rather|prefer)|"
                          r"i (just |recently |now |also |still |usually |always |never )?(was|have|had|live|lived|moved|work|worked|"
                          r"like|love|hate|prefer|use|study|studied|got|started|quit|left|joined|bought|own|drive|speak|grew up|"
                          r"was born|graduated|run|teach|play|build|make|go to|decided|switched|deployed|host|keep)|"
@@ -558,13 +558,33 @@ Reply with ONLY JSON: {"facts": [{"fact": "...", "topic": "identity|work|locatio
 No lasting facts: {"facts": [], "forget": []}."""
 
 
+# Account and tool context is useful to the current task, not a profile update.
+_SESSION_STATE = re.compile(
+    r"\s+(?:(?:already|currently|still|now|just|also)\s+)*(?:signed|logged|logging|signing)"
+    r"[\s-]+(?:in(?:to)?|out|on|off)\b", re.I)
+_TASK_OBJECT = re.compile(
+    r"\b(?:open|read|search|scan|check|find|browse|go through|look through|look in|search through|"
+    r"access|use|run|review|save (?:it )?to|go to|in|into|from|on|signed in to|logged in to)\s+$", re.I)
+
+
+def _personal_statement(text: str) -> bool:
+    for marker in ABOUT_ME_RE.finditer(text):
+        phrase = marker[0].casefold().replace("’", "'")
+        if phrase in ("i'm", "im", "i am", "we're", "were", "i've", "ive") and _SESSION_STATE.match(text, marker.end()):
+            continue
+        if phrase.startswith(("my ", "our ")) and _TASK_OBJECT.search(text[:marker.start()]):
+            continue
+        return True
+    return False
+
+
 def worth_a_look(text: str) -> bool:
     t = (text or "").strip()
     if len(t) < 8 or len(t) > 2000 or not load()["settings"].get("learn", True):
         return False
     if REMEMBER_RE.match(t) or FORGET_RE.match(t):
         return True
-    if not ABOUT_ME_RE.search(t):
+    if not _personal_statement(t):
         return False
     # "What's my name?" is a question, not something to learn from.
     return not (t.endswith("?") and re.match(r"^\s*(what|who|where|when|how|do|does|did|is|are|can|could|which)\b", t, re.I))

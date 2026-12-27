@@ -665,7 +665,7 @@ def _linked_lookup(goal, sources):
             r"\b(?:(?<!for )order|sort|sequence|first|last|separate|per file|each file|missing|duplicates?|unmatched|"
             r"headers?|columns?|differences?|count|sum|average|total)\b", goal, re.I):
         return None
-    return linked_table(sources)
+    return linked_table(sources, projected=True)
 
 
 def _table_prompt(goal, table):
@@ -1590,10 +1590,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 break
             if len(solo_lookup.sources) == len(solo_lookup.names):
                 selected = solo_lookup.project()
-                solo_lookup = None
                 if not selected:
-                    left = answer = "I couldn't verify one matching record across these files."
+                    left = answer = solo_lookup.failure or "I couldn't verify one matching record across these files."
                     break
+                solo_lookup = None
                 for entry in log:
                     entry["joint_projection"] = True
                     if not entry["failed"]:

@@ -110,7 +110,15 @@ async def run():
         settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
         settings.fixed_inference = True
 
+    follow = "--follow" in sys.argv
+    memory_calls = []
     async def brain(messages, **kwargs):
+        if follow:
+            from app.services.user_memory import EXTRACT_PROMPT
+            if any(m.get("content") == EXTRACT_PROMPT for m in messages):
+                memory_calls.append(True)
+            if "DECOY" in str(messages):
+                leaked.append(True)
         if "other@example.test" in str(messages):
             leaked.append(True)
         if LIVE:
@@ -219,6 +227,44 @@ async def run():
                     data = json.loads(output.read_text(encoding="utf8"))
                 assert data == {"Reference code":CODE,"Net total":TOTAL}
             print("PASS verified export outcome", outcome, output.name)
+            if follow:
+                from app.services import team
+                from app.agent import worker
+                assert LIVE and output.suffix == ".csv" and outcome == "completed"
+                assert not memory_calls and not any(e["type"] == "memory_pending" for e in events)
+                sid, = [e["session_id"] for e in events if e["type"] == "session_info"]
+                expected = secrets.choice(["Hazel", "Jules", "Imani", "Leo"])
+                team.save(enabled=True, same_model_workers=True, max_parallel=3)
+                (folder / "claims.tsv").write_text("Reference code\tTeam\n" + "".join(
+                    f"{CODE if i == 318 else 'D'+str(i)}\tT{i}\n" for i in range(700)))
+                (folder / "teams.csv").write_text("Team,Approver\n" + "".join(
+                    f"T{i},{expected if i == 318 else 'DECOY'}\n" for i in reversed(range(700))))
+                names = ["answers.csv", "claims.tsv", "teams.csv"]
+                reads = []
+                start = asyncio.get_running_loop().time()
+                async def read(name, args, active_workspace_path=None):
+                    assert name == "computer_read_file" and args["filepath"] in names
+                    assert active_workspace_path == str(folder)
+                    if not reads:
+                        print("First follow-up read in seconds", round(asyncio.get_running_loop().time() - start, 3))
+                    reads.append(args["filepath"])
+                    return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
+                researcher.execute_tool = read
+                question = "Who's the approver for this reference code? Use answers.csv, claims.tsv and teams.csv."
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                    reply = await client.post("/api/chat", json={"session_id":sid,"messages":[
+                        {"role":"user","content":query},{"role":"assistant","content":answer},
+                        {"role":"user","content":question}],"active_workspace_path":str(folder)})
+                    reply.raise_for_status()
+                turns = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")]
+                result_text = "".join(e["content"] for e in turns if e["type"] == "content").split(worker.MARK)[0].strip()
+                print("Follow-up", reads, result_text[:130], "expected", expected)
+                assert any(e["type"]=="session_info" and e["session_id"]==sid and not e["is_new"] for e in turns)
+                assert sorted(reads) == sorted(names) and result_text == expected
+                assert any(e["type"] == "swarm_plan" for e in turns)
+                assert "DECOY" not in reply.text and not memory_calls and not leaked
+                print("PASS same-chat three-file lookup, no memory extraction, seconds",
+                      round(asyncio.get_running_loop().time() - start, 3))
         elif RECOVER:
             from app.services import browser_draft, activity, storage
             from app.agent.researcher import AgenticResearcher

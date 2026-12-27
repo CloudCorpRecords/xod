@@ -11,8 +11,8 @@ from pathlib import Path
 joint_read = contextvars.ContextVar("joint_read", default=None)
 
 
-def linked_table(sources, *, allow_unused_lookup_keys=False, _large=False):
-    """Keep all base rows. Only explicit exports may ignore unrelated lookup keys."""
+def linked_table(sources, *, allow_unused_lookup_keys=False, _large=False, projected=False):
+    """Keep all base rows. Callers must explicitly opt into ignoring unused lookup rows."""
     if not 2 <= len(sources) <= 6:
         return None
     limit = 60000 if _large else 6000
@@ -30,7 +30,9 @@ def linked_table(sources, *, allow_unused_lookup_keys=False, _large=False):
         if _large and (len(rows[0]) > 100 or "\x00" in text or "\ufffd" in text):
             return None
         fields = rows[0]
-        if (len(fields) < 2 or len(set(fields)) != len(fields)
+        # A verified projection may need only a single source identifier.
+        minimum = 1 if projected and not tables and len(rows) == 2 else 2
+        if (len(fields) < minimum or len(set(fields)) != len(fields)
                 or not all(re.fullmatch(r"[\w -]{1,48}", f) and f.strip() == f for f in fields)
                 or any(len(row) != len(fields) for row in rows[1:])):
             return None
@@ -78,7 +80,7 @@ def lookup_question(text):
     if len(text) > 700 or not re.search(r"\.(?:csv|tsv)\b", text, re.I):
         return None
     match = re.fullmatch(
-        r"(?:what(?: is|['’]s)|(?:can you |could you |please )?(?:look up|get|check|tell me)) "
+        r"(?:(?:what|who)(?: is|['’]s)|(?:can you |could you |please )?(?:look up|get|check|tell me)) "
         r"(?:the )?([\w-]+(?: [\w-]+){0,3}) for ([\w-]+(?: [\w-]+){0,2}) #?([\w-]+)"
         r"(?: in | from | using |[.?] (?:use|check) )(.+?)[.?!]?", text.strip(), re.I)
     if not match:
@@ -150,11 +152,27 @@ class JointReads:
     def _project(self):
         if set(self.sources) != set(self.names):
             return None
-        table = linked_table({n:self.sources[n] for n in self.names}, _large=True)
-        if not table:
-            return None
-        lookup = _named_lookup(table, self.goal, _CLAUSE.search(self.goal))
-        if not lookup:
+        sources = {n: self.sources[n] for n in self.names}
+        clause = _CLAUSE.search(self.goal)
+        request = _lookup_request(self.names, self.goal, clause)
+        if request and request[2] is None:
+            # Ask before matching, even when only one of the rows has a link.
+            base = self.names[0]
+            sep = "\t" if base.lower().endswith(".tsv") else ","
+            try:
+                rows = csv.reader(io.StringIO(sources[base]), delimiter=sep, strict=True)
+                if sum(1 for _ in rows) > 2:
+                    self.failure = f"{base} has multiple records. Which {request[1]} should I look up?"
+                    return None
+            except csv.Error:
+                return None
+        table = linked_table(sources, _large=True)
+        directory = table is None
+        if directory:
+            # Extra directory entries are safe only for a key in the base file.
+            table = linked_table(sources, allow_unused_lookup_keys=True, _large=True)
+        lookup = table and _named_lookup(table, self.goal, clause)
+        if not lookup or (directory and lookup[0] not in table["base_fields"]):
             return None
         key, _, output, _, row = lookup
         keep = {key, output, *(link for _, link in table["lookups"])}
@@ -163,7 +181,8 @@ class JointReads:
             sep = "\t" if name.lower().endswith(".tsv") else ","
             header = next(csv.reader(io.StringIO(self.sources[name].lstrip("\ufeff")), delimiter=sep))
             fields = [k for k in header if k in keep]
-            if len(fields) < 2 or any("\r" in row[k] or "\n" in row[k] for k in fields):
+            minimum = 1 if name == table["base"] and fields == [key] else 2
+            if len(fields) < minimum or any("\r" in row[k] or "\n" in row[k] for k in fields):
                 return None
             buf = io.StringIO()
             csv.writer(buf, delimiter=sep, lineterminator="\n").writerows([fields, [row[k] for k in fields]])
@@ -171,7 +190,7 @@ class JointReads:
                 return None
             selected[name] = buf.getvalue()
         # All required relations must still resolve from the reduced evidence.
-        reduced = linked_table(selected)
+        reduced = linked_table(selected, projected=True)
         confirmed = reduced and _named_lookup(reduced, self.goal, _CLAUSE.search(self.goal))
         if not confirmed or confirmed[:4] != lookup[:4]:
             return None
@@ -217,8 +236,9 @@ _CLAUSE = re.compile(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|onl
 
 def _lookup_request(names, goal, clause):
     """Resolve an explicit field for one named key. Leave other questions to synthesis."""
+    single = re.fullmatch(r"([\w -]+?)\s+for\s+this\s+([\w -]+)", clause[1], re.I)
     match = re.fullmatch(r"([\w -]+?)\s+for\s+([\w -]+?)\s+#?([\w-]+)", clause[1], re.I)
-    if not match:
+    if not (single or match):
         return None
     # Only a file-read preamble and read-only suffix may accompany the lookup.
     prefix, suffix = goal[:clause.start()].strip(), goal[clause.end():].strip()
@@ -236,7 +256,7 @@ def _lookup_request(names, goal, clause):
     if not re.fullmatch(r"[.!?]?(?:\s*read[- ]only[.!]?)?", suffix, re.I):
         return None
 
-    return match
+    return (*single.groups(), None) if single else match.groups()
 
 
 def _named_lookup(table, goal, clause):
@@ -248,7 +268,7 @@ def _named_lookup(table, goal, clause):
     def label(value):
         return " ".join(re.split(r"[_ -]+", value.casefold()))
 
-    field, entity, value = match.groups()
+    field, entity, value = match
     rows = list(csv.DictReader(io.StringIO(table["csv"])))
     if not rows:
         return None
@@ -264,6 +284,13 @@ def _named_lookup(table, goal, clause):
     if len(outputs) != 1 or len(keys) != 1 or keys == outputs:
         return None
     key, output = keys[0], outputs[0]
+    if value is None:
+        # "This reference code" must resolve inside the named source alone.
+        if len(rows) != 1 or key not in table["base_fields"]:
+            return None
+        value = rows[0][key]
+        if not re.fullmatch(r"[\w-]{1,100}", value):
+            return None
     matches = [row for row in rows if row[key].casefold() == value.casefold()]
     if len(matches) != 1 or matches[0][key] != value:
         return None

@@ -23,6 +23,50 @@ storage.init_db()
 
 
 class ChatFleet(unittest.IsolatedAsyncioTestCase):
+    def test_task_context_is_not_a_profile_update(self):
+        from app.services import user_memory as memory
+        for request in ("I'm signed in as pat@example.test. Search my email for surveys.",
+                        "Go through my email and check my work laptop.",
+                        "I’m signed in to my work email. Look for surveys.",
+                        "I'm already logged into my work account. Open my project.",
+                        "Search for invoices in my email and save to my desktop."):
+            self.assertFalse(memory.worth_a_look(request), request)
+        for fact in ("I'm signed in. I prefer weekly reports.", "My work email is pat@example.test.",
+                     "I work in Chicago.", "Remember that I'm logged in as Pat.",
+                     "Forget my email.", "I'm a nurse in Austin and my dog is called Biscuit."):
+            self.assertTrue(memory.worth_a_look(fact), fact)
+
+    def test_directory_lookup_minimizes_the_export(self):
+        from app.agent.tabular_evidence import JointReads, lookup_question
+        q = "Who's the approver for reference code R77? Use answers.csv, claims.tsv and teams.csv."
+        plan = lookup_question(q)
+        data = {"answers.csv":"Reference code,Net total\nR77,99.99\n",
+                "claims.tsv":"Reference code\tTeam\nR77\tOps\nR78\tBlue\n",
+                "teams.csv":"Team,Approver\nBlue,Pat\nOps,Ari\n"}
+        for mode in ("solo", "parallel"):
+            if mode == "parallel":
+                plan = lookup_question(q.replace("reference code R77", "this reference code"))
+            joint = JointReads.plan(plan[mode], plan["files"], None)
+            if mode == "parallel":
+                joint.sources.update({**data, "answers.csv":data["answers.csv"] + "R78,10.00\n"})
+                self.assertIsNone(joint.project())
+                self.assertIn("Which reference code", joint.failure)
+                joint = JointReads.plan(plan[mode], plan["files"], None)
+            joint.sources.update(data)
+            projected = joint.project()
+            self.assertEqual(projected["answers.csv"], "Reference code\nR77\n")
+            self.assertNotIn("Pat", str(projected))
+            self.assertNotIn("99.99", str(projected))
+            table = worker._linked_lookup(plan[mode], projected)
+            self.assertEqual(table["csv"], "Reference code,Team,Approver\nR77,Ops,Ari\n")
+            for key, changed in (("claims.tsv", data["claims.tsv"] + "R77\tBlue\n"),
+                                 ("answers.csv", data["answers.csv"] + "R77,1.00\n"),
+                                 ("claims.tsv", data["claims.tsv"].replace("R77", "R00")),
+                                 ("teams.csv", data["teams.csv"] + "Ops,Lee\n")):
+                joint.sources.update({**data, key:changed})
+                self.assertIsNone(joint.project())
+                self.assertFalse(joint.sources)
+
     def test_literal_lookup_grammar(self):
         from app.agent.tabular_evidence import lookup_question
         q = "Can you look up the shipping code for order #A-009 in orders.csv and carriers.tsv?"
