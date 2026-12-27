@@ -86,9 +86,12 @@ async def run():
         await expect("local", "inactive", False)
         await sb.evaluate_js("document.querySelector('[data-xe=fixed]').click()")
         await expect("local", "fixture", True)
+        await select("continue_local")
+        await expect("continue_local", "worker history", True)
+        assert verification_backup.worker_endpoint()["model"] == "fixture"
         await select("off")
         await expect("off", "Choose", False)
-        print("PASS Chrome selector enabled backup, suspended on fixed, resumed on flexible, disabled")
+        print("PASS Chrome selector enabled backup, suspended on fixed, resumed on flexible, opted into worker continuation, disabled")
     finally:
         sb.close()
         server.shutdown()

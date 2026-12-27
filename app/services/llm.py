@@ -359,10 +359,12 @@ async def _watched(aw: Any, info: Dict[str, Any]) -> Any:
 
 
 @contextlib.asynccontextmanager
-async def _open_stream(client: httpx.AsyncClient, url: str, payload: Dict[str, Any], headers: Dict[str, str], info: Dict[str, Any]):
+async def _open_stream(client: httpx.AsyncClient, url: str, payload: Dict[str, Any], headers: Dict[str, str], info: Dict[str, Any], *, guard=None):
     """client.stream("POST", ...), with the wait for the first reply watched (see _watched)."""
     queued = time.monotonic()
     async with inference(info):
+        if guard:
+            guard(info)
         run_obs.request_started(info, payload, (time.monotonic() - queued) * 1000)
         response = await _watched(client.send(client.build_request("POST", url, json=payload, headers=headers), stream=True), info)
         run_obs.response_received(response)
@@ -2370,7 +2372,8 @@ class LLMService:
         temperature: float = 0.2,
         max_tokens: int = 4096,
         tier: Optional[str] = None,
-        endpoint_override: Optional[Dict[str, Any]] = None
+        endpoint_override: Optional[Dict[str, Any]] = None,
+        *, worker_recovery=False, worker_guard=None
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """
         Streams reasoning tokens live, detects whether tool calls or conversational answers
@@ -2388,9 +2391,14 @@ class LLMService:
             yield {"type": "error", "content": f"Missing API key for {info['provider'].upper()}. Please open Settings (⚙️) and enter your {info['provider'].replace('_', ' ').title()} API key."}
             return
 
-        from app.services import model_budget
+        from app.services import model_budget, verification_backup
+        recover = (worker_recovery and not endpoint_override and not tier and info["provider"] in CLOUD_PROVIDERS)
+        if worker_guard:
+            worker_guard(info)
         try:
             info, engine_start = await self._ensure_local_or_route(info)
+            if worker_guard:
+                worker_guard(info)
         except model_budget.ModelBudgetRefused as e:
             yield {"type": "error", "content": str(e)}
             return
@@ -2421,7 +2429,7 @@ class LLMService:
         full_content = ""
 
         restarted = False
-        async with httpx.AsyncClient(timeout=_client_timeout(info)) as client:
+        async with httpx.AsyncClient(timeout=_client_timeout(info), trust_env=not worker_guard) as client:
             backoff = None
             for attempt in range(1, MAX_ATTEMPTS + 1):
                 if backoff is not None:
@@ -2433,7 +2441,7 @@ class LLMService:
                 tool_calls_map.clear()
                 full_content = full_reasoning = ""
                 try:
-                    async with _open_stream(client, url, payload, headers, info) as response:
+                    async with _open_stream(client, url, payload, headers, info, guard=worker_guard) as response:
                         if response.status_code != 200:
                             err_body = await response.aread()
                             if (attempt < MAX_ATTEMPTS and await _adapt_request(
@@ -2444,6 +2452,9 @@ class LLMService:
                                 backoff = _retry_delay(response, attempt)
                                 if backoff is not None:
                                     continue
+                            if (recover and attempt == MAX_ATTEMPTS and response.status_code in RETRYABLE_STATUS
+                                    and not (response.status_code == 429 and _account_error(response.text))):
+                                raise verification_backup.Unavailable(info, "Cloud worker unavailable.")
                             yield {"type": "error", "content": ollama_context.friendly_error(info, response.status_code, err_body.decode("utf-8", "ignore"))
                                    or plain_error(info, response.status_code, err_body.decode('utf-8', 'ignore'))}
                             return
@@ -2535,6 +2546,8 @@ class LLMService:
                         logger.warning(f"LLM {type(e).__name__}, retrying ({attempt}/{MAX_ATTEMPTS})")
                         await asyncio.sleep(1.5 * attempt)
                         continue
+                    if recover and attempt == MAX_ATTEMPTS and not (full_content or full_reasoning or tool_calls_map):
+                        raise verification_backup.Unavailable(info, "Cloud worker offline.") from e
                     yield {"type": "error", "content": ollama_context.friendly_error(info)
                            or plain_error(info)}
                     return
@@ -2552,7 +2565,12 @@ class LLMService:
                 except StreamStalled as e:
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {e.quiet:.0f}s)."}
                     return
-                except httpx.ReadTimeout:
+                except httpx.ReadTimeout as e:
+                    if recover and not (full_content or full_reasoning or tool_calls_map):
+                        if attempt < MAX_ATTEMPTS:
+                            backoff = 1.5 * attempt
+                            continue
+                        raise verification_backup.Unavailable(info, "Cloud worker timed out.") from e
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {LLM_TIMEOUT.read:.0f}s)."}
                     return
                 except (httpx.RemoteProtocolError, httpx.ReadError):

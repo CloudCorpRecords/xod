@@ -218,7 +218,7 @@ async def change(action, provider="", model="", base_url=""):
 
 async def command(text):
     """Exact person-authored controls remain available even with no model."""
-    backup = re.fullmatch(r"/engine backup (off|underkeel|local)", text.strip(), re.I)
+    backup = re.fullmatch(r"/engine backup (off|underkeel|local|continue_underkeel|continue_local)", text.strip(), re.I)
     if backup:
         result = await change("verification_backup", backup[1].lower())
         return result.get("message") or result["error"]
@@ -240,12 +240,14 @@ async def command(text):
         choice = data["current"]
         backup = data["verification_backup"]
         backup_name = backup["provider"] or "off"
+        if backup["continue_work"]:
+            backup_name += " (also continue worker tasks)"
         if backup["provider"] and not backup["active"]:
             backup_name += " (inactive)"
         names = ", ".join(p["provider"] for p in data["providers"] if p["saved"])
         return (f"Xod inference is {'off' if paused() else 'enabled'}. Saved model: "
                 f"{choice['provider']} / {choice['model']}. Worker limit: {data['workers']}.\n\n"
-                f"Local backup for verification: {backup_name}. Use /engine backup underkeel, /engine backup local or /engine backup off.\n\n"
+                f"Local backup for verification: {backup_name}. Use /engine backup underkeel, /engine backup local or /engine backup off. To continue tasks with tools, use /engine backup continue_underkeel or /engine backup continue_local.\n\n"
                 f"Use /engine off, /engine resume or /engine followed by a saved provider ({names}). "
                 "Use /engine workers 1 through 6 to set concurrency, /engine check for diagnostics "
                 "or /engine repair to recover stalled work.")

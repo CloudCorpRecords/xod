@@ -43,11 +43,13 @@
       <dl data-xe="metrics"></dl>
       <label class="xe-check"><input type="checkbox" data-xe="fixed"> Use one model for chat and workers</label>
       <p>Quick switches turn this on. Turn it off to use tier routing and automatic fallback.</p>
-      <label>Verify finished work during a cloud outage
+      <label>During a cloud outage
         <select data-xe="backup">
           <option value="off">No backup</option>
-          <option value="underkeel">Saved Underkeel model</option>
-          <option value="local">Saved local server</option>
+          <option value="underkeel">Verify only · Underkeel</option>
+          <option value="local">Verify only · local server</option>
+          <option value="continue_underkeel">Continue work · Underkeel</option>
+          <option value="continue_local">Continue work · local server</option>
         </select>
       </label>
       <p data-xe="backupNote"></p>
@@ -90,9 +92,11 @@
     $("resume").textContent = "Resume " + (p?.label || "AI");
     $("fixed").checked=state.fixed;
     const backup=state.verification_backup || {};
-    $("backup").value=backup.provider || "off";
+    $("backup").value=backup.provider ? (backup.continue_work ? "continue_" : "")+backup.provider : "off";
     $("backupNote").textContent=backup.active
-      ? "After cloud retries, "+backup.model+" can check the same results locally without rerunning tools."
+      ? backup.continue_work
+        ? "After cloud retries, "+backup.model+" can use the worker history and tools to continue locally. Approval rules still apply."
+        : "After cloud retries, "+backup.model+" can check the same results locally without rerunning tools."
       : (backup.provider ? "Backup inactive. " : "")+"Choose a cloud model, allow local inference and turn off single-model routing to enable this.";
     $("same").checked=state.same_model;
     $("same").disabled=state.team_enabled===false;
@@ -253,7 +257,7 @@
         if(action==="select") await request("/api/setup/complete",{});
         if(window.loadConfig) window.loadConfig();
       }
-    } catch(e) { $("backup").value=state.verification_backup?.provider || "off"; $("fixed").checked=state.fixed; $("same").checked=state.same_model; note(e.message,true); }
+    } catch(e) { display(); $("fixed").checked=state.fixed; $("same").checked=state.same_model; note(e.message,true); }
     finally {
       busy=false; root.removeAttribute("aria-busy");
       controls.forEach(b=>b.disabled=false);

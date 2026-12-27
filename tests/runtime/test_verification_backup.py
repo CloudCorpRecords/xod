@@ -118,6 +118,165 @@ class Backup(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.check(disable=True))["done"])
         self.assertEqual(len(self.calls), 3)
 
+    async def mid_task(self, mode="continue_local", failure=503, repeat=False, revoke=False):
+        from unittest.mock import AsyncMock
+        from app.services import team
+        goal = "Save the code K931 to note.txt and check its contents."
+        ready = dict(os="fixture", shell="fixture", home=tmp.name, languages=[], online=False,
+                     free_gb=100, admin=False, notes=[], blockers=[])
+        ready["package managers"] = []
+        path = Path(tmp.name) / "note.txt"
+        self.tools = []
+        self.assertTrue(backup.configure(mode)["success"])
+
+        async def execute(name, args):
+            self.tools.append(name)
+            self.assertEqual(args["filepath"], "note.txt")
+            if name == "computer_write_file":
+                path.write_text(args["content"])
+                return {"success": True, "message": "Confirmed write receipt 793"}
+            self.assertEqual(name, "computer_read_file")
+            return {"success": True, "content": path.read_text()}
+
+        async def send(client, request, **kw):
+            payload = json.loads(request.content)
+            cloud = request.url.host == "api.fireworks.ai"
+            self.calls.append(request.url.host)
+            if cloud and len(self.calls) > 1:
+                return httpx.Response(failure, text="failed", headers={"Retry-After":"0.25"}, request=request)
+            if not cloud:
+                self.assertEqual(request.url.host, "127.0.0.1")
+                self.assertNotIn("synthetic-cloud-secret", str(request.headers.raw))
+                if not payload.get("stream"):
+                    result = json.dumps({"done":True, "proof":"Read note.txt. K931"})
+                    return httpx.Response(200, request=request, json={"choices":[{"finish_reason":"stop",
+                                          "message":{"role":"assistant","content":result}}]})
+                self.assertIn("receipt 793", str(payload["messages"]))
+                self.assertNotIn("team_delegate", str(payload.get("tools")))
+                if revoke:
+                    backup.configure("local")
+            if len(self.tools) < 2:
+                write = cloud or repeat
+                args = {"filepath":"note.txt"}
+                if write:
+                    args["content"] = "K931"
+                fn = dict(name="computer_write_file" if write else "computer_read_file", arguments=json.dumps(args))
+                delta = {"tool_calls":[dict(index=0, id="tool"+str(len(self.calls)), function=fn)]}
+                finish = "tool_calls"
+            else:
+                delta = {"content":"Saved note.txt and confirmed K931."}
+                finish = "stop"
+            frame = json.dumps({"choices":[dict(delta=delta, finish_reason=finish)]})
+            return httpx.Response(200, request=request, text="data: "+frame+"\n\ndata: [DONE]\n\n")
+
+        with (patch.object(worker, "readiness", AsyncMock(return_value=ready)),
+              patch.object(team, "team_on", AsyncMock(return_value=False)),
+              patch.object(httpx.AsyncClient, "send", send)):
+            self.events = [e async for e in worker.stream(goal, [], {"goal":goal}, execute)]
+        self.assertEqual(path.read_text(), "K931")
+        self.assertEqual(settings.llm_provider, "fireworks")
+
+    async def test_worker_stays_local_through_readback_and_check(self):
+        await self.mid_task()
+        self.assertEqual(self.tools, ["computer_write_file", "computer_read_file"], self.events[-4:])
+        self.assertEqual(self.calls, ["api.fireworks.ai"]*4 + ["127.0.0.1"]*3, self.events[-4:])
+        self.assertTrue(any(e.get("name")=="xod_self_check" and e.get("data",{}).get("done")
+                            for e in self.events), self.events[-4:])
+
+    async def test_worker_duplicate_and_revocation(self):
+        for options in ({"repeat":True}, {"revoke":True}):
+            self.calls.clear()
+            await self.mid_task(**options)
+            self.assertEqual(self.tools, ["computer_write_file"])
+            self.assertTrue(any(e["type"]=="error" for e in self.events))
+            self.assertEqual(self.calls.count("127.0.0.1"), 1)
+
+    async def test_worker_verification_only_and_auth(self):
+        for options in ({"mode":"local"}, {"failure":401}, {"failure":400}):
+            self.calls.clear()
+            await self.mid_task(**options)
+            self.assertEqual(self.tools, ["computer_write_file"])
+            self.assertNotIn("127.0.0.1", self.calls)
+
+    async def test_worker_connect_failure_and_partial_stream(self):
+        from unittest.mock import AsyncMock
+        backup.configure("continue_local")
+        for partial in (False, True):
+            self.calls.clear()
+            recovery = backup.WorkerRecovery()
+
+            async def send(client, request, **kwargs):
+                self.calls.append(request.url.host)
+                if request.url.host == "api.fireworks.ai" and not partial:
+                    raise httpx.ConnectError("offline", request=request)
+                frame = json.dumps({"choices":[{"delta":{"content":"partial" if partial else "answer"}}]})
+                return httpx.Response(200, request=request, text="data: "+frame+"\n\n"+("" if partial else "data: [DONE]\n\n"))
+
+            with patch.object(httpx.AsyncClient, "send", send), patch("asyncio.sleep", AsyncMock()):
+                events = [e async for e in recovery.decide(llm_service, messages=[{"role":"user","content":"Next"}])]
+            if partial:
+                self.assertEqual(self.calls, ["api.fireworks.ai"])
+                self.assertEqual(events[-1]["type"], "error")
+            else:
+                self.assertEqual(self.calls, ["api.fireworks.ai"]*3 + ["127.0.0.1"])
+                self.assertEqual(events[-1]["content"], "answer")
+
+    async def test_independent_identifier(self):
+        from unittest.mock import AsyncMock
+        goal = "Read codes.txt and reply with only the product code."
+        log = [dict(name="computer_read_file", args={"filepath":"codes.txt"}, out="product code 009", failed=False)]
+        backup.configure("continue_local")
+        endpoint = backup.worker_endpoint()
+        response = {"_provider":"local", "_model":endpoint["model"], "content":"9"}
+        with patch.object(llm_service, "chat_completion", AsyncMock(return_value=response)) as complete:
+            bad = await worker.done_check(goal, log, "9", _backup=endpoint)
+            self.assertFalse(bad["done"])
+            complete.assert_not_called()
+            self.assertFalse((await worker.done_check(goal, log, "009", _backup=endpoint))["done"])
+            prompt = complete.call_args.kwargs["messages"][0]["content"]
+            self.assertEqual(prompt.count("009"), 1)
+            response["content"] = "009"
+            self.assertTrue((await worker.done_check(goal, log, "009", _backup=endpoint))["done"])
+
+    async def test_short_read_context(self):
+        await control.command("/engine backup continue_local")
+        self.assertTrue(backup.worker_endpoint())
+        source = dict(name="computer_read_file", args={"filepath":"note.txt"}, out="Code K931")
+        self.assertFalse(worker._finished_reads("Read note.txt and list.tsv", [source]))
+        self.assertFalse(worker._finished_reads("Read note.txt", [dict(source, failed=True)]))
+        self.assertFalse(worker._finished_reads("Read note.txt", [dict(source, out="x"*3000)]))
+        sources = worker._finished_reads("Read note.txt", [source])
+        recovery = backup.WorkerRecovery()
+
+        class Model:
+            async def deliberate_stream(inner, **kwargs):
+                if not kwargs.get("endpoint_override"):
+                    raise backup.Unavailable(llm_service.get_endpoint_info(), "offline")
+                self.assertFalse(kwargs["tools"])
+                self.assertNotIn("manual", str(kwargs["messages"]))
+                self.assertIn("Read note.txt", str(kwargs["messages"]))
+                self.assertIn("Code K931", str(kwargs["messages"]))
+                yield {"type":"deliberation_complete", "content":"K931"}
+
+        messages = [{"role":"system","content":"manual"}, {"role":"user","content":"Read note.txt"}]
+        events = [e async for e in recovery.decide(Model(), completed_reads=sources, messages=messages,
+                                                  tools=[{"function":{"name":"computer_read_file"}}], max_tokens=1024)]
+        self.assertEqual([e["type"] for e in events], ["status", "deliberation_complete"])
+        self.assertTrue(recovery.synthesizing)
+        self.assertEqual(messages[0]["content"], "manual")
+
+    async def test_backup_reroute_blocked(self):
+        from unittest.mock import AsyncMock
+        backup.configure("continue_local")
+        recovery = backup.WorkerRecovery()
+        recovery.endpoint = recovery.candidate
+        primary = llm_service.get_endpoint_info()
+        with (patch.object(llm_service, "_ensure_local_or_route", AsyncMock(return_value=(primary, None))),
+              patch.object(httpx.AsyncClient, "send", AsyncMock()) as send):
+            events = [e async for e in recovery.decide(llm_service, messages=[], tools=[])]
+        self.assertEqual(events[0]["type"], "error")
+        send.assert_not_called()
+
     def test_limits(self):
         self.assertFalse(backup.configure("fireworks")["success"])
         self.assertTrue(backup.configure("local")["success"])

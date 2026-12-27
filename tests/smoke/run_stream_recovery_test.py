@@ -24,6 +24,8 @@ logging.disable(logging.CRITICAL)
 local = "--underkeel" in sys.argv
 if local == ("--fireworks" in sys.argv):
     raise SystemExit("Choose --fireworks or --underkeel PATH")
+if "--mid-task" in sys.argv and "--outage" not in sys.argv:
+    raise SystemExit("Use --mid-task with --outage")
 if "--outage" in sys.argv and not local:
     raise SystemExit("Outage tests require --underkeel")
 if not local and "--child" not in sys.argv:
@@ -232,6 +234,66 @@ async def cross_file(expected=None):
     print("PASS cross-file chat with verified answer")
 
 
+async def mid_task():
+    """A completed file read, then a cloud outage and real local decision."""
+    import httpx
+    from unittest.mock import AsyncMock
+    from app.agent import worker
+    from app.services import inference_control as control
+    assert (await control.change("verification_backup", "continue_underkeel"))["success"]
+    goal = "Read shipment.txt and tell me the shipment number. Reply with only the number."
+    value = str(100000 + secrets.randbelow(900000))
+    (root / "shipment.txt").write_text("Shipment number " + value)
+    ready = dict(os="fixture", shell="fixture", home=str(root), languages=[], online=False,
+                 free_gb=100, admin=False, notes=[], blockers=[])
+    ready["package managers"] = []
+    reads, requests = [], []
+    original = httpx.AsyncClient.send
+
+    async def execute(name, args):
+        assert name == "computer_read_file" and args["filepath"] == "shipment.txt"
+        reads.append(name)
+        return system_control_service.read_file(str(root / "shipment.txt"))
+
+    async def send(client, request, **kw):
+        if request.url.host == "api.fireworks.ai":
+            assert request.url.path.endswith("/chat/completions")
+            requests.append("cloud")
+            if len(requests) > 1:
+                assert len(reads) == 1 and len(requests) <= 4
+                return httpx.Response(503, headers={"Retry-After":"0.25"}, request=request)
+            fn = dict(name="computer_read_file", arguments=json.dumps({"filepath":"shipment.txt"}))
+            delta = {"tool_calls":[dict(index=0, id="initial", function=fn)]}
+            frame = json.dumps({"choices":[dict(delta=delta, finish_reason="tool_calls")]})
+            return httpx.Response(200, request=request, text="data: "+frame+"\n\ndata: [DONE]\n\n")
+        assert request.url.host in ("localhost", "127.0.0.1", "::1")
+        if request.url.path.endswith("/chat/completions"):
+            payload = json.loads(request.content)
+            assert str(request.url).startswith(base+"/v1/") and value in str(payload["messages"])
+            assert request.headers["Authorization"] == "Bearer underkeel"
+            if payload.get("stream"):
+                assert not payload.get("tools") and len(str(payload["messages"])) < 1000
+            requests.append("decision" if payload.get("stream") else "check")
+            print(requests[-1], "prompt chars", len(str(payload["messages"])), flush=True)
+        return await original(client, request, **kw)
+
+    events = []
+    with patch.object(worker, "readiness", AsyncMock(return_value=ready)), patch.object(httpx.AsyncClient, "send", send):
+        async for event in worker.stream(goal, [], {"goal":goal, "local_file_worker":True}, execute):
+            events.append(event)
+            if event["type"] in ("status", "content", "error"):
+                print(event.get("content","")[:160], flush=True)
+            if event.get("name") == "xod_self_check":
+                print(event.get("summary"), flush=True)
+    assert any("Continuing locally" in e.get("content","") for e in events)
+    assert requests == ["cloud"]*4 + ["decision", "check"], requests
+    assert reads == ["computer_read_file"] and settings.llm_provider == "fireworks"
+    assert any(e.get("name") == "xod_self_check" and e.get("data",{}).get("done") for e in events)
+    assert any(value in e.get("content","") for e in events if e["type"] == "content")
+    assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
+    print("PASS real CPU worker continued after cloud outage, one file read, local decision and verification")
+
+
 async def main():
     try:
         if outage:
@@ -248,7 +310,9 @@ async def main():
         elif local:
             await engine.ensure_running("llama3.2:1b")
             assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
-        if "--join" in sys.argv:
+        if "--mid-task" in sys.argv:
+            await asyncio.wait_for(mid_task(), 480)
+        elif "--join" in sys.argv:
             values = sys.argv[sys.argv.index("--value")+1].split(",") if "--value" in sys.argv else [None]
             for value in values:
                 await asyncio.wait_for(cross_file(value), 480)
