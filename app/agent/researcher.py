@@ -378,8 +378,13 @@ class AgenticResearcher:
             return
 
         if not has_image and not has_document:
-            from app.agent import write_recovery
+            from app.agent import host_checks, write_recovery
             command = person_query.strip()
+            checks = host_checks.resolve(command)
+            if checks:
+                async for event in host_checks.stream(checks, execute_tool, active_workspace_path):
+                    yield event
+                return
             if (write_recovery.VERIFY.fullmatch(command) or write_recovery.CONTINUE.fullmatch(command)
                     or write_recovery.EXPLAIN.fullmatch(command)):
                 async def verify_tool(name, arguments):

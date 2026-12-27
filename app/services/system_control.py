@@ -198,7 +198,7 @@ class SystemControlService:
         except Exception:
             return []
 
-    def get_system_telemetry(self) -> Dict[str, Any]:
+    def get_system_telemetry(self, *, summary_only=False) -> Dict[str, Any]:
         """
         Gathers real-time host telemetry including CPU load, memory pressure,
         disk storage, top resource-intensive processes (with RSS MB), and active listening ports.
@@ -228,7 +228,7 @@ class SystemControlService:
                 mem_info["swap_used_gb"] = round(psutil.swap_memory().used / (1024 ** 3), 2)
                 level = subprocess.check_output(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], text=True).strip()
                 mem_info["pressure_level"] = {"1": "normal", "2": "elevated", "4": "critical"}.get(level, "normal")
-            elif WIN:
+            else:
                 import psutil
                 vm = psutil.virtual_memory()
                 mem_info.update(total_gb=round(vm.total / 1024 ** 3, 2), free_gb=round(vm.available / 1024 ** 3, 2),
@@ -250,6 +250,15 @@ class SystemControlService:
                 disk_info["percent_used"] = round((used / total) * 100, 1)
         except Exception:
             pass
+
+        if summary_only:
+            # Windows load averages can report zero during psutil warm-up.
+            try:
+                import psutil
+                cpu_percent = psutil.cpu_percent(interval=0.15)
+            except Exception:
+                cpu_percent = None
+            return {"cpu_percent": cpu_percent, "memory": mem_info, "disk": disk_info}
 
         # Top 8 CPU & Memory processes with RSS (MB)
         top_procs: List[Dict[str, Any]] = self._top_processes_psutil() if WIN else []    # no ps on Windows

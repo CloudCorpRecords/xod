@@ -5366,7 +5366,8 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return {"ok": True, "sessions": await asyncio.to_thread(terminal_pro.pty_manager.list)}
 
         elif name == "computer_inspect_system":
-            return system_control_service.get_system_telemetry()
+            return await asyncio.to_thread(system_control_service.get_system_telemetry,
+                                           summary_only=arguments.get("summary_only") is True)
 
         elif name == "computer_notify_user":
             return await system_control_service.notify_user(

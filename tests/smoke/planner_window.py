@@ -1,4 +1,4 @@
-"""Exercise real planner construction and parsing without dispatching tools."""
+"""Exercise planning and optionally dispatch verified read-only checks with --execute."""
 from unittest.mock import patch
 from app.agent import planner_context as pc
 from app.agent.researcher import AgenticResearcher
@@ -49,6 +49,10 @@ async def exercise(provider):
     assert result, events[-2:]
     assert [s["tools"][0] for s in result["plan_steps"]] == expected, result
     print("PASS two-step plan", provider, "requests", len(requests))
+    import sys
+    if "--execute" in sys.argv:
+        from host_execution import exercise as execute
+        await execute(query, result)
     offered = {"read":{"required":["path"], "properties":{"path":{}}}}
     for invalid in ('{"steps":["read"]}', '{"steps":["unknown"]}', '{"steps":[{"tool":"read","args":{"path":"a"}}',
                     '{"steps":[{"tool":"read","args":{"path":"a","extra":1}}]}'):
