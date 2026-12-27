@@ -1887,6 +1887,11 @@ class LLMService:
         _quiet_thinking(payload, info, think)
         _apply_tools_effort(payload, info)
 
+        # Our HTTP client keeps both directions open until the reply. On
+        # cancellation its socket closes, letting Underkeel end buffered decode.
+        if info["provider"] == "underkeel":
+            payload["cancel_on_disconnect"] = True
+
         last_err: Optional[Exception] = None
         grown = False
         started = time.time()

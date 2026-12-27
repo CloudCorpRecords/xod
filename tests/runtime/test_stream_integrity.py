@@ -45,6 +45,26 @@ class Integrity(unittest.IsolatedAsyncioTestCase):
             stream = service.stream_chat_completion if chat else service.deliberate_stream
             return [ev async for ev in stream([dict(role="user", content="read a file")], endpoint_override=info)]
 
+    async def test_only_underkeel_gets_disconnect_opt_in_after_routing(self):
+        settings.inference_paused = False
+        service = LLMService()
+        sent = []
+
+        async def send(client, request, **kwargs):
+            sent.append(json.loads(request.content))
+            return httpx.Response(200, request=request, json={"choices": [
+                {"message": {"role": "assistant", "content": "OK"}, "finish_reason": "stop"}]})
+
+        initial = dict(provider="underkeel", model="fixture", base_url="http://127.0.0.1:1/v1", api_key="fixture")
+        for provider in ("fireworks", "underkeel"):
+            routed = dict(initial, provider=provider)
+            with patch.object(httpx.AsyncClient, "send", send), patch.object(
+                    service, "_ensure_local_or_route", AsyncMock(return_value=(routed, None))):
+                await service.chat_completion([{"role": "user", "content": "Test"}], endpoint_override=initial)
+        self.assertEqual(len(sent), 2)
+        self.assertNotIn("cancel_on_disconnect", sent[0])
+        self.assertIs(sent[1]["cancel_on_disconnect"], True)
+
     async def test_clean_eof_without_terminal_discards_whole_attempt(self):
         for provider in ("fireworks", "underkeel"):
             with self.subTest(provider=provider):
