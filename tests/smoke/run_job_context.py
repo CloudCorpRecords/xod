@@ -105,7 +105,10 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--recovery" in sys.argv:
+            if "--read-repair" in sys.argv:
+                from read_repair_window import exercise as repair
+                await repair("underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            elif "--recovery" in sys.argv:
                 assert not LOCAL and not CLOUD
                 from recovery_window import exercise as recovery
                 await recovery()

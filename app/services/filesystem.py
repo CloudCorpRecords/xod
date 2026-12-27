@@ -571,11 +571,12 @@ class FileSystemService:
         except Exception as e:
             return {"error": f"Failed to delete item: {str(e)}"}
 
-    def search_filesystem(self, raw_base: str, query: str, max_results: int = 40) -> Dict[str, Any]:
+    def search_filesystem(self, raw_base: str, query: str, max_results: int = 40,
+                          *, filename_only: bool = False) -> Dict[str, Any]:
         """Searches files and folders recursively inside a directory."""
         base = self.resolve_path(raw_base)
-        if not base.exists() or not base.is_dir():
-            base = USER_HOME
+        if not base.is_dir():
+            return {"error": "Search directory unavailable", "results": []}
 
         q = query.strip().lower()
         if not q:
@@ -583,16 +584,22 @@ class FileSystemService:
 
         results = []
         try:
+            def contained(path):
+                try:
+                    return not path.is_symlink() and path.resolve(strict=True).is_relative_to(base)
+                except (OSError, RuntimeError):
+                    return False
+
             for root, dirs, files in os.walk(base):
-                # Filter hidden dirs
-                dirs[:] = [d for d in dirs if not d.startswith(".")]
+                dirs[:] = [d for d in dirs if not d.startswith(".") and contained(Path(root) / d)
+                           and not getattr(Path(root) / d, "is_junction", lambda: False)()]
 
                 # Stop if reached max results
                 if len(results) >= max_results:
                     break
 
                 # Check dirs
-                for d in dirs:
+                for d in ([] if filename_only else dirs):
                     if q in d.lower():
                         p = Path(root) / d
                         results.append({
@@ -610,6 +617,10 @@ class FileSystemService:
                     if f.startswith("."):
                         continue
                     p = Path(root) / f
+                    if filename_only and f.lower() != q:
+                        continue
+                    if not contained(p) or not p.is_file():
+                        continue
                     ext = p.suffix.lower()
                     name_matched = q in f.lower()
                     snippet = ""
@@ -642,6 +653,7 @@ class FileSystemService:
 
         except Exception as e:
             logger.warning("Filesystem search error: %s", e)
+            return {"error": "Workspace search incomplete", "results": results}
 
         return {
             "query": query,

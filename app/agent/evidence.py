@@ -368,11 +368,16 @@ class EvidenceBoard:
 
         # 15. From Controlled Workspace Filesystem
         if name.startswith("fs_"):
+            if name == "fs_read_workspace_file":
+                result = {**result, "file_path": result.get("file_path") or args.get("filepath") or result.get("name"),
+                          "total_lines": result.get("total_lines", result.get("line_count", 0))}
             self.fs_telemetry.append({
                 "tool": name,
                 "args": args,
                 "result": result
             })
+            if result.get("error") or result.get("success") is False or result.get("ok") is False:
+                return
             if name == "fs_list_workspace_files":
                 fnames = [f.get("name", "") for f in result.get("files", [])[:6]]
                 self._add_source({
@@ -390,7 +395,7 @@ class EvidenceBoard:
                 self._add_source({
                     "title": f"Workspace Search: {args.get('query')}",
                     "url": f"workspace://search?q={args.get('query')}",
-                    "snippet": f"Found {result.get('total_matches', 0)} matches across {len(result.get('matches', []))} files"
+                    "snippet": self._workspace_hits(result)
                 })
 
         # 16. From Creator Discovery & Attention Arbitrage
@@ -422,6 +427,13 @@ class EvidenceBoard:
                     "url": result.get("webpage_url"),
                     "snippet": f"{result.get('media_type', 'media').capitalize()} file saved to {result.get('file_path')} ({result.get('file_size_mb')} MB)"
                 })
+
+    @staticmethod
+    def _workspace_hits(result):
+        rows = result.get("results") or result.get("matches") or []
+        names = [str(row.get("relative_path") or row.get("name") or row.get("file_path") or "")
+                 for row in rows[:8] if isinstance(row, dict)]
+        return f"Found {result.get('total_matches', len(rows))} matches. " + ", ".join(filter(None, names))[:450]
 
     def _add_source(self, item: Dict[str, Any]):
         if not isinstance(item, dict):
@@ -689,7 +701,7 @@ class EvidenceBoard:
                     preview = excerpt(str(res.get('content') or ''), self.objective, 600).strip()
                     lines.append(f"  - File Content '{res.get('file_path')}': {res.get('total_lines', 0)} lines, preview: {preview}...")
                 elif t_name == "fs_search_workspace":
-                    lines.append(f"  - Workspace Search '{args.get('query')}': {res.get('total_matches', 0)} matches found across {len(res.get('matches', []))} files")
+                    lines.append(f"  - Workspace Search '{args.get('query')}': {self._workspace_hits(res)}")
 
         if hasattr(self, "visual_telemetry") and self.visual_telemetry:
             lines.append(f"* Multimodal Visual Assets Ingested: {len(self.visual_telemetry)} image(s) processed for direct scene perception.")

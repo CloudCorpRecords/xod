@@ -2658,6 +2658,14 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
 
         candidates = select_tools_for_query(query=user_query, persona=self.persona,
                                             active_workspace_path=active_workspace_path, max_tools=16)
+        if (fn_name == "fs_read_workspace_file" and isinstance(result, dict)
+                and "file not found" in str(result.get("error", "")).lower()):
+            from app.agent import read_repair
+            async for ev in read_repair.recover(user_query, active_workspace_path, args, result, call_id, run):
+                if ev["type"] == "_final" and ev["result"].get("content"):
+                    self._remember_values(ev["result"])
+                yield ev
+            return
         repairer = Repairer(run, user_query, TOOL_DEFINITIONS, candidates)
         async for ev in repairer.repair(fn_name, args, result, call_id):
             if ev["type"] == "_repair_done":

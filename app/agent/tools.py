@@ -115,7 +115,8 @@ TOOL_DEFINITIONS = [
                     "query": {
                         "type": "string",
                         "description": "Search keyword or symbol (e.g. 'auth', 'export', 'def main', 'TODO')."
-                    }
+                    },
+                    "filename_only": {"type":"boolean", "description":"Exact filename, without searching contents."}
                 },
                 "required": ["query"]
             }
@@ -5016,7 +5017,8 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
         elif name == "fs_search_workspace":
             base_dir = active_workspace_path or str(Path.home() / "Documents")
             query = arguments.get("query", "")
-            return filesystem_service.search_files(base_dir, query)
+            return await asyncio.to_thread(filesystem_service.search_filesystem, base_dir, query,
+                                           filename_only=arguments.get("filename_only") is True)
 
         elif name == "fs_create_folder":
             folder_path = arguments.get("folder_path") or arguments.get("path") or arguments.get("name") or ""
