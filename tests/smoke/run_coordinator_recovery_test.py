@@ -53,9 +53,19 @@ async def test():
     folder = Path(tmp.name).resolve() / "fixtures"
     folder.mkdir()
     codes = ["R"+str(1000 + i*2000 + secrets.randbelow(2000)) for i in range(3)]
-    paths = [folder / name for name in ("alpha.txt", "beta.txt", "gamma.txt")]
-    for path, code in zip(paths, codes):
-        path.write_text("Release code: "+code, encoding="utf8")
+    mixed = "--mixed" in sys.argv
+    names = ("alpha.json", "beta.csv", "gamma.md") if mixed else ("alpha.txt", "beta.txt", "gamma.txt")
+    paths = [folder / name for name in names]
+    def write(index):
+        code = codes[index]
+        text = "Release code: "+code
+        if mixed:
+            text = (json.dumps({"previous_code": "R0123", "release_code": code, "build": "R0002"}),
+                    f"previous code,release code,build\nR0123,{code},R0002\n",
+                    f"- Previous code: R0123\n- **Release code:** {code}\n- Build: R0002")[index]
+        paths[index].write_text(text, encoding="utf8")
+    for index in range(3):
+        write(index)
     jobs = [{"task": f"Read {path} and return the exact release code."} for path in paths]
     request = " ".join(spec["task"] for spec in jobs)
     order = [2, 0, 1] if "--reorder" in sys.argv else [0, 1, 2]
@@ -82,6 +92,8 @@ async def test():
             assert all(obsolete not in m["content"] for m in messages), "stale code in model input"
         if not LOCAL and not CLOUD:
             if messages[0]["role"] == "system":
+                if mixed and len(calls) == 1:
+                    return {"content": json.dumps({"answer": "R0123", "missing": ""})}
                 code = next(c for c in codes if c in messages[1]["content"])
                 return {"content": json.dumps({"answer": code, "missing": ""})}
             return {"content": " ".join(c for c in codes if c in messages[0]["content"])}
@@ -132,7 +144,7 @@ async def test():
                 obsolete = codes[0]
                 codes[0] = "R" + str(8000 + secrets.randbelow(1000))
                 stat = paths[0].stat()
-                paths[0].write_text("Release code: "+codes[0], encoding="utf8")
+                write(0)
                 os.utime(paths[0], ns=(stat.st_atime_ns, stat.st_mtime_ns))
                 print("Replaced same-size alpha and restored timestamp", obsolete, codes[0])
             previous = current
@@ -143,12 +155,17 @@ async def test():
     if obsolete:
         assert obsolete not in final["synthesis"], "stale release code after resume"
     assert counts == [3, 3, 1]
-    assert calls == ["system"] * (4 if changed else 3)  # assembly must preserve source order
+    analyses = 4 if changed else 3
+    assert set(calls) == {"system"} and analyses <= len(calls) <= analyses * (2 if mixed else 1)
+    if mixed and not (LOCAL or CLOUD):
+        assert all("R0123" not in W.get(wid)["result"]["report"] for wid in finished)
+        assert len(calls) == analyses + 1
     assert final["outcome"] == "done" and len({w["id"] for w in final["workers"]}) == 3, final
     reply = final["synthesis"]
     codes = [codes[i] for i in order]
     print("Expected", codes, "Received", [line for line in reply.splitlines() if "Confirmed:" in line])
     assert all(c in reply for c in codes)
+    assert not mixed or ("R0123" not in reply and "R0002" not in reply)
     assert [reply.index(c) for c in codes] == sorted(reply.index(c) for c in codes)
     print("PASS two interruptions, one transient failure, three ordered codes", settings.llm_model if LOCAL or CLOUD else "scripted")
 

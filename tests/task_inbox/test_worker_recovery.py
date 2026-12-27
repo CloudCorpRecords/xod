@@ -85,6 +85,55 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
                 reads = [f for f in worker["result"]["failures"] if f["tool"] == "computer_read_file"]
                 self.assertEqual(len(reads), attempts - int(success))
 
+    def test_exact_identifier_sources(self):
+        from app.services.file_fields import requested_identifier
+        for ext, source in [("json", '{"old_id":"ab13","order_id":"Ab-0013"}'),
+                            ("csv", 'old id,Order ID\n"ab,13",Ab-0013\n'),
+                            ("tsv", "order_id\told id\nAb-0013\tab13"),
+                            ("txt", "old id=ab13\nORDER-ID = Ab-0013"),
+                            ("md", "* **Order ID:** Ab-0013\n- Old ID: ab13")]:
+            with self.subTest(ext=ext):
+                path = "/work/file." + ext
+                task = f"Read {path} and give me the exact order ID."
+                self.assertEqual(requested_identifier(task, path, source), "Ab-0013")
+                self.assertIsNone(requested_identifier(task + " Explain the history.", path, source))
+                self.assertIsNone(requested_identifier(f"Read {path} and report ID and order ID", path, source))
+
+    def test_ambiguous_or_missing_record_never_selects_a_neighbor(self):
+        from app.services.file_fields import requested_identifier
+        for ext, source in [("json", '{"id":1,"id":2}'), ("json", '{"id":false}'),
+                            ("json", '{"id":{"id":"A"}}'), ("json", '{"id":null}'),
+                            ("json", '[{"id":5}]'), ("json", '{"id":"A"'),
+                            ("csv", "id,id\nold,new"), ("csv", "id\n001\n002"),
+                            ("csv", "id,sibling\n123"), ("txt", "ID: A\nID: B"),
+                            ("txt", "old ID: 21"), ("md", "ID: N/A"), ("md", "**ID:** A**B")]:
+            path = "/work/file." + ext
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                requested_identifier(f"Read {path} and return the ID", path, source)
+
+    async def test_unsupported_identifier_never_reaches_synthesis(self):
+        from app.agent import tools
+        from app.services.llm import llm_service
+        from unittest.mock import AsyncMock
+        W.agent = W._default_agent
+        task = "Read /work/receipt.csv and report the payment reference"
+        read = AsyncMock(return_value={"success": True, "content": "payment_reference,backup\n0012,12"})
+        chat = AsyncMock(return_value={"content": '{"answer":"12","missing":""}'})
+        synth = AsyncMock(return_value="unexpected")
+        with patch.object(TQ.task_queue, "get", return_value={"request": task}), patch.object(
+                tools, "execute_tool", read), patch.object(llm_service, "chat_completion", chat), patch.object(
+                W, "synthesize", synth):
+            result = await W.coordinate("parent", "Check payment", [{"task": task}], timeout=6)
+            self.assertEqual(result["outcome"], "failed")
+            self.assertFalse(result["synthesis"])
+            self.assertIn("could not be verified", result["failures"][0]["why"])
+            self.assertNotIn("crashed", result["failures"][0]["why"])
+            self.assertEqual(read.await_count, 1)
+            self.assertEqual(chat.await_count, 2)
+            synth.assert_not_awaited()
+            for call in chat.await_args_list:
+                self.assertEqual([m["role"] for m in call.kwargs["messages"]], ["system", "user"])
+
     def test_explicit_file_order_requires_unambiguous_sources(self):
         def item(path, code):
             return {"task": f"Read {path}", "outcome": "done",
