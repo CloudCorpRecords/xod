@@ -572,7 +572,8 @@ async def _turn(wid: str, prompt: str, sink: Dict[str, List[Any]]) -> str:
                 sink["content"].append(piece if isinstance(piece, str) else json.dumps(piece))
             elif t in ("tool_result", "subagent_tool_result"):
                 data = ev.get("data")
-                ok = not (isinstance(data, dict) and (data.get("error") or data.get("success") is False))
+                ok = not (isinstance(data, dict) and (data.get("error") or data.get("success") is False
+                          or data.get("ok") is False or data.get("needs_approval")))
                 entry = {"tool": ev.get("name"), "ok": ok,
                          "summary": (json.dumps(data, default=str) if not isinstance(data, str) else data)[:600]}
                 if ev.get("id") and ev["id"] in call_args:
@@ -945,7 +946,7 @@ Write the combined answer. Rules:
 - Keep confirmed facts, inferences, and unknowns apart.
 - Where workers disagree, say so and say which evidence is stronger.
 - Do not paper over a failed worker: its part is unknown.
-- A worker marked outcome="unverified" gave an answer it could not confirm: you may give that answer, but
+- An unverified worker gave an answer it could not confirm: you may give that answer, but
   label it unverified and say why (its own words), never as a confirmed fact."""
 
 
@@ -987,10 +988,41 @@ async def _default_synth(job: str, results: List[Dict[str, Any]]) -> str:
     ordered = _ordered_file_reports(job, results)
     if ordered:
         return ordered
-    blocks = "\n\n".join(f"<worker id=\"{r['id']}\" task=\"{r['task'][:120]}\" outcome=\"{r['outcome']}\">\n"
-                         f"{r['report'][:3000]}\n</worker>" for r in results)
-    reply = await llm_service.chat_completion(messages=[{"role": "user", "content": SYNTH_PROMPT.format(job=job, results=blocks)}],
-                                              temperature=0.2, max_tokens=1500, think=False, task="coordinator")
+    from app.agent import planner_context as pc
+    from app.agent.synthesis_context import excerpt
+    window, margin, maximum, local = pc.limits()
+    output = min(1500, maximum, max(64, window // 3)) if window else 1500
+    limit = window - margin - output if window else None
+    def pack(parts):
+        return [{"role":"user", "content":SYNTH_PROMPT.format(job=job, results="\n\n".join(parts))}]
+    headers = [f"Worker {r['id']} ({r['outcome']}) {r['task']}\n" +
+               (f"Qualification: {r['caveat']}\n" if r.get("caveat") else "") for r in results]
+    reports = [r["report"] for r in results]
+    # Allocate input bytes across sources, returning unused space from shorter
+    # reports before clipping any long ones. Never drop a worker or its status.
+    available = ((limit - pc.cost(pack(headers))) * 3 if limit is not None
+                 else 3000 * len(results))
+    sizes = [len(text.encode()) for text in reports]
+    for remaining, index in enumerate(sorted(range(len(reports)), key=sizes.__getitem__)):
+        share = available // (len(reports) - remaining)
+        if share < min(96, sizes[index]):
+            raise ValueError("The job and worker reports exceed the model context window.")
+        if sizes[index] > share:
+            text = reports[index]
+            budget = share
+            while True:
+                candidate = excerpt(text, job + " " + results[index]["task"], budget)
+                used = len(candidate.encode())
+                if used <= share:
+                    break
+                budget = max(1, budget * share // used)
+            reports[index] = candidate
+        available -= len(reports[index].encode())
+    messages = pack([head + text for head, text in zip(headers, reports)])
+    if limit is not None and pc.cost(messages) > limit:
+        raise ValueError("Worker synthesis exceeds model context window.")
+    reply = await llm_service.chat_completion(messages=messages, temperature=0 if local else 0.2,
+                                              max_tokens=output, think=False, task="coordinator")
     return reply.get("content", "") or ""
 
 
@@ -1002,6 +1034,37 @@ def _job_key(brief: str, needs: List[str]) -> str:
     value = json.dumps({"brief": brief, "needs": needs}, ensure_ascii=False,
                        sort_keys=True, separators=(",", ":"))
     return "brief-v1:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+# A brief identifies the assignment, not the state of its sources. Only
+# short-lived general research may reuse a report without another tool read.
+_RESEARCH_TTL = 300
+_LIVE_SOURCE = re.compile(
+    r"https?://|\b(?:live|now|today|tonight|tomorrow|latest|current(?:ly)?|recent|availability|"
+    r"available|openings?|status|online|running|changed?|updated?|newest|news|weather|"
+    r"stock|prices?|rates?|balances?|deadlines?|schedule|inventory|inbox|unread|jobs?|"
+    r"calendar|appointments?|bookings?|flights?|orders?|shipments?|deliveries|tracking)\b", re.I)
+
+
+def _reusable_report(worker, job, spec):
+    inputs = json.dumps(spec, default=str, ensure_ascii=False)
+    if _local_read(spec["task"]) or _LIVE_SOURCE.search(job + "\n" + inputs):
+        return False
+    result = worker["result"]
+    evidence = result.get("evidence")
+    finished = worker.get("finished_at")
+    if (not isinstance(finished, (float, int)) or not 0 <= time.time() - finished <= _RESEARCH_TTL
+            or result.get("failures") or result.get("caveat") or not isinstance(evidence, list) or not evidence):
+        return False
+    for row in evidence:
+        if not isinstance(row, dict) or row.get("ok") is not True:
+            return False
+        if row.get("tool") not in ("web_search", "web_scrape", "tavily_search", "you_search"):
+            return False
+        # Re-open explicit pages and recheck time-sensitive search terms.
+        if _LIVE_SOURCE.search(str(row.get("args") or "")):
+            return False
+    return True
 
 
 def _resume_candidates(previous):
@@ -1066,15 +1129,12 @@ async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
                                  s_.get("constraints") or [], s_.get("facts") or [], "read_only")
             key = _job_key(brief, s_.get("needs") or [])
             prior = reuse[key].pop(0) if reuse.get(key) else None
-            if prior:
-                evidence = prior["result"].get("evidence") or []
-                # Older and multi-source file reports have no verifiable snapshot.
-                # Run those jobs again. Only the explicit reader can reuse analysis.
-                if not _local_read(s_["task"]) and not any(
-                        isinstance(e, dict) and e.get("tool") == "computer_read_file" for e in evidence):
-                    ids.append(prior["id"])
-                    reused.append(prior["id"])
-                    continue
+            if prior and _reusable_report(prior, job, s_):
+                ids.append(prior["id"])
+                reused.append(prior["id"])
+                continue
+            # Single-source file analysis has a separate digest check after
+            # reading again. Other stateful tools must produce fresh evidence.
             token = _file_candidate.set(prior)
             try:
                 wid = spawn(cid, s_["task"], s_.get("outcome", ""), s_.get("constraints"), s_.get("facts"),

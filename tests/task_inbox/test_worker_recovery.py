@@ -24,6 +24,14 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory(dir=HOME.name)
         self.db = patch.object(TQ, "DB_PATH", Path(self.tmp.name) / "tasks.db")
         self.db.start()
+        # The live reader restores workspace scope from the persisted parent
+        # even when a test supplies its request via a mocked task_queue.get.
+        TQ._init()
+        c = TQ._conn()
+        c.execute("INSERT INTO tasks (id,created_at,updated_at,title,request,status) VALUES(?,?,?,?,?,?)",
+                  ("parent", time.time(), time.time(), "Fixture", "Check the source", "working"))
+        c.commit()
+        c.close()
         self.calls = []
         self.original_agent, self.original_synth = W.agent, W.synthesize
         self.original_events, self.original_runs = W._done_events, W._runs
@@ -364,6 +372,69 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         c.commit()
         c.close()
         return wid
+
+    async def test_resume_refreshes_changed_search_and_never_falls_back_to_stale_results(self):
+        from app.services.filesystem import filesystem_service
+        folder = Path(self.tmp.name)
+        note = folder / "receipt.txt"
+        note.write_text("Delivery reference 3041")
+        calls = []
+
+        async def agent(brief, wid):
+            data = filesystem_service.search_filesystem(str(folder), "Delivery reference")
+            calls.append(wid)
+            if not data["results"]:
+                yield {"type":"error", "content":"Receipt unavailable"}
+                return
+            yield {"type":"tool_result", "name":"fs_search_workspace", "data":data}
+            yield {"type":"content", "content":data["results"][0]["snippet"]}
+
+        W.agent = agent
+        spec = {"task":"Check the delivery reference"}
+        before = await self.coordinated(spec)
+        self.assertIn("3041", before["synthesis"])
+        note.write_text("Delivery reference 6823")
+        after = await self.coordinated(spec, before["coordinator"])
+        self.assertIn("6823", after["synthesis"])
+        self.assertEqual(after["reused"], [])
+        note.unlink()
+        gone = await self.coordinated(spec, after["coordinator"])
+        self.assertEqual(gone["outcome"], "failed")
+        self.assertNotIn("6823", str(gone))
+        self.assertEqual(len(calls), 3)
+
+    def test_resume_research_freshness(self):
+        prior = {"finished_at":time.time(),"result":{"evidence":[{"tool":"web_search","ok":True}]}}
+        spec = {"task":"Check the source"}
+        self.assertTrue(W._reusable_report(prior,"Research",spec))
+        self.assertFalse(W._reusable_report(dict(prior,finished_at=time.time()-301),"Research",spec))
+        for extra in ({"task":"Read today's updates"}, {"constraints":["Use https://example.test"]},
+                      {"facts":["live calendar"]}, {"outcome":"current price"}):
+            self.assertFalse(W._reusable_report(prior,"Research",dict(spec,**extra)))
+        for tool in ("memory_search","computer_list_jobs","fs_read_workspace_file","other"):
+            prior["result"]["evidence"] = [{"tool":tool,"ok":True}]
+            self.assertFalse(W._reusable_report(prior,"Research",spec))
+
+    async def test_long_synthesis_preserves_qualifications_and_each_source(self):
+        from app.agent import planner_context as pc
+        from app.services.llm import llm_service
+        from unittest.mock import AsyncMock
+        reports = [dict(id=str(i),task=f"Check reference for {name}",outcome="done",
+                        report=("old note 🌲\n"*800 + f"{name} reference {code}\n" + "old note\n"*500))
+                   for i,(name,code) in enumerate((("Cedar","6823"),("Maple","7824")))]
+        reports[0].update(outcome="unverified",caveat="No independent confirmation")
+        chat = AsyncMock(return_value={"content":"ok"})
+        with patch.object(pc,"limits",return_value=(1024,192,192,True)), patch.object(
+                llm_service,"chat_completion",chat):
+            await W._default_synth("Compare delivery references",reports)
+            kw = chat.call_args.kwargs
+            text = kw["messages"][0]["content"]
+            for required in ("6823","7824","unverified","No independent confirmation"):
+                self.assertIn(required,text)
+            self.assertLessEqual(pc.cost(kw["messages"])+kw["max_tokens"]+192,1024)
+            with self.assertRaises(ValueError):
+                await W._default_synth("huge goal "*3000,reports)
+            self.assertEqual(chat.await_count,1)
 
     async def test_identical_complete_brief_reuses_once(self):
         spec = {"task": "Check source", "outcome": "A sourced value",
