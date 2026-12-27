@@ -1029,9 +1029,11 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                 stats = evidence_board.get_stats()
                 audit_trail = getattr(evidence_board, "tool_audit_trail", [])
                 has_observable_errors = False
-                for item in audit_trail[-3:]:
+                for item in audit_trail:
                     res_val = item.get("result", {})
-                    if isinstance(res_val, dict) and (res_val.get("success") is False or res_val.get("error")):
+                    if isinstance(res_val, dict) and (res_val.get("success") is False or res_val.get("error")
+                                                     or res_val.get("ok") is False
+                                                     or res_val.get("exit_code") not in (None, 0)):
                         has_observable_errors = True
                         break
 
@@ -1053,40 +1055,30 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                     break
 
                 # Prompt LLM to deliberate on whether more actions/self-corrections are required
-                eval_messages = [
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are Xod's ReAct Deliberator & Gap Analyzer.\n"
-                            "Review the user query, recent tool observations, and determine if an additional corrective tool call is needed.\n"
-                            "If the user query is already fully answered (or, for a job, every part of it is done and shown to work), "
-                            "return JSON: {\"action\": \"conclude\", \"reasoning\": \"Goal achieved.\"}\n"
-                            "A file that was written but never run, an empty file, or a folder with nothing in it is not done.\n"
-                            "If a follow-up action or error recovery is needed, return JSON:\n"
-                            "{\n"
-                            "  \"action\": \"tool_call\",\n"
-                            "  \"tool_name\": \"<one of available tools>\",\n"
-                            "  \"tool_args\": {},\n"
-                            "  \"reasoning\": \"<1 sentence explanation of why this action resolves the remaining gap>\"\n"
-                            "}"
-                        )
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"USER QUERY: {user_query}\n\n"
-                            f"EVIDENCE SUMMARY:\n{evidence_board.to_markdown_summary()[:2000]}\n\n"
-                            f"RECENT TOOL AUDIT:\n{json.dumps(audit_trail[-4:], indent=2)[:1500]}\n\n"
-                            f"AVAILABLE TOOLS:\n{[t['function']['name'] for t in available_candidate_tools]}"
-                        )
-                    }
-                ]
-
+                eval_system = (
+                    "You are Xod's ReAct Deliberator & Gap Analyzer.\n"
+                    "Review the user query, recent tool observations, and determine if an additional corrective tool call is needed.\n"
+                    "If the user query is already fully answered (or, for a job, every part of it is done and shown to work), "
+                    "return JSON: {\"action\": \"conclude\", \"reasoning\": \"Goal achieved.\"}\n"
+                    "A file that was written but never run, an empty file, or a folder with nothing in it is not done.\n"
+                    "If a follow-up action or error recovery is needed, return JSON:\n"
+                    "{\n"
+                    "  \"action\": \"tool_call\",\n"
+                    "  \"tool_name\": \"<one of available tools>\",\n"
+                    "  \"tool_args\": {},\n"
+                    "  \"reasoning\": \"<1 sentence explanation of why this action resolves the remaining gap>\"\n"
+                    "}"
+                )
+                from app.agent import synthesis_context
+                schemas = {}
                 try:
+                    eval_messages, eval_tokens, schemas = synthesis_context.followup(
+                        eval_system, evidence_board, user_query, available_candidate_tools,
+                        getattr(self, "thread_reference", ""), JSON_MIN_TOKENS)
                     eval_reply = await llm_service.chat_completion(
                         messages=eval_messages,
                         temperature=0.1,
-                        max_tokens=JSON_MIN_TOKENS,
+                        max_tokens=eval_tokens,
                         task="react_step",   # follow-up decisions are training data too (see repair_learning)
                         think=False,         # a small yes/no-and-which-tool decision
                     )
@@ -1095,7 +1087,7 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                     logger.debug(f"ReAct reflection evaluation error: {eval_err}")
                     decision, eval_reply = {"action": "conclude"}, {}
 
-                if decision.get("action") == "tool_call" and decision.get("tool_name"):
+                if synthesis_context.valid_action(decision, schemas):
                     fn_name = decision["tool_name"]
                     fn_args = decision.get("tool_args", {})
                     # Same call again won't give a different answer: stop instead of looping.
@@ -1138,6 +1130,11 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                         "stats": evidence_board.get_stats()
                     }
 
+                    if isinstance(res, dict) and res.get("needs_approval"):
+                        yield {"type": "approval_hold", "data": res}
+                        yield {"type": "content", "content": res.get("message") or "Waiting for approval to continue."}
+                        yield {"type": "done"}
+                        return
                     clean_payload = self._clean_tool_payload(fn_name, res)
                     conversation_thread.append({
                         "role": "assistant",
@@ -1553,6 +1550,13 @@ CRITICAL INSTRUCTIONS:
             system_instruction=system_instruction_text
         )
 
+        from app.agent import synthesis_context
+        def fit_answer(prompt):
+            if has_image or has_document:
+                return prompt, 120 if spoken else None
+            return synthesis_context.fit(prompt, evidence_board, user_query, task_instruction,
+                                         getattr(self, "thread_reference", "") or "", 120 if spoken else None)
+
         accumulated_text = ""
         synthesis_tool_call_detected = False
         synthesis_error: Optional[str] = None
@@ -1560,11 +1564,12 @@ CRITICAL INSTRUCTIONS:
         try:
             # The research is done by now: writing it up needs no thinking phase, which on a local
             # model was ~80% of the wait. Depth on request (or for attached documents).
+            answer_messages, answer_tokens = fit_answer(synthesis_messages)
             deep = bool(has_document or self._DEPTH_RE.search(user_query or "")) and not spoken
             async for chunk in llm_service.stream_chat_completion(
-                messages=synthesis_messages,
+                messages=answer_messages,
                 temperature=0.3,
-                max_tokens=120 if spoken else None,
+                max_tokens=answer_tokens,
                 think=None if deep else False,
             ):
                 if chunk.get("type") == "content":
@@ -1645,8 +1650,10 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     system_instruction="You are Xod, a thoughtful AI assistant. Speak directly to the user in fluent Markdown. Do not call any tools."
                 )
             try:
+                recovery_messages, recovery_tokens = fit_answer(recovery_messages)
                 async for chunk in llm_service.stream_chat_completion(
                     messages=recovery_messages,
+                    max_tokens=recovery_tokens,
                     temperature=0.4
                 ):
                     if chunk.get("type") == "content":

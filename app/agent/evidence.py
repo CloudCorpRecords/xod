@@ -1,4 +1,5 @@
 import json
+from app.agent.synthesis_context import excerpt
 import os
 import re
 from typing import Dict, Any, List, Optional
@@ -327,11 +328,12 @@ class EvidenceBoard:
 
             self.browser_telemetry.append(record)
 
-            if url and (title or result.get("text_preview") or result.get("text")):
+            page = result.get("markdown") or result.get("text") or result.get("text_preview") or ""
+            if url and (title or page) and not result.get("error") and result.get("success") is not False:
                 self._add_source({
                     "title": f"Live Browser: {title or url}",
                     "url": url,
-                    "snippet": (result.get("text_preview") or result.get("text") or "")[:350]
+                    "snippet": excerpt(str(page), self.objective, 350)
                 })
 
         # 14. From Background Computer Control & Telemetry
@@ -556,7 +558,7 @@ class EvidenceBoard:
                 if e_strs:
                     lines.append(f"  - Interactive Elements & Nav Menus: {', '.join(e_strs)}")
             if self.live_page_content:
-                lines.append(f"  - Page Content Snippet: {str(self.live_page_content)[:800]}")
+                lines.append(f"  - Page Content Snippet: {excerpt(str(self.live_page_content), self.objective, 800)}")
 
         if self.computer_telemetry:
             lines.append(f"* Background Computer System & Shell Telemetry:")
@@ -583,7 +585,7 @@ class EvidenceBoard:
                     lines.append(f"  - Read File '{res.get('name') or os.path.basename(str(res.get('filepath') or ''))}' "
                                  f"({res.get('lines_returned') or res.get('lines_count', 0)} lines)")
                     if res.get("content"):
-                        snippet = "\n".join(res["content"].splitlines()[:10])
+                        snippet = excerpt(str(res["content"]), self.objective, 900)
                         lines.append(f"    Content Preview:\n{snippet}")
                     if res.get("first_lines"):       # a long file: its start and its end (tools.py), not just the start
                         lines.append("    Start of the file:\n" + "\n".join(res["first_lines"].splitlines()[:8]))
@@ -678,10 +680,13 @@ class EvidenceBoard:
                 t_name = ft.get("tool", "")
                 res = ft.get("result", {}) or {}
                 args = ft.get("args", {}) or {}
+                if res.get("success") is False or res.get("error") or res.get("ok") is False:
+                    lines.append(f"  - {t_name} FAILED. {str(res.get('error') or res.get('message') or '')[:200]}")
+                    continue
                 if t_name == "fs_list_workspace_files":
                     lines.append(f"  - Directory Tree ({res.get('total_files', 0)} files in {res.get('subpath') or 'root'}): {', '.join([f.get('name', '') for f in res.get('files', [])[:8]])}")
                 elif t_name == "fs_read_workspace_file":
-                    preview = str(res.get('content', '') or '')[:300].strip()
+                    preview = excerpt(str(res.get('content') or ''), self.objective, 600).strip()
                     lines.append(f"  - File Content '{res.get('file_path')}': {res.get('total_lines', 0)} lines, preview: {preview}...")
                 elif t_name == "fs_search_workspace":
                     lines.append(f"  - Workspace Search '{args.get('query')}': {res.get('total_matches', 0)} matches found across {len(res.get('matches', []))} files")
