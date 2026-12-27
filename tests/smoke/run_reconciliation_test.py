@@ -46,6 +46,11 @@ if MULTI:
              "Save the differences to gaps.csv and tell me how many.")
 
 
+ASK = "--ask" in sys.argv
+if ASK:
+    QUERY = "Can you check orders.csv against payments.tsv? Which orders don't match?"
+
+
 async def test():
     storage.init_db()
     run_mode.desktop_state(True)
@@ -110,6 +115,8 @@ async def test():
     async def scoped(name, args, active_workspace_path=None):
         assert active_workspace_path == str(folder)
         path = args["filepath"]
+        if ASK:
+            assert name == "computer_read_file" and path in (orders.name, payments.name)
         assert path in (orders.name, payments.name, output.name)
         assert name in ("computer_read_file", "computer_write_file")
         if name == "computer_write_file":
@@ -156,6 +163,16 @@ async def test():
         print("PASS existing file preserved")
         return
     assert sorted(p for _, p in calls[:2]) == [orders.name, payments.name]
+    if ASK:
+        assert [p for _, p in calls[2:]] == [orders.name, payments.name]
+        assert checks[0]["done"] and not output.exists() and "Saved" not in answer
+        assert "6 discrepancies by order_id, currency" in answer
+        for detail in ("00798 · EUR", "8.00 vs 7.95 (difference 0.05)", "00798 · USD",
+                       f"{base}.30 vs {base}.35 (difference -0.05)", "00799 · USD", "difference -0.01",
+                       "00001 · USD", "EXTRA · EUR", "missing vs 2.50", "ZERO · USD", "0.00 vs missing"):
+            assert detail in answer, detail
+        print("PASS six exact discrepancies in chat, four reads, no writes")
+        return
     assert [p for _, p in calls[2:]] == [orders.name, payments.name] + [output.name]*2
     if "--edit" in sys.argv:
         assert not checks[0]["done"] and output.read_text() == "newer data"

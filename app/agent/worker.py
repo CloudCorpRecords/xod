@@ -176,7 +176,7 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     if _INSTALL_RE.search(match_q) or _DEV_RE.search(match_q):
         return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
     from app.agent import reconciliation
-    if reconciliation.plan(q):
+    if reconciliation.plan(q) or reconciliation.question(q):
         return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
     from app.agent.tabular_evidence import lookup_question
     lookup = lookup_question(q)
@@ -1213,6 +1213,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             execute_tool = solo_lookup.read
             tools = [t for t in tools if t["function"]["name"] == "computer_read_file"]
     team_available = any(t["function"]["name"] == "team_delegate" for t in tools)
+    from app.agent.reconciliation import question
+    comparison = question(query) if kind == "computer" else None
+    if comparison:
+        tools = [t for t in tools if t["function"]["name"] == "computer_read_file"]
     parallel = kind == "computer" and _parallel_request(query)
     if (kind == "computer" and not parallel and not decision.get("local_file_worker")
             and _folder_transfer(query)):
@@ -1293,7 +1297,14 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     from app.services.verification_backup import WorkerRecovery, RecoveryDisabled
     recovery = WorkerRecovery()
     export = readbacks = retries = None
-    if (kind == "computer" and not log and not decision.get("resume") and not decision.get("extra")
+    if comparison:
+        from app.agent.record_export import ReadRetries
+        retries = ReadRetries()
+        export = comparison
+        if "computer_read_file" not in allowed:
+            export.error = "Reading local files is unavailable."
+        execute_tool = export.bind(execute_tool, decision.get("workspace"))
+    elif (kind == "computer" and not log and not decision.get("resume") and not decision.get("extra")
             and not parallel and _folder_transfer(query) and {"computer_read_file", "computer_write_file"} <= allowed):
         from app.agent.record_export import PendingReads, ReadRetries, plan
         retries = ReadRetries()
@@ -1357,6 +1368,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 proof = (("The inputs changed, so I rebuilt the draft. " if export.refreshed else "")
                          + f"Rechecked {len(export.sources)} inputs before writing. "
                          + f"Reopened {export.output} and verified the saved contents.")
+                if comparison:
+                    proof = "Verified totals against two complete, unchanged input files."
                 answer = export.error or export.summary(export.body)
                 verdict = {"done": export.verified, "proof": proof if export.verified else "",
                            "missing": export.error, "needs_person": False}
@@ -1364,7 +1377,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                     verdict = _completion_gate(goal, log, answer, verdict, kind)
                 if not verdict.get("done"):
                     left = verdict["missing"]
-                    answer = "Export incomplete. " + left
+                    answer = left if comparison else "Export incomplete. " + left
                 yield {"type": "tool_call", "name": "xod_self_check", "id": "export_check", "args": {}}
                 yield {"type": "tool_result", "name": "xod_self_check", "id": "export_check", "data": verdict,
                        "summary": verdict.get("proof") or left}

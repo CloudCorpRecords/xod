@@ -52,7 +52,7 @@ def plan(query):
     return task
 
 
-def _totals(name, text, *fields, trace=None):
+def _table(name, text, fields):
     if "\ufffd" in text or "\x00" in text or len(text.encode()) > 60000:
         raise ValueError(f"{name} must be a complete UTF-8 table up to 60,000 bytes.")
     reader = csv.reader(io.StringIO(text.removeprefix("\ufeff"), newline=""),
@@ -61,6 +61,11 @@ def _totals(name, text, *fields, trace=None):
     if (not headers or "" in headers or len(set(headers)) != len(headers)
             or not set(map(str.casefold, fields)) <= set(headers)):
         raise ValueError(f"Check the headers in {name}. I need unique columns for {', '.join(fields)}.")
+    return reader, headers
+
+
+def _totals(name, text, *fields, trace=None):
+    reader, headers = _table(name, text, fields)
     *indices, vi = [headers.index(field.casefold()) for field in fields]
     totals = {}
     previous_line = reader.line_num
@@ -217,7 +222,8 @@ class Reconciliation(Export):
             return
         prompt = ("Does this plan match the user request? Reply YES or NO only.\nRequest: " + goal +
                   f"\nPlan: Sum {self.fields[-1]} by {', '.join(self.fields[:-1])} separately in {self.inputs[0]} and {self.inputs[1]}. "
-                  f"Write unequal totals and missing IDs to {self.output}, reopen and count discrepancies.")
+                  + (f"Write unequal totals and missing IDs to {self.output}, reopen and count discrepancies."
+                     if self.output else "Recheck both files and show unequal totals and missing IDs in chat."))
         try:
             review = await complete(messages=[{"role":"user", "content":prompt}], temperature=0,
                                     max_tokens=8, think=False, task="work_check")
@@ -228,3 +234,86 @@ class Reconciliation(Export):
             self.error = "Model review was unavailable. No report written."
             return
         self.error = "The model could not confirm the comparison plan. No report written."
+
+
+_PAIR = rf"(?P<a>{_FILE}) (?:and|with|against|vs\.?) (?P<b>{_FILE})"
+_QUESTIONS = [
+    re.compile(rf"(?:do|does) (?:the )?totals (?:in|from|for) {_PAIR} (?:match|agree|line up)[.?]?", re.I),
+    re.compile(rf"(?:(?:can|could) you |please )?(?:compare|reconcile|check) {_PAIR}"
+               r"(?:[.?] |,? and |, )(?:(?:show|tell) me (?:the )?(?:differences|mismatches|discrepancies)|"
+               r"(?:show me )?which (?P<entity>orders|invoices|payments|totals|ids) (?:don't match|don’t match|differ|are off)|"
+               r"(?:do the totals match|where do the totals differ|what doesn't match))[.?]?", re.I),
+]
+
+
+def question(query):
+    if not isinstance(query, str) or len(query) > 700:
+        return None
+    for pattern in _QUESTIONS:
+        match = pattern.fullmatch(" ".join(query.split()))
+        if match:
+            files = [match["a"], match["b"]]
+            task = ComparisonQuestion(files, "", [], "", [])
+            task.entity = (match.groupdict().get("entity") or "").casefold()
+            if files[0].casefold() == files[1].casefold() or any(
+                    path.startswith("-") or Path(path).is_reserved() for path in files):
+                task.error = "Please choose two distinct files in the selected folder."
+            return task
+
+
+class ComparisonQuestion(Reconciliation):
+    """Use the verified table pipeline without granting a write operation."""
+    entity = ""
+
+    def bind(self, execute, workspace):
+        scoped = super().bind(execute, workspace)
+
+        async def read(name, args):
+            if (self.error or name != "computer_read_file" or set(args) != {"filepath"}
+                    or args["filepath"] not in self.inputs):
+                return {"success": False, "error": "Only the two input files may be read."}
+            return await scoped(name, args)
+        return read
+
+    def calls(self, step):
+        return [] if self.error or self.verified else self.read_calls(step)
+
+    def observe(self, name, path, res):
+        super().observe(name, path, res)
+        self.verified = bool(self.body and not self.error and self.confirmed == set(self.inputs))
+
+    async def prepare(self, goal, complete):
+        try:
+            a, b = [set(_table(path, self.sources[path], [])[1]) for path in self.inputs]
+        except (KeyError, csv.Error, ValueError) as exc:
+            self.error = f"Could not check the headers. {exc}"
+            return
+        ids = {c for c in a & b if c in {"id", "sku"} or c.endswith("_id") and re.fullmatch(_COLUMN, c)}
+        if self.entity in {"orders", "invoices", "payments"}:
+            ids &= {self.entity[:-1] + "_id"}
+        amounts = a & b & {"amount", "total", "amount_paid", "net_amount", "gross_amount"}
+        units = (a | b) & {"currency", "currency_code", "ccy"}
+        if len(ids) != 1 or len(amounts) != 1:
+            self.error = "I need one clear shared ID and one amount column. Which columns should I compare?"
+            return
+        if len(units) > 1 or not units <= (a & b):
+            self.error = "Use the same single currency column in both tables so I can keep currencies separate."
+            return
+        self.fields = [*ids, *units, *amounts]
+        await super().prepare(goal, complete)
+
+    def summary(self, body):
+        rows = list(csv.reader(io.StringIO(body), strict=True))[1:]
+        n = len(rows)
+        noun = "discrepancy" if n == 1 else "discrepancies"
+        lines = [f"Found {n} {noun} by {', '.join(self.fields[:-1])}. "
+                 f"I summed {self.fields[-1]} for each group in {self.inputs[0]} and {self.inputs[1]}."]
+        if rows:
+            lines.append("Differences are first minus second. Missing entries count as zero for subtraction.")
+        for row in rows[:20]:
+            key = " · ".join(row[:-4])
+            left, right, delta, _ = row[-4:]
+            lines.append(f"- \x60{key}\x60 — {left or 'missing'} vs {right or 'missing'} (difference {delta})")
+        if n > 20:
+            lines.append(f"Showing 20 of {n}. Request a CSV export for the full list.")
+        return "\n".join(lines)

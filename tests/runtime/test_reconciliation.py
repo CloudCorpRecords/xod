@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from app.agent.record_export import plan
+from app.agent.reconciliation import question
 from app.agent.tabular_evidence import joint_read
 
 QUERY = "Compare amount totals by id across a.csv and b.tsv. Save the differences to gaps.csv."
@@ -27,6 +28,52 @@ class Reconcile(unittest.IsolatedAsyncioTestCase):
         for q in ("Don't " + QUERY, QUERY + " Then email it.", QUERY.replace("a.csv", "../a.csv"),
                   QUERY.replace("amount totals", "unit prices"), QUERY.replace("Save", "If approved, save")):
             self.assertIsNone(plan(q), q)
+
+    def test_question_routes(self):
+        from app.agent import worker
+        for q in ("Do the totals in a.csv and b.tsv match?",
+                  "Compare a.csv with b.tsv and show me the differences.",
+                  "Can you check a.csv against b.tsv? Which orders don't match?"):
+            self.assertEqual(question(q).inputs, ["a.csv", "b.tsv"])
+            self.assertEqual(worker.route(q, [])["kind"], "computer")
+            self.assertIsNone(plan(q))
+        for q in ("Don't " + q, q + " Then email them.", q.replace("a.csv", "../a.csv"), QUERY):
+            self.assertIsNone(question(q))
+        self.assertTrue(question("Do totals in a.csv and A.csv match?").error)
+
+    async def test_question_scope_and_review(self):
+        q = "Do totals in a.csv and b.tsv match?"
+        task = question(q)
+        execute = AsyncMock()
+        with tempfile.TemporaryDirectory() as root:
+            read = task.bind(execute, root)
+            for name, path in (("computer_write_file", "a.csv"), ("computer_read_file", "c.csv")):
+                self.assertFalse((await read(name, {"filepath":path}))["success"])
+            execute.assert_not_awaited()
+        task.sources = {"a.csv": A, "b.tsv": B}
+        check = AsyncMock(return_value={"content":"YES"})
+        await task.prepare(q, check)
+        self.assertNotIn("001", str(check.await_args))
+        self.assertFalse(task.verified)
+        for path, content in task.sources.items():
+            task.observe("computer_read_file", path, dict(success=True, filepath=path, content=content))
+        self.assertTrue(task.verified)
+        self.assertFalse(task.calls(2))
+        answer = task.summary(task.body)
+        self.assertIn("3 discrepancies", answer)
+        self.assertNotIn("001", answer)
+        self.assertIn("-0.01 vs -0.02 (difference 0.01)", answer)
+
+    async def test_question_ambiguous(self):
+        q = "Do totals in a.csv and b.tsv match?"
+        for headers in ("id,order_id,amount", "id,total,amount", "id,price", "sku,sku,amount", "id,amount,currency"):
+            task = question(q)
+            task.sources = {"a.csv": headers, "b.tsv": headers.removesuffix(",currency").replace(",", "\t")}
+            check = AsyncMock()
+            await task.prepare(q, check)
+            check.assert_not_awaited()
+            self.assertTrue(task.error)
+            self.assertFalse(task.calls(2))
 
     def test_collisions(self):
         for bad in (QUERY.replace("gaps.csv", "A.csv"), QUERY.replace("b.tsv", "A.csv"),
