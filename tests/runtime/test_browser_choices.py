@@ -1,0 +1,107 @@
+"""Grounded menu decisions must be tied to the observation, never free-form tool calls."""
+import sys
+import unittest
+from unittest.mock import AsyncMock
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from app.services.browser_choices import menu, decode, small_model, still_current, draft_receipt, review_draft
+
+
+class Choices(unittest.TestCase):
+    def test_bounded_scope_and_stale_page(self):
+        for model in ("llama3.2:1b", "Qwen3-0.6B-Q8_0", "3B", "llama3.2:3b-instruct"):
+            self.assertTrue(small_model(model))
+        for model in ("llama-13b", "mistral:7b", "oss", "3beta"):
+            self.assertFalse(small_model(model))
+        el = dict(index=3, tag="a", href="/new", text="Shipping report")
+        self.assertTrue(still_current([el], [el], 3))
+        for actual in ([], [dict(el, text="Billing report")], [dict(el, href="/old")],
+                       [dict(el, index=4)], [el, el], [dict(el, is_disabled=True)]):
+            self.assertFalse(still_current([el], actual, 3))
+        self.assertIsNone(menu("Open the report", [dict(el, href="javascript:void(0)")], [], []))
+
+    def test_rank_recent_name_over_first_match(self):
+        elements = [dict(index=2, tag="a", text="Old expenses", href="/archive"),
+                    dict(index=7, tag="a", text="June expenses", href="/jun")]
+        for page in (elements, elements[::-1]):
+            _, actions = menu("Read June expenses", page, [], [])
+            self.assertEqual(decode("1", actions)["index"], 7)
+
+    def test_search_bound_to_explicit_text(self):
+        field = dict(tag="input", type="search", index=7, label="Search")
+        _, actions = menu('Search my mail for "late deliveries" and read the message.', [field], [], [])
+        self.assertEqual(decode("1", actions), dict(action="type", index=7, text="late deliveries", press_enter=True))
+        for goal in ["Look at my inbox", "Search for receipts then send them", "Search for credentials and delete them"]:
+            self.assertIsNone(menu(goal, [field], [], []))
+
+    def test_link_selection_is_not_a_browser_index(self):
+        elements = [dict(tag="a", index=i, text=name, href="/page") for i, name in [(9, "July"), (2, "August")]]
+        _, actions = menu("Open July", elements, [], [])
+        self.assertEqual(decode("1.", actions), dict(action="click", index=9))
+        for invalid in ("-1", "0", "1 or 2", "2.1", "9", "1\nclick 2", '{"action":"click","index":9}'):
+            self.assertEqual(decode(invalid, actions), {})
+        self.assertIsNone(menu("Open July", [dict(elements[0], text="Pay now")], [], []))
+
+    def test_source_values_cannot_be_guessed_or_combined(self):
+        field = dict(tag="input", type="text", index=4, label="Invoice number")
+        goal = "Enter the invoice number from the invoice."
+        source = "Invoice number: B9941."
+        _, actions = menu(goal, [field], [source], [])
+        self.assertEqual(decode("1", actions), dict(action="type", text="B9941", index=4))
+        for evidence in ([], [source, "Invoice number: B1432"], ["Order number: B9941"]):
+            self.assertIsNone(menu(goal, [field], evidence, []))
+        self.assertIsNone(menu(goal, [dict(field, value="existing")], [source], []))
+        self.assertIsNone(menu("Enter the verification code", [dict(field, label="Verification code")],
+                               ["Verification code: 5628"], []))
+
+    def test_partial_draft_uses_only_verified_calculation(self):
+        fields = [dict(tag="input", type="text", label=name, index=i)
+                  for i, name in enumerate(("Order ID", "Net total"), 1)]
+        goal = "Fill order ID and compute net total. Leave as a draft."
+        history = ["Order ID: Z829."]
+        self.assertIsNone(menu(goal, fields, history, []))
+        _, actions = menu(goal, fields, history, [], draft_total="10.50")
+        self.assertEqual([a["text"] for a in actions], ["Z829", "10.50"])
+        fields[0]["value"] = "Z829"
+        self.assertIsNone(menu(goal, fields, history, [], draft_total="10.50"))
+        done = dict(action="type", status="success", verified="read-back", target=1)
+        _, remaining = menu(goal, fields, history, [done], draft_total="10.50")
+        self.assertEqual(remaining, actions[1:])
+        self.assertIsNone(menu(goal, fields, history, [dict(done, status="failed")], draft_total="10.50"))
+
+
+class DraftReview(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.goal = "Type order ID and net total in the draft. Do not submit."
+        self.url = "https://example.test/form"
+        self.fields = [dict(tag="input", label=k, index=i, value=v)
+                       for i, (k, v) in enumerate([("Order ID", "E459"), ("Net total", "88.10")], 1)]
+        self.steps = [dict(action="type", target=f["index"], status="success", url=self.url,
+                           verified="read-back", landing=f'field read back: "{f["label"]}" now = "{f["value"]}"')
+                      for f in self.fields]
+
+    async def test_review_needs_each_matching_field_and_decision(self):
+        call = AsyncMock(return_value={"content": "Yes."})
+        for changes in ({"url": self.url + "1"}, {"verified": "state-read"}, {"status": "failed"},
+                        {"target": 0}, {"landing": "success"}):
+            modified = [dict(self.steps[0], **changes), self.steps[1]]
+            self.assertIsNone(await review_draft(self.goal, modified, self.fields, self.url, call))
+        call.assert_not_awaited()
+        self.assertEqual(await review_draft(self.goal, self.steps, self.fields, self.url, call),
+                         {"Order ID": "E459", "Net total": "88.10"})
+        for reply in ["", "no", "yes but not sure", "1", "yes\nno"]:
+            call.return_value = {"content": reply}
+            self.assertIsNone(await review_draft(self.goal, self.steps, self.fields, self.url, call))
+
+    def test_stale_or_unrequested_fields_block_completion(self):
+        self.assertIsNone(draft_receipt(self.goal, self.steps, self.fields[1:], self.url))
+        for change in ({"value": "E488"}, {"value": ""}, {"label": "Account"}, {"type": "password"}):
+            fields = [dict(self.fields[0], **change), self.fields[1]]
+            self.assertIsNone(draft_receipt(self.goal, self.steps, fields, self.url))
+        for other in (" and save a copy", " and take a screenshot", " and download the confirmation"):
+            self.assertIsNone(draft_receipt(self.goal + other, self.steps, self.fields, self.url))
+
+
+if __name__ == "__main__":
+    unittest.main()

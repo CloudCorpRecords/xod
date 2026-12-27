@@ -5295,15 +5295,21 @@ class BrowserSandboxService:
             harvested_len[0] += len(part)
 
         sites_seen: List[str] = []
+        popup_sites = set()
         walled_sites: List[str] = []           # sites that answered with a bot-check / block page
         check_skipped: List[str] = []          # sites whose bot check a read-only mission skipped instead of waiting
         stuck_on_check = 0
         try:
             from app.services.llm import llm_service as _llm
+            from app.services.llm import LOCAL_PROVIDERS
+            from app.services import browser_choices
             _ep = _llm.get_endpoint_info()
             vision_key = f"{_ep.get('provider')}:{_ep.get('model')}"
+            compact_local = (_ep.get("provider") in LOCAL_PROVIDERS
+                             and browser_choices.small_model(_ep.get("model")))
         except Exception:
             vision_key = ""
+            compact_local = False
         # A model that turned screenshots down once isn't sent them again (each mission used to start with that error).
         # When it can't see, a small vision model looks at the screenshot instead and says what's there (services/vision.py).
         from app.services import vision
@@ -5386,7 +5392,13 @@ class BrowserSandboxService:
             mission_record["elapsed_sec"] = round(time.time() - start_time, 2)
             mission_record["latest_screenshot_uri"] = self.latest_screenshot_uri
             self.latest_mission = mission_record
-            await self._learn_site_tips(goal, history, sites_seen, status)
+            # Avoid holding the browser queue for a second full transcript
+            # inference on small local models. Store only observed behavior.
+            if compact_local and status == "completed":
+                for source in popup_sites:
+                    save_site_tips(source, ["Some links here opened a new tab. Check the active tab after clicking."])
+            elif not compact_local:
+                await self._learn_site_tips(goal, history, sites_seen, status)
             return mission_record
 
         # Mission-start refusal (AGE-71, defense in depth): a goal that names
@@ -5473,6 +5485,7 @@ class BrowserSandboxService:
                 history.append(f"(note) {text}")
 
         llm_failures = 0
+        retry_menu = False
         retry_ok: Optional[Tuple[str, str]] = None
         done_gated: Dict[Tuple[str, str], Dict[str, Any]] = {}
         just_approved = False
@@ -5713,12 +5726,24 @@ class BrowserSandboxService:
                 {"role": "system", "content": MISSION_SYSTEM_PROMPT},
                 {"role": "user", "content": user_content},
             ]
-            if llm_failures:
+            choices = None
+            observed_page = self.active_tab_id, self.current_url
+            if (compact_local and not plan
+                    and (not think or retry_menu) and not send_shot and not page_traps and not walled
+                    and not allow_submit and not last_failed and not last_no_change):
+                choices = browser_choices.menu(goal, elements, harvested_parts, mission_record["steps"],
+                                                draft_total=draft_total)
+                if choices:
+                    messages = [{"role": "user", "content": choices[0]}]
+            if choices and retry_menu:
+                messages[0]["content"] += " No words or explanation."
+            elif llm_failures:
                 messages.append({"role": "user", "content": "Your last reply had no usable JSON. Reply with ONLY the JSON object for the next action."})
+            retry_menu = False
             if think and not escalate_reason:
                 escalate_reason = ("the user just approved a click; check what the page shows now" if just_approved_before
                                    else "the last step didn't work" if last_failed else "the last steps went nowhere")
-            if think:
+            if think and not choices:
                 messages.append({"role": "user", "content": f"Think this step through carefully before choosing ({escalate_reason}). "
                                  "Keep the thinking focused: a few short lines checking the page against the goal, the profile and the log "
                                  "(what's filled in, what's left, what this click will do). Then reply with the JSON action; don't ask to think again."})
@@ -5735,14 +5760,17 @@ class BrowserSandboxService:
                     llm_reply = await llm_service.chat_completion(
                         messages=messages,
                         temperature=0.1,
-                        max_tokens=MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS,
-                        think=None if think else False,
+                        max_tokens=2 if choices else MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS,
+                        think=None if think and not choices else False,
                         task="browser_step",
                         group_id=mission_record["mission_id"],
                     )
                 finally:
                     engine_notice.reset(notice)
-                plan = parse_llm_json(llm_reply.get("content", ""))
+                plan = (browser_choices.decode(llm_reply.get("content"), choices[1])
+                        if choices else parse_llm_json(llm_reply.get("content", "")))
+                retry_menu = bool(choices and not plan and not llm_failures
+                                  and str(llm_reply.get("content", "")).strip() not in ("0", "0."))
                 step_example = llm_reply.get("_example_id", "")
                 mission_record["specialist_steps"] = mission_record.get("specialist_steps", 0) + (llm_reply.get("_provider") == "specialist")
                 if think:
@@ -5819,6 +5847,15 @@ class BrowserSandboxService:
 
             action = str(plan.get("action")).lower()
             reasoning = plan.get("reasoning") or ""
+
+            if choices:
+                # A small CPU model can spend seconds deciding. Check the
+                # actual tab and element again before using its old index.
+                fresh = await self.observe(max_results=70)
+                if (observed_page != (self.active_tab_id, self.current_url)
+                        or not browser_choices.still_current(elements, fresh.get("elements") or [], plan.get("index"))):
+                    history.append("The page changed while choosing an action. Nothing was clicked or typed.")
+                    continue
 
             if action == "finish":
                 dataset_recorder.label(step_example, 1, "finished the goal")
@@ -6119,6 +6156,7 @@ class BrowserSandboxService:
                     blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
                     if blocked:
                         return await finish("blocked", blocked)
+                    popup_sites.add(credential_vault.site_key(url_before))
                     history.append(f"NOTE: that click opened a new tab; now on it ({self.current_title}).")
 
             # --- Verified step execution (AGE-100): a step counts only when it landed ----
@@ -6178,8 +6216,25 @@ class BrowserSandboxService:
                                 and re.search(r"\bdraft\b|\bsubmit(?:ting)?\b|\bstop before sending\b", goal, re.I)
                                 and not await self._invalid_form_fields()):
                             draft_tab = self.active_tab_id
-                            summary = await _draft_completion(goal, mission_record["steps"], held,
-                                                              str(plan.get("text") or ""), llm_service.chat_completion)
+                            summary = ""
+                            if compact_local and choices:
+                                try:
+                                    current = await self.observe(max_results=70)
+                                    receipts = await browser_choices.review_draft(
+                                        goal, mission_record["steps"], current.get("elements") or [],
+                                        url_before, llm_service.chat_completion)
+                                    if receipts:
+                                        latest = await self.observe(max_results=70)
+                                        if (browser_choices.draft_receipt(goal, mission_record["steps"],
+                                                latest.get("elements") or [], url_before) == receipts
+                                                and not await self._invalid_form_fields()):
+                                            summary = ("I left the draft open without submitting it. I verified "
+                                                       + ", ".join(f"{k} = {v}" for k, v in receipts.items()) + ".")
+                                except Exception as exc:
+                                    logger.debug("Small-model draft check unavailable (%s)", type(exc).__name__)
+                            else:
+                                summary = await _draft_completion(goal, mission_record["steps"], held,
+                                                                  str(plan.get("text") or ""), llm_service.chat_completion)
                             if (summary and draft_tab and draft_tab == self.active_tab_id
                                     and self.current_url == url_before and held == await self._field_state(index)):
                                 record("finish", True, "Verified the requested draft and left it open.")

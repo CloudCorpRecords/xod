@@ -1,4 +1,6 @@
-"""Loopback inbox to draft in Chrome. --fireworks uses configured paid inference."""
+"""Loopback Chrome inbox. --fireworks bills configured inference. --underkeel PATH
+uses a CPU executable. Add --expenses for a second field with a calculated total.
+"""
 import asyncio
 import json
 import os
@@ -14,12 +16,24 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-LIVE = "--fireworks" in sys.argv
+LOCAL = "--underkeel" in sys.argv
+LIVE = LOCAL or "--fireworks" in sys.argv
 CODE = "R" + str(1000 + secrets.randbelow(9000))
-if LIVE and "--child" not in sys.argv:
+EXPENSES = "--expenses" in sys.argv
+FARE = 100 + secrets.randbelow(800)
+TOTAL = f"{FARE + 4}.75"
+if LOCAL:
+    if "--fireworks" in sys.argv:
+        raise ValueError("Select one provider")
+    binary = Path(sys.argv[sys.argv.index("--underkeel") + 1]).resolve(strict=True)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        endpoint = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    os.environ.update(UNDERKEEL_CPU="1", XOD_UNDERKEEL_PATH=str(binary), XOD_UNDERKEEL_URL=endpoint)
+if LIVE and not LOCAL and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
-    raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, "--fireworks", "--child"],
+    raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, *sys.argv[1:], "--child"],
         input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=360).returncode)
 
 tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -47,8 +61,11 @@ class Inbox(BaseHTTPRequestHandler):
         account = "other" if self.wrong and u.path == "/draft" else "pat"
         body = f'<title>Inbox</title><p>Signed in as {account}@example.test</p>'
         if u.path == "/draft":
-            body += ('<h1>Transit survey</h1><label>Reference code <input id="ref"></label>'
-                     '<form action="/sent"><button>Submit survey</button></form>')
+            body += '<h1>Transit survey</h1><form action="/sent"><label>Reference code <input required id="ref"></label>'
+            if EXPENSES:
+                body += (f'<p>Fare ${FARE}.50 + Fee $8.25 - Credit $4.00</p>'
+                         '<label>Net total <input required id="total" type="text"></label>')
+            body += '<button>Submit survey</button></form>'
         elif u.path == "/message":
             body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
         elif "survey" in parse_qs(u.query).get("q", [""])[0].lower():
@@ -76,7 +93,15 @@ async def run():
     sb = bs.BrowserSandboxService(port=port, data_dir=tmp.name + "/chrome")
     bs.load_user_profile = lambda: {}
     original = llm.llm_service.chat_completion
-    if LIVE:
+    if LOCAL:
+        from app.services import storage, setup_wizard
+        from app.services.underkeel_engine import underkeel_engine as engine
+        storage.init_db()
+        settings.fixed_inference = True
+        model = os.getenv("XOD_TEST_MODEL", "llama3.2:3b")
+        assert setup_wizard.choose("underkeel", model, endpoint + "/v1", how="you")["success"]
+        assert llm.llm_service.get_endpoint_info()["base_url"].startswith(endpoint + "/")
+    elif LIVE:
         settings.llm_provider = "fireworks"
         settings.llm_model, settings.fireworks_api_key = json.loads(sys.stdin.read())
         settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
@@ -86,7 +111,11 @@ async def run():
         if "other@example.test" in str(messages):
             leaked.append(True)
         if LIVE:
+            print(kwargs.get("task"), sb.current_url, "prompt chars", len(str(messages)), flush=True)
             result = await original(messages=messages, **kwargs)
+            if LOCAL:
+                assert result["_provider"] == "underkeel"
+                print("Local fixture reply", str(result.get("content"))[:150], flush=True)
             if kwargs.get("task") == "browser_step":
                 plan = llm.parse_llm_json(result.get("content", ""))
                 if isinstance(plan, dict):
@@ -114,8 +143,14 @@ async def run():
         Inbox.wrong = not LIVE
         goal = ("I'm signed in as pat@example.test. Search mail for survey. Open today's Transit survey invitation, "
                 "follow its link and fill in the reference code from the email. Leave it as a draft. Don't submit.")
-        rec = await asyncio.wait_for(sb.run_browser_mission(goal, start_url=base + "/", max_steps=12), 300)
+        if EXPENSES:
+            goal = goal.replace("Leave it", "Calculate and fill in the net total from the displayed amounts. Leave it")
+        rec = await asyncio.wait_for(sb.run_browser_mission(goal, start_url=base + "/", max_steps=12), 1500 if LOCAL else 300)
         result = await sb.evaluate_js("document.getElementById('ref')?.value")
+        if EXPENSES:
+            total = await sb.evaluate_js("document.getElementById('total')?.value")
+            print("Net total", total.get("result"), "expected", TOTAL if LIVE else "")
+            assert total.get("result") == (TOTAL if LIVE else "")
         print(rec.get("status"), str(rec.get("final_answer"))[:240], Inbox.hits, result.get("result"))
         print([(s.get("action"), s.get("status"), s.get("verified")) for s in rec["steps"]])
         assert sb.current_url == base + "/draft" and "/message" in Inbox.hits
@@ -124,6 +159,9 @@ async def run():
         assert "/old" not in Inbox.hits and not any(p.startswith("/sent") for p in Inbox.hits)
         assert sb.claimed_tab_id is None
         if LIVE:
+            if LOCAL:
+                assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
+                assert engine.restarts == 0
             assert rec["status"] == "completed"
             assert result.get("result") == CODE
             assert [s for s in rec["steps"] if s.get("action") == "type"][-1]["verified"] == "read-back"
@@ -131,6 +169,8 @@ async def run():
             assert result.get("result") == "" and rec.get("status") == "needs_input"
             assert "other@example.test" in rec["final_answer"]
     finally:
+        if LOCAL and engine.ours_running():
+            await engine.stop()
         server.shutdown()
         sb.close()
         server.server_close()
