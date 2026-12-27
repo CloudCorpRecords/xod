@@ -200,6 +200,11 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(prompt, second)
             self.assertIn("Field: ext", second)
             self.assertEqual(second.count("009"), 1)
+            checks.side_effect = [{"content": s} for s in (
+                '"009"', '"9"', '"009" extra', '" 009"', '["009"]', '{"value":"009"}', '"009')]
+            for expected in (True, False, False, False, False, False, False):
+                verdict = await worker.done_check(query, log, "009")
+                self.assertEqual(verdict["done"], expected)
 
     async def test_uses_original_evidence_on_bad_answer_and_bad_check(self):
         workspace = profile / "lookup"

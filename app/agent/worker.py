@@ -784,6 +784,15 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
                                                   think=False, task="work_check")
         if extract:
             value = str(reply.get("content") or "").strip()
+            # Small models sometimes return a JSON string for the extracted cell.
+            # Decode only a whole string. Numeric coercion would lose leading zeros.
+            if value.startswith('"'):
+                try:
+                    decoded = json.loads(value)
+                    if isinstance(decoded, str):
+                        value = decoded
+                except ValueError:
+                    pass
             if value != final.strip() or value.upper() == "UNKNOWN":
                 return {"done": False, "checker_error": True, "retry_format": True, "needs_person": False,
                         "row_mismatch": True, "missing": "The independent lookup did not confirm the requested value."}
