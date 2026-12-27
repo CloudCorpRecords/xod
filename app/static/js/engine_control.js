@@ -43,6 +43,14 @@
       <dl data-xe="metrics"></dl>
       <label class="xe-check"><input type="checkbox" data-xe="fixed"> Use one model for chat and workers</label>
       <p>Quick switches turn this on. Turn it off to use tier routing and automatic fallback.</p>
+      <label>Verify finished work during a cloud outage
+        <select data-xe="backup">
+          <option value="off">No backup</option>
+          <option value="underkeel">Saved Underkeel model</option>
+          <option value="local">Saved local server</option>
+        </select>
+      </label>
+      <p data-xe="backupNote"></p>
       <label class="xe-check"><input type="checkbox" data-xe="same"> Allow workers on the same model</label>
       <p data-xe="workerNote"></p>
       <div class="xe-actions">
@@ -81,6 +89,11 @@
     $("test").hidden = state.paused;
     $("resume").textContent = "Resume " + (p?.label || "AI");
     $("fixed").checked=state.fixed;
+    const backup=state.verification_backup || {};
+    $("backup").value=backup.provider || "off";
+    $("backupNote").textContent=backup.active
+      ? "After cloud retries, "+backup.model+" can check the same results locally without rerunning tools."
+      : (backup.provider ? "Backup inactive. " : "")+"Choose a cloud model, allow local inference and turn off single-model routing to enable this.";
     $("same").checked=state.same_model;
     $("same").disabled=state.team_enabled===false;
     $("workerNote").textContent=state.team_enabled===false ? "Enable the team in Worker settings first." :
@@ -209,6 +222,7 @@
     if (busy || !state) return;
     if (action==="advanced" || action==="catalog") return open(action);
     let body={action};
+    if(action==="verification_backup") body.provider=$("backup").value;
     if(action==="select") {
       const p=selected();
       body={action, provider:p.provider, model:$("model").value.trim(),
@@ -239,7 +253,7 @@
         if(action==="select") await request("/api/setup/complete",{});
         if(window.loadConfig) window.loadConfig();
       }
-    } catch(e) { $("fixed").checked=state.fixed; $("same").checked=state.same_model; note(e.message,true); }
+    } catch(e) { $("backup").value=state.verification_backup?.provider || "off"; $("fixed").checked=state.fixed; $("same").checked=state.same_model; note(e.message,true); }
     finally {
       busy=false; root.removeAttribute("aria-busy");
       controls.forEach(b=>b.disabled=false);
@@ -248,6 +262,7 @@
   buttons.forEach(b=>b.onclick=()=>pick(b.dataset.mode));
   $("provider").onchange=editProvider;
   $("scan").onclick=()=>perform("folder");
+  $("backup").onchange=()=>perform("verification_backup");
   $("same").onchange=()=>perform($("same").checked ? "allow_same_model" : "disable_same_model");
   $("fixed").onchange=()=>perform($("fixed").checked ? "fixed" : "flexible");
   $("server").onchange=()=>{$("model").value="";};

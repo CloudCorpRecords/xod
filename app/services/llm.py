@@ -1785,6 +1785,7 @@ class LLMService:
         task: Optional[str] = None,
         group_id: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
+        _backup_check: bool = False,
     ) -> Dict[str, Any]:
         """
         think=False asks local reasoning models (Gemma 4, Qwen 3...) to answer without a
@@ -1825,7 +1826,16 @@ class LLMService:
         if info["provider"] in ("openai", "gemini", "groq", "openrouter", "fireworks", "anthropic") and info["api_key"] == "missing":
             raise Exception(f"No API key configured for {info['provider'].upper()}. Please configure your {info['provider'].replace('_', ' ').title()} API key in Settings!")
 
+        from app.services import verification_backup
+        if _backup_check:
+            if task != "work_check" or tools or not endpoint_override:
+                raise RuntimeError("Only an independent tool-free check may use the backup.")
+            verification_backup.require_current(info)
         info, engine_start = await self._ensure_local_or_route(info)
+        if _backup_check:
+            verification_backup.require_current(info)
+        can_fail_over = (task == "work_check" and not tools and not endpoint_override
+                         and not tier and info["provider"] in CLOUD_PROVIDERS)
         url = f"{info['base_url']}/chat/completions"
         headers = {
             "Authorization": f"Bearer {info['api_key']}",
@@ -1857,12 +1867,14 @@ class LLMService:
         timeout = (httpx.Timeout(connect=5.0, read=60.0, write=30.0, pool=5.0) if is_specialist
                    else _client_timeout(info))
         restarted = False
-        async with httpx.AsyncClient(timeout=timeout) as client:
+        async with httpx.AsyncClient(timeout=timeout, **({"trust_env": False} if _backup_check else {})) as client:
             for attempt in range(1, (1 if is_specialist else MAX_ATTEMPTS) + 1):
                 try:
                     queued = time.monotonic()
                     async with inference(info):
                         run_obs.request_started(info, payload, (time.monotonic() - queued) * 1000)
+                        if _backup_check:
+                            verification_backup.require_current(info)
                         res = await _watched(client.post(url, json=payload, headers=headers), info)
                     run_obs.response_received(res)
                     if res.status_code in RETRYABLE_STATUS and attempt < MAX_ATTEMPTS and not is_specialist:
@@ -1878,6 +1890,9 @@ class LLMService:
                         error = ollama_context.friendly_error(info, res.status_code, res.text) or plain_error(info, res.status_code, res.text)
                         if info["api_key"] not in ("missing", "local", "lm-studio", "ollama"):
                             error = error.replace(info["api_key"], "[redacted]")
+                        if (can_fail_over and res.status_code in RETRYABLE_STATUS and attempt == MAX_ATTEMPTS
+                                and not (res.status_code == 429 and _account_error(res.text))):
+                            raise verification_backup.Unavailable(info, error)
                         raise Exception(error)
                     data = res.json()
                     run_obs.output_received(data)
@@ -1937,6 +1952,8 @@ class LLMService:
                         continue
             if isinstance(last_err, EngineStuck):
                 raise _gave_up()
+            if can_fail_over and isinstance(last_err, httpx.TransportError):
+                raise verification_backup.Unavailable(info, f"Cloud verification unavailable after {MAX_ATTEMPTS} attempts.")
             if isinstance(last_err, httpx.ConnectError) and ollama_context.friendly_error(info):
                 raise Exception(ollama_context.friendly_error(info))
             if isinstance(last_err, httpx.ReadTimeout):

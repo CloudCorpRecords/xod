@@ -101,7 +101,7 @@ def _remembered(provider):
 
 
 def view():
-    from app.services import setup_wizard, model_sources, team, muse_app, grokbot_approvals, inference_policy
+    from app.services import setup_wizard, model_sources, team, muse_app, grokbot_approvals, inference_policy, verification_backup
     from app.services.llm import llm_service
     from app.services.underkeel_engine import underkeel_engine, binary_path
     from app.services.model_hub import CLOUD_ENDPOINTS
@@ -125,6 +125,7 @@ def view():
                                 base_url=(saved or defaults).get("base_url", "")))
         config_team = team.load()
         return {"paused": paused(), "fixed": settings.fixed_inference, "current": current, "providers": choices,
+                "verification_backup": verification_backup.status(),
                 "servers": [{"url": s["url"].rstrip("/") + "/v1", "name": s["name"]}
                             for s in model_sources.listing()],
                 "workers": config_team["max_parallel"], "same_model": config_team["same_model_workers"],
@@ -148,6 +149,10 @@ async def change(action, provider="", model="", base_url=""):
     from app.services.model_hub import CLOUD_ENDPOINTS
     from app.services.llm import llm_service
     from app.services.underkeel_engine import underkeel_engine
+    if action == "verification_backup":
+        from app.services import verification_backup
+        with _model_lock:
+            return verification_backup.configure(provider)
     if action in ("allow_same_model", "disable_same_model"):
         from app.services import team
         team.save(same_model_workers=action == "allow_same_model")
@@ -213,6 +218,10 @@ async def change(action, provider="", model="", base_url=""):
 
 async def command(text):
     """Exact person-authored controls remain available even with no model."""
+    backup = re.fullmatch(r"/engine backup (off|underkeel|local)", text.strip(), re.I)
+    if backup:
+        result = await change("verification_backup", backup[1].lower())
+        return result.get("message") or result["error"]
     workers = re.fullmatch(r"/engine workers ([1-6])", text.strip(), re.I)
     if workers:
         from app.services import team
@@ -229,9 +238,14 @@ async def command(text):
     if action in ("status", "help"):
         data = view()
         choice = data["current"]
+        backup = data["verification_backup"]
+        backup_name = backup["provider"] or "off"
+        if backup["provider"] and not backup["active"]:
+            backup_name += " (inactive)"
         names = ", ".join(p["provider"] for p in data["providers"] if p["saved"])
         return (f"Xod inference is {'off' if paused() else 'enabled'}. Saved model: "
                 f"{choice['provider']} / {choice['model']}. Worker limit: {data['workers']}.\n\n"
+                f"Local backup for verification: {backup_name}. Use /engine backup underkeel, /engine backup local or /engine backup off.\n\n"
                 f"Use /engine off, /engine resume or /engine followed by a saved provider ({names}). "
                 "Use /engine workers 1 through 6 to set concurrency, /engine check for diagnostics "
                 "or /engine repair to recover stalled work.")

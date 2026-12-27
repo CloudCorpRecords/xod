@@ -3,6 +3,8 @@ Add --join to inject a 503 during verification of a three-source chat lookup.
 Use --value 840,902,009 with --join to repeat specific synthetic identifiers.
 Add --large to --join for 700 rows per file and one transient read failure.
 Add --clarify to --large --join to answer a follow-up after changing a file.
+With --underkeel --join --large add --outage to simulate three cloud failures
+then verify on a real local server. No external inference request is made in this mode.
 Add --solo to this scenario to disable Team and use sequential reads.
 """
 import asyncio
@@ -22,6 +24,8 @@ logging.disable(logging.CRITICAL)
 local = "--underkeel" in sys.argv
 if local == ("--fireworks" in sys.argv):
     raise SystemExit("Choose --fireworks or --underkeel PATH")
+if "--outage" in sys.argv and not local:
+    raise SystemExit("Outage tests require --underkeel")
 if not local and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
@@ -61,6 +65,9 @@ else:
     settings.llm_model, settings.fireworks_api_key = json.loads(sys.stdin.read())
     settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
 run_mode.desktop_state(True)
+outage = "--outage" in sys.argv
+if outage and not (local and "--join" in sys.argv and "--large" in sys.argv):
+    raise SystemExit("Use --underkeel PATH --large --join for outage tests")
 solo = "--solo" in sys.argv
 if solo and not ("--join" in sys.argv and "--large" in sys.argv):
     raise SystemExit("--solo requires --large --join")
@@ -145,7 +152,16 @@ async def cross_file(expected=None):
     async def send(client, request, **kwargs):
         if request.url.path.endswith("/chat/completions"):
             payload = json.loads(request.content)
+            if outage and request.url.host == "api.fireworks.ai":
+                assert len(checks) < 3 and sorted(reads) == sorted(values)
+                assert all(x not in str(payload["messages"]) for x in ("PRIVATE", "DECOY", "T318", "STALE"))
+                checks.append(payload)
+                print("Injected HTTP 503", len(checks), flush=True)
+                return httpx.Response(503, headers={"Retry-After":"0.25"}, request=request)
             assert str(request.url).startswith((base + "/v1/") if local else "https://api.fireworks.ai/inference/v1/")
+            if outage:
+                assert len(checks) == 3 and request.headers["Authorization"] == "Bearer underkeel"
+                assert not payload.get("tools") and payload["model"] == "llama3.2:1b"
             assert sorted(reads) == sorted(values)
             assert expected in str(payload["messages"])
             if large:
@@ -155,6 +171,8 @@ async def cross_file(expected=None):
             if len(checks) == 1:
                 print("Injected HTTP 503 after reads", reads, flush=True)
                 return httpx.Response(503, headers={"Retry-After":"1"}, request=request)
+        if outage and request.url.host not in ("127.0.0.1", "localhost", "::1", "test"):
+            raise AssertionError("Unexpected external request during an outage test")
         return await original(client, request, **kwargs)
 
     async def scoped(name, arguments, active_workspace_path=None):
@@ -201,6 +219,13 @@ async def cross_file(expected=None):
         assert sum(e["type"] == event_type and e["name"] == "computer_read_file" for e in events) == 4
         assert any(e["type"] == "swarm_plan" for e in events) == (not solo)
         print("700 rows each, 1 lock retry, no unrelated values in stream or prompts")
+    if outage:
+        verdicts = [e["data"] for e in events if e.get("name") == "xod_self_check" and e["type"] == "tool_result"]
+        assert len(checks) == 4 and len(verdicts) == 1 and verdicts[0]["done"]
+        assert verdicts[0]["verification_backup"] == {"provider":"underkeel", "model":"llama3.2:1b"}
+        assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
+        assert settings.llm_provider == "fireworks" and "Local verification attempted" in response.text
+        print("PASS cloud outage recovered on Underkeel CPU, no extra file reads")
     if clarify:
         assert "STALE" not in response.text
         print("PASS resumed by short reply after edit, fresh reads only")
@@ -209,7 +234,18 @@ async def cross_file(expected=None):
 
 async def main():
     try:
-        if local:
+        if outage:
+            from app.services import inference_control as control, inference_policy
+            storage.set_setting("inference_last_underkeel", json.dumps(control._snapshot()))
+            settings.llm_provider = "fireworks"
+            settings.llm_model = "test-primary"
+            settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
+            settings.fireworks_api_key = "synthetic-test-key"
+            assert (await control.change("flexible"))["success"] and inference_policy.allowed()
+            result = await control.change("verification_backup", "underkeel")
+            assert result["success"], result
+            assert not engine.ours_running()
+        elif local:
             await engine.ensure_running("llama3.2:1b")
             assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
         if "--join" in sys.argv:

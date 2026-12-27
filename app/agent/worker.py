@@ -723,7 +723,7 @@ def _read_check(goal, log, final):
             + json.dumps({"request": goal, "reads": evidence, "answer": final[:800]}, ensure_ascii=False))
 
 
-async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str = "computer", *, retry_lookup=False) -> Dict[str, Any]:
+async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str = "computer", *, retry_lookup=False, _backup=None) -> Dict[str, Any]:
     if not log:
         return {"done": False, "missing": "Nothing has been run yet. Do the job with the tools.", "needs_person": False}
     is_step = _is_orchestrated_step(goal)
@@ -748,7 +748,7 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
         from app.services.llm import LOCAL_PROVIDERS
         from app.services.browser_choices import small_model
         try:
-            endpoint = llm_service.get_endpoint_info()
+            endpoint = _backup or llm_service.get_endpoint_info()
             compact = endpoint.get("provider") in LOCAL_PROVIDERS and small_model(endpoint.get("model"))
         except Exception:
             compact = False
@@ -781,7 +781,10 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
     try:
         reply = await llm_service.chat_completion(messages=[{"role": "user", "content": prompt}], temperature=0.0,
                                                   max_tokens=min(128, 6 + len(final.strip().encode("utf8"))) if extract else 4 if compact else 240 if read_check else JSON_MIN_TOKENS,
-                                                  think=False, task="work_check")
+                                                  think=False, task="work_check",
+                                                  **({"endpoint_override": _backup, "_backup_check": True} if _backup else {}))
+        if _backup and (reply.get("_provider"), reply.get("_model")) != (_backup["provider"], _backup["model"]):
+            raise RuntimeError("The backup verifier did not use the selected local model.")
         if extract:
             value = str(reply.get("content") or "").strip()
             # Small models sometimes return a JSON string for the extracted cell.
@@ -805,6 +808,19 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
         else:
             verdict = parse_llm_json(reply.get("content", "")) or {}
     except Exception as e:
+        from app.services import verification_backup
+        if not _backup and isinstance(e, verification_backup.Unavailable):
+            try:
+                endpoint = verification_backup.resolve(e)
+                if endpoint:
+                    verdict = await done_check(goal, log, final, kind, _backup=endpoint)
+                    verdict["verification_backup"] = {k: endpoint[k] for k in ("provider", "model")}
+                    if not verdict.get("done"):
+                        # An outage never authorizes a fresh tool loop or a trip back to the cloud.
+                        verdict.update(checker_error=True, retry_format=False)
+                    return verdict
+            except Exception:
+                logger.warning("Local verification recovery failed", exc_info=True)
         logger.warning(f"done-check failed: {e}")
         # D1 fix: never certify completion when the verification model call itself
         # hung or errored out (e.g. ~100s timeout under swap pressure in Run 1).
@@ -818,6 +834,7 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
     if not isinstance(verdict, dict) or str(verdict.get("done")).lower() not in {"true", "false", "yes", "no"}:
         return {"done": False, "checker_error": True, "retry_format": True, "needs_person": False,
                 "missing": "The verifier returned no valid decision. Check the existing evidence again."}
+    verdict.pop("verification_backup", None)
     verdict["done"] = str(verdict["done"]).lower() in {"true", "yes"}
     if verdict["done"] and row_receipts and not verdict.get("needs_person") and not verdict.get("missing"):
         verdict["proof"] = row_receipts[0]
@@ -1369,6 +1386,9 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 if run:
                     run.check()
                 verdict = await done_check(goal, log, content, kind, retry_lookup=bool(verdict.get("row_mismatch")))
+            backup = verdict.get("verification_backup")
+            if backup:
+                yield {"type": "status", "content": f"Cloud unavailable. Local verification attempted with {backup['provider']} / {backup['model']}."}
             verdict = _completion_gate(goal, log, content, verdict, kind)
             yield {"type": "tool_result", "name": "xod_self_check", "id": ccid, "data": verdict,
                    "summary": ("✓ Works: " + str(verdict.get("proof") or "the steps succeeded")[:120]) if verdict.get("done") else
