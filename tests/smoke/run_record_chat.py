@@ -66,21 +66,27 @@ async def test():
     if "--desktop" in sys.argv:
         from desktop_inbox import DesktopInbox
         client = DesktopInbox(main.app, folder)
-        client.restore = old
+        client.restore = "Which region"
+        client.reload_at = 2
     else:
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1")
     sid = None
+    stale = "--stale" in sys.argv
     try:
         async with client:
             for step, (question, expected) in enumerate([
                 ("What's the tracking number for invoice ID INV-0042 in shipments.csv?", old),
                 ("Can you check the tracking number for invoice ID INV-0042 in shipments.csv?", "Multiple records"),
-                ("What's the tracking number for invoice ID INV-0042 and region is west in shipments.csv?", new),
+                ("the west one", "table changed" if stale else new),
             ]):
                 text = "invoice_id,region,tracking_number,note\nINV-42,west,WRONG,PRIVATE\n"
                 text += f"INV-0042,west,{old if step == 0 else new},PRIVATE\n"
                 if step:
                     text += "INV-0042,east,DUPLICATE,OTHER\n"
+                if step:
+                    text = text.replace(",west,", ",West,")
+                if stale and step == 2:
+                    text = text.replace(new, "ZX00000000")
                 table.write_text(text,encoding="utf8")
                 client.expected = [expected]
                 start = asyncio.get_running_loop().time()
@@ -93,11 +99,16 @@ async def test():
                 answer = "".join(e["content"] for e in events if e["type"]=="content")
                 print("Turn",step+1,round(asyncio.get_running_loop().time()-start,2),"seconds",answer[:130])
                 assert expected in answer and (step == 0 or old not in answer)
+                if step == 1:
+                    assert "Which region" in answer
+                    assert "lookup_clarification" not in response.text
                 assert not any(word in response.text for word in ("PRIVATE","WRONG","DUPLICATE","OTHER"))
                 assert len([e for e in events if e.get("name")=="computer_read_file" and e["type"]=="tool_call"]) == 1
+                if stale and step == 2:
+                    assert "ZX00000000" not in response.text and new not in response.text
                 guard.assert_not_awaited()
             print("PASS no model completion needed")
-            print("PASS matched exact ID, withheld duplicate, re-read with region, no unrelated data",
+            print("PASS stale reply withheld" if stale else "PASS matched exact ID, withheld duplicate, re-read with region, no unrelated data",
                   settings.llm_model if LOCAL or CLOUD else "scripted")
     finally:
         if "--desktop" in sys.argv:

@@ -38,8 +38,20 @@ def _conditions(text):
     return conditions
 
 
+CHOICE_FIELDS = ("region", "department", "team", "site", "location", "branch", "warehouse",
+                 "country", "city", "category", "status", "year", "quarter", "version", "environment")
+
+
+class RecordChoice(FieldVerificationError):
+    """One non-identifier column can distinguish every matching row."""
+    def __init__(self, field, values):
+        super().__init__("Multiple records match the requested conditions")
+        self.field = field
+        self.options = {str(v).casefold(): str(v) for v in values}
+
+
 def _one_record(rows, conditions, target):
-    selected = None
+    selected = []
     for pairs in rows:
         fields = {}
         for label, value in pairs:
@@ -50,12 +62,19 @@ def _one_record(rows, conditions, target):
         if any(type(fields.get(k)) not in (int, str) for k in conditions):
             raise FieldVerificationError("A lookup field is missing or is not a scalar")
         if all(str(fields[k]) == v for k, v in conditions.items()):
-            if selected is not None:
-                raise FieldVerificationError("Multiple records match the requested conditions")
-            selected = fields
-    if selected is None:
+            selected.append(fields)
+    if not selected:
         raise FieldVerificationError("No record matches the requested conditions")
-    return [(target, selected.get(target))]
+    if len(selected) > 1:
+        for key in CHOICE_FIELDS:
+            values = [row.get(key) for row in selected]
+            if (key != target and key not in conditions and len(conditions) < 6
+                    and all(type(v) in (str, int) and re.fullmatch(r"[\w-]+(?: [\w-]+){0,3}", str(v))
+                            and len(str(v)) <= 64 for v in values)
+                    and len({str(v).casefold() for v in values}) == len(values)):
+                raise RecordChoice(key, values)
+        raise FieldVerificationError("Multiple records match the requested conditions")
+    return [(target, selected[0].get(target))]
 
 
 def _pairs(content, suffix, conditions, target):

@@ -62,13 +62,15 @@ def resolve(text, workspace):
         selection = tuple(v.casefold() for v in columns.groups() if v)
         if not all(map(is_comparison_column, selection)):
             selection = ()
-    if not turn or not origin.startswith("chat:") or not (match or selection or retry or replace):
+    from app.agent import record_lookup
+    short = record_lookup.reply_value(text)
+    if not turn or not origin.startswith("chat:") or not (match or selection or retry or replace or short):
         return None, None
     value = match[1] if match else ""
     if match and not re.search(r"\d", value) and (
             match.start(1) == 0 or value.lower() in {"again", "cancel", "stop", "it", "that", "this", "instead"}):
         match = None
-        if not (selection or retry or replace):
+        if not (selection or retry or replace or short):
             return None, None
     try:
         with closing(storage.get_db_connection()) as db:
@@ -88,7 +90,11 @@ def resolve(text, workspace):
             return None, None
         hashes = receipts[0].get("comparison_sources")
         repair = receipts[0].get("comparison_repair")
-        if repair is not None:
+        field = receipts[0].get("record_field")
+        if field is not None:
+            if not short or repair is not None or hashes is not None:
+                return None, None
+        elif repair is not None:
             if not (retry or replace):
                 return None, None
         elif (hashes is None and not match) or (hashes is not None and not selection):
@@ -100,6 +106,8 @@ def resolve(text, workspace):
         folder = _folder(workspace)
         if not folder or receipts[0].get("folder") != folder:
             return None, "The workspace changed. Please ask again in the original folder."
+        if field is not None:
+            return record_lookup.resume(request["content"], field, receipts[0].get("record_digest"), short)
         if repair is not None:
             if isinstance(repair, dict) and "draft_ledger" in repair:
                 from app.agent.draft_compare import repair_job

@@ -1138,7 +1138,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
 
     if decision.get("record_lookup") and not run:
         from app.agent import record_lookup
-        async for event in record_lookup.stream(decision["record_lookup"], decision.get("workspace"), execute_tool):
+        async for event in record_lookup.stream(decision["record_lookup"], decision.get("workspace"), execute_tool,
+                                                question=query, choice=decision.get("record_choice")):
             yield event
         return
 

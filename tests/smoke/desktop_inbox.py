@@ -50,7 +50,8 @@ class DesktopInbox:
         assert path == "/api/chat" and payload["active_workspace_path"] == str(self.folder)
         # Only send the new user text. The renderer supplies its own history, session and workspace.
         request = dict(prompt=payload["messages"][-1]["content"], session=payload.get("session_id"),
-                       expected=self.expected, restore=getattr(self, "restore", None))
+                       expected=self.expected, restore=getattr(self, "restore", None),
+                       reloadAt=getattr(self, "reload_at", 1))
         self.node.stdin.write((json.dumps(request)+"\n").encode())
         await self.node.stdin.drain()
         async with asyncio.timeout(360):

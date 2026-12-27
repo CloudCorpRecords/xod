@@ -1,10 +1,11 @@
 """A scoped chat question about one identifier in a named workspace table."""
 import asyncio
+import hashlib
 from pathlib import Path
 import re
 
 from app.agent.tabular_evidence import JointReads
-from app.services.file_fields import FieldVerificationError
+from app.services.file_fields import CHOICE_FIELDS, FieldVerificationError, RecordChoice
 
 
 def plan(text):
@@ -30,7 +31,29 @@ def plan(text):
     return name, f"Read {name} and return the exact {field} where {condition}."
 
 
-async def stream(lookup, workspace, execute):
+def reply_value(text):
+    if (len(text) > 100 or (" " in text.strip() and not re.match(
+            r"(?:(?:please )?(?:use|choose|pick|it's|it’s) |the .+ one[.!]?$)", text.strip(), re.I))):
+        return None
+    match = re.fullmatch(r"(?:(?:please )?(?:use|choose|pick|it's|it’s) )?(?:the )?"
+                         r"([\w-]+(?: [\w-]+){0,3}?)(?: one)?[.!]?", text.strip(), re.I)
+    if not match or len(match[1]) > 64 or re.search(
+            r"\b(?:cancel|stop|never|no|not|don't|ignore|instead|delete|send|run|edit|write|skip|retry|or|and)\b",
+            match[1], re.I):
+        return None
+    return match[1]
+
+
+def resume(original, field, digest, value):
+    lookup = plan(original)
+    if (not lookup or field not in CHOICE_FIELDS or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        return None, "Please repeat the lookup with the original filename."
+    return {"goal": original, "kind": "computer", "record_lookup": lookup,
+            "record_choice": (field, digest, value)}, None
+
+
+async def stream(lookup, workspace, execute, *, question=None, choice=None):
     from app.agent.record_export import transient_read
     from app.services.file_fields import identifier_evidence
     name, task = lookup
@@ -67,11 +90,35 @@ async def stream(lookup, workspace, execute):
         if not ok:
             raise FieldVerificationError(batch.failure or f"I couldn't verify a complete read of {name}.")
         yield {"type": "status", "content": "Checking the matching record…"}
-        evidence = identifier_evidence(task, name, batch.sources.pop(name))
+        content = batch.sources.pop(name)
+        digest = hashlib.sha256(content.encode("utf8")).hexdigest()
+        if choice:
+            field, previous, value = choice
+            if previous != digest:
+                raise FieldVerificationError("The table changed since I asked. Please repeat the lookup.")
+            # Recompute the choices locally. Only a unique category may ignore capitalization.
+            try:
+                identifier_evidence(task, name, content)
+            except RecordChoice as pending:
+                literal = pending.options.get(value.casefold()) if field == pending.field else None
+                if literal is None:
+                    raise FieldVerificationError("That choice didn't match. Please repeat the lookup with the exact value.")
+            else:
+                raise FieldVerificationError("Please repeat the original lookup.")
+            task = task.removesuffix(".") + f' and {field} is "{literal}".'
+        evidence = identifier_evidence(task, name, content)
         if not evidence:
             raise FieldVerificationError("Please specify the identifier and the exact matching fields.")
         # A single literal value already proved by an exact match requires no inference.
         answer = f"**{evidence[0]}**\n\nSource: {name}"
+    except RecordChoice as exc:
+        from app.agent.lookup_reply import receipt
+        marker = receipt(workspace, question) if question and not choice else None
+        if marker:
+            yield {**marker, "record_field": exc.field, "record_digest": digest}
+            answer = f"Multiple records match. Which {exc.field} should I use?"
+        else:
+            answer = f"Multiple records match. Repeat the question with the {exc.field}."
     except FieldVerificationError as exc:
         answer = str(exc)
         if answer.startswith("Multiple records"):

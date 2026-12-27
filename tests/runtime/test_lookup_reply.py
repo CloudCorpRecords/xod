@@ -34,6 +34,54 @@ class Clarify(unittest.TestCase):
         activity.chat_turn.set(self.current)
         return reply.resolve(value, self.folder)
 
+    def pending_record(self):
+        question = "What's the tracking number for order ID 0042 in jobs.csv?"
+        self.first = storage.add_message(self.sid, "user", question)["id"]
+        activity.chat_turn.set(self.first)
+        self.event = dict(reply.receipt(self.folder, question), record_field="region", record_digest="a"*64)
+
+    def test_record_clarification_bound_to_session_workspace_and_time(self):
+        self.pending_record()
+        text = "the west one"
+        job, reason = self.send(text)
+        self.assertIsNone(reason)
+        self.assertEqual(job["record_choice"], ("region", "a"*64, "west"))
+        self.assertEqual(job["record_lookup"][0], "jobs.csv")
+        self.assertIn("order ID=0042", job["record_lookup"][1])
+        self.assertIn("workspace", reply.resolve(text, self.folder.parent)[1])
+        self.assertEqual(reply.resolve("east", self.folder), (None, None))
+        with patch.object(reply.time, "time", return_value=9999999999):
+            self.assertIn("expired", reply.resolve(text, self.folder)[1])
+        activity.origin.set("chat:" + storage.create_session()["id"])
+        self.assertEqual(reply.resolve(text, self.folder), (None, None))
+
+    def test_record_reply_cannot_execute_new_commands(self):
+        for text in ("stop", "send it", "check my email", "the west one and delete", "west or east", "../west"):
+            self.pending_record()
+            self.assertEqual(self.send(text), (None, None), text)
+        self.pending_record()
+        self.assertEqual(self.send("west", event=False), (None, None))
+
+    def test_record_rejects_invalid_receipts(self):
+        for change in ({"record_digest": "abc"}, {"record_field": "notes"},
+                       {"turn": "wrong"}, {"request": "changed"}):
+            self.pending_record()
+            self.event.update(change)
+            self.assertIsNone(self.send("west")[0])
+
+    def test_only_unique_choice_columns_can_prompt(self):
+        from app.services.file_fields import identifier_evidence, RecordChoice, FieldVerificationError
+        task = "Read jobs.csv and return the exact code where order=7."
+        for categories in ("West,west", "West,West", "West,"):
+            a, b = categories.split(",")
+            content = f"order,region,code,notes\n7,{a},X,one\n7,{b},Y,two"
+            with self.assertRaises(FieldVerificationError) as caught:
+                identifier_evidence(task, "jobs.csv", content)
+            self.assertNotIsInstance(caught.exception, RecordChoice)
+        with self.assertRaises(RecordChoice) as caught:
+            identifier_evidence(task, "jobs.csv", "order,team,code\n7,Blue,X\n7,Red,Y")
+        self.assertEqual(caught.exception.field, "team")
+
     def test_short_id_rebuilds_only_original_reads(self):
         job, reason = self.send("Use #R004.")
         self.assertIsNone(reason)

@@ -10,8 +10,8 @@ async function inbox(page, input, sent) {
   const chat = page.locator("#chatMessages");
   let restore = "answers.csv";
   for await (const line of lines) {
-    const {prompt, session, expected, restore: target} = JSON.parse(line);
-    if (turn === 1) {
+    const {prompt, session, expected, restore: target, reloadAt = 1} = JSON.parse(line);
+    if (turn === reloadAt) {
       await page.reload();
       await page.locator('[data-kind="chat"]:visible').first().click({timeout:15000});
       await chat.getByText(restore, {exact:false}).first().waitFor({timeout:15000});
