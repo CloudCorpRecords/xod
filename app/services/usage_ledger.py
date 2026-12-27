@@ -62,7 +62,7 @@ def append_record(provider: str, model: str, key_profile: Optional[str] = None,
         cached = 0
         try:
             from app.services import harness_turbo
-            cached = harness_turbo.extract_cached_tokens(usage)
+            cached = harness_turbo.extract_cached_tokens(usage, provider)
         except Exception:
             cached = 0
         rec = {

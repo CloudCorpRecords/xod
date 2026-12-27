@@ -23,7 +23,7 @@ import time
 import uuid
 from collections import deque
 from contextvars import ContextVar
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlparse
@@ -121,11 +121,13 @@ def build_record(*, info: Dict[str, Any], usage: Optional[Dict[str, Any]],
     provider = (info or {}).get("provider") or "unknown"
     is_cloud = provider in CLOUD_PROVIDERS
     meta = engine_meta or {}
+    from app.services.harness_turbo import prompt_cache_split
     uf = usage_fields(usage)
+    cached, fresh = prompt_cache_split(provider, usage)
     base_url = (info or {}).get("base_url") or ""
     path = urlparse(base_url).path.rstrip("/") if base_url else ""
     record = {
-        "ts": datetime.fromtimestamp(started).astimezone().isoformat(),
+        "ts": datetime.fromtimestamp(started, timezone.utc).astimezone().isoformat(),
         "request_id": str(uuid.uuid4()),
         "client": client,
         "client_device": _hostname(),
@@ -137,8 +139,8 @@ def build_record(*, info: Dict[str, Any], usage: Optional[Dict[str, Any]],
         "model_quant": meta.get("model_quant", "unknown" if not is_cloud else None),
         "endpoint": f"{path}/chat/completions" if path else "/chat/completions",
         "prompt_tokens": uf["prompt_tokens"],
-        "cached_tokens": None,      # no source can split the prompt yet
-        "fresh_tokens": None,       # (prefix_cache_hits is a hit count, not tokens)
+        "cached_tokens": cached,
+        "fresh_tokens": fresh,
         "ttft_ms": round((first_token_at - started) * 1000) if first_token_at else None,
         "prefill_ms": uf["prefill_ms"],
         "decode_tps": uf["decode_tps"],

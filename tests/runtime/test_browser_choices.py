@@ -81,6 +81,26 @@ class Choices(unittest.TestCase):
         self.assertIsNone(menu(goal, fields, history, [dict(done, status="failed")], draft_total="10.50"))
 
 
+class CacheReporting(unittest.TestCase):
+    def test_use_only_request_scoped_counts(self):
+        from app.services import harness_turbo, telemetry
+
+        def split(provider, usage):
+            record = telemetry.build_record(info={"provider":provider}, usage=usage, started=10.0,
+                                            first_token_at=None, ended=11.0, finish_reason="stop", error=None)
+            return record["cached_tokens"], record["fresh_tokens"]
+
+        for value in (None, False, -1, 10.5, "4", 13):
+            self.assertEqual(split("underkeel", dict(prompt_tokens=12, prefix_cache_hits=value)), (None, None))
+        for hits in (0, 7, 12):
+            usage = dict(prompt_tokens=12, prefix_cache_hits=hits)
+            self.assertEqual(split("underkeel", usage), (hits, 12-hits))
+            self.assertEqual(harness_turbo.extract_cached_tokens(usage, "underkeel"), hits)
+            self.assertEqual(split("fireworks", usage), (None, None))
+        self.assertEqual(split("fireworks", dict(prompt_tokens=12, prompt_tokens_details={"cached_tokens":5})), (5, 7))
+        self.assertEqual(split("underkeel", None), (None, None))
+
+
 class DraftReview(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.goal = "Type order ID and net total in the draft. Do not submit."
@@ -103,6 +123,28 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
         for reply in ["", "no", "yes but not sure", "1", "yes\nno"]:
             call.return_value = {"content": reply}
             self.assertIsNone(await review_draft(self.goal, self.steps, self.fields, self.url, call))
+
+    async def test_review_reuses_only_stable_context(self):
+        selection = "The user selected inbox result 2.\n"
+        pending = [self.fields[0], dict(self.fields[1], value="")]
+        prompt, _ = menu(self.goal, pending, [], self.steps[:1], draft_total="88.10")
+        call = AsyncMock(return_value={"content":"YES"})
+        result = await review_draft(self.goal, self.steps, self.fields, self.url, call,
+                                    selection_note=selection)
+        self.assertEqual(result["Net total"], "88.10")
+        review = call.call_args.kwargs["messages"][0]["content"]
+        prefix = selection + prompt.split("Choose the next browser action")[0].rstrip()
+        self.assertTrue(review.startswith(prefix))
+        self.assertIn('Already done: type, type', review)
+        self.assertIn('"Net total": "88.10"', review)
+        self.assertNotIn("Answer with one digit", review)
+        self.assertEqual(review.count(self.goal), 1)
+        self.assertIn("YES or NO", review)
+        # No review can reuse an old decision or receipt after a user edit.
+        self.fields[1]["value"] = "88.11"
+        self.assertIsNone(await review_draft(self.goal, self.steps, self.fields, self.url, call,
+                                             selection_note=selection))
+        call.assert_awaited_once()
 
     async def test_recovery_reconstructs_values_before_review(self):
         call = AsyncMock(return_value={"content":"YES"})

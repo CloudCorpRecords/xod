@@ -195,10 +195,30 @@ def optimize_payload(payload: Dict[str, Any], info: Dict[str, Any]) -> Dict[str,
     return payload
 
 
-def extract_cached_tokens(usage: Optional[Dict[str, Any]]) -> int:
+def prompt_cache_split(provider: str, usage: Optional[Dict[str, Any]]):
+    """Return reported cached and uncached prompt counts, never estimates."""
+    if not isinstance(usage, dict):
+        return None, None
+    total = usage.get("prompt_tokens")
+    # Underkeel reports the reused token prefix length, not a request count.
+    if provider == "underkeel":
+        cached = usage.get("prefix_cache_hits")
+    else:
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+    if type(total) is not int or type(cached) is not int or not 0 <= cached <= total:
+        return None, None
+    return cached, total - cached
+
+
+def extract_cached_tokens(usage: Optional[Dict[str, Any]], provider: str = "") -> int:
     """Extract provider-reported cached prompt tokens across OpenAI, Fireworks, Gemini, Anthropic."""
     if not isinstance(usage, dict):
         return 0
+    if provider == "underkeel":
+        cached, _ = prompt_cache_split(provider, usage)
+        if cached is not None:
+            return cached
     if usage.get("cache_read_input_tokens"):
         return int(usage["cache_read_input_tokens"] or 0)
     if usage.get("cached_tokens"):

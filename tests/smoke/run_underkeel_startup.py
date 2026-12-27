@@ -62,6 +62,15 @@ async def main():
                 assert engine.ours_running() and engine.restarts == 0
                 status = await engine.probe()
                 assert status["execution_path"] == "cpu" and status["loaded_model"]
+                if run == "warm" and "--verify-cache" in sys.argv:
+                    from app.services import usage_ledger
+                    totals = usage_ledger.summary("today")["totals"]
+                    recorded = [json.loads(line) for line in usage_ledger.LEDGER.read_text(encoding="utf8").splitlines()]
+                    assert len(recorded) == 2 and all(row["tokens_source"] == "api" for row in recorded)
+                    warm = recorded[-1]
+                    assert warm["cached_tokens"] == status["prefix_hits"] == warm["prompt_tokens"] - 1 > 0
+                    assert totals["cached_tokens"] == warm["cached_tokens"] and totals["cache_hit_rate"] > 0
+                    print("PASS engine and Xod usage totals agree", totals["cached_tokens"])
                 print("PASS", run, json.dumps(dict(seconds=round(elapsed,3), prefill_ms=status.get("last_prefill_ms"),
                                                   tokens_s=status.get("last_tok_s"), answer=reply["content"])), flush=True)
     finally:

@@ -6480,8 +6480,10 @@ class BrowserSandboxService:
                                     receipts = await browser_choices.review_draft(
                                         goal, mission_record["steps"], current.get("elements") or [],
                                         url_before, draft_model,
-                                        harvested=harvested_parts if recovery.endpoint else None,
-                                        draft_total=draft_total)
+                                        # A draft reopened after a restart has only its
+                                        # validated receipt, not earlier page snapshots.
+                                        harvested=harvested_parts if not draft_turn or recovery.endpoint else None,
+                                        draft_total=draft_total, selection_note=selection_note)
                                     if receipts:
                                         latest = await self.observe(max_results=70)
                                         if (browser_choices.draft_receipt(goal, mission_record["steps"],
