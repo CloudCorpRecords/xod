@@ -167,7 +167,7 @@ class Reconciliation(Export):
                 return dict(result, joint_table=True)
             return result
 
-        async with aclosing(team.delegate_many(self._jobs(), read)) as batch:
+        async with aclosing(team.delegate_many(self._jobs(), read, joint_reads=True)) as batch:
             async for event in batch:
                 yield event
 
@@ -236,6 +236,17 @@ class Reconciliation(Export):
         self.error = "The model could not confirm the comparison plan. No report written."
 
 
+_AMOUNTS = {"amount", "total", "amount_paid", "net_amount", "gross_amount"}
+
+
+def is_id(column):
+    return column in {"id", "sku"} or (column.endswith("_id") and bool(re.fullmatch(_COLUMN, column)))
+
+
+def is_comparison_column(column):
+    return column in _AMOUNTS or is_id(column)
+
+
 _PAIR = rf"(?P<a>{_FILE}) (?:and|with|against|vs\.?) (?P<b>{_FILE})"
 _QUESTIONS = [
     re.compile(rf"(?:do|does) (?:the )?totals (?:in|from|for) {_PAIR} (?:match|agree|line up)[.?]?", re.I),
@@ -264,6 +275,12 @@ def question(query):
 class ComparisonQuestion(Reconciliation):
     """Use the verified table pipeline without granting a write operation."""
     entity = ""
+    needs_columns = False
+    expected_sources = None
+    selection = ()
+
+    def fingerprints(self):
+        return [hashlib.sha256(self.sources[path].encode()).hexdigest() for path in self.inputs]
 
     def bind(self, execute, workspace):
         scoped = super().bind(execute, workspace)
@@ -288,18 +305,40 @@ class ComparisonQuestion(Reconciliation):
         except (KeyError, csv.Error, ValueError) as exc:
             self.error = f"Could not check the headers. {exc}"
             return
-        ids = {c for c in a & b if c in {"id", "sku"} or c.endswith("_id") and re.fullmatch(_COLUMN, c)}
+        if self.expected_sources is not None and self.fingerprints() != self.expected_sources:
+            self.error = "An input changed while I waited for your answer. Please repeat the comparison."
+            return
+        ids = {c for c in a & b if is_id(c)}
         if self.entity in {"orders", "invoices", "payments"}:
             ids &= {self.entity[:-1] + "_id"}
-        amounts = a & b & {"amount", "total", "amount_paid", "net_amount", "gross_amount"}
+        amounts = a & b & _AMOUNTS
         units = (a | b) & {"currency", "currency_code", "ccy"}
-        if len(ids) != 1 or len(amounts) != 1:
-            self.error = "I need one clear shared ID and one amount column. Which columns should I compare?"
-            return
         if len(units) > 1 or not units <= (a & b):
             self.error = "Use the same single currency column in both tables so I can keep currencies separate."
             return
+        if self.selection:
+            if not set(self.selection) <= ids | amounts:
+                self.error = "That selection doesn't match the shared ID and amount columns. Please repeat the comparison."
+                return
+            if ids.intersection(self.selection):
+                ids.intersection_update(self.selection)
+            if amounts.intersection(self.selection):
+                amounts.intersection_update(self.selection)
+        if not ids or not amounts:
+            self.error = "I couldn't identify a shared ID and amount column. Check the headers in both files."
+            return
+        if len(ids) != 1 or len(amounts) != 1:
+            if self.selection:
+                self.error = "I still need one ID and one amount. Repeat the comparison and choose both columns."
+                return
+            self.needs_columns = True
+            self.error = (f"Which columns should I use? Shared IDs — {', '.join(sorted(ids)[:8])}. "
+                          f"Amounts — {', '.join(sorted(amounts))}. "
+                          f'For example, reply "Use {min(ids)} and {min(amounts)}".')
+            return
         self.fields = [*ids, *units, *amounts]
+        if self.selection:
+            goal += f"\nUser clarification: Sum {self.fields[-1]} by {self.fields[0]}."
         await super().prepare(goal, complete)
 
     def summary(self, body):

@@ -15,6 +15,10 @@ from app.services import activity, storage
 logger = logging.getLogger(__name__)
 TTL = 1800
 _REPLY = re.compile(r"(?:(?:use|try|check|look up|it's|it’s|it is)\s+)?#?([\w-]{1,100})[.!]?", re.I)
+_FIELD = r"[a-z][\w-]{0,47}"
+_COLUMNS = re.compile(
+    rf"(?:(?:(?:please )?use +)?({_FIELD})|(?:(?:please )?use +)?({_FIELD})(?:, *| +and +| +by +)({_FIELD})|"
+    rf"sum +({_FIELD}) +by +({_FIELD}))[.!]?", re.I)
 
 
 def _folder(workspace):
@@ -48,12 +52,21 @@ def resolve(text, workspace):
     origin = str(activity.origin.get() or "")
     turn = activity.chat_turn.get()
     match = _REPLY.fullmatch(text.strip())
-    if not turn or not origin.startswith("chat:") or not match:
+    columns = _COLUMNS.fullmatch(text.strip())
+    selection = ()
+    if columns:
+        from app.agent.reconciliation import is_comparison_column
+        selection = tuple(v.casefold() for v in columns.groups() if v)
+        if not all(map(is_comparison_column, selection)):
+            selection = ()
+    if not turn or not origin.startswith("chat:") or not (match or selection):
         return None, None
-    value = match[1]
-    if not re.search(r"\d", value) and (
+    value = match[1] if match else ""
+    if match and not re.search(r"\d", value) and (
             match.start(1) == 0 or value.lower() in {"again", "cancel", "stop", "it", "that", "this", "instead"}):
-        return None, None
+        match = None
+        if not selection:
+            return None, None
     try:
         with closing(storage.get_db_connection()) as db:
             rows = db.execute(
@@ -70,6 +83,9 @@ def resolve(text, workspace):
                     if isinstance(e, dict) and e.get("type") == "lookup_clarification"]
         if len(receipts) != 1 or receipts[0].get("turn") != request["id"]:
             return None, None
+        hashes = receipts[0].get("comparison_sources")
+        if (hashes is None and not match) or (hashes is not None and not selection):
+            return None, None
         if len(request["content"]) > 700 or receipts[0].get("request") != _digest(request["content"]):
             return None, "The original question changed. Please repeat the lookup with the filenames."
         if not 0 <= time.time() - question["created_at"] <= TTL:
@@ -77,6 +93,15 @@ def resolve(text, workspace):
         folder = _folder(workspace)
         if not folder or receipts[0].get("folder") != folder:
             return None, "The workspace changed. Please ask again in the original folder."
+        if hashes is not None:
+            from app.agent.reconciliation import question
+            task = question(request["content"])
+            if (not task or task.error or not isinstance(hashes, list) or len(hashes) != 2
+                    or not all(isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h) for h in hashes)):
+                return None, "Please repeat the comparison with both filenames."
+            task.selection = selection
+            task.expected_sources = hashes
+            return {"goal": request["content"], "kind": "computer", "comparison_reply": task}, None
         original = lookup_question(request["content"])
         if not original or not original.get("clarify"):
             return None, None

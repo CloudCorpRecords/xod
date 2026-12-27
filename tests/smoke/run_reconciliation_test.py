@@ -57,6 +57,8 @@ async def test():
     from app.services import team
     fleet = "--fleet" in sys.argv
     team.save(enabled=fleet, same_model_workers=fleet, max_parallel=2)
+    from unittest.mock import AsyncMock
+    team.tiers = AsyncMock(side_effect=AssertionError("Unnecessary model discovery for local readers"))
     started = set()
     ready = asyncio.Event()
     if LOCAL:
@@ -91,6 +93,11 @@ async def test():
         payments.write_text("currency\tamount\torder_id\n" + "".join(
             f"USD\t{base}.50\t{i:05}\nUSD\t-0.20\t{i:05}\n" for i in range(800, 1, -1)) +
             "USD\t0.01\t00799\nEUR\t2.50\tEXTRA\nUSD\t0.05\t00798\nEUR\t7.95\t00798\n", encoding="utf8")
+    if "--clarify" in sys.argv:
+        for path, sep in ((orders, ","), (payments, "\t")):
+            lines = path.read_text().splitlines()
+            path.write_text("\n".join(line + sep + ("total" if i == 0 else "0.00")
+                                      for i, line in enumerate(lines)) + "\n")
     if "--missing" in sys.argv:
         payments.unlink()
     if "--existing" in sys.argv:
@@ -102,6 +109,8 @@ async def test():
         assert "PRIVATE_DECOY" not in str(messages) and "00799" not in str(messages)
         if kwargs.get("task") != "work_check":
             raise AssertionError(kwargs.get("task"))
+        if "--clarify" in sys.argv:
+            assert "User clarification: Sum amount by order_id." in str(messages)
         reviews.append(True)
         if "--change" in sys.argv:
             payments.write_text("amount\torder_id\n0\tNEW\n")
@@ -139,6 +148,31 @@ async def test():
         response.raise_for_status()
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
     answer = "".join(e["content"] for e in events if e["type"] == "content")
+    team.tiers.assert_not_awaited()
+    if "--clarify" in sys.argv:
+        print("Question", answer[:310])
+        assert not reviews and len(calls) == 2 and "Use order_id and amount" in answer
+        assert "comparison_sources" not in response.text and "PRIVATE_DECOY" not in response.text
+        sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+        calls.clear()
+        ready.clear()
+        started.clear()
+        if "--stale" in sys.argv:
+            orders.write_text(orders.read_text().replace("PRIVATE_DECOY", "EDIT", 1))
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+            response = await client.post("/api/chat", json={"session_id":sid,
+                "messages":[{"role":"user","content":"Use order_id and amount."}],
+                "active_workspace_path":str(folder)})
+            response.raise_for_status()
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        answer = "".join(e["content"] for e in events if e["type"] == "content")
+        team.tiers.assert_not_awaited()
+        print("PASS ambiguous columns prompted before inference, zero reader model scans")
+        if "--stale" in sys.argv:
+            assert not reviews and len(calls) == 2 and "changed while I waited" in answer
+            assert not output.exists() and "00798" not in answer
+            print("PASS changed inputs rejected across turns before review")
+            return
     print("Calls", calls, "Answer", answer[:440])
     if fleet:
         workers = [e for e in events if e.get("type") == "subagent_tool_call"]
@@ -171,7 +205,8 @@ async def test():
                        f"{base}.30 vs {base}.35 (difference -0.05)", "00799 · USD", "difference -0.01",
                        "00001 · USD", "EXTRA · EUR", "missing vs 2.50", "ZERO · USD", "0.00 vs missing"):
             assert detail in answer, detail
-        print("PASS six exact discrepancies in chat, four reads, no writes")
+        count = 6 if "--clarify" in sys.argv else 4
+        print(f"PASS six exact discrepancies in chat, {count} reads, no writes")
         return
     assert [p for _, p in calls[2:]] == [orders.name, payments.name] + [output.name]*2
     if "--edit" in sys.argv:

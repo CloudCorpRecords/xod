@@ -1170,10 +1170,20 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         except Exception:
             pass
     # The team (services/team.py): with more than one brain (or a teammate agent), pieces can be handed off.
+    from app.agent import reconciliation
+    comparison = decision.get("comparison_reply")
+    if comparison:
+        query = goal
+    elif kind == "computer":
+        comparison = reconciliation.question(query)
     team_note = ""
     try:
         from app.services import team
-        if await team.team_on():
+        enabled = await team.team_on()
+        if enabled and (comparison or (kind == "computer" and reconciliation.plan(query))):
+            # The two table readers only gather verified inputs. No model is selected for them.
+            tools = tools + [team.DELEGATE_TOOL]
+        elif enabled:
             tools = tools + [team.DELEGATE_TOOL]
             t = await team.tiers()
             mates = [a["server"] for a in team.outside_agents() if a["teammate"]]
@@ -1213,8 +1223,6 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             execute_tool = solo_lookup.read
             tools = [t for t in tools if t["function"]["name"] == "computer_read_file"]
     team_available = any(t["function"]["name"] == "team_delegate" for t in tools)
-    from app.agent.reconciliation import question
-    comparison = question(query) if kind == "computer" else None
     if comparison:
         tools = [t for t in tools if t["function"]["name"] == "computer_read_file"]
     parallel = kind == "computer" and _parallel_request(query)
@@ -1372,7 +1380,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                     proof = "Verified totals against two complete, unchanged input files."
                 answer = export.error or export.summary(export.body)
                 verdict = {"done": export.verified, "proof": proof if export.verified else "",
-                           "missing": export.error, "needs_person": False}
+                           "missing": export.error, "needs_person": bool(comparison and comparison.needs_columns)}
                 if export.verified:
                     verdict = _completion_gate(goal, log, answer, verdict, kind)
                 if not verdict.get("done"):
@@ -1813,11 +1821,13 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         run.state["status"] = ("waiting_for_approval" if held or run.state["status"] == "waiting_for_approval"
                                else "completed" if verdict and verdict.get("done") else "ended_unverified")
         run.sync(convo, log)
-    if needs_key and decision.get("lookup_request", {}).get("clarify"):
+    if (comparison and comparison.needs_columns) or (needs_key and decision.get("lookup_request", {}).get("clarify")):
         from app.agent import lookup_reply
         # Use a scoped receipt instead of the generic free-form job continuation.
         pending = lookup_reply.receipt(decision.get("workspace"), decision["goal"])
         if pending:
+            if comparison:
+                pending["comparison_sources"] = comparison.fingerprints()
             yield pending
         yield {"type": "content", "content": answer}
         yield {"type": "done"}

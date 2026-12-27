@@ -23,6 +23,19 @@ storage.init_db()
 
 
 class ChatFleet(unittest.IsolatedAsyncioTestCase):
+    async def test_unverified_joint_read_never_falls_back_to_inference(self):
+        execute = AsyncMock(return_value={"success": True, "content": "unverified", "filepath": "orders.csv"})
+        jobs = [{"task": "Read orders.csv. Return the file for joint analysis.", "tier": "standard"}]
+        with patch.object(team, "tiers", new_callable=AsyncMock) as tiers, patch.object(
+                llm_service, "deliberate_stream") as model:
+            events = [e async for e in team.delegate_many(jobs, execute, joint_reads=True)]
+            tiers.assert_not_awaited()
+            model.assert_not_called()
+        execute.assert_awaited_once()
+        result = events[-1]["results"][0]
+        self.assertFalse(result["success"])
+        self.assertIn("could not be verified", result["summary"])
+
     def test_task_context_is_not_a_profile_update(self):
         from app.services import user_memory as memory
         for request in ("I'm signed in as pat@example.test. Search my email for surveys.",

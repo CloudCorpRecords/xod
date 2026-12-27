@@ -45,6 +45,39 @@ class Clarify(unittest.TestCase):
         for private in (str(self.folder), "answers.csv", "R004"):
             self.assertNotIn(private, json.dumps(self.event))
 
+    def comparison(self):
+        goal = "Do the totals in orders.csv and payments.tsv match?"
+        self.first = storage.add_message(self.sid, "user", goal)["id"]
+        activity.chat_turn.set(self.first)
+        self.event = dict(reply.receipt(self.folder, goal), comparison_sources=["a"*64, "b"*64])
+
+    def test_column_answers_recover_only_bound_inputs(self):
+        for text, fields in (("amount", ("amount",)), ("Use net_amount.", ("net_amount",)),
+                             ("Please use order_id and total", ("order_id", "total")),
+                             ("sum amount by order_id", ("amount", "order_id"))):
+            self.comparison()
+            job, reason = self.send(text)
+            self.assertIsNone(reason)
+            task = job["comparison_reply"]
+            self.assertEqual(task.inputs, ["orders.csv", "payments.tsv"])
+            self.assertEqual(task.selection, fields)
+            self.assertEqual(task.expected_sources, self.event["comparison_sources"])
+            self.assertFalse(task.output)
+
+    def test_column_answers_ignore_new_actions(self):
+        for text in ("Use Chrome", "cancel", "Use amount and email it", "stop and cancel", "Use R004"):
+            self.comparison()
+            self.assertEqual(self.send(text), (None, None))
+
+    def test_column_answers_scoped_to_folder_chat_and_time(self):
+        self.comparison()
+        self.send("amount")
+        self.assertIn("workspace", reply.resolve("amount", tmp.name)[1])
+        with patch.object(reply.time, "time", return_value=reply.time.time() + reply.TTL + 1):
+            self.assertIn("expired", reply.resolve("amount", self.folder)[1])
+        activity.origin.set("chat:" + storage.create_session()["id"])
+        self.assertEqual(reply.resolve("amount", self.folder), (None, None))
+
     def test_no_receipt_no_action(self):
         self.assertEqual(self.send(event=False), (None, None))
 
