@@ -376,8 +376,10 @@ class AgenticResearcher:
                     yield ev
                 if handled:
                     return
-            from app.agent import lookup_reply, worker
-            job, notice = lookup_reply.resolve(person_query, active_workspace_path)
+            from app.agent import draft_compare, lookup_reply, worker
+            job, notice = await draft_compare.resolve(person_query, active_workspace_path)
+            if not job and not notice:
+                job, notice = lookup_reply.resolve(person_query, active_workspace_path)
             if notice:
                 yield {"type": "content", "content": notice}
                 yield {"type": "done"}

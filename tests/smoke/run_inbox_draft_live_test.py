@@ -275,6 +275,15 @@ async def run():
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
+        if "--ledger" in sys.argv and kwargs.get("task") == "work_check":
+            checks.append(str(messages))
+            assert all(s not in str(messages) for s in ("PRIVATE_DECOY", CODE, TOTAL))
+            if not LIVE:
+                return {"content":"YES"}
+            result = await original(messages=messages, **kwargs)
+            assert result["_provider"] == ("underkeel" if LOCAL else "fireworks")
+            print("Review", result["_provider"], result["content"])
+            return result
         if AMBIGUOUS and kwargs.get("task") == "browser_step" and sb.current_url.endswith("/message"):
             selections.append("The user selected inbox result 2." in str(messages))
         if SENDER or DIRECT:
@@ -732,6 +741,51 @@ async def run():
                 assert len(writes) == len(set(writes)) == 2, writes
                 print("PASS live Fireworks to Underkeel draft recovery, two distinct writes and local review")
                 restored = True
+            if "--ledger" in sys.argv:
+                from app.services import team
+                team.save(enabled=True, same_model_workers=True, max_parallel=2)
+                sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+                if not LIVE:
+                    from app.services import capabilities
+                    async def fixture_model():
+                        return {"model":"fixture", "server":"scripted", "tools":True}
+                    capabilities._chat_model = fixture_model
+                ledger = folder / "ledger.csv"
+                ledger.write_text("reference_code,net_total,note\n" + "".join(
+                    f"D{i},9.90,PRIVATE_DECOY\n" for i in range(700)) +
+                    f"{CODE},{FARE}.50,x\n{CODE},8.25,y\n{CODE},-4.01,z\n")
+                edited = "--ledger-edit" in sys.argv
+                if edited:
+                    output.write_text(output.read_text().replace(TOTAL, "0.00"))
+                hits = list(Inbox.hits)
+                await sb.evaluate_js("window.changes=0; document.addEventListener('input',()=>window.changes++)")
+                reads = []
+                names = [output.name, ledger.name]
+                async def read_only(name, args, active_workspace_path=None):
+                    reads.append(args.get("filepath"))
+                    assert name == "computer_read_file" and reads[-1] in names
+                    assert active_workspace_path == str(folder)
+                    return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
+                researcher.execute_tool = read_only
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                    reply = await client.post("/api/chat", json={"session_id":sid,
+                        "messages":[{"role":"user","content":"Does that match ledger.csv?"}],
+                        "active_workspace_path":str(folder)})
+                reply.raise_for_status()
+                turns = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")]
+                result_text = "".join(e["content"] for e in turns if e["type"] == "content")
+                print("Ledger", reads, result_text[:300])
+                assert hits == Inbox.hits and (await sb.evaluate_js("window.changes"))["result"] == 0
+                assert "PRIVATE_DECOY" not in reply.text
+                if edited:
+                    assert "export changed" in result_text and not checks and sorted(reads) == sorted(names)
+                    print("PASS changed export stopped before model review")
+                else:
+                    assert all(s in result_text for s in (CODE, TOTAL, f"{FARE+4}.74", "702, 703, 704", "0.01", "Mismatch"))
+                    assert any(e["type"] == "swarm_plan" for e in turns)
+                    assert any(e.get("name") == "xod_self_check" and e.get("data", {}).get("done") for e in turns)
+                    assert sorted(reads) == sorted(names * 2) and len(checks) == 1
+                    print("PASS same-chat ledger, split payments and credit, four checked reads, no page changes")
             if follow:
                 from app.services import team
                 from app.agent import worker

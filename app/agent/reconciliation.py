@@ -224,6 +224,9 @@ class Reconciliation(Export):
                   f"\nPlan: Sum {self.fields[-1]} by {', '.join(self.fields[:-1])} separately in {self.inputs[0]} and {self.inputs[1]}. "
                   + (f"Write unequal totals and missing IDs to {self.output}, reopen and count discrepancies."
                      if self.output else "Recheck both files and show unequal totals and missing IDs in chat."))
+        await self._review(prompt, body, complete)
+
+    async def _review(self, prompt, body, complete):
         try:
             review = await complete(messages=[{"role":"user", "content":prompt}], temperature=0,
                                     max_tokens=8, think=False, task="work_check")

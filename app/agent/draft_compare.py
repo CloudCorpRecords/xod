@@ -1,0 +1,132 @@
+"""Compare a single verified browser export against a user-named ledger."""
+import asyncio
+from contextlib import closing
+import csv
+import json
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from app.agent import browser_export, write_recovery
+from app.agent.reconciliation import ComparisonQuestion, _FILE, _AMOUNTS, _table, _totals, _format, is_id
+from app.services import activity, storage
+
+_REQUEST = re.compile(
+    r"(?:does (?:that|it|the draft|the export) (?:match|agree with|line up with)|"
+    r"(?:(?:can|could) you |please )?(?:check|compare|reconcile) (?:that|it|the draft|the export) (?:against|with))"
+    rf" ({_FILE})[.?]?", re.I)
+
+
+def _receipt(query, workspace):
+    owner = activity.origin.get()
+    if not workspace or not owner.startswith("chat:") or not activity.chat_turn.get():
+        return
+    with closing(storage.get_db_connection()) as db:
+        rows = db.execute(
+            "SELECT id, role, CASE WHEN role='user' THEN substr(content,1,701) END AS content, "
+            "CASE WHEN role='assistant' THEN tool_events END AS events, created_at "
+            "FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 3", (owner[5:],)).fetchall()
+    if len(rows) != 3:
+        return
+    current, previous, source = rows
+    if ([r["role"] for r in rows] != ["user", "assistant", "user"]
+            or current["id"] != activity.chat_turn.get() or current["content"].strip() != query.strip()
+            or not 0 <= time.time() - previous["created_at"] <= 1800):
+        return
+    op = write_recovery.latest(owner)
+    if not op or op["turn"] != source["id"] or not op.get("exclusive"):
+        return
+    path = Path(op["verified_path"])
+    digest = op["verified_sha256"]
+    if (path.suffix.lower() != ".csv" or browser_export.destination(workspace, path.name) != path
+            or path.parent != Path(op["workspace"]) or path != Path(op["path"])
+            or path.is_symlink() or path.resolve(strict=True) != path or not path.is_file()
+            or not re.fullmatch("[a-f0-9]{64}", digest)):
+        return
+    evidence = [e for e in json.loads(previous["events"]) if e.get("type") == "tool_result"
+                and re.fullmatch(r"draft_(?:write|read(?:_[12])?)", e.get("id") or "")
+                and e["data"]["success"] is True]
+    if (len(evidence) == 2 and evidence[0]["id"] == "draft_write"
+            and evidence[1]["id"].startswith("draft_read")
+            and all(e["name"] == f"computer_{action}_file" and e["data"]["sha256"] == digest
+                    and Path(e["data"]["filepath"]) == path for e, action in zip(evidence, ("write", "read")))):
+        return path.name, digest
+
+
+async def resolve(query, workspace):
+    if not isinstance(query, str) or len(query) > 700:
+        return None, None
+    match = _REQUEST.fullmatch(" ".join(query.split()))
+    if not match:
+        return None, None
+    try:
+        receipt = await asyncio.to_thread(_receipt, query, workspace)
+    except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, OSError, sqlite3.Error):
+        receipt = None
+    if not receipt:
+        return None, "I couldn't verify a recent browser CSV export in this chat and folder. Please name both files."
+    first, digest = receipt
+    second = match[1]
+    if second.casefold() == first.casefold() or second.startswith("-") or Path(second).is_reserved():
+        return None, "Choose a distinct ledger in this folder."
+    task = DraftComparison([first, second], "", [], "", [])
+    task.digest = digest
+    return {"goal": query, "kind": "computer", "comparison_reply": task}, None
+
+
+def _columns(name, text):
+    headers = _table(name, text, [])[1]
+    mapping = {re.sub("[ -]+", "_", h): h for h in headers}
+    if len(mapping) != len(headers):
+        raise ValueError(f"Ambiguous headers in {name}.")
+    return mapping
+
+
+class DraftComparison(ComparisonQuestion):
+    def summary(self, body):
+        return body
+
+    async def prepare(self, goal, complete):
+        first, second = self.inputs
+        if self.fingerprints()[0] != self.digest:
+            self.error = "The browser export changed. Please check it before comparing."
+            return
+        try:
+            a, b = [_columns(p, self.sources[p]) for p in self.inputs]
+            shared = a.keys() & b.keys()
+            ids = {c for c in shared if is_id(c) or c in {"reference_code", "reference", "invoice_number"}}
+            amounts = shared & (_AMOUNTS | {"net_total", "gross_total"})
+            units = (a.keys() | b.keys()) & {"currency", "currency_code", "ccy"}
+            if len(ids) != 1 or len(amounts) != 1:
+                raise ValueError("I need one shared identifier and one shared amount column.")
+            if len(units) > 1 or not units <= shared:
+                raise ValueError("Use the same currency column in both files.")
+            self.fields = [*ids, *units, *amounts]
+            rows = {}
+            left = _totals(first, self.sources[first], *(a[c] for c in self.fields), trace=rows)
+            if sum(map(len, rows.values())) != 1:
+                raise ValueError("I need a single exported draft row.")
+            key, = left
+            trace = {}
+            right = _totals(second, self.sources[second], *(b[c] for c in self.fields), trace=trace)
+        except (KeyError, ValueError, csv.Error) as exc:
+            self.error = f"Could not compare the draft. {exc}"
+            return
+        label = " / ".join(key)
+        body = f"{label} — {first} shows {_format(left[key])}. "
+        if key not in right:
+            body += f"No matching entry in {second}."
+        else:
+            delta = left[key] - right[key]
+            lines = trace[key]
+            locations = ", ".join(str(i) for i, _ in lines[:12])
+            if len(lines) > 12:
+                locations += f" and {len(lines)-12} more"
+            body += (f"{second} totals {_format(right[key])} (lines {locations}). "
+                     + ("Match." if delta == 0 else f"Mismatch. Draft minus ledger is {_format(delta)}."))
+        prompt = ("Does this plan match the user request? Reply YES or NO only.\nRequest: " + goal +
+                  f"\nContext: The last draft was exported to {first}."
+                  f"\nPlan: Compare its {self.fields[-1]} with the sum for the same "
+                  f"{', '.join(self.fields[:-1])} in {second}. Recheck both files and report in chat.")
+        await self._review(prompt, body, complete)
