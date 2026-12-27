@@ -23,6 +23,14 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         from app.agent import worker
         goal = ("Have three workers read cases.csv, agents.csv and numbers.csv in parallel. "
                 "Which urgent case is open? Give only the case ID, agent and phone. Read only.")
+        from app.agent.tabular_evidence import select_candidate
+        table = {"rows": 2, "csv": "case,type,state,agent,phone\nA,urgent,open,Bea,003\nB,urgent,closed,Xi,002"}
+        lines = "B,Xi,002\nA,Bea,003"
+        self.assertEqual(select_candidate(table, goal, lines), "A,Bea,003")
+        for ambiguous in (goal.replace("is open", "is not open"), goal.replace("is open", "is assigned")):
+            self.assertEqual(select_candidate(table, ambiguous, lines), lines)
+        prose = "Check these values\nA,Bea,003"
+        self.assertEqual(select_candidate(table, goal, prose), prose)
         log = []
         for path, text in (("cases.csv", "case,type,state,desk\nA,urgent,open,1\nB,urgent,closed,2\nC,normal,open,3"),
                            ("agents.csv", "desk,agent\n1,Bea\n2,Xi\n3,Kofi"),
@@ -84,6 +92,25 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         table = linked_table({**first, "people.tsv": "key\tperson\nB\tJane\nA\tJoe"})
         self.assertEqual(table["csv"], "key,amount,person\nA,4,Joe\nB,8,Jane\n")
         self.assertEqual(table["lookups"], [("people.tsv", "key")])
+
+    def test_handoff_requires_readback_after_latest_write(self):
+        from app.agent import worker
+        goal = "I need a handoff. Read queue.csv and leads.csv in this folder. Write next.json with the owner. Reopen next.json."
+        self.assertEqual(worker.route(goal, [])["kind"], "computer")
+        self.assertIsNone(worker.route("How do I read queue.csv and write next.json?", []))
+        def read(path):
+            return dict(name="computer_read_file", args={"filepath": path})
+        write = dict(name="computer_write_file", args={"filepath": "next.json"})
+        log = [read("queue.csv"), read("leads.csv"), read("next.json"), write]
+        def check():
+            return worker._completion_gate(goal, log, "Ready", {"done": True, "proof": "saved"}, "computer")
+        self.assertFalse(check()["done"])
+        log.append(dict(read("next.json"), failed=True))
+        self.assertFalse(check()["done"])
+        log.append(read("next.json"))
+        self.assertTrue(check()["done"])
+        log.append(write)
+        self.assertFalse(check()["done"])
 
     async def test_no_completion_from_last_tool_or_empty_proof(self):
         from app.agent import worker
@@ -150,12 +177,19 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
                           text.replace("b.md", "other/b.md")):
             self.assertFalse(_explicit_read_plan(ambiguous, names))
 
-    async def test_relative_reads_use_the_chat_workspace(self):
+    async def test_relative_file_operations_use_the_chat_workspace(self):
         from app.agent import tools
         folders = [Path(TMP.name) / name for name in ("project-a", "project-b")]
         for folder in folders:
             folder.mkdir(exist_ok=True)
-            (folder / "sample.txt").write_text(folder.name)
+            written = await tools.execute_tool("computer_write_file", {
+                "filepath": "sample.txt", "content": "original"}, active_workspace_path=str(folder))
+            self.assertTrue(written.get("success"), written)
+            self.assertEqual((folder / "sample.txt").read_text(), "original")
+            edited = await tools.execute_tool("computer_edit_file", {
+                "filepath": "sample.txt", "target_content": "original", "replacement_content": folder.name},
+                active_workspace_path=str(folder))
+            self.assertTrue(edited.get("success"), edited)
         cwd = Path.cwd()
         results = await asyncio.gather(*(tools.execute_tool(
             "computer_read_file", {"filepath": "sample.txt"}, active_workspace_path=str(folder))

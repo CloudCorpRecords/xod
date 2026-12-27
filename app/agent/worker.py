@@ -97,6 +97,8 @@ _DO_RE = re.compile(r"\b(?:make|create|write|build|set ?up|code|generate|fix|deb
 # a09cc20b6e, 2026-11-08). The noun list in _DO_RE names scripts, csv and
 # json files but not the plain text file a proof step writes.
 _FILE_JOB_RE = re.compile(r"\b(?:create|write|make|save)\b[^?!]{0,80}?\bfile\b[^?!]{0,240}?\bwith exact text\b"
+                          r"|\b(?:read|check|inspect|compare)\b[^?!]{0,180}?\.(?:csv|tsv|json|txt|md|log)\b"
+                          r"[^?!]{0,180}?\b(?:write|save|create)\s+(?:as\s+|to\s+)?[\w./\\-]+\.(?:csv|tsv|json|txt|md)\b"
                           r"|\b(?:create|write|make)\b[^?!]{0,100}?\bcontaining exactly\b"
                           r"|\b(?:create|write|make|save)\b[^?!]{0,240}?\bcontents are exactly\b", re.I)
 # "Go through the websites about them and bring me the info": reading pages, not one search.
@@ -1160,6 +1162,9 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         if offered is None:
             # A synthesis pass cannot turn a quoted tool request from a document into an action.
             calls = []
+            if isinstance(current_reads, dict) and "lookups" in current_reads:
+                from app.agent.tabular_evidence import select_candidate
+                content = select_candidate(current_reads, goal, content)
         elif not calls:
             calls = calls_in_text(content, allowed)
             if calls:

@@ -3762,9 +3762,9 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
     _obs_t0 = time.time()          # the tool call's wall clock, for the observability step log
     from app.services import activity, sentinel
     arguments = _expand_path_args(_alias_args(name, arguments))
-    # Bind a relative read to this chat's selected folder before policy checks and logging.
+    # Bind file operations to this chat's selected folder before policy checks and logging.
     # Never change the process working directory, which other chats share.
-    if name == "computer_read_file" and active_workspace_path:
+    if name in {"computer_read_file", "computer_write_file", "computer_edit_file"} and active_workspace_path:
         raw = arguments.get("filepath") or arguments.get("file_path") or arguments.get("path")
         if isinstance(raw, str) and raw:
             workspace = Path(os.path.expanduser(active_workspace_path))

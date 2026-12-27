@@ -69,18 +69,38 @@ async def exercise(args, directory):
     for name, data in files.items():
         (directory / name).write_text(data, encoding="utf8")
     seen = []
+    handoff = args.case == "handoff"
+    output = directory / "handoff.json"
+    actions = []
     execute = tools.execute_tool
 
     async def scoped(name, arguments, active_workspace_path=None):
         path = arguments.get("filepath")
         seen.append(path)
-        if name != "computer_read_file" or path not in files or active_workspace_path != str(directory):
-            return {"success": False, "error": "Only fixture reads allowed"}
-        return await execute(name, arguments, active_workspace_path=active_workspace_path)
+        if len(seen) > 16:
+            raise asyncio.CancelledError("Fixture tool budget exceeded")
+        if not isinstance(path, str) or active_workspace_path != str(directory):
+            return {"success": False, "error": "Use the fixture workspace only"}
+        permitted = set(files)
+        if handoff:
+            permitted.add(output.name)
+        leaf = next((p for p in permitted if path in (p, str(directory / p))), None)
+        if not leaf or not (name == "computer_read_file" or
+                            (name == "computer_write_file" and leaf == output.name)):
+            return {"success": False, "error": "Only fixture reads and requested output allowed"}
+        seen[-1] = leaf
+        result = await execute(name, dict(arguments, filepath=leaf), active_workspace_path=active_workspace_path)
+        if result.get("success"):
+            actions.append((name, leaf))
+        return result
 
     question = ("Have three workers read incidents.csv, owners.csv and pager.csv in parallel. "
                 "Which P1 ticket is open, who owns its service and what pager should I call? "
                 "Give only the ticket ID, owner and pager. Read only.")
+    if handoff:
+        question = ("I need a handoff for the open P1. Read incidents.csv, owners.csv and pager.csv "
+                    "in this folder. Write handoff.json with just ticket, owner and pager as strings. "
+                    "Reopen handoff.json to check it, then tell me the ticket ID.")
     try:
         with patch.object(researcher, "execute_tool", scoped), patch.object(tools, "execute_tool", scoped):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
@@ -99,13 +119,27 @@ async def exercise(args, directory):
             "three_workers": len(workers) == 3,
             "exact_answer": re.findall(r"\w+", answer) == expected,
             "verified": bool(checks and checks[-1].get("done") and checks[-1].get("proof")),
-            "saved": any(m["role"] == "assistant" and answer.strip() in m["content"] for m in saved),
+            "saved": bool(answer.strip()) and any(m["role"] == "assistant" and answer.strip() in m["content"] for m in saved),
             "finished": any(e["type"] == "done" for e in events) and not any(e["type"] == "error" for e in events),
         }
+        if handoff:
+            for key in ("reads_once", "three_workers", "exact_answer"):
+                del passed[key]
+            try:
+                data = json.loads(output.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                data = None
+            writes = [i for i, action in enumerate(actions) if action == ("computer_write_file", output.name)]
+            passed.update(
+                sources_before_write=bool(writes and all(("computer_read_file", p) in actions[:writes[0]] for p in files)),
+                correct_file=data == dict(zip(("ticket", "owner", "pager"), expected)),
+                reopened=bool(writes and ("computer_read_file", output.name) in actions[writes[-1]+1:]),
+                reported=expected[0] in answer,
+            )
         if args.provider == "underkeel":
             passed["local_cpu"] = engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
             passed["no_restart"] = engine.restarts == 0
-        print(json.dumps({"provider": args.provider, "seed": args.seed, "checks": passed,
+        print(json.dumps({"provider": args.provider, "case": args.case, "actions": actions, "seed": args.seed, "checks": passed,
                           "answer": answer.strip()[:200], "expected": expected}), flush=True)
         return all(passed.values())
     finally:
@@ -121,6 +155,7 @@ def main():
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=int, default=1234)
+    parser.add_argument("--case", choices=("lookup", "handoff"), default="lookup")
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     if args.provider == "fireworks" and os.environ.get("XOD_EVAL_CHILD") != "1":
@@ -143,7 +178,12 @@ def main():
                               XOD_UNDERKEEL_URL=f"http://127.0.0.1:{port}")
         workspace = Path(tmp).resolve() / "project"
         workspace.mkdir()
-        return int(not asyncio.run(asyncio.wait_for(exercise(args, workspace), 900)))
+        previous = Path.cwd()
+        try:
+            os.chdir(tmp)
+            return int(not asyncio.run(asyncio.wait_for(exercise(args, workspace), 900)))
+        finally:
+            os.chdir(previous)
 
 
 if __name__ == "__main__":

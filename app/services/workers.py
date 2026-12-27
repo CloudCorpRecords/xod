@@ -259,7 +259,7 @@ _CONTENTS_DEMAND_RE = re.compile(
     re.I,
 )
 _FILE_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9_/:])([A-Za-z0-9_./\\:-]+\.(?:txt|md|json|csv|py|js|ts|tsx|jsx|log|yaml|yml|toml|html|xml|sql|sh|bat|ps1))\b"
+    r"(?<![A-Za-z0-9_/:])([A-Za-z0-9_./\\:-]+\.(?:txt|md|json|csv|tsv|py|js|ts|tsx|jsx|log|yaml|yml|toml|html|xml|sql|sh|bat|ps1))\b", re.I
 )
 _WRITE_CONTEXT_RE = re.compile(
     r"\b(?:write|save|create|output|record|deliver|produce|generate|written)\b[^.\n]{0,60}$",
@@ -353,6 +353,20 @@ def remaining_brief_items(brief_or_goal: str, evidence: List[Dict[str, Any]], re
     unwritten_deliverables: List[str] = []
     for deliv in deliverables:
         norm = deliv.replace("\\", "/")
+        if direct_paths and re.search(r"\b(?:reopen|re-read|reread|read back)\s+[\"'`]?"
+                                      + re.escape(deliv) + r"(?![\w/-]|\.\w)", text, re.I):
+            reopened = False
+            for event in evidence or []:
+                args = event.get("args") or {}
+                path = str(args.get("filepath") or args.get("file_path") or args.get("path") or "")
+                if not event.get("ok", True) or not matches(norm, [path.replace("\\", "/")]):
+                    continue
+                if event.get("tool") in _WRITE_TOOLS:
+                    reopened = False
+                elif event.get("tool") in _CONTENT_READ_TOOLS:
+                    reopened = True
+            if matches(norm, write_blobs) and not reopened:
+                unread_items.append(deliv)
         base = os.path.basename(norm)
         if not direct_paths and os.path.isabs(deliv) and os.path.exists(deliv):
             continue

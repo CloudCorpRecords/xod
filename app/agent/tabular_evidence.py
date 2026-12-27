@@ -60,6 +60,26 @@ def linked_table(sources):
     return {"base": tables[0][0], "lookups": links, "rows": len(records), "csv": content}
 
 
+def select_candidate(table, goal, answer):
+    """Keep a single matching line only when every line is an actual record.
+
+    Prose, conflicting instructions and ambiguous selections stay untouched.
+    The normal verifier still checks the result against all sources.
+    """
+    lines = answer.strip().splitlines()
+    if not 2 <= len(lines) <= table["rows"] or not projection_gap(table, goal, answer):
+        return answer
+    selected = [line for line in lines if not projection_gap(table, goal, line)]
+    if len(selected) != 1:
+        return answer
+    rows = list(csv.DictReader(io.StringIO(table["csv"])))
+    for line in lines:
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 2 or not all(parts) or not any(all(p in row.values() for p in parts) for row in rows):
+            return answer
+    return selected[0].strip()
+
+
 def projection_gap(table, goal, answer):
     """Veto inconsistent single-record lookups. Never certify the entire task here."""
     clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
