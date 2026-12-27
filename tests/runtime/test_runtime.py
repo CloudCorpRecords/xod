@@ -19,6 +19,27 @@ from app.services import team, runtime_limits, run_mode
 
 
 class Runtime(unittest.IsolatedAsyncioTestCase):
+    def test_named_lookup_requires_a_unique_key_and_column(self):
+        from app.agent.tabular_evidence import linked_table, projection_gap
+        files = {"assets.csv":"id,site\n007,A\n008,B", "sites.tsv":"site\tpostal_code\nB\t001\nA\t003"}
+        goal = "Read assets.csv and sites.tsv. Return only the postal code for asset 007. Read only."
+        table = linked_table(files)
+        candidate, receipts = [], []
+        self.assertTrue(projection_gap(table, goal, "001", candidate=candidate))
+        self.assertEqual(candidate, ["003"])
+        self.assertFalse(projection_gap(table, goal, "003", receipts=receipts))
+        self.assertEqual(len(receipts), 1)
+        for edited in (goal.replace("for asset", "for account"), goal.replace("assets.csv", "other.csv"),
+                       goal.replace("007", "7"), goal.replace("007", "007 or 008"),
+                       goal.replace("007", "007 unless unavailable"), goal + " Exclude A."):
+            other = []
+            projection_gap(table, edited, "", candidate=other)
+            self.assertEqual(other, [])
+        for data in ("id,site\n007,A\n007,B", "id,site,postal-code\n007,A,012\n008,B,091"):
+            other = []
+            projection_gap(linked_table({**files, "assets.csv":data}), goal, "", candidate=other)
+            self.assertEqual(other, [])
+
     async def test_rejects_mixed_rows_before_model_check(self):
         from app.agent import worker
         goal = ("Have three workers read cases.csv, agents.csv and numbers.csv in parallel. "

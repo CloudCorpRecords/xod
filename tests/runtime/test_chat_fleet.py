@@ -56,7 +56,8 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
             {"content": '{"done":true,"proof":"14,Blue,Ana,501"}'},
         ])
         query = ("Have three workers read tickets.csv, leads.csv and contact.csv in parallel. "
-                 "Give only the extension for ticket 14. Read only.")
+                 # An indirect request must still exercise model synthesis and correction.
+                 "Which extension reaches the lead of ticket 14? Give only the extension. Read only.")
         with patch.object(settings, "fixed_inference", True), patch.object(settings, "inference_paused", False), \
              patch.object(researcher, "execute_tool", scoped), patch.object(worker, "readiness", AsyncMock(return_value=ready)), \
              patch.object(llm_service, "deliberate_stream", model), patch.object(llm_service, "chat_completion", checks):

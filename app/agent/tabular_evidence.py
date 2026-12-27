@@ -58,7 +58,7 @@ def linked_table(sources, *, allow_unused_lookup_keys=False):
     content = output.getvalue()
     if len(content) > min(6000, sum(map(len, sources.values())) + 256):
         return None
-    return {"base": tables[0][0], "lookups": links, "rows": len(records), "csv": content}
+    return {"base": tables[0][0], "base_fields": tables[0][1], "lookups": links, "rows": len(records), "csv": content}
 
 
 def select_candidate(table, goal, answer):
@@ -95,10 +95,72 @@ def select_candidate(table, goal, answer):
     return selected[0].strip()
 
 
+def _named_lookup(table, goal, clause):
+    """Resolve an explicit field for one named key. Leave other questions to synthesis."""
+    match = re.fullmatch(r"([\w -]+?)\s+for\s+([\w -]+?)\s+#?([\w-]+)", clause[1], re.I)
+    if not match:
+        return None
+    # Only a file-read preamble and read-only suffix may accompany the lookup.
+    prefix, suffix = goal[:clause.start()].strip(), goal[clause.end():].strip()
+    if prefix:
+        preamble = re.fullmatch(
+            r"(?:(?:have|let|use) (?:\d+|two|three|four|five|six) (?:workers|agents) (?:to )?)?"
+            r"read (.+?)(?: in parallel)?[.]", prefix, re.I)
+        if not preamble:
+            return None
+        files = re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", preamble[1], flags=re.I)
+        if not all(re.fullmatch(r"[\w.-]+\.(?:csv|tsv)", name, re.I) for name in files):
+            return None
+        sources = [table.get("base", "")] + [name for name, _ in table.get("lookups", [])]
+        if sorted(files) != sorted(sources):
+            return None
+    if not re.fullmatch(r"[.!?]?(?:\s*read[- ]only[.!]?)?", suffix, re.I):
+        return None
+
+    def label(value):
+        return " ".join(re.split(r"[_ -]+", value.casefold()))
+
+    field, entity, value = match.groups()
+    rows = list(csv.DictReader(io.StringIO(table["csv"])))
+    if not rows:
+        return None
+    names = {label(field)}
+    if label(field) == "extension":
+        names.add("ext")
+    outputs = [key for key in rows[0] if label(key) in names]
+    entity = label(entity)
+    keys = [key for key in rows[0] if label(key) in {entity, entity + " id"}]
+    base = label(table.get("base", "").rsplit(".", 1)[0])
+    if base in {entity, entity + "s"}:
+        keys.extend(key for key in table.get("base_fields", []) if label(key) == "id" and key not in keys)
+    if len(outputs) != 1 or len(keys) != 1 or keys == outputs:
+        return None
+    key, output = keys[0], outputs[0]
+    matches = [row for row in rows if row[key].casefold() == value.casefold()]
+    if len(matches) != 1 or matches[0][key] != value:
+        return None
+    result = matches[0][output]
+    if not re.fullmatch(r"[\w-]{1,100}", result):
+        return None
+    return key, value, output, result
+
+
 def projection_gap(table, goal, answer, *, receipts=None, columns=None, candidate=None):
     """Veto inconsistent single-record lookups. Never certify the entire task here."""
     clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
     if not clause:
+        return ""
+    lookup = _named_lookup(table, goal, clause)
+    if lookup:
+        key, value, field, result = lookup
+        if candidate is not None:
+            candidate.append(result)
+        if columns is not None:
+            columns.append(field)
+        if answer.strip() != result:
+            return f"Return only {field} for the unique source row with {key}={value}."
+        if receipts is not None:
+            receipts.append(f"Unique joined row matching {key}={value} yielded {field}={result}")
         return ""
     question = goal[:clause.start()].rsplit(".", 1)[-1]
     # Use only literal, positive, conjunctive selections. Aggregation, negation,

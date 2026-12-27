@@ -1,4 +1,6 @@
-"""Drop a real provider stream after a worker reads its file. --fireworks bills inference."""
+"""Drop a real provider stream after a worker reads its file. --fireworks bills inference.
+Add --join to inject a 503 during verification of a three-source chat lookup.
+"""
 import asyncio
 import json
 import logging
@@ -19,7 +21,8 @@ if local == ("--fireworks" in sys.argv):
 if not local and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
-    raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, "--fireworks", "--child"],
+    raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, "--fireworks", "--child",
+                                     *(["--join"] if "--join" in sys.argv else [])],
                      input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=360).returncode)
 
 tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -97,12 +100,62 @@ async def exercise():
     print("PASS two verified answers, one interrupted inference, two reads, no repeated tools")
 
 
+async def cross_file():
+    from app import main as server
+    from app.agent import researcher, tools, worker
+    import httpx
+    workspace = root / "lookup"
+    workspace.mkdir()
+    expected = str(501 + secrets.randbelow(490))
+    values = {"tickets.csv": "id,team\n14,Blue\n15,Red",
+              "leads.csv": "team,lead\nRed,Bob\nBlue,Ana",
+              "contact.csv": "lead,ext\nBob,237\nAna," + expected}
+    for name, value in values.items():
+        (workspace / name).write_text(value)
+    reads = []
+    checks = []
+    original = httpx.AsyncClient.send
+
+    async def send(client, request, **kwargs):
+        if request.url.path.endswith("/chat/completions"):
+            payload = json.loads(request.content)
+            assert str(request.url).startswith((base + "/v1/") if local else "https://api.fireworks.ai/inference/v1/")
+            assert sorted(reads) == sorted(values) and not payload.get("stream")
+            assert expected in str(payload["messages"])
+            checks.append(payload)
+            if len(checks) == 1:
+                print("Injected HTTP 503 after reads", reads, flush=True)
+                return httpx.Response(503, headers={"Retry-After":"1"}, request=request)
+        return await original(client, request, **kwargs)
+
+    async def scoped(name, arguments, active_workspace_path=None):
+        assert name == "computer_read_file" and arguments["filepath"] in values
+        assert str(workspace) == active_workspace_path
+        reads.append(arguments["filepath"])
+        return await tools.execute_tool(name, arguments, active_workspace_path=active_workspace_path)
+    query = ("Have three workers read tickets.csv, leads.csv and contact.csv in parallel. "
+             "Give only the extension for ticket 14. Read only.")
+    with patch.object(researcher, "execute_tool", scoped), patch.object(httpx.AsyncClient, "send", send):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://127.0.0.1:8000") as client:
+            response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
+                                                             "active_workspace_path": str(workspace)})
+            response.raise_for_status()
+    events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+    answer = "".join(e["content"] for e in events if e["type"] == "content")
+    print(provider,"reads",reads,"verification attempts", len(checks), "answer", answer.split(worker.MARK)[0].strip(),"expected",expected)
+    assert len(checks) >= 2 and checks[0] == checks[1]
+    assert sorted(reads) == sorted(values)
+    assert answer.split(worker.MARK)[0].strip() == expected
+    assert any(e.get("name") == "xod_self_check" and e["type"] == "tool_result" and e["data"]["done"] for e in events)
+    print("PASS cross-file chat with verified answer")
+
+
 async def main():
     try:
         if local:
             await engine.ensure_running("llama3.2:1b")
             assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
-        await asyncio.wait_for(exercise(), 480)
+        await asyncio.wait_for(cross_file() if "--join" in sys.argv else exercise(), 480)
         if local:
             assert engine.restarts == 0
     finally:
