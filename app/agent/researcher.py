@@ -3694,6 +3694,17 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
             {"role": "user", "content": getattr(self, "thread_reference", "") + f"USER OBJECTIVE: {query}"}
         ]
 
+        from app.agent import planner_context
+        try:
+            delib_messages, planner_output, offered = planner_context.fit(
+                delib_messages, query, active_workspace_path, JSON_MIN_TOKENS,
+                context="; ".join(v for v in (
+                    "Windows" if platform_info.WINDOWS else "macOS",
+                    doc_info if has_document else "", "Image attached" if has_image else "",
+                    getattr(self, "_memory_context", "")[:500]) if v))
+        except (ValueError, TypeError) as exc:
+            yield {"type": "error", "content": str(exc)}
+            return
         raw_accumulated = ""
         emitted_any_reasoning = False
         model_error = ""
@@ -3703,12 +3714,20 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
             # If the fast plan isn't usable, plan again with thinking on.
             modes = (None,) if self._DEPTH_RE.search(query or "") else (False, None)
             parsed = None
-            for think_mode in modes:
+            proposal = planner_context.read_proposal(delib_messages, query, offered,
+                                                     planner_context.limits()[-1]) if offered else None
+            if proposal:
+                verdict = await llm_service.chat_completion(
+                    messages=proposal[0], temperature=0, max_tokens=6, think=False, task="planner_verify")
+                if (not verdict.get("tool_calls") and
+                        re.fullmatch(r"YES[.!]?", (verdict.get("content") or "").strip(), re.I)):
+                    parsed = proposal[1]
+            for think_mode in (() if parsed else modes):
                 raw_accumulated = ""
                 async for chunk in llm_service.stream_chat_completion(
                     messages=delib_messages,
                     temperature=0.1,
-                    max_tokens=JSON_MIN_TOKENS,
+                    max_tokens=planner_output,
                     task="planner",
                     think=think_mode,
                 ):
@@ -3735,12 +3754,16 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
                             if len(prose) >= 20:
                                 yield {"type": "reasoning", "content": prose + "\n"}
                                 emitted_any_reasoning = True
-                parsed = parse_llm_json(raw_accumulated)
+                parsed = (planner_context.parse(raw_accumulated, offered) if offered is not None
+                          else parse_llm_json(raw_accumulated))
                 if parsed and (parsed.get("plan_steps") or parsed.get("steps") or parsed.get("direct_response")
                                or parsed.get("decision") in ("direct_response", "respond", "answer")):
                     break
                 if think_mode is False:
                     yield {"type": "status", "content": "Thinking it through more carefully…"}
+            if not parsed and offered is not None:
+                yield {"type": "error", "content": model_error or "The model returned an incomplete or unsupported plan. No steps ran."}
+                return
             if not parsed:
                 raise ValueError(f"Planner returned no usable JSON: {raw_accumulated[:200]!r}")
 

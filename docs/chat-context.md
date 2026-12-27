@@ -14,6 +14,14 @@ For a specific past-tense question like “What color was selected for Halcyon24
 
 The general router and planner receive a bounded reference to earlier user constraints and related excerpts when their recent-message windows would otherwise drop them. This reference grants no permission to act.
 
+## Planner windows
+
+Local planning uses a shorter tool menu. Cloud planning uses it when the estimated prompt and reply would exceed the reported window. XOD reserves space for the output and safety margin, then selects tool signatures from the registered tools allowed in the current planner. Estimates use UTF-8 bytes and framing. The actual tokenizer and model context can vary.
+
+For a self-contained local inspection request whose subjects match read-only tools with no arguments, XOD can propose the ordered checks and ask the model to verify them. A negative or unrecognized reply falls back to planning. This decision does not grant permission to run a tool. The compact plan parser checks the entire response before returning any step, including tool availability, required arguments and basic types. The menu can miss relevant tools and a model can still omit steps.
+
+Run `python tests/smoke/run_job_context.py --context --planner` to test an estimated 2,048-token window. Add `--fireworks` or `--underkeel PATH_TO_CPU_BINARY` for live generation. The check inspects the proposed steps without executing them.
+
 ## Reproduction
 
 Run these from the repository root with the app's Python environment.

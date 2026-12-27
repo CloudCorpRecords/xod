@@ -105,7 +105,10 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--chat-recall" in sys.argv:
+            if "--planner" in sys.argv:
+                from planner_window import exercise as plan
+                await plan("underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            elif "--chat-recall" in sys.argv:
                 from thread_context import chat_recall
                 await chat_recall(main.app, "underkeel" if LOCAL else "fireworks" if CLOUD else None)
             elif "--latency" in sys.argv or LOCAL:
