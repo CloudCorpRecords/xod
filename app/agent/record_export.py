@@ -101,6 +101,12 @@ class Export:
             raise ValueError
         return record[self.report]
 
+    def _allowed_path(self, root, path):
+        return (root / path).resolve().parent == root and not (root / path).is_symlink()
+
+    def _returned_path(self, actual, path):
+        return Path(actual).name == path
+
     def bind(self, execute, workspace):
         if not workspace or not Path(workspace).is_absolute() or not Path(workspace).is_dir():
             self.error = "Choose the folder containing the input files."
@@ -109,7 +115,7 @@ class Export:
 
         async def scoped(name, args):
             path = args["filepath"]
-            if path not in [*self.inputs, self.output] or (root / path).resolve().parent != root or (root / path).is_symlink():
+            if path not in [*self.inputs, self.output] or not self._allowed_path(root, path):
                 return {"success": False, "error": "Expected a file directly inside the selected folder."}
             if name != "computer_read_file":
                 if name != "computer_write_file" or path != self.output or not args.get("create_only"):
@@ -117,7 +123,7 @@ class Export:
                 if self.error or not self.body or self.confirmed != set(self.inputs) or args.get("content") != self.body:
                     return {"success": False, "error": "Unexpected export operation."}
                 return await execute(name, args)
-            token = joint_read.set(path)
+            token = joint_read.set(Path(path).name)
             try:
                 result = await execute(name, args)
             finally:
@@ -166,7 +172,7 @@ class Export:
                 str(res.get("error", ""))[:240] if isinstance(res, dict) else "")
             return
         actual = res.get("filepath") or ""
-        if Path(actual).name != path or res.get("is_truncated") or res.get("sliced_range"):
+        if not self._returned_path(actual, path) or res.get("is_truncated") or res.get("sliced_range"):
             self.error = f"Could not verify the full file at {path}."
         elif name == "computer_write_file":
             if not res.get("verified_on_disk") or res.get("sha256") != hashlib.sha256(self.body.encode()).hexdigest():

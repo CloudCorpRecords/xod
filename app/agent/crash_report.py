@@ -1,18 +1,24 @@
-"""Ground Python runtime errors in the specific files named by the user."""
+"""Verify Python traceback frames inside the selected project without executing source."""
 import builtins
+import hashlib
+import stat
 from pathlib import Path
 import re
 
 from app.agent.reconciliation import ReadOnlyQuestion
 
 _NAME = r"[\w][\w.-]*\.(?:py|log|txt)"
-_LIST = rf"({_NAME}(?:(?:, (?:and )?| and ){_NAME}){{1,3}})"
+_LIST = rf"({_NAME}(?:(?:, (?:and )?| and ){_NAME}){{0,3}})"
 _QUERY = re.compile(
     r"(?:(?:why (?:did|does) (?:this|it|my script|the script) (?:crash|fail)|"
     r"what (?:caused|is causing) (?:this|the) (?:crash|error|failure))[?.] (?:please )?(?:check|read|look at|inspect)|"
     r"(?:(?:can|could) you |please )?(?:diagnose|explain|debug|investigate) (?:the |this )?"
     r"(?:python )?(?:crash|error|failure|traceback) (?:using|in|from)) "
     + _LIST + r"[.?]?(?: (?:read only|don't (?:edit|change) anything)[.!]?)?", re.I)
+_LOG_FIRST = re.compile(
+    r"(?:(?:can|could) you |please )?(?:check|read|look at|inspect) (\w[\w.-]*\.(?:txt|log))"
+    r"(?: and tell me |[.?] |, )(?:(?:why (?:did )?(?:it|this|my script|the script) "
+    r"(?:crash(?:ed)?|fail(?:ed)?))|what (?:caused (?:this|the) (?:crash|error)|went wrong))[.?]?", re.I)
 _FRAME = re.compile(r'  File "([^"\r\n]+)", line ([1-9]\d{0,6}), in (?:\w+|<\w+>)')
 _HEADER = "Traceback (most recent call last):"
 _REASONS = {
@@ -32,10 +38,13 @@ _REASONS = {
 def question(text):
     if not isinstance(text, str) or len(text) > 700:
         return
-    match = _QUERY.fullmatch(" ".join(text.split()))
+    query = " ".join(text.split())
+    match = _QUERY.fullmatch(query) or _LOG_FIRST.fullmatch(query)
     if not match:
         return
     files = re.split(r", (?:and )?| and ", match[1], flags=re.I)
+    if len(files) == 1 and files[0].lower().endswith(".py"):
+        return
     task = CrashReport(files, "", [], "", [])
     if (len(set(map(str.casefold, files))) != len(files) or any(Path(f).is_reserved() for f in files)
             or sum(not f.lower().endswith(".py") for f in files) != 1):
@@ -45,14 +54,55 @@ def question(text):
 
 class CrashReport(ReadOnlyQuestion):
     review_label = "traceback diagnosis"
-    proof = "Matched traceback source lines and rechecked all named files. No code was run."
+    proof = "Matched the traceback to the source lines and rechecked every file. XOD did not run the project."
 
     def bind(self, execute, workspace):
         self.workspace = Path(workspace).resolve() if workspace else None
         return super().bind(execute, workspace)
 
+    log_digest = None
+    discovery_notice = ""
+
     def can_delegate(self, team):
-        return True  # The grammar above only accepts plain filenames for local readers.
+        return len(self.inputs) > 1
+
+    def _allowed_path(self, root, path):
+        # Reject links and Windows junctions before following any path component.
+        if root != self.workspace or not re.fullmatch(r"(?:\w[\w.-]*/){0,8}\w[\w.-]*\.(?:py|txt|log)", path, re.I):
+            return False
+        current = root
+        try:
+            for part in path.split("/"):
+                if Path(part).is_reserved() or part.endswith("."):
+                    return False
+                current = current / part
+                info = current.lstat()
+                if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    return False
+            return stat.S_ISREG(info.st_mode) and current.resolve(strict=True) == current
+        except (OSError, ValueError, RuntimeError):
+            return False
+
+    def _returned_path(self, actual, path):
+        return Path(actual) == self.workspace / path and self._allowed_path(self.workspace, path)
+
+    def calls(self, step):
+        # The conductor executes at most four tools per step, including rechecks.
+        done = self.confirmed if self.body else self.sources
+        return [call for path, call in zip(self.inputs, super().calls(step)) if path not in done][:4]
+
+    def _relative(self, raw):
+        # Purely lexical checks first. A remote or outside path must never be probed.
+        path = Path(raw)
+        if path.is_absolute():
+            try:
+                path = path.relative_to(self.workspace)
+            except ValueError:
+                raise ValueError("The trace refers to a file outside the selected folder.") from None
+        name = path.as_posix()
+        if not re.fullmatch(r"(?:\w[\w.-]*/){0,8}\w[\w.-]*\.py", name, re.I):
+            raise ValueError("The trace contains an unsupported Python source path.")
+        return name
 
     def summary(self, body):
         return body
@@ -66,15 +116,18 @@ class CrashReport(ReadOnlyQuestion):
         if lines.count(_HEADER) != 1:
             raise ValueError(f"Give me one complete Python traceback in {log}.")
         sources = {name: self.sources[name].splitlines() for name in self.inputs if name != log}
+        discover = not sources
+        if self.log_digest and hashlib.sha256(self.sources[log].encode()).digest() != self.log_digest:
+            raise ValueError("The traceback changed during source discovery. Please try again.")
         i = lines.index(_HEADER) + 1
         frames = []
         while i < len(lines) and (frame := _FRAME.fullmatch(lines[i])):
-            path, number = Path(frame[1]), int(frame[2])
-            name = path.name
-            if name not in sources or path not in (Path(name), self.workspace / name):
+            name, number = self._relative(frame[1]), int(frame[2])
+            if not discover and name not in sources:
                 raise ValueError("The trace refers to a different source file. Name the files in this traceback.")
-            if (number > len(sources[name]) or i+1 >= len(lines) or not lines[i+1].startswith("    ")
-                    or not lines[i+1].strip() or lines[i+1].strip() != sources[name][number-1].strip()):
+            if (i+1 >= len(lines) or not lines[i+1].startswith("    ") or not lines[i+1].strip()
+                    or (not discover and (number > len(sources[name])
+                        or lines[i+1].strip() != sources[name][number-1].strip()))):
                 raise ValueError(f"The traceback doesn't match {name} at line {number}. Check the source version.")
             frames.append((name, number))
             i += 2
@@ -82,7 +135,7 @@ class CrashReport(ReadOnlyQuestion):
                 i += 1
             if len(frames) > 32:
                 raise ValueError("This traceback has more than 32 frames.")
-        if not frames or {name for name, _ in frames} != set(sources) or i >= len(lines):
+        if not frames or (not discover and {name for name, _ in frames} != set(sources)) or i >= len(lines):
             raise ValueError("I couldn't match every named Python file to a complete traceback.")
         kind, _, detail = lines[i].partition(":")
         if kind not in _REASONS or any(line.strip() for line in lines[i+1:]):
@@ -93,8 +146,21 @@ class CrashReport(ReadOnlyQuestion):
         return kind, reason, advice, frames, log, i+1
 
     async def prepare(self, goal, complete):
+        if set(self.sources) != set(self.inputs):
+            return  # Await the next sequential batch.
         try:
             kind, reason, advice, frames, log, line = self.evidence()
+            if len(self.inputs) == 1:
+                names = list(dict.fromkeys(name for name, _ in frames))
+                if len(names) > 8 or len(set(map(str.casefold, names))) != len(names):
+                    raise ValueError("Choose a traceback with up to eight unambiguous source files.")
+                if not all(self._allowed_path(self.workspace, name) for name in names):
+                    raise ValueError("A traceback source is missing or linked. Check the selected project folder.")
+                self.log_digest = hashlib.sha256(self.sources[log].encode()).digest()
+                self.discovery_notice = "Checking traceback sources in this project: " + ", ".join(names)
+                self.inputs.extend(names)
+                self.sources.clear()
+                return
         except ValueError as exc:
             self.error = str(exc)
             return

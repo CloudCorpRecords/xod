@@ -35,7 +35,8 @@ from app.services.underkeel_engine import underkeel_engine as engine
 from app import main
 from app.agent import researcher, tools
 
-QUERY = "Why did this crash? Check crash.log, ingest.py and billing.py."
+DISCOVER = "--discover" in sys.argv
+QUERY = "Can you look at crash.log and tell me why it crashed?" if DISCOVER else "Why did this crash? Check crash.log, ingest.py and billing.py."
 
 
 async def test():
@@ -67,8 +68,22 @@ async def test():
     folder.mkdir()
     key = "item_" + secrets.token_hex(4)
     offset = secrets.randbelow(40) + 3
-    (folder/"ingest.py").write_text("from billing import invoice\ninvoice({})\n")
-    billing = folder/"billing.py"
+    names = ["crash.log", "ingest.py"]
+    if DISCOVER:
+        package = folder / "src"
+        package.mkdir()
+        (package/"__init__.py").touch()
+        (folder/"ingest.py").write_text("from src.receive import forward\nforward({})\n")
+        for module, following in (("receive","validate"), ("validate","dispatch"), ("dispatch","billing")):
+            target = "invoice" if following == "billing" else "forward"
+            names.append("src/"+module+".py")
+            (package/(module+".py")).write_text(
+                f"from .{following} import {target} as send\ndef forward(row):\n    return send(row)\n")
+        names.append("src/billing.py")
+    else:
+        (folder/"ingest.py").write_text("from billing import invoice\ninvoice({})\n")
+        names.append("billing.py")
+    billing = folder/names[-1]
     expression = "100 / len(record)" if "--zero" in sys.argv else f"record['{key}']"
     billing.write_text("# PRIVATE_SOURCE\n"*offset + f"def invoice(record):\n    return {expression}\n")
     # Run only the synthetic fixture to generate a real traceback before the chat.
@@ -78,7 +93,9 @@ async def test():
     (folder/"crash.log").write_text("PRIVATE_LOG\n"+process.stderr, encoding="utf8")
     if "--mismatch" in sys.argv:
         billing.write_text(billing.read_text().replace("return ", "return None # "))
-    names = ["crash.log", "ingest.py", "billing.py"]
+    log = folder/"crash.log"
+    if "--outside" in sys.argv:
+        log.write_text(log.read_text().replace(str(billing), str(folder.parent/"secret.py")))
     calls, reviews = [], []
     original = llm.llm_service.chat_completion
 
@@ -101,7 +118,13 @@ async def test():
         assert active_workspace_path == str(folder)
         calls.append(args["filepath"])
         assert name == "computer_read_file" and calls[-1] in names
-        if fleet and len(calls) <= 3:
+        if DISCOVER and len(calls) == 1:
+            assert calls == ["crash.log"]
+            result = await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
+            if "--swap" in sys.argv:
+                log.write_bytes(b"new session\n" + log.read_bytes())
+            return result
+        if fleet and len(calls) <= 3 + int(DISCOVER):
             started.add(calls[-1])
             if len(started) == 3:
                 ready.set()
@@ -119,11 +142,23 @@ async def test():
     print("Calls", calls, "Answer", answer[:400])
     team.tiers.assert_not_awaited()
     assert "PRIVATE_" not in response.text
+    if "--outside" in sys.argv:
+        assert calls == ["crash.log"] and not reviews and "outside" in answer
+        print("PASS outside source rejected before any source read")
+        return
     if fleet:
-        assert ready.is_set() and len({e["agent_id"] for e in events if e["type"] == "subagent_tool_call"}) == 3
-        print("PASS three overlapping read-only workers")
+        assert ready.is_set() and len({e["agent_id"] for e in events if e["type"] == "subagent_tool_call"}) == len(names)
+        print("PASS three overlapping read-only workers, assignments", len(names))
     checks = [e["data"] for e in events if e.get("type") == "tool_result" and e.get("name") == "xod_self_check"]
     assert len(checks) == 1
+    if DISCOVER:
+        assert any(e["type"] == "status" and "src/billing.py" in e.get("content", "") for e in events)
+        assert calls[0] == "crash.log"
+        calls.pop(0)
+    if "--swap" in sys.argv:
+        assert not reviews and "changed during source discovery" in answer and not checks[0]["done"]
+        print("PASS changed log stopped before inference")
+        return
     if "--mismatch" in sys.argv:
         assert not reviews and sorted(calls)==sorted(names) and "doesn't match" in answer and not checks[0]["done"]
         print("PASS stale source stopped before review")
@@ -133,7 +168,10 @@ async def test():
         assert "changed during review" in answer and key not in answer and not checks[0]["done"]
         print("PASS concurrent edit blocked diagnosis")
         return
-    assert checks[0]["done"] and f"ingest.py:2 -> billing.py:{offset+2}" in answer
+    path = " -> ".join(["ingest.py:2", *[p+":3" for p in names[2:-1]], f"{names[-1]}:{offset+2}"])
+    assert checks[0]["done"] and path in answer
+    if DISCOVER:
+        print("PASS log-only request traced nested project and rechecked every file", path)
     if "--disagree" in sys.argv:
         assert len(reviews) == 1 and "Model review disagreed" in answer and key not in answer and "Check which keys" not in answer
         print("PASS model disagreement showed rechecked locations without advice")
@@ -142,7 +180,7 @@ async def test():
         assert "ZeroDivisionError" in answer and "divide a number by zero" in answer
     else:
         assert key in answer and "KeyError" in answer
-    print("PASS real traceback matched both source files, six verified reads, redacted review attempts", len(reviews))
+    print("PASS real traceback matched all sources, verified reads", len(calls)+int(DISCOVER), "review attempts", len(reviews))
 
 
 async def run():

@@ -39,6 +39,54 @@ class Diagnosis(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(question(text))
         self.assertTrue(question(REQUEST.replace("run.py", "order.py")).error)
 
+    def test_log_only_requests(self):
+        for request in ("Why did this crash? Check crash.log.", "Explain this traceback from crash.log",
+                        "Can you look at crash.log and tell me why it crashed?",
+                        "Check crash.log, what went wrong?"):
+            self.assertEqual(question(request).inputs, ["crash.log"])
+        for request in ("Why did this crash? Check ../crash.log.", "Explain this traceback from run.py",
+                        "Read crash.log and delete it", "Do not inspect crash.log, what went wrong?"):
+            self.assertIsNone(question(request))
+
+    async def test_no_authority_from_untrusted_paths(self):
+        for name in ("../outside.py", "folder/../../outside.py", "/etc/secret.py", "config.ini",
+                     ".hidden/private.py", "//example.test/shared/file.py", "x.py:other", "fake.py/../run.py"):
+            report = question("Explain this error from crash.log")
+            report.bind(self.execute, self.task.workspace)
+            report.sources["crash.log"] = TRACE.replace("order.py", name)
+            await report.prepare("", self.review)
+            self.assertTrue(report.error, name)
+            self.assertEqual(report.inputs, ["crash.log"])
+        self.review.assert_not_awaited()
+        self.execute.assert_not_awaited()
+
+    async def test_linked_directory_not_followed(self):
+        from unittest.mock import patch
+        import stat
+        from types import SimpleNamespace
+        root = self.task.workspace
+        for info in (SimpleNamespace(st_mode=stat.S_IFLNK),
+                     SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            with patch.object(Path, "lstat", return_value=info) as probe:
+                self.assertFalse(self.task._allowed_path(root, "linked/inside.py"))
+                probe.assert_called_once()
+
+    async def test_log_discovery_deduplicates_and_stays_bound(self):
+        report = question("Explain this error from crash.log")
+        root = self.task.workspace
+        (root/"run.py").write_text("a\nprice({})\n")
+        (root/"order.py").write_text("a\nreturn row['private_key']\n")
+        read = report.bind(self.execute, root)
+        self.assertFalse((await read("computer_read_file", {"filepath":"run.py"}))["success"])
+        frame = '  File "run.py", line 2, in <module>\n    price({})\n'
+        report.sources["crash.log"] = TRACE.replace(frame, frame*2)
+        await report.prepare("", self.review)
+        self.assertFalse(report.error)
+        self.assertEqual(report.inputs, ["crash.log", "run.py", "order.py"])
+        self.assertFalse((await read("computer_read_file", {"filepath":"other.py"}))["success"])
+        self.execute.assert_not_awaited()
+        self.review.assert_not_awaited()
+
     async def test_no_code_execution_or_extra_reads(self):
         for name, args in [("computer_read_file", {"filepath":"secrets.py"}),
                            ("computer_write_file", {"filepath":"order.py"}),

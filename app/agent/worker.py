@@ -1371,6 +1371,9 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 was_local = bool(recovery.endpoint)
                 review = comparison_review.review if comparison_review else recovery.review_export
                 await export.prepare(query, partial(review, llm_service.chat_completion))
+                if getattr(export, "discovery_notice", ""):
+                    yield {"type": "status", "content": export.discovery_notice}
+                    export.discovery_notice = ""
                 if comparison_review and comparison_review.used:
                     yield {"type": "status", "content": f"Cloud unavailable. Checked the {comparison.review_label} locally with {comparison_review.used['model']}."}
                 if recovery.endpoint and not was_local and not export.error:
@@ -1401,7 +1404,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             # Fan out only independent, deterministic reads. Keep the raw
             # tables inside the bound export and leave all writes and the
             # post-review consistency check with the conductor.
-            if step == 0 and team_available and not recovery.endpoint and not run:
+            if not export.sources and not export.body and team_available and not recovery.endpoint and not run:
                 from app.agent.reconciliation import Reconciliation
                 if isinstance(export, Reconciliation) and export.can_delegate(team):
                     results = []

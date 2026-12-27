@@ -267,7 +267,7 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
     tools = [d for d in TOOL_DEFINITIONS if d["function"]["name"] in worker.TOOLS]
     # Only internal, tool-bound batches may read source files this way.
     source_job = joint_read and re.fullmatch(
-        r"Read ([\w][\w.-]*\.(?:py|log|txt))\. Return the file for joint analysis\.", task, re.I)
+        r"Read ((?:\w[\w.-]*/){0,8}\w[\w.-]*\.(?:py|log|txt))\. Return the file for joint analysis\.", task, re.I)
     lookup = bool(source_job) or _file_lookup(task)
     if lookup:
         tools = [d for d in tools if d["function"]["name"] in {
