@@ -1,0 +1,114 @@
+"""Deliver a read-back of an unsubmitted form through the normal workspace tools."""
+import csv
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+
+from app.services import run_observability as obs
+
+
+_TAIL = re.compile(
+    r"\s+(?:(?:and|then|and then)\s+)?(?:save|write|export)\s+(?:the\s+)?"
+    r"(?:filled|draft|completed|form)(?:\s+form)?\s+(?:fields|values|answers)\s+"
+    r"(?:as|to|in|into)\s+(.+?)\s*$", re.I)
+_FILE = re.compile(r"[A-Za-z0-9_][\w.-]{0,95}\.(?:json|csv)", re.I)
+
+
+def split(goal):
+    match = _TAIL.search(goal)
+    if not match:
+        return None
+    browser = goal[:match.start()].rstrip(" ,")
+    name = match[1].removesuffix(".").strip()
+    if not (re.search(r"\bdraft\b", browser, re.I) and
+            re.search(r"\b(?:do not submit|don['’]t submit|never submit|without submitting)\b", browser, re.I)):
+        return None
+    return browser, name
+
+
+def destination(workspace, name):
+    if not workspace or not _FILE.fullmatch(name) or re.match(r"(?:CON|PRN|AUX|NUL|COM\d|LPT\d)\.", name, re.I):
+        return None
+    try:
+        root = Path(workspace)
+        if root.is_absolute() and root.is_dir():
+            return root.resolve(strict=True) / name
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def permitted(name, arguments, workspace, expected):
+    """A page cannot expand the file worker's authority beyond the user's path."""
+    if name not in ("computer_read_file", "computer_write_file", "computer_edit_file"):
+        return False
+    path = arguments.get("filepath") if isinstance(arguments, dict) else None
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        candidate = Path(workspace or ".") / path
+        if not candidate.is_absolute() or candidate != expected or expected.resolve() != expected:
+            return False
+        return not expected.is_symlink() and (not expected.exists() or expected.is_file())
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
+def serialize(fields, name):
+    if not fields:
+        return None
+    if name.lower().endswith(".json"):
+        return json.dumps(fields, ensure_ascii=False, indent=2) + "\n"
+    # Never emit spreadsheet formulas from untrusted page data.
+    if any(v.lstrip().startswith(("=", "+", "-", "@")) and not re.fullmatch(r"-\d+(?:\.\d+)?", v)
+           for v in (*fields, *fields.values())):
+        return None
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="\n").writerows([fields.keys(), fields.values()])
+    return buf.getvalue()
+
+
+async def deliver(target, fields, execute):
+    """Only the final file_verified event is proof of the requested artifact."""
+    body = serialize(fields, target.name)
+    if not body:
+        yield {"type": "file_failed", "content": "I couldn't verify safe, complete form values to save."}
+        return
+    expected = hashlib.sha256(body.encode("utf8")).hexdigest()
+    for op in ("write", "read"):
+        try:
+            stable = target.parent.resolve(strict=True) == target.parent and not target.is_symlink()
+        except (OSError, RuntimeError):
+            stable = False
+        if not stable or (op == "write" and os.path.lexists(target)):
+            yield {"type": "file_failed", "content": f"{target.name} already exists or its path changed. I stopped the file step."}
+            return
+        name = f"computer_{op}_file"
+        cid = f"draft_{op}"
+        args = {"filepath": target.name}
+        if op == "write":
+            args.update(content=body, create_only=True)
+        else:
+            args.update(verify_bytes=True)
+        yield {"type": "tool_call", "id": cid, "name": name, "args": {"filepath": target.name}}
+        try:
+            result = await obs.execute_tool(name, args, cid, execute)
+            ok = (isinstance(result, dict) and result.get("success") is True and
+                  not any(result.get(k) for k in ("refused", "error", "needs_approval", "is_truncated", "sliced_range"))
+                  and Path(result.get("filepath") or "") == target and not target.is_symlink()
+                  and target.resolve(strict=True) == target and result.get("sha256") == expected
+                  and (result.get("verified_on_disk") is True if op == "write" else result.get("content") == body))
+        except Exception:
+            result, ok = {}, False
+        summary = ("File created" if op == "write" else "File reopened and verified") if ok else f"Unverified {op}"
+        yield {"type": "tool_result", "id": cid, "name": name, "summary": summary,
+               "data": {"success": ok, "filepath": str(target), "sha256": expected if ok else None}}
+        if not ok:
+            if isinstance(result, dict) and result.get("needs_approval"):
+                yield {"type": "approval_hold", "data": result}
+            yield {"type": "file_failed", "content": f"I couldn't verify the {op} of {target.name}. Check it before retrying."}
+            return
+    yield {"type": "file_verified", "content": f"Saved and reopened {target.name}. All {len(fields)} fields matched."}

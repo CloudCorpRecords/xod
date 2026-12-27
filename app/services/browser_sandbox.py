@@ -5208,6 +5208,7 @@ class BrowserSandboxService:
         max_steps: int = MISSION_DEFAULT_STEPS,
         allow_submit: bool = False,
         draft_turn: Optional[str] = None,
+        export_fields: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
@@ -5215,7 +5216,10 @@ class BrowserSandboxService:
         async with self._mission_lock:
             previous = self.latest_mission
             try:
-                return await self._run_browser_mission_unlocked(goal, start_url, max_steps, allow_submit, **({"draft_turn": draft_turn} if draft_turn else {}))
+                return await self._run_browser_mission_unlocked(
+                    goal, start_url, max_steps, allow_submit,
+                    **({"draft_turn": draft_turn} if draft_turn else {}),
+                    **({"export_fields": export_fields} if export_fields is not None else {}))
             except asyncio.CancelledError:
                 record = self.latest_mission
                 if record and record is not previous and record.get("status") == "running":
@@ -5243,6 +5247,7 @@ class BrowserSandboxService:
         max_steps: int = MISSION_DEFAULT_STEPS,
         allow_submit: bool = False,
         draft_turn: Optional[str] = None,
+        export_fields: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5359,6 +5364,13 @@ class BrowserSandboxService:
             )
 
         async def finish(status: str, answer: str) -> Dict[str, Any]:
+            if export_fields is not None and status == "completed" and not allow_submit:
+                try:
+                    values = await browser_draft.completed_fields(self, goal, mission_record["steps"])
+                    if values:
+                        export_fields.update(values)
+                except Exception:
+                    logger.warning("Could not confirm the final draft for export")
             # The mission's tab claim (AGE-100) ends with the mission, on every
             # outcome. The wrapper's finally covers an exception escaping here.
             if getattr(self, "_mission_claim_id", None) == mission_record["mission_id"]:
@@ -5516,6 +5528,12 @@ class BrowserSandboxService:
             self._mission_claim_id = None
             history.append(f"(note) could not pin a tab for this task ({claim_res.get('error') or 'unknown'}); continuing unpinned.")
 
+        # The file step belongs to the chat, never to the browser model.
+        # Keep the original turn intact for interrupted-draft fingerprints.
+        if export_fields is not None:
+            from app.agent.browser_export import split
+            goal = split(goal)[0]
+
         def engine_note(text: str) -> None:
             # The built-in model stopped answering and is being restarted (llm.py): say so on the task.
             mission_record["now"] = text
@@ -5569,7 +5587,7 @@ class BrowserSandboxService:
             # claimed tab closing behind the mission clears or stales the claim;
             # re-pin to the tab the mission is actually on before acting.
             if draft_turn:
-                snapshot = await browser_draft.validate(self, goal, receipt)
+                snapshot = await browser_draft.validate(self, mission_record["goal"], receipt)
                 if not snapshot:
                     return await finish("needs_input", draft_stop)
                 remaining = snapshot[2]
@@ -6098,7 +6116,7 @@ class BrowserSandboxService:
                         record("ask_user", True, _msg, index, status="waiting")
                         return await finish("needs_input", _msg)
             if draft_turn:
-                verified = await browser_draft.validate(self, goal, receipt)
+                verified = await browser_draft.validate(self, mission_record["goal"], receipt)
                 if not verified or index not in verified[2]:
                     return await finish("needs_input", draft_stop)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
@@ -6257,7 +6275,7 @@ class BrowserSandboxService:
                 if (action == "type" and ok and landing_kind == "read-back" and not plan.get("press_enter")
                         and not allow_submit and not _looks_like_search_box(element)
                         and not _is_password_field(element) and re.search(r"\bdraft\b", goal, re.I)):
-                    saved = await browser_draft.capture(self, goal, mission_record["steps"],
+                    saved = await browser_draft.capture(self, mission_record["goal"], mission_record["steps"],
                                                         draft_turn or activity.chat_turn.get())
                     if saved:
                         receipt = saved
@@ -6303,7 +6321,7 @@ class BrowserSandboxService:
                             if (summary and draft_tab and draft_tab == self.active_tab_id
                                     and self.current_url == url_before and held == await self._field_state(index)):
                                 if draft_turn and not await browser_draft.validate(
-                                        self, goal, receipt, filled=(index, str(plan.get("text") or ""))):
+                                        self, mission_record["goal"], receipt, filled=(index, str(plan.get("text") or ""))):
                                     return await finish("needs_input", draft_stop)
                                 record("finish", True, "Verified the requested draft and left it open.")
                                 return await finish("completed", summary)

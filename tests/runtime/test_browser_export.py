@@ -1,0 +1,77 @@
+"""Browser-to-workspace boundaries and evidence checks."""
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+tmp = tempfile.TemporaryDirectory()
+os.environ.update(XOD_DATA_DIR=tmp.name, HOME=tmp.name, XOD_NO_UPDATE_CHECK="1",
+                  PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+from app.agent import browser_export as export
+from app.agent.researcher import AgenticResearcher
+from app.services import browser_draft, storage
+
+storage.init_db()
+ROOT = Path(tmp.name).resolve()
+GOAL = "I'm signed in as owner@example.test. Fill reference. Leave a draft. Don't submit."
+
+
+class Export(unittest.IsolatedAsyncioTestCase):
+    def test_destination(self):
+        for name in ("../out.csv", "/out.json", "sub/file.json", "CON.csv", "out.txt", "x:stream.csv"):
+            self.assertIsNone(export.destination(ROOT, name))
+        self.assertIsNone(export.destination(None, "out.csv"))
+        self.assertEqual(export.destination(ROOT, "out.csv"), ROOT / "out.csv")
+
+    def test_explicit_draft(self):
+        tail = " Save the filled fields as out.csv."
+        self.assertEqual(export.split(GOAL + tail), (GOAL, "out.csv"))
+        self.assertIsNone(export.split("Submit this draft." + tail))
+
+    def test_csv(self):
+        for value in ("=1", " +2", "@foo", "-cmd"):
+            self.assertIsNone(export.serialize({"Field": value}, "x.csv"))
+        self.assertEqual(export.serialize({"Amount": "-2.25"}, "x.csv"), "Amount\n-2.25\n")
+
+    def test_scope(self):
+        write = "computer_write_file"
+        def allowed(name, path):
+            return export.permitted(name, {"filepath": path}, ROOT, ROOT / "out.csv")
+        self.assertTrue(allowed(write, "out.csv"))
+        self.assertFalse(allowed(write, "other.csv"))
+        self.assertFalse(allowed("computer_run_command", "out.csv"))
+        self.assertFalse(allowed(write, "../out.csv"))
+        self.assertFalse(allowed(write, None))
+
+    def test_paths(self):
+        for path in (r"C:\work\answer.txt", "/tmp/answer.txt", "folder/answer.txt"):
+            match = AgenticResearcher._FOLLOW_ON_RE.search("Write the result to " + path + ".")
+            self.assertEqual(match[1], path)
+
+    async def test_hold(self):
+        with patch.object(export.obs, "execute_tool", AsyncMock(return_value={"needs_approval": True})):
+            events = [e async for e in export.deliver(ROOT / "hold.csv", {"A": "1"}, None)]
+        self.assertEqual([e["type"] for e in events], ["tool_call", "tool_result", "approval_hold", "file_failed"])
+
+    async def test_changed_account(self):
+        text = "Signed in as owner@example.test"
+        element = dict(index=1, tag="input", label="Reference", value="Z2345")
+        sb = SimpleNamespace(active_tab_id="t", claimed_tab_id="t", browser_mode="sandbox",
+                             current_url="https://example.test/form", _invalid_form_fields=AsyncMock(return_value=[]),
+                             observe=AsyncMock(return_value={"elements": [element]}),
+                             _page_text_snapshot=AsyncMock(return_value=text))
+        steps = [dict(url=sb.current_url, action="type", target=1, verified="read-back",
+                      status="success", landing='field read back: "Reference" now = "Z2345"')]
+        self.assertEqual(await browser_draft.completed_fields(sb, GOAL, steps), {"Reference": "Z2345"})
+        sb._page_text_snapshot.side_effect = [text, text.replace("owner", "another")]
+        self.assertIsNone(await browser_draft.completed_fields(sb, GOAL, steps))
+        element["value"] = "Z2346"
+        self.assertIsNone(await browser_draft.completed_fields(sb, GOAL, steps))
+
+
+if __name__ == "__main__":
+    unittest.main()

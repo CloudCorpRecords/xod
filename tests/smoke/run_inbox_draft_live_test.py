@@ -20,7 +20,8 @@ LOCAL = "--underkeel" in sys.argv
 LIVE = LOCAL or "--fireworks" in sys.argv
 CODE = "R" + str(1000 + secrets.randbelow(9000))
 RECOVER = "--recover" in sys.argv
-EXPENSES = RECOVER or "--expenses" in sys.argv
+EXPORT = "--export" in sys.argv
+EXPENSES = RECOVER or EXPORT or "--expenses" in sys.argv
 FARE = 100 + secrets.randbelow(800)
 TOTAL = f"{FARE + 4}.75"
 if LOCAL:
@@ -130,14 +131,14 @@ async def run():
         text = str(messages[-1]["content"])
         def idx(label):
             return int(re.findall(r'\[(\d+)\] [^\n]*?' + label, text)[-1])
-        if RECOVER and kwargs.get("task") == "browser_draft_check":
+        if (RECOVER or EXPORT) and kwargs.get("task") == "browser_draft_check":
             if "--review-edit" in sys.argv:
                 await sb.evaluate_js("document.getElementById('ref').value = 'LATEEDIT'")
             return {"content": json.dumps({"done": True, "value": TOTAL})}
         if str(messages[-1]["content"]).endswith("Answer with one digit:"):
             assert "1. Fill" in messages[-1]["content"] and "2. " not in messages[-1]["content"]
             return {"content": "1"}
-        if sb.current_url.endswith("/draft") and RECOVER:
+        if sb.current_url.endswith("/draft") and (RECOVER or EXPORT):
             els = (await sb.observe(max_results=70))["elements"]
             blank = next(e for e in els if e["tag"] == "input" and not e.get("value"))
             plan = dict(action="type", index=blank["index"], text=TOTAL if "total" in str(blank).lower() else CODE)
@@ -153,12 +154,72 @@ async def run():
     llm.llm_service.chat_completion = brain
     leaked = []
     try:
-        Inbox.wrong = not (LIVE or RECOVER)
+        Inbox.wrong = not (LIVE or RECOVER or EXPORT)
         goal = ("I'm signed in as pat@example.test. Search mail for survey. Open today's Transit survey invitation, "
                 "follow its link and fill in the reference code from the email. Leave it as a draft. Don't submit.")
         if EXPENSES:
             goal = goal.replace("Leave it", "Calculate and fill in the net total from the displayed amounts. Leave it")
-        if RECOVER:
+        if EXPORT:
+            import httpx
+            from app import main
+            from app.agent import researcher, tools
+            from app.services import storage, run_mode
+            storage.init_db()
+            run_mode.desktop_state(True)
+            storage.set_setting("prefer_live_chrome", "0")
+            bs.browser_sandbox_service = sb
+            folder = Path(tmp.name) / "project"
+            folder.mkdir()
+            output = folder / ("answers.csv" if "--csv" in sys.argv else "answers.json")
+            conflict = "--conflict" in sys.argv
+            edit = "--changed" in sys.argv
+            if conflict:
+                output.write_text("keep me")
+            calls = []
+            navigate = sb.navigate
+
+            async def fixture(url, *args, **kwargs):
+                assert url.startswith(base + "/"), url
+                return await navigate(url, *args, **kwargs)
+
+            async def scoped(name, args, active_workspace_path=None):
+                assert active_workspace_path == str(folder)
+                assert name in ("computer_write_file", "computer_read_file") and args["filepath"] == output.name
+                calls.append(name)
+                if name == "computer_write_file":
+                    assert args["create_only"]
+                elif edit:
+                    output.write_text("changed")
+                return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
+
+            sb.navigate = fixture
+            researcher.execute_tool = scoped
+            query = f"Open {base}/ in the browser. {goal} Save the filled fields as {output.name}."
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                response = await client.post("/api/chat", json={"messages":[{"role":"user","content":query}],
+                                                               "active_workspace_path":str(folder)})
+                response.raise_for_status()
+            events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+            answer = "".join(e["content"] for e in events if e["type"] == "content")
+            print("Export", calls, answer[:200], flush=True)
+            rec = sb.latest_mission or {}
+            outcome, = [e["data"]["status"] for e in events
+                        if e["type"] == "tool_result" and e["name"] == "browser_run_mission"]
+            assert calls == ([] if conflict else ["computer_write_file", "computer_read_file"])
+            if conflict or edit:
+                assert outcome == "incomplete" and "✅ Done" not in answer
+                assert output.read_text() == ("keep me" if conflict else "changed")
+            else:
+                assert outcome == "completed" and "Saved and reopened" in answer
+                if output.suffix == ".csv":
+                    import csv
+                    with output.open(encoding="utf8") as handle:
+                        data, = list(csv.DictReader(handle))
+                else:
+                    data = json.loads(output.read_text(encoding="utf8"))
+                assert data == {"Reference code":CODE,"Net total":TOTAL}
+            print("PASS verified export outcome", outcome, output.name)
+        elif RECOVER:
             from app.services import browser_draft, activity, storage
             from app.agent.researcher import AgenticResearcher
             storage.init_db()
@@ -278,8 +339,8 @@ async def run():
         result = await sb.evaluate_js("document.getElementById('ref')?.value")
         if EXPENSES:
             total = await sb.evaluate_js("document.getElementById('total')?.value")
-            print("Net total", total.get("result"), "expected", TOTAL if LIVE or RECOVER else "")
-            assert total.get("result") == (TOTAL if LIVE or RECOVER else "")
+            print("Net total", total.get("result"), "expected", TOTAL if LIVE or RECOVER or EXPORT else "")
+            assert total.get("result") == (TOTAL if LIVE or RECOVER or EXPORT else "")
         print(rec.get("status"), str(rec.get("final_answer"))[:240], Inbox.hits, result.get("result"))
         print([(s.get("action"), s.get("status"), s.get("verified")) for s in rec["steps"]])
         assert sb.current_url == base + "/draft" and "/message" in Inbox.hits
@@ -287,7 +348,7 @@ async def run():
         assert not leaked
         assert "/old" not in Inbox.hits and not any(p.startswith("/sent") for p in Inbox.hits)
         assert sb.claimed_tab_id is None
-        if LIVE or RECOVER:
+        if LIVE or RECOVER or EXPORT:
             if LOCAL:
                 assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
                 assert engine.restarts == 0

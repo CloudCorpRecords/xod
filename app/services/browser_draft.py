@@ -50,7 +50,7 @@ def forget(tab=None):
         pass
 
 
-def fingerprint(sb, goal, elements, text, targets):
+def fingerprint(sb, goal, elements, text, targets, *, complete=False):
     """Demand the same positive identity, URL, labels, controls and visible text."""
     identity = surface_policy.extract_signed_in_identity(text)
     expected = surface_policy.expected_account_for(sb.current_url, {}, goal)
@@ -88,10 +88,27 @@ def fingerprint(sb, goal, elements, text, targets):
                               "recovered": True, "step_num": len(completed) + 1})
         else:
             empty.append(idx)
-    if not empty or not completed or sorted(targets) != sorted(s["target"] for s in completed):
+    if bool(empty) == complete or not completed or sorted(targets) != sorted(s["target"] for s in completed):
         return None
     data = [sb.browser_mode, sb.active_tab_id, sb.current_url, text, controls, goal]
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest(), completed, empty
+
+
+async def completed_fields(sb, goal, steps):
+    """Require stable, pinned observations matching the mission's verified writes."""
+    from app.services.browser_choices import draft_receipt
+    previous = None
+    for _ in range(2):
+        elements = (await sb.observe(max_results=70)).get("elements") or []
+        fields = draft_receipt(goal, steps, elements, sb.current_url)
+        if not fields or await sb._invalid_form_fields():
+            return None
+        targets = [el.get("index") for el in elements if el.get("tag") == "input"]
+        snap = fingerprint(sb, goal, elements, await sb._page_text_snapshot(), targets, complete=True)
+        if not snap or (previous and snap[0] != previous):
+            return None
+        previous = snap[0]
+    return fields
 
 
 async def capture(sb, goal, steps, turn):
