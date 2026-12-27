@@ -4,11 +4,27 @@ import json
 from pathlib import Path
 import re
 from contextlib import closing
+from typing import NamedTuple
 
 from app.services import activity, storage, run_observability as obs
 
 VERIFY = re.compile(r"(?:please )?(?:verify|check|recheck|double[- ]check) (?:the |my |your )?last (?:write|export|file(?: you (?:saved|wrote))|saved file)[.!?]?", re.I)
 CONTINUE = re.compile(r"(?:please )?(?:continue|resume|finish checking|pick up where you left off)[.!]?", re.I)
+
+
+_VALUE = r"[a-z0-9_][a-z0-9_.-]{0,95}?"
+EXPLAIN = re.compile(
+    rf"(?:please )?(?:why (?:is|was) (?:order|invoice|id|record) #?(?P<id>{_VALUE}) (?:off|different|missing)"
+    rf"|(?:explain|show me|break down) (?:the )?(?:discrepancy|difference|mismatch|source rows) for "
+    rf"(?:(?:order|invoice|id|record) #?)?(?P<keys>{_VALUE}(?:, *{_VALUE}){{0,3}}))[.!?]?", re.I)
+
+
+class ReportTrace(NamedTuple):
+    path: Path
+    expected: str
+    export: object
+    hashes: dict
+    prefix: tuple
 
 
 def latest(owner):
@@ -25,7 +41,8 @@ def latest(owner):
 
 
 def lookup(query, workspace):
-    explicit = VERIFY.fullmatch(query)
+    explain = EXPLAIN.fullmatch(query)
+    explicit = explain or VERIFY.fullmatch(query)
     owner = activity.origin.get()
     missing = "I couldn't establish a verified write in this chat. No file was changed."
     if not owner.startswith("chat:") or not activity.chat_turn.get():
@@ -48,6 +65,15 @@ def lookup(query, workspace):
     op = latest(owner)
     if not op or (export and (op["turn"] != turns[1]["id"] or not op.get("exclusive"))):
         return missing
+    if explain:
+        from app.agent.reconciliation import plan
+        original = storage.get_message(op["turn"])
+        if (not original or original["session_id"] != owner[5:] or original["role"] != "user"
+                or not op.get("exclusive") or not op.get("source_hashes")):
+            return "I need a verified comparison from this chat with source hashes. Please run the comparison again."
+        export = plan(original["content"])
+        if not export or export.error or set(op["source_hashes"]) != set(export.inputs):
+            return missing
     if not workspace or not Path(workspace).is_absolute():
         return "Select the original folder to verify the file. Nothing was changed."
     root = Path(workspace).resolve(strict=True)
@@ -56,6 +82,11 @@ def lookup(query, workspace):
             or path != Path(op["path"]) or path.is_symlink() or path.resolve(strict=True) != path
             or not path.is_file() or (export and path.name != export.output)):
         return "I couldn't confirm the original file in the selected folder. Nothing was changed."
+    if explain:
+        prefix = tuple(s.strip() for s in (explain["id"] or explain["keys"]).split(","))
+        if len(prefix) >= len(export.fields):
+            return "Use the report key columns in order: " + ", ".join(export.fields[:-1])
+        return ReportTrace(path, op["verified_sha256"], export, op["source_hashes"], prefix)
     return path, op["verified_sha256"], export
 
 
@@ -70,6 +101,10 @@ async def recover(query, workspace, execute):
     if isinstance(target, str):
         yield {"type": "content", "content": target}
         yield {"type": "done"}
+        return
+    if isinstance(target, ReportTrace):
+        async for event in explain_report(*target, execute):
+            yield event
         return
     path, expected, export = target
     name, cid = "computer_read_file", "recover_read"
@@ -108,5 +143,47 @@ async def recover(query, workspace, execute):
     yield {"type": "tool_call", "name": "xod_self_check", "id": "recover_check", "args": {}}
     yield {"type": "tool_result", "name": "xod_self_check", "id": "recover_check",
            "summary": answer, "data": {"done": ok, "proof": answer if ok else "", "missing": "" if ok else answer}}
+    yield {"type": "content", "content": answer}
+    yield {"type": "done"}
+
+
+async def explain_report(path, expected, export, hashes, prefix, execute):
+    """Verify all inputs locally. Emit receipts, never raw table content."""
+    read = export.bind(execute, str(path.parent))
+    answer = "I couldn't verify the original comparison. No files were changed."
+    done = False
+    for i, filename in enumerate([path.name, *export.inputs]):
+        name, cid = "computer_read_file", f"trace_read_{i}"
+        args = {"filepath": filename, "verify_bytes": True}
+        yield {"type": "tool_call", "name": name, "args": args, "id": cid}
+        try:
+            result = await obs.execute_tool(name, args, cid, read)
+        except Exception:
+            result = {}
+        result = result if isinstance(result, dict) else {}
+        raw = export.reads.pop(filename, {})
+        digest = expected if i == 0 else hashes[filename]
+        ok = bool(result and result.get("success") and digest and raw.get("sha256") == digest)
+        yield {"type": "tool_result", "name": name, "id": cid, "data": {"success": ok},
+               "summary": f"Verified {filename}." if ok else f"Could not verify {filename}."}
+        if not ok:
+            if result and result.get("needs_approval"):
+                yield {"type": "approval_hold", "data": result}
+            answer = f"I couldn't verify {filename} against the original comparison. No files were changed."
+            break
+        if i == 0:
+            report = raw["content"]
+        else:
+            export.sources[filename] = raw["content"]
+    else:
+        try:
+            answer = export.explain(prefix, report)
+            done = True
+        except Exception:
+            pass
+    yield {"type": "tool_call", "name": "xod_self_check", "id": "trace_check", "args": {}}
+    yield {"type": "tool_result", "name": "xod_self_check", "id": "trace_check",
+           "summary": "Verified the report and both inputs." if done else answer,
+           "data": {"done": done, "proof": "Matched three file hashes." if done else "", "missing": "" if done else answer}}
     yield {"type": "content", "content": answer}
     yield {"type": "done"}

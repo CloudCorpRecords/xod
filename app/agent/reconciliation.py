@@ -1,5 +1,6 @@
 """Bounded two-table reconciliation for explicitly requested total comparisons."""
 import csv
+import hashlib
 import io
 from pathlib import Path
 import re
@@ -51,7 +52,7 @@ def plan(query):
     return task
 
 
-def _totals(name, text, *fields):
+def _totals(name, text, *fields, trace=None):
     if "\ufffd" in text or "\x00" in text or len(text.encode()) > 60000:
         raise ValueError(f"{name} must be a complete UTF-8 table up to 60,000 bytes.")
     reader = csv.reader(io.StringIO(text.removeprefix("\ufeff"), newline=""),
@@ -62,7 +63,9 @@ def _totals(name, text, *fields):
         raise ValueError(f"Check the headers in {name}. I need unique columns for {', '.join(fields)}.")
     *indices, vi = [headers.index(field.casefold()) for field in fields]
     totals = {}
+    previous_line = reader.line_num
     for row in reader:
+        start_line, previous_line = previous_line + 1, reader.line_num
         if not row:
             continue
         if (len(row) != len(headers) or any(not _ID.fullmatch(row[i]) for i in indices)
@@ -72,7 +75,10 @@ def _totals(name, text, *fields):
         number = row[vi]
         whole, _, fraction = number.lstrip("-").partition(".")
         cents = int(whole) * 100 + int(fraction.ljust(2, "0"))
-        totals[key] = totals.get(key, 0) + (-cents if number.startswith("-") else cents)
+        signed = -cents if number.startswith("-") else cents
+        totals[key] = totals.get(key, 0) + signed
+        if trace is not None:
+            trace.setdefault(key, []).append((start_line, signed))
     return totals
 
 
@@ -84,6 +90,57 @@ def _format(value):
 
 class Reconciliation(Export):
     refresh_on_change = False
+
+    def bind(self, execute, workspace):
+        from app.services.activity import report_sources
+
+        async def with_sources(name, args):
+            if name != "computer_write_file":
+                return await execute(name, args)
+            hashes = {n: hashlib.sha256(self.sources[n].encode()).hexdigest() for n in self.inputs}
+            token = report_sources.set(hashes)
+            try:
+                return await execute(name, args)
+            finally:
+                report_sources.reset(token)
+
+        return super().bind(with_sources, workspace)
+
+    def explain(self, prefix, report):
+        """Trace a key or key prefix to exact amounts and physical source lines."""
+        traces = [{}, {}]
+        totals = [_totals(path, self.sources[path], *self.fields, trace=trace)
+                  for path, trace in zip(self.inputs, traces)]
+        reader = csv.reader(io.StringIO(report), strict=True)
+        if next(reader, []) != self.header():
+            raise ValueError
+        matches = []
+        for row in reader:
+            key = tuple(row[:-4])
+            if key[:len(prefix)] != prefix:
+                continue
+            a, b = [side.get(key) for side in totals]
+            difference = _format((a or 0) - (b or 0))
+            status = "left_only" if b is None else "right_only" if a is None else "changed"
+            if a == b or row[-4:] != [_format(a), _format(b), difference, status]:
+                raise ValueError
+            label = ", ".join(f"{field}={value}" for field, value in zip(self.fields, key))
+            lines = [f"**{label}** — difference **{difference}** ({self.inputs[0]} minus {self.inputs[1]})"]
+            for path, trace, total in zip(self.inputs, traces, (a, b)):
+                entries = trace.get(key, [])
+                if not entries:
+                    lines.append(f"- {path} has no matching rows.")
+                    continue
+                values = ", ".join(f"line {line} ({_format(amount)})" for line, amount in entries[:12])
+                if len(entries) > 12:
+                    values += f" and {len(entries)-12} more rows"
+                lines.append(f"- {path} totals {_format(total)} from {values}.")
+            matches.append("\n".join(lines))
+        if not matches:
+            return f"No discrepancy in {self.output} matches that key. Check the spelling, case and leading zeros."
+        if len(matches) > 8:
+            return f"Found {len(matches)} discrepancies. Narrow the key using {', '.join(self.fields[:-1])} in order."
+        return "\n\n".join(matches)
 
     def _jobs(self):
         return [dict(task=f"Read {name}. Return the file for joint analysis.", tier="standard")

@@ -93,6 +93,25 @@ class Reconcile(unittest.IsolatedAsyncioTestCase):
             ["y", "", "-2.75", "2.75", "right_only"]])
         self.assertIn("3 discrepancies", task.summary(task.body))
 
+    async def test_explanation_edges(self):
+        task, _ = await self.make()
+        self.assertIn("line 4 (-0.01)", task.explain(("x",), task.body))
+        self.assertIn("b.tsv has no matching rows", task.explain(("Y",), task.body))
+        self.assertIn("a.csv has no matching rows", task.explain(("y",), task.body))
+        self.assertIn("No discrepancy", task.explain(("001",), task.body))
+        with self.assertRaises(ValueError):
+            task.explain(("x",), task.body.replace("0.01,changed", "0.10,changed"))
+        with self.assertRaises(ValueError):
+            task.explain(("x",), task.body.replace("difference", "unexpected"))
+
+    async def test_explanation_limit_and_multiline_rows(self):
+        task, _ = await self.make('id,amount,note\nX,0.01,"abc\ndef"\n' + 'X,0.01,ok\n'*15, "id\tamount\nX\t0.15")
+        trace = task.explain(("X",), task.body)
+        self.assertIn("line 2 (0.01), line 4 (0.01)", trace)
+        self.assertIn("4 more rows", trace)
+        self.assertIn("totals 0.16", trace)
+        self.assertNotIn("abc", trace)
+
     async def test_exact_large(self):
         task, _ = await self.make("id,amount\n001,999999999999999.99\n001,0.01", "id\tamount\n001\t0.01")
         self.assertIn("001,1000000000000000.00,0.01,999999999999999.99,changed", task.body)

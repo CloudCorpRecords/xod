@@ -71,7 +71,7 @@ async def child(stage, provider):
     async def scoped(name, args, active_workspace_path=None):
         path = args.get("filepath")
         calls.append((name, path))
-        allowed = ("stock.csv", "bins.tsv", target) if stage == "write" else (target,)
+        allowed = ("stock.csv", "bins.tsv", target) if stage == "write" or compare else (target,)
         assert path in allowed and active_workspace_path == str(workspace)
         assert name == "computer_read_file" or (
             stage == "write" and name == "computer_write_file" and path == target and args["create_only"])
@@ -119,15 +119,26 @@ async def child(stage, provider):
             assert "couldn't establish" in await ask("Verify my last write")
             assert "original file" in await ask("Verify my last write", session, root)
             assert len(calls) == 1
+            if compare:
+                explanation = await ask("Explain the discrepancy for 001", session)
+                assert "line 2 (1.50), line 3 (1.50)" in explanation and "line 3 (2.75)" in explanation
+                assert "**0.25**" in explanation and not models, explanation
+                assert [p for _, p in calls[1:]] == [target, "stock.csv", "bins.tsv"]
+                assert out.stat().st_mtime_ns == previous and out.read_bytes() == original
+                print("PASS trace from a fresh process with no model call or second write", flush=True)
             edited = original.replace(b"\n", b"\r\n")
             assert edited != original
             out.write_bytes(edited)
             changed = await ask("verify my last write", session)
             assert "changed after writing" in changed and out.read_bytes() == edited
+            if compare:
+                stale = await ask("Explain the discrepancy for 001", session)
+                assert "couldn't verify gaps.csv" in stale and "1.50" not in stale
+                assert calls[-1] == ("computer_read_file", target)
             out.unlink()
             missing = await ask("verify my last write", session)
             assert "couldn't verify" in missing and not out.exists()
-            assert len(calls) == 2 and not models, (calls, models)
+            assert len(calls) == (6 if compare else 2) and not models, (calls, models)
             assert len([e for e in activity.entries_for_origin("chat:" + session)
                         if e["tool"] == "computer_write_file"]) == 1
             print(json.dumps(dict(provider=provider, response=response, changed=changed,

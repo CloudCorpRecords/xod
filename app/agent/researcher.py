@@ -365,7 +365,8 @@ class AgenticResearcher:
         if not has_image and not has_document:
             from app.agent import write_recovery
             command = person_query.strip()
-            if write_recovery.VERIFY.fullmatch(command) or write_recovery.CONTINUE.fullmatch(command):
+            if (write_recovery.VERIFY.fullmatch(command) or write_recovery.CONTINUE.fullmatch(command)
+                    or write_recovery.EXPLAIN.fullmatch(command)):
                 async def verify_tool(name, arguments):
                     return await execute_tool(name, arguments, active_workspace_path=active_workspace_path)
 

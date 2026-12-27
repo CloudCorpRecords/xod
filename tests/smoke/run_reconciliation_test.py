@@ -173,6 +173,45 @@ async def test():
                 ["EXTRA", "EUR", "", "2.50", "-2.50", "right_only"],
                 ["ZERO", "USD", "0.00", "", "0.00", "left_only"]]
         print("PASS 802 orders and 1602 payments, six exact differences including cancelling amounts, one verified report")
+        if "--trace" in sys.argv:
+            sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+            before = output.read_bytes()
+
+            async def ask(question, session=sid, directory=folder):
+                calls.clear()
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                    reply = await client.post("/api/chat", json={"session_id":session,
+                        "messages":[{"role":"user","content":question}], "active_workspace_path":str(directory)})
+                    reply.raise_for_status()
+                turns = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")]
+                text = "".join(e["content"] for e in turns if e["type"] == "content")
+                print("Trace", text[:550], flush=True)
+                assert "PRIVATE_DECOY" not in reply.text and len(reviews) == 1
+                assert all(name == "computer_read_file" for name, _ in calls) and before == output.read_bytes()
+                return text
+
+            q = "Why is order 00798 off?"
+            trace = await ask(q)
+            assert [path for _, path in calls] == [output.name, orders.name, payments.name]
+            for token in ("currency=EUR", "currency=USD", "**0.05**", "**-0.05**",
+                          "line 802 (8.00)", "line 1603 (7.95)", f"line 799 ({base}.30)",
+                          f"line 6 ({base}.50)", "line 7 (-0.20)", "line 1602 (0.05)"):
+                assert token in trace, token
+            print("PASS both offsetting discrepancies traced to exact source lines")
+            eur = await ask("Explain the discrepancy for 00798, EUR.")
+            assert "currency=USD" not in eur and "line 1603 (7.95)" in eur
+            missing = await ask("Show me the source rows for EXTRA, EUR")
+            assert "orders.csv has no matching rows" in missing and "line 1601 (2.50)" in missing
+            print("PASS precise currency filter and missing counterpart")
+            unrelated = await ask(q, session=None)
+            assert not calls and "couldn't establish" in unrelated
+            wrong = await ask(q, directory=folder.parent)
+            assert not calls and "couldn't confirm" in wrong
+            print("PASS different chat and different folder blocked before reading")
+            payments.write_text(payments.read_text().replace("EUR\t7.95\t00798", "EUR\t7.00\t00798\nEUR\t0.95\t00798"))
+            stale = await ask(q)
+            assert "couldn't verify payments.tsv" in stale and "line 1603" not in stale
+            print("PASS changed rows with unchanged totals rejected without replay or further inference")
         return
     assert checks[0]["done"] and "4 discrepancies" in answer
     with output.open(encoding="utf8", newline="") as handle:
