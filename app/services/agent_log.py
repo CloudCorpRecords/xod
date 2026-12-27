@@ -8,6 +8,7 @@ What Xod did, step by step and by which agent, and every approval it asked for, 
              decided: allowed, declined, or still waiting
 """
 import contextvars
+import hashlib
 import json
 import logging
 import os
@@ -32,6 +33,8 @@ def _conn() -> sqlite3.Connection:
     c.execute("""CREATE TABLE IF NOT EXISTS agent_steps (
         id TEXT PRIMARY KEY, ts REAL, origin TEXT, agent TEXT, tool TEXT, title TEXT, detail TEXT, ok INTEGER)""")
     c.execute("CREATE INDEX IF NOT EXISTS agent_steps_origin ON agent_steps(origin, ts)")
+    c.execute("""CREATE TABLE IF NOT EXISTS agent_read_proofs (
+        step_id TEXT PRIMARY KEY, path_digest TEXT NOT NULL)""")
     c.execute("""CREATE TABLE IF NOT EXISTS agent_approvals (
         id TEXT PRIMARY KEY, ts REAL, kind TEXT, app TEXT, title TEXT, detail TEXT, origin TEXT,
         decision TEXT, decided_at REAL)""")
@@ -92,6 +95,22 @@ def title_for(tool: str, args: Dict[str, Any], result: Any) -> (str, str):
         return tool.replace("_", " ").capitalize(), ""
 
 
+def read_key(path: str) -> str:
+    normalized = path.replace("\\", "/")
+    if len(normalized) > 1 and normalized[1] == ":":
+        normalized = normalized.casefold()
+    return "path:" + hashlib.sha256(normalized.encode("utf8")).hexdigest()
+
+
+def verified_reads(origin: str) -> set:
+    """Keep full directory names out of the activity feed."""
+    with _conn() as c:
+        rows = c.execute("SELECT s.title, p.path_digest FROM agent_steps s "
+                         "JOIN agent_read_proofs p ON p.step_id=s.id WHERE s.origin=? AND s.ok=1",
+                         (origin,)).fetchall()
+    return {value for row in rows for value in (row["path_digest"], row["title"].removeprefix("Read ").lower())}
+
+
 def step(tool: str, args: Dict[str, Any], result: Any, duration_ms: Optional[int] = None) -> None:
     """Records one tool call (from tools.execute_tool). Never fails the call."""
     try:
@@ -101,9 +120,15 @@ def step(tool: str, args: Dict[str, Any], result: Any, duration_ms: Optional[int
         ok = not (r.get("success") is False or r.get("error") or (r.get("exit_code") not in (None, 0)))
         if r.get("needs_approval"):
             ok = True
+        step_id = uuid.uuid4().hex[:12]
         with _conn() as c:
             c.execute("INSERT INTO agent_steps VALUES (?,?,?,?,?,?,?,?)",
-                      (uuid.uuid4().hex[:12], time.time(), activity.origin.get(), agent.get(), tool, t[:200], (d or "")[:300], int(ok)))
+                      (step_id, time.time(), activity.origin.get(), agent.get(), tool, t[:200], (d or "")[:300], int(ok)))
+            if (tool == "computer_read_file" and ok and r.get("success") and
+                    not any(r.get(k) for k in ("refused", "needs_approval", "is_truncated", "sliced_range"))):
+                path = r.get("filepath") or (args or {}).get("filepath")
+                if path:
+                    c.execute("INSERT INTO agent_read_proofs VALUES (?,?)", (step_id, read_key(str(path))))
         from app.services import event_log
         origin = activity.origin.get()
         event_log.emit("tool.call", actor=agent.get(), ids=event_log.ids_from_origin(origin),
@@ -133,6 +158,7 @@ def agents_in(origin: str) -> List[str]:
 def prune() -> None:
     with _conn() as c:
         c.execute("DELETE FROM agent_steps WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
+        c.execute("DELETE FROM agent_read_proofs WHERE step_id NOT IN (SELECT id FROM agent_steps)")
         c.execute("DELETE FROM agent_approvals WHERE ts < ?", (time.time() - KEEP_DAYS * 86400,))
 
 

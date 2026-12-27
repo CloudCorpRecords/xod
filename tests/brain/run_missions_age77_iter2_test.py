@@ -291,9 +291,28 @@ def case_unread_identified_unit():
     task = {"id": "task-unit-read"}
     check(names[0], M._unread_identified_file(sub, out, task) == DIRECTIVE,
           str(M._unread_identified_file(sub, out, task)))
+    for path in (r"C:\Work files\inbox\directive.txt", "/work files/inbox/directive.txt"):
+        named = {"status": "failed", "claimed": f"Matching file: `{path}`."}
+        evidence = {"tool": "computer_read_file", "success": True}
+        wrong = {"evidence": [dict(evidence, filepath=path.replace("inbox", "archive"))]}
+        right = {"evidence": [dict(evidence, filepath=path.replace("\\", "/"))]}
+        check("another folder with the same filename is not evidence for " + path,
+              M._unread_identified_file(sub, named, wrong) == path)
+        check("full normalized read satisfies " + path,
+              M._unread_identified_file(sub, named, right) is None)
+    wrong_path = str(T2 / "archive" / "directive.txt")
+    tool, args, result = read_call(DIRECTIVE)
+    for flag in ("needs_approval", "refused", "sliced_range", "is_truncated"):
+        task_id = "task-unsafe-" + flag
+        record_steps(task_id, [(tool, {"filepath": wrong_path}, result),
+                               (tool, args, dict(result, **{flag: True}))])
+        check("wrong folder and " + flag + " are not successful reads",
+              M._unread_identified_file(sub, out, {"id": task_id}) == DIRECTIVE)
     wipe_steps()
     record_steps("task-unit-read2",
                  [list_call(T2 / "inbox"), read_call(DIRECTIVE)])
+    check("the agent feed keeps private directories out of read titles",
+          DIRECTIVE not in str(agent_log.steps_for("task:task-unit-read2")))
     check(names[1],
           M._unread_identified_file(sub, out, {"id": "task-unit-read2"}) is None,
           str(M._unread_identified_file(sub, out, {"id": "task-unit-read2"})))

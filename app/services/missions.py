@@ -724,6 +724,22 @@ def _instruction_demands_contents(subtask: Dict[str, Any]) -> bool:
     return False
 
 
+# Keep drive letters and quoted directories with spaces in the retry request.
+_IDENTIFIED_PATH = re.compile(
+    r"""(?P<quote>['"`])(?P<path>(?:[A-Za-z]:[\\/]|/)[^`\r\n"<>|]+?\.[A-Za-z0-9]{1,10})(?P=quote)"""
+    r"|(?:[A-Za-z]:[\\/]|/)?(?:[\w.-]+[\\/])*[\w-]+(?:\.[\w-]+)*\.[A-Za-z0-9]{1,10}\b")
+
+
+def _read_matches(name: str, reads: set) -> bool:
+    from app.services.agent_log import read_key
+    if read_key(name) in reads:
+        return True
+    path = name.replace("\\", "/").lower()
+    if path.startswith("/") or re.match(r"^[a-z]:/", path):
+        return path in reads
+    return path in reads or any(r.endswith("/" + path) for r in reads)
+
+
 def _identified_files(text: str) -> List[str]:
     """The file paths a report names as its match: file mentions in a
     clause that carries an identification marker, in order."""
@@ -731,9 +747,10 @@ def _identified_files(text: str) -> List[str]:
     for clause in re.split(r"(?:[;!?\n]|\.\s+)", text):
         if not _DISCOVERY_MARKER_RE.search(clause):
             continue
-        for m in _DISCOVERY_FILE_RE.finditer(clause):
-            if m.group(0) not in out:
-                out.append(m.group(0))
+        for m in _IDENTIFIED_PATH.finditer(clause):
+            name = m.group("path") or m.group(0)
+            if name not in out:
+                out.append(name)
     return out
 
 
@@ -751,6 +768,7 @@ def _read_record(entry: Any, reads: set) -> None:
         return
     src = payload if payload else entry
     if (src.get("success") is False or src.get("error")
+            or any(src.get(k) for k in ("held", "needs_approval", "refused", "is_truncated", "sliced_range"))
             or entry.get("ok") is False or entry.get("success") is False):
         return
     path = str(src.get("filepath") or src.get("file_path") or src.get("path") or "")
@@ -791,9 +809,7 @@ def _successful_read_files(task: Optional[Dict[str, Any]]) -> set:
     if tid:
         try:
             from app.services import agent_log
-            for rows in (agent_log.steps_for(f"task:{tid}") or {}).values():
-                for entry in rows or []:
-                    _read_record(entry, reads)
+            reads.update(agent_log.verified_reads(f"task:{tid}"))
         except Exception:
             pass
     return reads
@@ -936,10 +952,7 @@ def _discovery_answer_problem(subtask: Dict[str, Any],
         # delivered, whatever the report claims.
         identified = _identified_files(text)
         reads = _successful_read_files(task)
-        read_through = any(
-            f.lower() in reads or f.rsplit("/", 1)[-1].lower() in reads
-            or any(r.endswith("/" + f.lower()) for r in reads)
-            for f in identified)
+        read_through = any(_read_matches(f, reads) for f in identified)
         if identified and not read_through:
             return (demand + ", but although its report names "
                     f"{identified[0]} it shows no successful read of that "
@@ -1243,14 +1256,8 @@ def _unread_identified_file(subtask: Dict[str, Any],
         return None
     reads = _successful_read_files(task)
     for f in _identified_files(claimed):
-        fl = f.lower()
-        if fl in reads or fl.rsplit("/", 1)[-1] in reads \
-                or any(r.endswith("/" + fl) for r in reads):
-            continue
-        # _identified_files drops a leading slash from an absolute
-        # path (its file pattern starts at the first name segment);
-        # name the file in the retry exactly as the report named it.
-        return "/" + f if ("/" + f) in claimed else f
+        if not _read_matches(f, reads):
+            return f
     return None
 
 

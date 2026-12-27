@@ -26,7 +26,7 @@ up. Two defects, pinned here:
      undelivered and every failure is a report admission, the
      undelivered briefs re-run once with a completion note (deliver
      from the reads; a check the read-only tools cannot run is a
-     caveat, not a non-delivery), the delivered workers are reused,
+     caveat, not a non-delivery), unfingerprinted local sources are rechecked,
      the spend is marked in the saved contract as outcome_retry kind
      delegated_completion, and the same all-workers-delivered rule
      judges the retry. No verdict standard moves: the worker verdict
@@ -444,8 +444,11 @@ async def case_completion_retry():
     check("the admission-partial fan-out produced exactly one retry fan-out",
           len(coordinators(s1["id"])) == 2,
           f"coordinators={len(coordinators(s1['id']))}")
-    check("the undelivered worker re-ran once and the delivered one was reused",
-          len(RUNS["A"]) == 2 and len(RUNS["B"]) == 1,
+    # B read a directory and a file without a content snapshot. On a retry
+    # this evidence must be refreshed, while only A gets a completion note.
+    check("one retry and a fresh read of the unchanged B assignment",
+          len(RUNS["A"]) == 2 and len(RUNS["B"]) == 2
+          and RUNS["B"][0] == RUNS["B"][1] and "Completion note" not in RUNS["B"][1],
           f"A={len(RUNS['A'])} B={len(RUNS['B'])}")
     check("the retry brief carries the completion note",
           len(RUNS["A"]) == 2 and "Completion note" in RUNS["A"][1])
