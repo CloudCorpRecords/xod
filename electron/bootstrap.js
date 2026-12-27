@@ -985,10 +985,19 @@ if (typeof module !== "undefined" && module.exports) {
 }
 
 const underElectron = Boolean(process.versions && process.versions.electron);
-if (require.main === module) {
+// Stock Electron 45 can keep its default loader as require.main when
+// launching an app directory. Only accept this package's declared entry,
+// never a bootstrap import by a different Electron application.
+function defaultAppEntry() {
+  if (!underElectron || !process.defaultApp) return false;
+  const root = require("electron").app.getAppPath();
+  if (path.resolve(root) !== __dirname) return false;
+  const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8").replace(/^\uFEFF/, ""));
+  return typeof manifest.main === "string" && path.resolve(root, manifest.main) === __filename;
+}
+
+if (require.main === module || defaultAppEntry()) {
   if (underElectron) {
-    // The packaged (or source) entry point: Electron loads this file as the
-    // main module, so this branch is the launch path.
     electronEntry();
   } else if (process.argv.length > 2) {
     cli(process.argv.slice(2)).then((code) => process.exit(code));
