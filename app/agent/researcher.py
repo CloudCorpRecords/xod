@@ -375,8 +375,14 @@ class AgenticResearcher:
                     yield ev
                 if handled:
                     return
-            from app.agent import worker
-            job = worker.route(user_query, messages)
+            from app.agent import lookup_reply, worker
+            job, notice = lookup_reply.resolve(person_query, active_workspace_path)
+            if notice:
+                yield {"type": "content", "content": notice}
+                yield {"type": "done"}
+                return
+            if not job:
+                job = worker.route(user_query, messages)
             if job:
                 job = {**job, "workspace": active_workspace_path}
                 async def chat_tool(name, arguments):

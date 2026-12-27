@@ -2,6 +2,7 @@
 Add --join to inject a 503 during verification of a three-source chat lookup.
 Use --value 840,902,009 with --join to repeat specific synthetic identifiers.
 Add --large to --join for 700 rows per file and one transient read failure.
+Add --clarify to --large --join to answer a follow-up after changing a file.
 Add --solo to this scenario to disable Team and use sequential reads.
 """
 import asyncio
@@ -27,6 +28,7 @@ if not local and "--child" not in sys.argv:
     raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, "--fireworks", "--child",
                                      *(["--join"] if "--join" in sys.argv else []),
                                      *(["--large"] if "--large" in sys.argv else []),
+                                     *(["--clarify"] if "--clarify" in sys.argv else []),
                                      *(["--solo"] if "--solo" in sys.argv else []),
                                      *(["--value", sys.argv[sys.argv.index("--value")+1]] if "--value" in sys.argv else [])],
                      input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=360).returncode)
@@ -127,8 +129,14 @@ async def cross_file(expected=None):
             "leads.tsv": "team\tlead\n" + "".join(f"T{i}\tL{i}\n" for i in reversed(range(700))),
             "contact.csv": "lead,ext\n" + "".join(
                 f"L{i},{expected if i == 317 else 'DECOY'}\n" for i in range(700))}
+    clarify = "--clarify" in sys.argv
+    if clarify:
+        assert large
     for name, value in values.items():
         (workspace / name).write_text(value)
+    if clarify:
+        target = workspace / "contact.csv"
+        target.write_text(values["contact.csv"].replace(f"L317,{expected}", "L317,STALE"))
     reads = []
     locked = []
     checks = []
@@ -141,7 +149,7 @@ async def cross_file(expected=None):
             assert sorted(reads) == sorted(values)
             assert expected in str(payload["messages"])
             if large:
-                assert all(x not in str(payload["messages"]) for x in ("PRIVATE", "DECOY", "T318"))
+                assert all(x not in str(payload["messages"]) for x in ("PRIVATE", "DECOY", "T318", "STALE"))
                 assert len(str(payload["messages"])) < 1200
             checks.append(payload)
             if len(checks) == 1:
@@ -163,8 +171,22 @@ async def cross_file(expected=None):
         query = "What's the extension for ticket 317? Use tickets.csv, leads.tsv and contact.csv."
     with patch.object(researcher, "execute_tool", scoped), patch.object(httpx.AsyncClient, "send", send):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://127.0.0.1:8000") as client:
-            response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
-                                                             "active_workspace_path": str(workspace)})
+            body = {"messages": [{"role": "user", "content": query}], "active_workspace_path": str(workspace)}
+            if clarify:
+                body["messages"][0]["content"] = query.replace("ticket 317", "this ticket")
+                first = await client.post("/api/chat", json=body)
+                first.raise_for_status()
+                turns = [json.loads(s[6:]) for s in first.text.splitlines() if s.startswith("data: ")]
+                sid, = [e["session_id"] for e in turns if e["type"] == "session_info"]
+                assert "Which ticket" in first.text and "STALE" not in first.text
+                assert not checks and sorted(reads) == sorted(values)
+                print("PASS asked for ticket without inference", flush=True)
+                reads.clear()
+                locked.clear()
+                target.write_text(values["contact.csv"])
+                # A new request with no client transcript, as after a reload.
+                body.update(session_id=sid, messages=[{"role":"user","content":"317"}])
+            response = await client.post("/api/chat", json=body)
             response.raise_for_status()
     events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
     answer = "".join(e["content"] for e in events if e["type"] == "content")
@@ -179,6 +201,9 @@ async def cross_file(expected=None):
         assert sum(e["type"] == event_type and e["name"] == "computer_read_file" for e in events) == 4
         assert any(e["type"] == "swarm_plan" for e in events) == (not solo)
         print("700 rows each, 1 lock retry, no unrelated values in stream or prompts")
+    if clarify:
+        assert "STALE" not in response.text
+        print("PASS resumed by short reply after edit, fresh reads only")
     print("PASS cross-file chat with verified answer")
 
 

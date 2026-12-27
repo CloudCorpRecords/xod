@@ -95,8 +95,12 @@ def lookup_question(text):
         return None
     listing = ", ".join(files[:-1]) + " and " + files[-1]
     question = f"Return only the {field} for {entity} {value}. Read only."
-    return {"files": files, "solo": f"Read {listing}. {question}",
+    plan = {"files": files, "solo": f"Read {listing}. {question}",
             "parallel": f"Have {len(files)} workers read {listing} in parallel. {question}"}
+    subject = f"{entity} {value}"
+    if subject.lower().startswith("this "):
+        plan["clarify"] = (field, subject[5:])
+    return plan
 
 
 class JointReads:
@@ -108,6 +112,7 @@ class JointReads:
         self.execute = execute
         self.sources = {}
         self.failure = ""
+        self.needs_key = False
 
     @classmethod
     def plan(cls, goal, names, execute):
@@ -162,6 +167,7 @@ class JointReads:
             try:
                 rows = csv.reader(io.StringIO(sources[base]), delimiter=sep, strict=True)
                 if sum(1 for _ in rows) > 2:
+                    self.needs_key = True
                     self.failure = f"{base} has multiple records. Which {request[1]} should I look up?"
                     return None
             except csv.Error:

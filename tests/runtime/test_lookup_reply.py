@@ -1,0 +1,96 @@
+"""Clarifications are bound to a specific saved request, session and directory."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+tmp = tempfile.TemporaryDirectory()
+os.environ.update(XOD_DATA_DIR=tmp.name, HOME=tmp.name, XOD_NO_UPDATE_CHECK="1",
+                  PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+from app.agent import lookup_reply as reply
+from app.services import activity, storage
+
+storage.init_db()
+QUERY = "Who's the approver for this reference code? Use answers.csv, claims.tsv and teams.csv."
+
+
+class Clarify(unittest.TestCase):
+    def setUp(self):
+        self.sid = storage.create_session()["id"]
+        self.addCleanup(activity.origin.reset, activity.origin.set("chat:" + self.sid))
+        self.first = storage.add_message(self.sid, "user", QUERY)["id"]
+        self.addCleanup(activity.chat_turn.reset, activity.chat_turn.set(self.first))
+        self.folder = Path(tempfile.mkdtemp(dir=tmp.name))
+        self.event = reply.receipt(self.folder, QUERY)
+
+    def send(self, value="R004", event=True):
+        storage.add_message(self.sid, "assistant", "Which reference code should I look up?",
+                            tool_events=[self.event] if event else [])
+        self.current = storage.add_message(self.sid, "user", value)["id"]
+        activity.chat_turn.set(self.current)
+        return reply.resolve(value, self.folder)
+
+    def test_short_id_rebuilds_only_original_reads(self):
+        job, reason = self.send("Use #R004.")
+        self.assertIsNone(reason)
+        plan = job["lookup_request"]
+        self.assertEqual(plan["files"], ["answers.csv", "claims.tsv", "teams.csv"])
+        for mode in ("solo", "parallel"):
+            self.assertIn("approver for reference code R004. Read only.", plan[mode])
+        self.assertNotIn("clarify", plan)
+        for private in (str(self.folder), "answers.csv", "R004"):
+            self.assertNotIn(private, json.dumps(self.event))
+
+    def test_no_receipt_no_action(self):
+        self.assertEqual(self.send(event=False), (None, None))
+
+    def test_expired_receipt(self):
+        self.send()
+        with patch.object(reply.time, "time", return_value=reply.time.time() + reply.TTL + 10):
+            job, reason = reply.resolve("R004", self.folder)
+        self.assertIsNone(job)
+        self.assertIn("expired", reason)
+
+    def test_other_chat_current_turn_and_changed_reply(self):
+        self.send()
+        self.assertEqual(reply.resolve("R005", self.folder), (None, None))
+        activity.chat_turn.set(self.first)
+        self.assertEqual(reply.resolve("R004", self.folder), (None, None))
+        activity.chat_turn.set(self.current)
+        activity.origin.set("chat:" + storage.create_session()["id"])
+        self.assertEqual(reply.resolve("R004", self.folder), (None, None))
+
+    def test_changed_workspace(self):
+        self.send()
+        for folder in (None, tmp.name, "relative"):
+            job, reason = reply.resolve("R004", folder)
+            self.assertIsNone(job)
+            self.assertIn("workspace", reason)
+
+    def test_edited_request(self):
+        self.event["request"] = reply._digest(QUERY.replace("teams.csv", "different.csv"))
+        job, reason = self.send()
+        self.assertIsNone(job)
+        self.assertIn("changed", reason)
+
+    def test_no_replay_after_another_turn(self):
+        self.send()
+        activity.chat_turn.set(storage.add_message(self.sid, "user", "R005")["id"])
+        self.assertEqual(reply.resolve("R005", self.folder), (None, None))
+
+    def test_new_command_not_consumed(self):
+        self.assertEqual(self.send("R004 and write it to other.csv"), (None, None))
+
+    def test_retry_is_not_an_identifier(self):
+        self.assertEqual(self.send("try again"), (None, None))
+
+    def test_no_command_on_unrelated_word(self):
+        self.assertEqual(self.send("cancel"), (None, None))
+
+
+if __name__ == "__main__":
+    unittest.main()

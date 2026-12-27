@@ -1,0 +1,91 @@
+"""Resolve a short answer only against an outstanding, server-recorded question."""
+from contextlib import closing
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sqlite3
+import time
+
+from app.agent.tabular_evidence import lookup_question
+from app.services import activity, storage
+
+logger = logging.getLogger(__name__)
+TTL = 1800
+_REPLY = re.compile(r"(?:(?:use|try|check|look up|it's|it’s|it is)\s+)?#?([\w-]{1,100})[.!]?", re.I)
+
+
+def _folder(workspace):
+    if not workspace or not Path(workspace).is_absolute():
+        return None
+    try:
+        path = Path(workspace).resolve(strict=True)
+        if not path.is_dir():
+            return None
+        stat = path.stat()
+        return hashlib.sha256(os.fsencode(os.path.normcase(path)) +
+                              f"/{stat.st_dev}/{stat.st_ino}".encode()).hexdigest()
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _digest(text):
+    return hashlib.sha256(text.strip().encode("utf8")).hexdigest()
+
+
+def receipt(workspace, goal):
+    """Stored with the assistant message. No raw directory, field values or table contents."""
+    folder = _folder(workspace)
+    turn = activity.chat_turn.get()
+    if turn and folder:
+        return {"type": "lookup_clarification", "turn": turn, "folder": folder, "request": _digest(goal)}
+
+
+def resolve(text, workspace):
+    """Return (worker job, explanation). Ignore transcript metadata sent by the client."""
+    origin = str(activity.origin.get() or "")
+    turn = activity.chat_turn.get()
+    match = _REPLY.fullmatch(text.strip())
+    if not turn or not origin.startswith("chat:") or not match:
+        return None, None
+    value = match[1]
+    if not re.search(r"\d", value) and (
+            match.start(1) == 0 or value.lower() in {"again", "cancel", "stop", "it", "that", "this", "instead"}):
+        return None, None
+    try:
+        with closing(storage.get_db_connection()) as db:
+            rows = db.execute(
+                "SELECT id,role,CASE WHEN role='user' THEN substr(content,1,701) END AS content, "
+                "CASE WHEN role='assistant' THEN tool_events END AS tool_events,created_at "
+                "FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 3", (origin[5:],)).fetchall()
+        if len(rows) != 3:
+            return None, None
+        current, question, request = rows
+        if (current["id"] != turn or current["role"] != "user" or current["content"].strip() != text.strip()
+                or question["role"] != "assistant" or request["role"] != "user"):
+            return None, None
+        receipts = [e for e in json.loads(question["tool_events"] or "[]")
+                    if isinstance(e, dict) and e.get("type") == "lookup_clarification"]
+        if len(receipts) != 1 or receipts[0].get("turn") != request["id"]:
+            return None, None
+        if len(request["content"]) > 700 or receipts[0].get("request") != _digest(request["content"]):
+            return None, "The original question changed. Please repeat the lookup with the filenames."
+        if not 0 <= time.time() - question["created_at"] <= TTL:
+            return None, "That lookup has expired. Please ask again with the filenames."
+        folder = _folder(workspace)
+        if not folder or receipts[0].get("folder") != folder:
+            return None, "The workspace changed. Please ask again in the original folder."
+        original = lookup_question(request["content"])
+        if not original or not original.get("clarify"):
+            return None, None
+        field, key = original["clarify"]
+        query = f"Get the {field} for {key} {value} using " + ", ".join(original["files"])
+        plan = lookup_question(query)
+        if not plan or plan["files"] != original["files"] or plan.get("clarify"):
+            return None, "Please repeat the question with the full reference and filenames."
+        return {"goal": query, "kind": "computer", "lookup_request": plan}, None
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+        logger.warning("Unable to validate a pending lookup", exc_info=True)
+        return None, None

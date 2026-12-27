@@ -1130,6 +1130,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             "computer_read_file", "computer_list_directory", "computer_find_files", "locate_files"}]
         team_note = "\nThis is a read-only local file check. Only use the supplied file tools."
     solo_lookup = None
+    needs_key = False
     if decision.get("lookup_request"):
         if not decision.get("workspace"):
             yield {"type": "content", "content": "Select the folder containing those tables so I can check them."}
@@ -1496,6 +1497,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 left = "waited for teammate approval"
                 break
             if joint and joint.failure:
+                needs_key = joint.needs_key
                 answer = left = joint.failure
                 verdict = {"done": False, "needs_person": True, "missing": left}
                 break
@@ -1606,6 +1608,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             if len(solo_lookup.sources) == len(solo_lookup.names):
                 selected = solo_lookup.project()
                 if not selected:
+                    needs_key = solo_lookup.needs_key
                     left = answer = solo_lookup.failure or "I couldn't verify one matching record across these files."
                     break
                 solo_lookup = None
@@ -1644,6 +1647,15 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         run.state["status"] = ("waiting_for_approval" if held or run.state["status"] == "waiting_for_approval"
                                else "completed" if verdict and verdict.get("done") else "ended_unverified")
         run.sync(convo, log)
+    if needs_key and decision.get("lookup_request", {}).get("clarify"):
+        from app.agent import lookup_reply
+        # Use a scoped receipt instead of the generic free-form job continuation.
+        pending = lookup_reply.receipt(decision.get("workspace"), decision["goal"])
+        if pending:
+            yield pending
+        yield {"type": "content", "content": answer}
+        yield {"type": "done"}
+        return
     yield {"type": "content", "content": _final_text(answer, verdict, goal, left, stopped, kind,
                                                      waiting=bool(verdict and verdict.get("needs_person") and not verdict.get("done")))}
     yield {"type": "done"}

@@ -2852,6 +2852,9 @@ async def chat_endpoint(request: ChatRequest):
             )) as events:
                 async for event in events:
                     event_type = event.get("type")
+                    if event_type == "lookup_clarification":
+                        tool_events.append(event)
+                        continue
                     if event_type == "content":
                         assistant_content += event.get("content", "")
                     elif event_type == "reasoning":
