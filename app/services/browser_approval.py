@@ -23,6 +23,18 @@ async function(index, expected, field) {
     o.index, o.label.trim(), o.value, o.matches(':disabled') || !!o.closest('[hidden]') ||
     getComputedStyle(o).display === 'none' || getComputedStyle(o).visibility !== 'visible'
   ]);
+  const label = e => {
+    if (e.labels?.length !== 1) return null;
+    const source = e.labels[0];
+    if (source.contains(e) && e.matches('select')) {
+      const copy = source.cloneNode(true);
+      copy.querySelectorAll('select').forEach(s => s.remove());
+      return copy.textContent.trim().replace(/\s+/g,' ');
+    }
+    return source.innerText.trim().replace(/\s+/g,' ');
+  };
+  const destination = form => JSON.stringify([location.href, form?.id, form?.action,
+    form?.method, form?.target, form?.enctype]);
   const snapshot = () => {
     if (!button.isConnected || !button.matches(selector) ||
         document.querySelectorAll(selector).length !== 1 ||
@@ -31,19 +43,14 @@ async function(index, expected, field) {
         getComputedStyle(button).visibility !== 'visible') return null;
     const controls = Array.from(document.querySelectorAll('input,select,textarea,[contenteditable]'));
     if (field) {
-      const label = e => {
-        if (e.labels?.length !== 1) return null;
-        const source = e.labels[0];
-        if (source.contains(e) && e.matches('select')) {
-          const copy = source.cloneNode(true);
-          copy.querySelectorAll('select').forEach(s => s.remove());
-          return copy.textContent.trim().replace(/\s+/g,' ');
-        }
-        return source.innerText.trim().replace(/\s+/g,' ');
-      };
+      if (field.followup) {
+        const next = globalThis.xodNextField;
+        if (!next || next.id !== index || next.element !== button || next.form !== button.form ||
+            destination(button.form) !== next.route) return null;
+      }
       if (dropdown && (button.options.length > 300 || button.size > 1 ||
           button.querySelector('optgroup') || button.multiple)) return null;
-      if (!button.matches('input,textarea,select') || !['text','textarea','select-one'].includes(button.type) ||
+      if (!button.matches('input,textarea,select') || !['text','textarea','select-one','number'].includes(button.type) ||
           button.readOnly || button.value || label(button) !== field.label ||
           controls.filter(e => label(e) === field.label).length !== 1 ||
           /password|one.time|credit.card|signature|ssn|social.security|secret|token|verification.code/i.test(
@@ -59,7 +66,7 @@ async function(index, expected, field) {
     return JSON.stringify([location.href, document.title, text, values, dropdown ? options() : null,
       button.tagName, button.id, button.name, button.type, button.value, button.innerText,
       button.getAttribute('aria-label'), button.getAttribute('role'), button.href,
-      button.placeholder, button.autocomplete, button.formAction, button.formMethod, button.formTarget,
+      button.min, button.max, button.step, button.placeholder, button.autocomplete, button.formAction, button.formMethod, button.formTarget,
       form?.id, form?.action, form?.method, form?.target, form?.enctype]);
   };
   const before = snapshot();
@@ -78,6 +85,21 @@ async function(index, expected, field) {
   if (expected !== hash) return null;
   if (field) {
     if (!field.value || (button.maxLength >= 0 && field.value.length > button.maxLength)) return null;
+    // Keep the filled controls and the destination bound while the site
+    // reacts. Blank dependent fields may be removed, inserted or reordered.
+    const form = button.form;
+    const route = destination(form);
+    const retained = form ? Array.from(form.elements).filter(e => e !== button &&
+      e.matches('input,textarea,select') && (e.value || e.checked))
+      .map(e => [e,e.name,e.type,e.value,e.checked]) : [];
+    if (button.type === 'number') {
+      const probe = button.cloneNode();
+      probe.value = field.value;
+      if (probe.value !== field.value || !probe.validity.valid) {
+        const limit = value => /^-?\d{1,10}(\.\d{1,6})?$/.test(value) ? value : '';
+        return {invalidNumber:true, min:limit(button.min), max:limit(button.max), questions:[]};
+      }
+    }
     let selected, optionValue;
     if (dropdown) {
       const matches = options().filter(([,name,value,disabled]) => !disabled && value && name === field.value);
@@ -90,11 +112,44 @@ async function(index, expected, field) {
     }
     button.dispatchEvent(new Event('input', {bubbles:true}));
     button.dispatchEvent(new Event('change', {bubbles:true}));
-    await new Promise(resolve => setTimeout(resolve, 150));
-    return button.isConnected && button.validity.valid && (dropdown ?
+    // Allow asynchronous dependent questions to settle, with a bounded wait.
+    let last = performance.now();
+    const observer = new MutationObserver(() => { last = performance.now(); });
+    if (form) observer.observe(form, {subtree:true, attributes:true, childList:true, characterData:true});
+    try {
+      const started = performance.now();
+      do {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        if (performance.now() - started > 2400) return null;
+      } while (performance.now() - started < 500 || performance.now() - last < 200);
+    } finally {
+      observer.disconnect();
+    }
+    if (button.form !== form || destination(form) !== route ||
+        retained.some(([e,name,type,value,checked]) => !e.isConnected || e.form !== form ||
+          e.name !== name || e.type !== type || e.value !== value || e.checked !== checked)) return null;
+    const verified = button.isConnected && button.validity.valid && (dropdown ?
       selected.isConnected && button.selectedOptions[0] === selected && selected.label.trim() === field.value &&
       !selected.matches(':disabled') && selected.value === optionValue :
       button.value === field.value);
+    if (!verified) return null;
+    if (!form) return {questions: []};
+    if (form.elements.length > 300) return null;
+    for (const e of form.elements) {
+      if (!e.matches('input,textarea,select') || e.value || e.readOnly ||
+          !['text','number','textarea','select-one'].includes(e.type) ||
+          e.matches(':disabled,[aria-disabled="true"]') || e.closest('[hidden],[inert]') ||
+          !e.getClientRects().length || getComputedStyle(e).visibility !== 'visible') continue;
+      const name = label(e);
+      if (!name || !/^[\p{L}\p{N}_ ,?*()-]{2,80}$/u.test(name)) continue;
+      // A freshly rendered control may have no observation index. Assign
+      // a fresh one and bind the next check to the same node and form.
+      const id = crypto.getRandomValues(new Uint32Array(1))[0] + 100000;
+      e.setAttribute('data-xod-idx', String(id));
+      globalThis.xodNextField = {id, element:e, form, route};
+      return {questions: [[name,id]]};
+    }
+    return {questions: []};
   }
   button.click();
   return true;
@@ -130,6 +185,8 @@ async def _check(sb, index, expected=None, *, field=None):
                                 awaitPromise=True, returnByValue=True)
             value = result["result"].get("value")
             if expected:
+                if field:
+                    return value if isinstance(value, dict) and isinstance(value.get("questions"), list) else None
                 return value is True
             if field and isinstance(value, dict):
                 identity["choices"] = value["choices"]

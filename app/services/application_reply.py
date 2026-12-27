@@ -20,7 +20,7 @@ async def stage(sb, mission, questions, previous=None):
     if not owner.startswith("chat:") or not turn or type(index) is not int:
         return
     try:
-        target = await asyncio.wait_for(browser_approval._check(sb, index, field={"label": label}), 5)
+        target = await asyncio.wait_for(browser_approval._check(sb, index, field={"label": label, "followup": previous is not None}), 5)
     except Exception:
         return
     if not target or (previous and any(target[k] != previous[k] for k in ("tab", "url", "loader"))):
@@ -43,9 +43,9 @@ async def stage(sb, mission, questions, previous=None):
                 return f'Please check “{label}” on the draft. I could not verify the selection.'
             source = sources.get(key, "your profile")
             mission.setdefault("application_sources", {})[key] = source
-            more = await stage(sb, mission, questions[1:], target) or "Please review the draft."
+            more = await stage(sb, mission, ok["questions"], target) or "Please review the draft."
             return f'I selected “{matching[0]}” for “{label}” from {source}. {more}'
-    sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600, questions[1:])
+    sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600)
     return _prompt(label, target)
 
 
@@ -75,7 +75,7 @@ def _answer(text, label, choices=None):
         return
     if explicit:
         return explicit[1]
-    if re.fullmatch(r"\d{1,5}", text) and re.search(r"\b(years|months|days|weeks|hours|how many)\b", label, re.I):
+    if re.fullmatch(r"\d{1,5}", text) and re.search(r"\b(years|months|days|weeks|hours|nights|how many)\b", label, re.I):
         return text
     if re.search(r"authori[sz]|eligible|right to work", label, re.I) and re.fullmatch(
             r"I(?: am|['’]m) (?:not )?(?:legally )?(?:authori[sz]ed|eligible) to work"
@@ -105,7 +105,7 @@ async def consume(query):
     pending = getattr(sb, "application_question", None)
     if not pending or pending[0] != activity.origin.get():
         return
-    owner, turn, mission, label, target, expires, remaining = pending
+    owner, turn, mission, label, target, expires = pending
     text = query.strip()
     value = _answer(text, label, target.get("choices"))
     if value is None:
@@ -123,15 +123,19 @@ async def consume(query):
                     or surface_policy.check_browser_allowed(target["url"], sb.browser_mode)):
                 return stop
             if not value:
-                sb.application_question = (owner, activity.chat_turn.get(), mission, label, target, expires, remaining)
+                sb.application_question = (owner, activity.chat_turn.get(), mission, label, target, expires)
                 return "I couldn't match that to one option. " + _prompt(label, target)
             ok = await asyncio.wait_for(browser_approval._check(
                 sb, target["index"], target, field={"label": label, "value": value}), 6)
             if not ok:
                 return stop
+            if ok.get("invalidNumber"):
+                sb.application_question = (owner, activity.chat_turn.get(), mission, label, target, expires)
+                limits = (f' from {ok["min"]} to {ok["max"]}' if ok.get("min") and ok.get("max") else "")
+                return f'The field “{label}” needs a valid number{limits}. What number should I use?'
         except Exception:
             return stop
-        followup = await stage(sb, mission, remaining, target) or "Please review it."
+        followup = await stage(sb, mission, ok["questions"], target) or "Please review it."
         message = f"I filled “{label}” in the same draft. {followup} Nothing was submitted."
         mission.update(final_answer=message)
         return message

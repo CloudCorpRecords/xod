@@ -8,7 +8,9 @@ When XOD asks for a missing text field, answer in the same chat within ten minut
 
 For a standard single-choice dropdown, reply with the visible option, such as “Nights”. XOD ignores capitalization and checks the option list again before selecting. If a quoted answer such as `Use "Weekend"` is unavailable, XOD leaves the dropdown blank and lets you correct it. It can also use an exact preference such as “My preferred work arrangement is hybrid.” from a prior chat when requested. This applies to preferred schedule, work arrangement, and employment type. Conflicting preferences require your answer.
 
-The current draft needs to stay open and unchanged. XOD checks the original browser tab, document, field, and form before writing. Another browser mission or an app restart ends the handoff. If the page replaces a control or changes the form, review it directly. The follow-up only handles ordinary labeled text inputs, text areas, and blank native single-choice dropdowns. Review custom menus, grouped choices, file uploads, and other unsupported controls yourself. This path never clicks Submit. Websites can still autosave entries.
+XOD checks the same form again after each answer. If “Nights” reveals “How many nights per week?”, reply with a number. XOD checks the field’s range and step before entering it. A rejected number leaves the field blank for correction. XOD waits at least half a second for dependent fields to appear and stops if the form keeps changing for over 2.4 seconds. It can miss later updates.
+
+Keep the draft open and unchanged while XOD waits for your reply. XOD checks the original browser tab, document, field, and form before writing. Another browser mission or an app restart ends the handoff. If the page replaces a control or changes the form, review it directly. The follow-up only handles ordinary labeled text inputs, numbers, text areas, and blank native single-choice dropdowns. Review custom menus, grouped choices, file uploads, and other unsupported controls yourself. This path never clicks Submit. Websites can still autosave entries.
 
 ## Reproduce in a temporary profile
 
@@ -19,9 +21,11 @@ python tests/smoke/run_job_context.py --chat --reply --multi
 python tests/smoke/run_job_context.py --chat --reply --change
 python tests/smoke/run_job_context.py --chat --reply --multi --select --preference
 python tests/smoke/run_job_context.py --chat --reply --multi --select --swap
+python tests/smoke/run_job_context.py --chat --reply --multi --select --preference --dynamic
+python tests/smoke/run_job_context.py --chat --reply --multi --select --preference --reset
 python tests/smoke/run_bound_submit.py
 ```
 
-The first two runs use a scripted model and a synthetic loopback application. The first checks six fields across three chat turns. The second replaces a field with a visually identical copy and expects the write to stop. The third checks a remembered work arrangement and a corrected schedule choice across eight fields. The fourth changes the hidden value of an option while preserving its wording. The last script tests separate confirmation handling on a local fixture.
+The first two runs use a scripted model and a synthetic loopback application. The first checks six fields across three chat turns. The second replaces a field with a visually identical copy and expects the write to stop. The third checks a remembered work arrangement and a corrected schedule choice across eight fields. The fourth changes the hidden value of an option while preserving its wording. The fifth replaces a question and exercises numeric correction. The sixth changes an already filled email during the page update. The last script tests separate confirmation handling on a local fixture.
 
 For live inference, add `--fireworks` to the first command with Fireworks configured (uses API credits), or pass `--underkeel PATH_TO_CPU_BINARY` with a local model available. The form and applicant records remain synthetic.

@@ -59,7 +59,23 @@ class Form(BaseHTTPRequestHandler):
         <option value="">Select one</option><option value="D">Days</option>
         <option value="N">Nights</option><option disabled value="X">Weekend</option>
         </select></label>""" if "--select" in sys.argv else b"")
-        + b'<button type="submit">Submit application</button></form>')
+        + b'<button type="submit">Submit application</button></form>'
+        + (b"""<script>
+        const shift = document.querySelector('[name=shift]');
+        shift.addEventListener('change', () => setTimeout(() => {
+          document.querySelector('#old').remove();
+          const next = document.createElement('label');
+          next.textContent = 'How many nights per week?';
+          next.innerHTML += '<input type="number" min="1" max="7" name="frequency">';
+          shift.form.append(next);
+        }, 260));
+        shift.form.insertAdjacentHTML('beforeend','<label id="old">Daytime availability<input></label>');
+        </script>""" if "--dynamic" in sys.argv else b"")
+        + (b"""<script>
+        document.querySelector('[name=shift]').addEventListener('change', () => setTimeout(() => {
+          document.querySelector('[name=email]').value='changed@example.test';
+        }, 210));
+        </script>""" if "--reset" in sys.argv else b""))
 
     def do_POST(self):
         posts.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
@@ -183,8 +199,21 @@ async def run():
                         retry = await reply('Use "Weekend"')
                         assert "match that" in retry.text, retry.text[-500:]
                         if "--swap" in sys.argv:
-                            await sb.evaluate_js("document.querySelector('select').options[2].value='different'")
+                            await sb.evaluate_js("document.querySelector('[name=shift]').options[2].value='different'")
                         response = await reply("nights")
+                        if "--dynamic" in sys.argv:
+                            assert "How many nights per week?" in response.text, response.text[-650:]
+                            assert "Daytime availability" not in response.text
+                            if "--direct" not in sys.argv:
+                                invalid = await reply("10")
+                                assert "from 1 to 7" in invalid.text, invalid.text[-600:]
+                            response = await reply("3")
+                            assert "same draft" in response.text, response.text[-650:]
+                        if "--reset" in sys.argv:
+                            assert "original field" in response.text and sb.application_question is None
+                            assert not posts
+                            print("PASS earlier answer changed during conditional update, stopped")
+                            return
                     assert sb.application_question is None
                     assert await application_reply.consume(answer) is None
                     assert ("original field" if "--change" in sys.argv or "--swap" in sys.argv else "same draft") in response.text
@@ -204,6 +233,8 @@ async def run():
             expected = ["H"] if "--preference" in sys.argv else []
             expected.append("" if "--swap" in sys.argv else "N")
             assert [e.get("value") for e in elements if e["tag"] == "select"] == expected
+        if "--dynamic" in sys.argv:
+            assert values.pop() == "3"
         assert values == ["Riley Park", "riley@example.test", "Portland", "7", last], values
         assert len(decisions) == 1 and result["status"] == "needs_input" and not posts
         assert len(result["application_sources"]) == (5 if "--preference" in sys.argv else 4)
