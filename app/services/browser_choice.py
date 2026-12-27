@@ -54,18 +54,23 @@ def best_tabs(target, tabs, excluded=()):
     return top, [t for n, t in ranked if n == top and n]
 
 
-def clicked_tab(pages, before, origin, link):
-    """Correlate a popup by opener, or exact link for noopener anchors."""
+def popup_matches(pages, before, origin, link):
+    """Keep ambiguity distinct from a click that opened no related tab."""
     if not origin or origin not in before:
-        return None
+        return []
     candidates = [t for t in pages if t.get("type") == "page" and t.get("id")
                   and t["id"] not in before and t.get("openerId") in (None, "", origin)]
     if link and not link.endswith("..."):
         exact = [t for t in candidates if score((link, False), t.get("url")) == 2]
         if exact:
-            return exact[0] if len(exact) == 1 else None
-    children = [t for t in candidates if t.get("openerId") == origin]
-    return children[0] if len(children) == 1 else None
+            return exact
+    return [t for t in candidates if t.get("openerId") == origin]
+
+
+def clicked_tab(pages, before, origin, link):
+    """Correlate a popup by opener, or exact link for noopener anchors."""
+    matches = popup_matches(pages, before, origin, link)
+    return matches[0] if len(matches) == 1 else None
 
 
 def mailbox_target(goal):

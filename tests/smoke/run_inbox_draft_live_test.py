@@ -22,6 +22,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+REPLACED = "--changed-tab-url" in sys.argv
+LATE_TAB = "--late-duplicate-tab" in sys.argv
+DUPLICATE = LATE_TAB or "--duplicate-tab" in sys.argv
+SLOW = "--slow-tab" in sys.argv
 ROWS = "--rows" in sys.argv
 LATE = "--late-change" in sys.argv
 SWAP = "--swap-account" in sys.argv
@@ -96,6 +100,9 @@ class Inbox(BaseHTTPRequestHandler):
         if ROWS and u.path == "/":
             body = f'<title>Inbox</title><header><button aria-label="Account: {account}@example.test">Me</button></header>'
         if u.path == "/draft":
+            if SLOW:
+                import time
+                time.sleep(2.8)
             body += '<h1>Transit survey</h1><form action="/sent"><label>Reference code <input required id="ref"></label>'
             if EXPENSES:
                 body += (f'<p>Fare ${FARE}.50 + Fee $8.25 - Credit $4.00</p>'
@@ -351,6 +358,32 @@ async def run():
                             await sb.evaluate_js("document.querySelector('#ref').value='MANUAL'")
                         yield event
                 browser_export.deliver = change_before_write
+            extra_tabs = []
+            if LATE_TAB or REPLACED:
+                manage = sb.manage_tabs
+                async def during_switch(action, *args, **kwargs):
+                    result = await manage(action, *args, **kwargs)
+                    if action == "switch" and sb.current_url == base + "/draft" and not extra_tabs:
+                        if REPLACED:
+                            await sb.evaluate_js("history.replaceState({}, '', '/draft?different=1')")
+                            return result
+                        extra = json.loads(await sb._devtools(
+                            f"http://127.0.0.1:{sb.active_port()}/json/new?{base}/draft", 3.0, "PUT"))
+                        extra_tabs.append(extra["id"])
+                    return result
+                sb.manage_tabs = during_switch
+            elif DUPLICATE or SLOW:
+                original_interact = sb.interact_by_index
+                async def concurrent_tab(*args, **kwargs):
+                    in_message = sb.current_url == base + "/message"
+                    result = await original_interact(*args, **kwargs)
+                    if in_message and result.get("success") and not extra_tabs:
+                        path = "/draft" if DUPLICATE else "/unrelated"
+                        extra = json.loads(await sb._devtools(
+                            f"http://127.0.0.1:{sb.active_port()}/json/new?{base}{path}", 3.0, "PUT"))
+                        extra_tabs.append(extra["id"])
+                    return result
+                sb.interact_by_index = concurrent_tab
             sb.navigate = fixture
             researcher.execute_tool = scoped
             query = f"Open {base}/ in the browser. {goal} Save the filled fields as {output.name}."
@@ -398,6 +431,31 @@ async def run():
             rec = sb.latest_mission or {}
             outcome, = [e["data"]["status"] for e in events
                         if e["type"] == "tool_result" and e["name"] == "browser_run_mission"]
+            if REPLACED:
+                assert outcome == "needs_input" and "linked tab changed" in answer
+                assert not calls and not output.exists() and sb.claimed_tab_id is None
+                assert (await sb.evaluate_js("location.search"))["result"] == "?different=1"
+                assert (await sb.evaluate_js("document.querySelector('#ref').value"))["result"] == ""
+                assert Inbox.hits.count("/draft") == 1 and not any(p.startswith("/sent") for p in Inbox.hits)
+                print("PASS changed URL on the same tab stopped before typing, submitting or exporting")
+                return
+            if DUPLICATE or SLOW:
+                pages = (await sb.manage_tabs("list"))["tabs"]
+                print("Concurrent tabs", [p["url"] for p in pages], Inbox.hits, flush=True)
+                assert len(extra_tabs) == 1 and extra_tabs[0] in {p["id"] for p in pages}
+                assert not any(p.startswith("/sent") for p in Inbox.hits)
+                if DUPLICATE:
+                    assert Inbox.hits.count("/draft") == 2 and outcome == "needs_input", (Inbox.hits, outcome)
+                    assert not calls and not output.exists() and sb.claimed_tab_id is None
+                    assert sb.current_url == base + ("/draft" if LATE_TAB else "/message")
+                    assert sb.active_tab_id not in extra_tabs
+                    assert not any(s["action"] == "type" and s["url"] == base+"/draft" for s in rec["steps"])
+                    assert "matching tabs" in answer
+                    print("PASS duplicate matching tabs stopped without repeating click, typing or saving")
+                    return
+                assert Inbox.hits.count("/draft") == 1 and sb.active_tab_id not in extra_tabs
+                assert sb.current_url == base + "/draft"
+                print("PASS one delayed survey opened, unrelated tab left alone")
             if STOP:
                 assert len(failures) == 3 and not local_calls and not calls and not output.exists()
                 assert rec["status"] == "needs_input" and sb.claimed_tab_id is None

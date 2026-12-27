@@ -6352,19 +6352,41 @@ class BrowserSandboxService:
 
             # Other people and workers can open tabs during this click.
             if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:
-                from app.services.browser_choice import clicked_tab
+                from app.services.browser_choice import popup_matches
                 href = (element or {}).get("href")
                 link = urllib.parse.urljoin(url_before, href) if href else ""
                 listed = await self.manage_tabs("list")
-                popup = clicked_tab(listed.get("tabs", []), tabs_before, origin_tab, link)
-                if popup and self.active_tab_id == origin_tab:
+                matches = popup_matches(listed.get("tabs", []), tabs_before, origin_tab, link)
+                ambiguous = "I found multiple matching tabs. I stopped without repeating the click or entering anything in those tabs."
+                changed_tab = "The linked tab changed or disappeared. I stopped before repeating the click."
+                if len(matches) > 1:
+                    record(action, False, ambiguous, index)
+                    return await finish("needs_input", ambiguous)
+                if matches:
+                    popup = matches[0]
+                    if self.active_tab_id != origin_tab or not popup.get("url"):
+                        record(action, False, changed_tab, index)
+                        return await finish("needs_input", changed_tab)
                     blocked = _sp.check_browser_allowed(popup["url"], self.browser_mode)
                     if blocked:
                         return await finish("blocked", blocked)
                     switched = await self.manage_tabs("switch", target_id=popup["id"])
                     if not switched.get("success") or self.active_tab_id != popup["id"]:
-                        return await finish("needs_input", "The linked tab disappeared. I stopped before repeating the click.")
+                        record(action, False, changed_tab, index)
+                        return await finish("needs_input", changed_tab)
                     await self._wait_for_page_ready()
+                    # A second popup or a target replacement can arrive while
+                    # the first tab is loading. Check live browser metadata again.
+                    after = await self.manage_tabs("list")
+                    current = popup_matches(after.get("tabs", []), tabs_before, origin_tab, link)
+                    if (len(current) != 1 or current[0]["id"] != popup["id"]
+                            or self.active_tab_id != popup["id"]
+                            or (mission_claimed and self.claimed_tab_id != popup["id"])
+                            or current[0].get("url") != popup.get("url")):
+                        reason = ambiguous if len(current) > 1 else changed_tab
+                        record(action, False, reason, index)
+                        return await finish("needs_input", reason)
+                    self.current_url = current[0]["url"]
                     blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
                     if blocked:
                         return await finish("blocked", blocked)

@@ -105,6 +105,12 @@ async def checks():
         assert bc.clicked_tab(pages, ["src"], "src", link) == good
     assert not bc.clicked_tab([other], ["src"], "src", "")
     assert not bc.clicked_tab([good, page(link, "second")], ["src"], "src", link)
+    twin = page(link, "second")
+    assert bc.popup_matches([good, twin, other], ["src"], "src", link) == [good, twin]
+    assert bc.popup_matches([good, twin], ["src", "second"], "src", link) == [good]
+    assert not bc.popup_matches([other], ["src"], "src", link)
+    assert len(bc.popup_matches([dict(good, openerId="src"), dict(twin, openerId="src")],
+                                ["src"], "src", "")) == 2
     assert not bc.clicked_tab([good], [], "src", link)
     assert not bc.clicked_tab([dict(good, openerId="unrelated")], ["src"], "src", link)
     assert not bc.mailbox_target("Find the Gmail API documentation")
