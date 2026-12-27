@@ -1162,6 +1162,13 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     usage_log.purpose.set("worker")          # the Usage tab: these calls are the worker's
     yield {"type": "status", "content": "Working on it…"}
 
+    export = readbacks = None
+    if (kind == "computer" and not log and not decision.get("resume") and not decision.get("extra")
+            and not parallel and _folder_transfer(query) and {"computer_read_file", "computer_write_file"} <= allowed):
+        from app.agent.record_export import PendingReads, plan
+        export = plan(query)
+        if not export and re.search(r"\b(?:reopen|read back|double-check|verify)\b", query, re.I):
+            readbacks = PendingReads(query)
     step_limit = run.cfg["max_steps"] - run.state["steps"] if run else MAX_STEPS
     for step in range(max(0, step_limit)):
         if run:
@@ -1181,6 +1188,36 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         planned_reads = False
         current_reads = summarize_reads
         offered = tools
+        if readbacks and readbacks.error:
+            left = readbacks.error
+            answer = "Verification failed. " + left
+            verdict = {"done": False, "missing": left, "proof": ""}
+            yield {"type": "tool_call", "name": "xod_self_check", "id": "readback_check", "args": {}}
+            yield {"type": "tool_result", "name": "xod_self_check", "id": "readback_check", "data": verdict,
+                   "summary": left}
+            break
+        if readbacks and readbacks.pending:
+            calls = readbacks.calls(step)
+        if export:
+            if export.sources and not export.body and not export.error:
+                await export.prepare(query, llm_service.chat_completion)
+                if run:
+                    run.check()
+            if export.error or export.verified:
+                proof = f"Read {len(export.sources)} inputs, wrote and reopened {export.output}. All fields matched."
+                answer = export.error or json.loads(export.body)[export.report]
+                verdict = {"done": export.verified, "proof": proof if export.verified else "",
+                           "missing": export.error, "needs_person": False}
+                if export.verified:
+                    verdict = _completion_gate(goal, log, answer, verdict, kind)
+                if not verdict.get("done"):
+                    left = verdict["missing"]
+                    answer = "Export incomplete. " + left
+                yield {"type": "tool_call", "name": "xod_self_check", "id": "export_check", "args": {}}
+                yield {"type": "tool_result", "name": "xod_self_check", "id": "export_check", "data": verdict,
+                       "summary": verdict.get("proof") or left}
+                break
+            calls = export.calls(step)
         if summarize_reads:
             offered = None
             call_msgs = [
@@ -1417,6 +1454,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                     res = {"success": False, "error": f"{name} failed: {e}"}
                 yield {"type": "tool_result", "name": name, "id": cid, "summary": _summary(name, res), "data": res}
                 decisive_hits.append((name, res))
+            if export and not (isinstance(res, dict) and res.get("needs_approval")):
+                export.observe(name, args["filepath"], res)
+            if readbacks and not (isinstance(res, dict) and res.get("needs_approval")):
+                readbacks.observe(name, args, res)
             out = _out(res)
             page = _is_page(res)
             log.append({"name": name, "args": args, "fp": _fp(name, args), "failed": _failed(res),
@@ -1427,6 +1468,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                           "content": _tool_content(res, max_tool_body)})
             if isinstance(res, dict) and res.get("needs_approval"):
                 held = res
+                break
+            if readbacks and readbacks.error:
                 break
         for tc in all_turn_calls:
             tid = tc.get("id")

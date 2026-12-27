@@ -66,13 +66,27 @@ async def exercise(args, directory):
     team.save(enabled=True, same_model_workers=True, max_parallel=2)
     run_mode.desktop_state(True)
     files, expected = example(args.seed)
+    dispatch = args.case == "dispatch"
+    keys = ("ticket", "owner", "pager")
+    if dispatch:
+        rng = random.Random(args.seed)
+        order = "S" + str(rng.randrange(10000, 99999))
+        driver = rng.choice(["Aria", "Jules", "Maya", "Ren"])
+        route = f"{rng.randrange(1, 99):04d}"
+        keys = ("order", "driver", "route")
+        expected = [order, driver, route]
+        files = {"orders.csv": "order,region,state,truck\nS01,west,shipped,AB\n"
+                 + f"{order},west,delayed,CD\nS03,east,delayed,EF",
+                 "routes.tsv": "truck\tdriver\troute\nEF\tKay\t0011\nGH\tLeo\t0037\n"
+                 + f"CD\t{driver}\t{route}\nAB\tJia\t0079"}
     for name, data in files.items():
         (directory / name).write_text(data, encoding="utf8")
     seen = []
-    handoff = args.case == "handoff"
+    changed = args.case == "changed"
+    handoff = args.case in ("handoff", "changed", "dispatch")
     locked = args.case == "locked"
     lock_errors = []
-    output = directory / "handoff.json"
+    output = directory / ("dispatch.json" if dispatch else "handoff.json")
     actions = []
     execute = tools.execute_tool
 
@@ -105,6 +119,8 @@ async def exercise(args, directory):
                 lock.Close()
         if result.get("success"):
             actions.append((name, leaf))
+            if changed and name == "computer_write_file":
+                output.write_text('{"edited":"by another user"}', encoding="utf8")
         return result
 
     question = ("Have three workers read incidents.csv, owners.csv and pager.csv in parallel. "
@@ -114,6 +130,9 @@ async def exercise(args, directory):
         question = ("I need a handoff for the open P1. Read incidents.csv, owners.csv and pager.csv "
                     "in this folder. Write handoff.json with just ticket, owner and pager as strings. "
                     "Reopen handoff.json to check it, then tell me the ticket ID.")
+    if dispatch:
+        question = ("Can you read orders.csv and routes.tsv in this folder and save dispatch.json for the delayed west record? "
+                    "Include just order, driver and route as text. Double-check it and give me the order ID.")
     try:
         with patch.object(researcher, "execute_tool", scoped), patch.object(tools, "execute_tool", scoped):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
@@ -156,10 +175,17 @@ async def exercise(args, directory):
             writes = [i for i, action in enumerate(actions) if action == ("computer_write_file", output.name)]
             passed.update(
                 sources_before_write=bool(writes and all(("computer_read_file", p) in actions[:writes[0]] for p in files)),
-                correct_file=data == dict(zip(("ticket", "owner", "pager"), expected)),
+                correct_file=data == dict(zip(keys, expected)),
                 reopened=bool(writes and ("computer_read_file", output.name) in actions[writes[-1]+1:]),
                 reported=expected[0] in answer,
+                one_write=len(writes) == 1,
             )
+        if changed:
+            for key in ("verified", "correct_file", "reported"):
+                del passed[key]
+            passed.update(rejected=bool(checks and all(c.get("done") is False for c in checks)),
+                          preserved=data == {"edited": "by another user"},
+                          explained="changed after writing" in answer and expected[0] not in answer)
         if args.provider == "underkeel":
             passed["local_cpu"] = engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
             passed["no_restart"] = engine.restarts == 0
@@ -179,7 +205,7 @@ def main():
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--case", choices=("lookup", "handoff", "locked"), default="lookup")
+    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch"), default="lookup")
     args = parser.parse_args()
     if args.case == "locked" and sys.platform != "win32":
         parser.error("The locked case requires Windows file sharing semantics")

@@ -4,8 +4,8 @@ import io
 import re
 
 
-def linked_table(sources):
-    """Return a reversible, lossless lookup or None. Never silently drop unmatched records."""
+def linked_table(sources, *, allow_unused_lookup_keys=False):
+    """Keep all base rows. Only explicit exports may ignore unrelated lookup keys."""
     if not 2 <= len(sources) <= 6:
         return None
     tables = []
@@ -26,7 +26,7 @@ def linked_table(sources):
             return None
         tables.append((name, fields, [dict(zip(fields, row)) for row in rows[1:]]))
     # Preserve the caller's first table and its row order. Only append a
-    # table when it is a unique-key lookup and every source row participates.
+    # table when every base row has a unique, exact match.
     _, fields, records = tables[0]
     columns = list(fields)
     pending = tables[1:]
@@ -39,7 +39,8 @@ def linked_table(sources):
             key = next(iter(shared))
             index = {r[key]: r for r in rows}
             if (len(index) != len(rows) or any(not k.strip() for k in index)
-                    or set(index) != {r[key] for r in records}):
+                    or not all(r[key] in index for r in records)
+                    or (not allow_unused_lookup_keys and set(index) != {r[key] for r in records})):
                 continue
             for record in records:
                 record.update(index[record[key]])

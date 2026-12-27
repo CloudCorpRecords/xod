@@ -137,6 +137,62 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Successfully read east.txt", answer)
         self.assertIn('"waiting": true', answer)
 
+    async def test_model_write_is_reopened_before_model_can_claim_completion(self):
+        workspace = profile / "generic-transfer"
+        workspace.mkdir(exist_ok=True)
+        (workspace / "note.txt").write_text("blue")
+        run_mode.desktop_state(True)
+        self.addCleanup(run_mode.desktop_state, False)
+        ready = dict(os="fixture", shell="fixture", home=str(profile), languages=[], online=False,
+                     free_gb=100, admin=False, notes=[], blockers=[])
+        ready["package managers"] = []
+        seen, prompts = [], []
+
+        async def scoped(name, arguments, active_workspace_path=None):
+            seen.append((name, arguments["filepath"]))
+            result = await tools.execute_tool(name, arguments, active_workspace_path=active_workspace_path)
+            if name == "computer_write_file" and result.get("success"):
+                (workspace / "summary.md").write_text("human edit")
+            return result
+
+        async def model(**kwargs):
+            prompts.append(1)
+            if len(prompts) == 1:
+                calls = [{"type": "function", "id": "r", "function": {"name": "computer_read_file",
+                          "arguments": json.dumps({"filepath": "note.txt"})}},
+                         {"type": "function", "id": "w", "function": {"name": "computer_write_file",
+                          "arguments": json.dumps({"filepath": "summary.md", "content": "BLUE"})}}]
+                yield dict(type="deliberation_complete", content="", tool_calls=calls)
+            else:
+                yield dict(type="deliberation_complete", content="Success!")
+
+        query = "Read note.txt in this folder and write summary.md in uppercase. Reopen it to verify."
+        with (patch.object(settings, "fixed_inference", True), patch.object(settings, "inference_paused", False),
+              patch.object(researcher, "execute_tool", scoped), patch.object(worker, "readiness", AsyncMock(return_value=ready)),
+              patch.object(llm_service, "deliberate_stream", model),
+              patch.object(llm_service, "chat_completion", AsyncMock(return_value={"content": '{"done":true}'}))):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
+                                                               "active_workspace_path": str(workspace)})
+        events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+        answer = "".join(e["content"] for e in events if e["type"] == "content")
+        self.assertIn("changed after writing", answer)
+        self.assertNotIn("Success!", answer)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(seen, [("computer_read_file", "note.txt"), ("computer_write_file", "summary.md"),
+                                ("computer_read_file", "summary.md")])
+        self.assertEqual((workspace / "summary.md").read_text(), "human edit")
+
+    async def test_create_only_refuses_existing_workspace_file(self):
+        workspace = profile / "no-overwrite"
+        workspace.mkdir(exist_ok=True)
+        (workspace / "existing.json").write_text("keep me")
+        result = await tools.execute_tool("computer_write_file", {"filepath": "existing.json",
+                                          "content": "replacement", "create_only": True},
+                                          active_workspace_path=str(workspace))
+        self.assertFalse(result["success"])
+        self.assertEqual((workspace / "existing.json").read_text(), "keep me")
+
     async def test_selected_workspace_and_saved_response(self):
         workspace = profile / "project"
         workspace.mkdir(exist_ok=True)

@@ -1527,7 +1527,7 @@ class SystemControlService:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
-    def write_file(self, filepath: str, content: str, create_dirs: bool = True) -> Dict[str, Any]:
+    def write_file(self, filepath: str, content: str, create_dirs: bool = True, *, create_only: bool = False) -> Dict[str, Any]:
         """
         Creates or overwrites a file on the host computer.
         Automatically creates missing parent directories and verifies the write landed on disk.
@@ -1537,7 +1537,10 @@ class SystemControlService:
             why = self._unsafe_target(filepath, destructive=False)
             if why:
                 return {"success": False, "refused": True, "error": why}
-            p = Path(os.path.expanduser(filepath)).resolve()
+            target = Path(os.path.expanduser(filepath))
+            if create_only and os.path.lexists(target):
+                return {"success": False, "error": "The destination already exists. It was not overwritten."}
+            p = target.parent.resolve() / target.name if create_only else target.resolve()
             if p.is_dir():
                 return {"success": False, "error": f"{p} is a folder, not a file: give the file's name inside it."}
 
@@ -1553,7 +1556,7 @@ class SystemControlService:
 
             expected_bytes = content.encode("utf-8")
             expected_sha = hashlib.sha256(expected_bytes).hexdigest()
-            with open(p, "wb") as f:
+            with open(p, "xb" if create_only else "wb") as f:
                 f.write(expected_bytes)
                 f.flush()
                 os.fsync(f.fileno())

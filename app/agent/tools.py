@@ -5519,6 +5519,8 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
                 return {"success": False, "error": f"{parent} is a file, not a folder, so nothing can go inside it"
                         + (" (it's empty: probably made by mistake; delete it or pick another folder name)." if size == 0 else
                            ". Pick another folder.")}
+            if arguments.get("create_only") is True:
+                return system_control_service.write_file(filepath=filepath, content=content, create_only=True)
             return system_control_service.write_file(filepath=filepath, content=content)
 
         elif name == "computer_edit_file":
