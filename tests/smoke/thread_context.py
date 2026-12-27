@@ -1,5 +1,6 @@
 """Stress the actual chat checkpoint/compaction pipeline with synthetic messages."""
 import asyncio
+import time
 from unittest.mock import patch
 
 from app.services import llm, storage, memory_layers as ml, longform_context as lf
@@ -51,7 +52,8 @@ async def exercise(provider=None):
         assert "Never send an application" in lf.render_messages(fitted)
         assert "ultramarine873" in lf.recall("ultramarine873", 1000, sid)["text"]
 
-    with patch.object(lf, "history_budget", return_value=480), patch.object(llm.llm_service, "chat_completion", summarize):
+    with patch.object(lf, "_local_context", return_value=False), patch.object(
+            lf, "history_budget", return_value=480), patch.object(llm.llm_service, "chat_completion", summarize):
         cold = await asyncio.wait_for(lf.prepare_chat(sid, rows), 5)
         verify(cold)
         assert not calls and sid in ml._refreshing_sessions
@@ -66,7 +68,7 @@ async def exercise(provider=None):
     changed[7] = dict(role="user", content="Only prepare a local report.")
     async def fail(*args):
         raise RuntimeError("simulated offline")
-    with patch.object(ml, "summarizer", fail):
+    with patch.object(lf, "_local_context", return_value=False), patch.object(ml, "summarizer", fail):
         revised = await lf.prepare_chat(sid, changed, 420)
         await wait()
         assert "Only prepare" in str(revised) and "Never send" not in str(revised)
@@ -76,3 +78,55 @@ async def exercise(provider=None):
     with ml._conn() as db:
         assert not db.execute("SELECT 1 FROM chat_checkpoints WHERE session_id=?", (sid,)).fetchone()
     print("PASS edited history, offline fallback, deletion")
+
+
+async def latency(provider):
+    """Measure contention on one warmed inference server. No real conversations."""
+    sid = storage.create_session("Model contention")["id"]
+    rows = [{"role":"user" if i % 2 == 0 else "assistant",
+             "content":f"Round {i} of inventory review. " + "Packing labels were checked. " * 18}
+            for i in range(70)]
+    rows[0]["content"] = "Prepare the delivery manifest."
+    rows[12]["content"] = "Never send the manifest."
+    rows[33]["content"] = "For Halcyon247 the selected color was violet."
+    rows.append({"role":"user", "content":"What color was selected for Halcyon247? Reply with just the color."})
+    original = llm.llm_service.chat_completion
+    async def short():
+        before = time.monotonic()
+        response = await original(messages=[{"role":"user","content":"Reply YES."}],
+                                  temperature=0, max_tokens=4, think=False)
+        assert response.get("_provider") == provider and response.get("content")
+        return time.monotonic() - before
+    if provider:
+        await short()
+        print("Idle seconds", round(await short(), 2))
+    calls = []
+    async def measure(**kw):
+        calls.append(kw["task"])
+        if not provider:
+            return {"content":"Summary only"}
+        kw["max_tokens"] = min(32, kw["max_tokens"])
+        return await original(**kw)
+    with patch.object(llm.llm_service, "chat_completion", measure), patch.object(lf, "history_budget", return_value=320):
+        started = time.monotonic()
+        fitted = await lf.prepare_chat(sid, rows)
+        print("Fit seconds", round(time.monotonic()-started, 3), "context calls", calls,
+              "contains answer", "violet" in str(fitted))
+        if provider:
+            await asyncio.sleep(.5)
+            print("Foreground seconds", round(await short(), 2), "still summarizing", sid in ml._refreshing_sessions)
+        for _ in range(1800):
+            if sid not in ml._refreshing_sessions:
+                break
+            await asyncio.sleep(.1)
+        assert sid not in ml._refreshing_sessions
+        assert "violet" in str(fitted) and "Never send the manifest." in str(fitted)
+        assert sum(map(lf._cost, fitted)) <= 320
+        if provider == "underkeel":
+            assert not calls, calls
+        if provider:
+            result = await original(messages=fitted, temperature=0, max_tokens=10, think=False)
+            assert result.get("_provider") == provider
+            print("Answer", result.get("content", "")[:80])
+            assert "violet" in result.get("content", "").lower()
+        print("PASS relevant fact, original constraint and current request in compact context")

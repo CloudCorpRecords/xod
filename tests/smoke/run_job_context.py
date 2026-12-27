@@ -103,9 +103,12 @@ async def run():
         capabilities._chat_model = AsyncMock(return_value={"model":"scripted", "server":"test", "tools":True})
 
     if "--context" in sys.argv:
-        from thread_context import exercise
+        from thread_context import exercise, latency
         try:
-            await exercise("underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            if "--latency" in sys.argv or LOCAL:
+                await latency("underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            else:
+                await exercise("underkeel" if LOCAL else "fireworks" if CLOUD else None)
         finally:
             if LOCAL and engine.ours_running():
                 await engine.stop()

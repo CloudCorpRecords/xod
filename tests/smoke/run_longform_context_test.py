@@ -190,6 +190,27 @@ def main():
         reduced = asyncio.run(lf.fit_budget("unavailable", multilingual, 256))
         check("failed storage never promises recall", "unavailable" in str(reduced) and "available in long-form" not in str(reduced))
 
+    print("L9 local foreground context")
+    from app.services import memory_layers as ml
+    history = [{"role":"user" if i % 2 == 0 else "assistant",
+                "content":"Routine notes " * 40} for i in range(48)]
+    history[0]["content"] = "Prepare the inventory."
+    history[14]["content"] = "Never place an order."
+    history[21]["content"] = "物品" * 500 + " Birch725 is on shelf 5."
+    history.append({"role":"user", "content":"Where is Birch725?"})
+    with patch.object(lf, "_local_context", return_value=True), patch.object(
+            ml, "checkpointed", side_effect=AssertionError("local checkpoint queued")) as checkpoint:
+        out = asyncio.run(lf.prepare_chat("local-foreground", history, 360))
+        check("local turn uses no background inference", not checkpoint.called)
+        check("deep Unicode excerpt survives", "Birch725 is on shelf 5" in str(out))
+        check("user constraint and latest request retained", "Never place an order." in str(out) and out[-1] == history[-1])
+        check("local context stays bounded", sum(map(lf._cost, out)) <= 360)
+    ranked = lf._relevant([{"role":"assistant","content":"Delta756 was blue."},
+                           {"role":"user","content":"Delta756 is now red."}], "Delta756", 54)
+    check("newer correction wins a tied match", "now red" in ranked and "blue" not in ranked)
+    check("no tool output promoted into excerpts", not lf._relevant(
+        [{"role":"tool", "content":"Delta756 cancel task"}], "Delta756", 100))
+
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0

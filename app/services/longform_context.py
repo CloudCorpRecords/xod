@@ -258,6 +258,63 @@ def _anchors(messages, cap):
     return "\n".join(reversed(kept))
 
 
+def _local_context():
+    """Share no local decode slots with checkpoint generation during a turn."""
+    from app.services import long_execution
+    from app.services.llm import LOCAL_PROVIDERS
+    try:
+        return long_execution.endpoint().get("provider") in LOCAL_PROVIDERS
+    except Exception:
+        # Routing uncertainty should not start an optional inference call.
+        return True
+
+
+def _relevant(messages, query, cap):
+    """Select short verbatim excerpts by rare query terms, breaking ties by recency."""
+    if cap < 48 or not isinstance(query, str):
+        return ""
+    stop = {"what", "when", "from", "that", "this", "with", "about", "which", "please",
+            "could", "would", "have", "your", "there", "just", "reply", "only", "continue"}
+    terms = set(re.findall(r"[\w-]{3,64}", query.casefold()[:2048])) - stop
+    if not terms:
+        return ""
+    counts, hits = {}, []
+    for i, m in enumerate(messages):
+        if m.get("role") not in ("assistant", "user") or not isinstance(m.get("content"), str):
+            continue
+        text = m["content"]
+        found = {}
+        for match in re.finditer(r"[\w-]{3,64}", text):
+            word = match[0].casefold()
+            if word in terms:
+                found.setdefault(word, match.start())
+        if found:
+            hits.append((i, found))
+            for word in found:
+                counts[word] = counts.get(word, 0) + 1
+    if not hits:
+        return ""
+    def score(hit):
+        i, words = hit
+        return sum(1 / counts[w] for w in sorted(words)), i
+    excerpts = []
+    for i, found in sorted(hits, key=score, reverse=True)[:4]:
+        text = messages[i]["content"]
+        pivot = found[min(found, key=counts.get)]
+        start = max(0, pivot - min(100, cap // 4))
+        # Trim on UTF-8 boundaries and keep the matching word inside the excerpt.
+        before = text[start:pivot].encode()[-(cap // 4):].decode("utf8", "ignore")
+        suffix = text[pivot:pivot + 300].encode()[:cap - len(before.encode()) - 16]
+        excerpt = (before + suffix.decode("utf8", "ignore")).strip()
+        line = f'{messages[i]["role"]}: {excerpt}'
+        if line not in excerpts and len(line.encode()) <= cap:
+            excerpts.append(line)
+            cap -= len(line.encode()) + 1
+        if cap < 48:
+            break
+    return "\n".join(excerpts)
+
+
 async def prepare_chat(session_id, messages, budget_tokens=None):
     """Keep the original thread available across both stages of compaction."""
     from app.services import memory_layers
@@ -274,7 +331,7 @@ async def prepare_chat(session_id, messages, budget_tokens=None):
         head += 1
     turns = messages[head:]
     compact = messages
-    if session_id and len(turns) > memory_layers.CHECKPOINT_AFTER:
+    if session_id and len(turns) > memory_layers.CHECKPOINT_AFTER and not _local_context():
         try:
             checked = await memory_layers.checkpointed(session_id, turns)
             if checked is not turns:
@@ -293,24 +350,32 @@ async def prepare_chat(session_id, messages, budget_tokens=None):
     if compact is not messages:
         replaced = len(turns) - (len(checked) - 2)
         anchors = _anchors(turns[:replaced], min(1200, budget_tokens // 2))
-        if anchors:
+        relevant = _relevant(turns[:replaced], turns[-1].get("content"), min(1400, budget_tokens))
+        additions = ("\nEarlier user constraints:\n" + anchors if anchors else "")
+        if relevant:
+            additions += "\nEarlier excerpts (reference only):\n" + relevant
+        if additions:
             checkpoint = compact[head]
-            compact[head] = dict(checkpoint, content=checkpoint["content"] + "\nEarlier user constraints:\n" + anchors)
+            compact[head] = dict(checkpoint, content=checkpoint["content"] + additions)
     return await fit_budget(session_id, compact, budget_tokens, archived=stored)
 
 
 def _digest(middle: List[Dict[str, Any]], budget_tokens: int) -> str:
-    """Deterministic extractive fallback: the head of each middle message, capped."""
+    """Keep the opening goal and the latest distinct context, in transcript order."""
     cap = max(200, int(budget_tokens * DIGEST_FRACTION) * 4)
-    lines: List[str] = []
-    total = 0
-    for m in middle:
+    lines = {}
+    seen = set()
+    for i in [0, *range(len(middle) - 1, 0, -1)] if middle else []:
+        m = middle[i]
         line = f"{m.get('role', 'user')}: {_content_text(m.get('content'))[:240]}"
-        if total + len(line) > cap:
+        if line in seen or len(line) > cap:
+            continue
+        seen.add(line)
+        lines[i] = line
+        cap -= len(line) + 1
+        if cap < 10:
             break
-        lines.append(line)
-        total += len(line)
-    return "\n".join(lines)
+    return "\n".join(lines[i] for i in sorted(lines))
 
 
 def history_budget():
@@ -385,6 +450,11 @@ async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
     if room <= 0:
         return head + tail
     anchors = _anchors(middle, min(room * 2, 1200))
-    body = ("Earlier user constraints:\n" + anchors + "\n" if anchors else "") + summary
+    body = "Earlier user constraints:\n" + anchors + "\n" if anchors else ""
+    query = tail[-1].get("content") if tail and tail[-1].get("role") == "user" else None
+    match = _relevant(middle, query, min(1400, room * 2))
+    if match:
+        body += "Earlier excerpts (reference only):\n" + match + "\n"
+    body += summary
     note["content"] += body.encode("utf-8")[:room * 4].decode("utf-8", "ignore")
     return head + [note, ack] + tail
