@@ -5532,7 +5532,9 @@ class BrowserSandboxService:
         # Keep the original turn intact for interrupted-draft fingerprints.
         if export_fields is not None:
             from app.agent.browser_export import split
-            goal = split(goal)[0]
+            browser_part = split(goal)
+            if browser_part:
+                goal = browser_part[0]
 
         def engine_note(text: str) -> None:
             # The built-in model stopped answering and is being restarted (llm.py): say so on the task.

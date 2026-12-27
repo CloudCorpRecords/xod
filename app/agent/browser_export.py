@@ -17,6 +17,38 @@ _TAIL = re.compile(
 _FILE = re.compile(r"[A-Za-z0-9_][\w.-]{0,95}\.(?:json|csv)", re.I)
 
 
+_RESUME_TAIL = re.compile(
+    r"\s+(?:(?:and(?: then)?|then)\s+)?(?:save|write|export)\s+"
+    r"(?:(?:it|(?:the |my )?(?:(?:filled|draft|completed|form)(?: form)? )?"
+    r"(?:fields|values|answers))\s+)?(?:as|to|in|into)\s+(.*)\Z", re.I | re.S)
+
+
+def resume_destination(text):
+    """A fresh user turn may name a new file without modifying the pinned browser goal."""
+    from app.services.browser_draft import COMMAND
+    text = text.strip()
+    if not re.match(r"^(?:please )?(?:continue|resume|finish) ", text, re.I):
+        return None
+    match = _RESUME_TAIL.search(text)
+    if match and COMMAND.fullmatch(text[:match.start()].rstrip(" ,")):
+        return match[1].strip().removesuffix(".")
+    return None
+
+
+def confirmed_resume(text, turn, goal):
+    from app.services import activity, browser_draft, storage
+    current = activity.chat_turn.get()
+    previous = browser_draft.load()
+    if not current or current == turn or not previous or previous.get("turn") != turn or previous.get("goal") != goal:
+        return False
+    try:
+        message = storage.get_message(current)
+        return bool(message and message["role"] == "user" and message["session_id"] == browser_draft.owner()
+                    and message["content"].strip() == text.strip())
+    except Exception:
+        return False
+
+
 def split(goal):
     match = _TAIL.search(goal)
     if not match:

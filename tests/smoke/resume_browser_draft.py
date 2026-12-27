@@ -55,16 +55,45 @@ async def main():
 
     llm.llm_service.chat_completion = review
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_main.app), base_url="http://127.0.0.1:8000") as client:
-        response = await client.post("/api/chat", json={"session_id": payload["sid"],
-            "messages": [{"role": "user", "content": "continue my draft"}]})
-        response.raise_for_status()
+        async def send(query, folder=None):
+            response = await client.post("/api/chat", json={"session_id": payload["sid"],
+                "messages": [{"role":"user", "content":query}], "active_workspace_path":folder})
+            response.raise_for_status()
+            return response
+
+        if payload.get("resume_file"):
+            from app.services import browser_draft
+            folder = root / "project"
+            name = "Finish my draft and save it as answers.csv."
+            existing = folder / "existing.csv"
+            existing.write_text("keep")
+            preflight = [(name, None, "Choose a workspace"),
+                         (name.replace("answers", "../answers"), str(folder), "Choose a workspace"),
+                         (name.replace("answers", "existing"), str(folder), "already exists")]
+            if payload.get("original_file"):
+                preflight.append(("continue my draft", str(folder), "name a new file"))
+            for query, destination, reason in preflight:
+                refused = await send(query, destination)
+                assert reason in refused.text, refused.text[:350]
+                assert not used and sb.active_tab_id == payload["decoy"] and not sb.claimed_tab_id
+                assert existing.read_text() == "keep" and not (folder / "answers.csv").exists()
+            print("PASS blocked missing folder, traversal and collision before resuming", flush=True)
+            response = await send(name, str(folder))
+            assert "Saved and reopened answers.csv" in response.text, response.text[-950:]
+            assert browser_draft.load() is None
+            replay = await send(name.replace("answers", "again"), str(folder))
+            assert "verify a saved draft" in replay.text and not (folder / "again.csv").exists()
+            print("PASS consumed receipt cannot be replayed", flush=True)
+        else:
+            response = await send("continue my draft")
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
     answer = "".join(e["content"] for e in events if e["type"] == "content")
     rec = sb.latest_mission or {}
     print("Recovery process:", used, rec.get("status"), answer[:210], flush=True)
     assert rec.get("status") == "completed" and rec.get("draft_recovery") and "browser_draft_check" in used
     assert sb.claimed_tab_id is None and sb.active_tab_id != payload["decoy"]
-    assert answer and storage.get_session_messages(payload["sid"])[-1]["content"].strip() == answer.strip()
+    assert answer and any(m["role"] == "assistant" and m["content"].strip() == answer.strip()
+                          for m in storage.get_session_messages(payload["sid"]))
     (root / "recovered.json").write_text(json.dumps(dict(
         status=rec["status"], final_answer=rec["final_answer"], tab=sb.active_tab_id,
         steps=[{key: step.get(key) for key in ("action", "status", "verified", "recovered") if key in step}

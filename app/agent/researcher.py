@@ -2744,9 +2744,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         query = (user_query or "").strip()
 
         from app.services import browser_draft
-        if browser_draft.COMMAND.fullmatch(query):
+        from app.agent import browser_export
+        resume_export = browser_export.resume_destination(query)
+        if browser_draft.COMMAND.fullmatch(query) or resume_export is not None:
             saved = browser_draft.load() or {}
-            if saved or "browser" in query.lower():
+            if saved or "browser" in query.lower() or resume_export is not None:
                 return {"goal": saved.get("goal", query), "draft_turn": saved.get("turn") or "missing",
                         "start_url": "current", "allow_submit": False, "max_steps": 12, "resuming": True}
             return None
@@ -2869,11 +2871,29 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         export = browser_export.split(goal)
         export_fields = {}
         target = None
-        if export and not resuming:
+        resume_name = browser_export.resume_destination(user_request or "")
+        if resume_name is not None:
+            if (not resuming or not draft_turn or allow_submit
+                    or not browser_export.confirmed_resume(user_request, draft_turn, goal)):
+                yield {"type": "content", "content": "I couldn't verify a saved draft in this chat. I didn't touch the browser or save a file."}
+                yield {"type": "done"}
+                return
+            export = (export[0] if export else goal, resume_name)
+            target = browser_export.destination(workspace, resume_name)
+        elif export and draft_turn and resuming:
+            yield {"type": "content", "content": "This draft also requested a file. Select the folder and name a new file, for example, “Finish my draft and save it as answers.csv.” I left the draft untouched."}
+            yield {"type": "done"}
+            return
+        elif export and not resuming:
             if not allow_submit and user_request and user_request.strip() == goal:
                 target = browser_export.destination(workspace, export[1])
+        if export and (not resuming or resume_name is not None):
             if target is None:
                 yield {"type": "content", "content": "Choose a workspace and explicitly name one JSON or CSV file in that folder. I haven't started the browser task."}
+                yield {"type": "done"}
+                return
+            if resuming and os.path.lexists(target):
+                yield {"type": "content", "content": f"{target.name} already exists. Choose a new filename. I left the browser and file untouched."}
                 yield {"type": "done"}
                 return
         from app.services.browser_choice import goal_site, needs_session

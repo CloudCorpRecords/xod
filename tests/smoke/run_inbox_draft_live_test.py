@@ -281,9 +281,18 @@ async def run():
             from app.agent.researcher import AgenticResearcher
             storage.init_db()
             sid = storage.create_session()["id"]
+            resume_file = "--resume-file" in sys.argv
+            original_file = "--original-file" in sys.argv
+            if original_file:
+                goal += " Save the filled fields as original.json."
+            if resume_file:
+                assert "--fresh" in sys.argv
+                (Path(tmp.name) / "project").mkdir()
+                goal = f"Open {base}/ in the browser. {goal}"
             activity.origin.set("chat:" + sid)
-            turn = storage.add_message(sid, "user", goal)["id"]
-            activity.chat_turn.set(turn)
+            if not resume_file:
+                turn = storage.add_message(sid, "user", goal)["id"]
+                activity.chat_turn.set(turn)
             from app.services import resources
             storage.set_setting("prefer_live_chrome", "0")
             bs.browser_sandbox_service = sb
@@ -298,8 +307,28 @@ async def run():
                 return item
 
             async def consume():
+                if resume_file:
+                    import httpx
+                    from app import main
+                    from app.services import run_mode
+                    run_mode.desktop_state(True)
+                    navigate = sb.navigate
+
+                    async def loopback(url, *args, **kwargs):
+                        assert url.startswith(base + "/"), url
+                        return await navigate(url, *args, **kwargs)
+
+                    sb.navigate = loopback
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                                 base_url="http://127.0.0.1:8000") as client:
+                        response = await client.post("/api/chat", json={"session_id": sid,
+                            "messages": [{"role":"user", "content":goal}],
+                            "active_workspace_path":str(Path(tmp.name) / "project")})
+                        response.raise_for_status()
+                    raise AssertionError("Expected interruption before the chat completed")
                 async for _ in AgenticResearcher()._stream_browser_mission(
-                        goal, base + "/", False, 12, False):
+                        goal, base + "/", False, 12, False, user_request=goal,
+                        workspace=str(Path(tmp.name) / "project")):
                     pass
 
             browser_draft.capture = interrupt
@@ -319,6 +348,11 @@ async def run():
             assert reader.cancelled() and not sb.mission_busy
             assert sb.latest_mission["status"] == "cancelled"
             assert sb.claimed_tab_id is None and browser_draft.load()
+            if resume_file:
+                turn = browser_draft.load()["turn"]
+                assert storage.get_message(turn)["content"] == goal
+                assert not list((Path(tmp.name) / "project").iterdir())
+                print("PASS chat API cancelled after first read-back without any export")
             assert not resources.status("browser")[0]["holders"]
             print("Stream stopped, browser released, draft preserved", flush=True)
             original_tab = sb.active_tab_id
@@ -366,7 +400,7 @@ async def run():
             if "--fresh" in sys.argv:
                 payload = {"sid": sid, "port": port, "decoy": sb.active_tab_id,
                            "provider": "underkeel" if LOCAL else "fireworks" if LIVE else "offline",
-                           "model": settings.llm_model}
+                           "model": settings.llm_model, "resume_file": resume_file, "original_file": original_file}
                 if not LIVE:
                     payload["total"] = TOTAL
                 elif not LOCAL:
@@ -375,6 +409,14 @@ async def run():
                 result = await asyncio.to_thread(subprocess.run, [sys.executable, "-X", "utf8", str(child)],
                                                  input=json.dumps(payload), text=True, timeout=480)
                 assert result.returncode == 0
+                if resume_file:
+                    import csv
+                    project = Path(tmp.name) / "project"
+                    with (project / "answers.csv").open(encoding="utf8") as handle:
+                        rows = list(csv.DictReader(handle))
+                    assert rows == [{"Reference code": CODE, "Net total": TOTAL}]
+                    assert not (project / "original.json").exists()
+                    print("PASS fresh process restored draft and exported both verified fields to the new file")
                 rec = json.loads((Path(tmp.name) / "recovered.json").read_text())
                 assert (await sb.claim_tab(rec["tab"])).get("success")
                 sb.release_tab_claim()

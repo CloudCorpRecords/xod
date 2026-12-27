@@ -32,6 +32,37 @@ class Export(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(export.split(GOAL + tail), (GOAL, "out.csv"))
         self.assertIsNone(export.split("Submit this draft." + tail))
 
+    def test_resume_file_is_a_fresh_explicit_request(self):
+        for command in ("Finish my draft and save it as answers.csv.",
+                        "Continue the browser draft. Save the filled fields to answers.csv",
+                        "Please resume that draft, then export the answers as answers.csv"):
+            self.assertEqual(export.resume_destination(command), "answers.csv")
+        for command in ("Continue my draft", "Save it as answers.csv",
+                        "Don't finish my draft and save it as answers.csv"):
+            self.assertIsNone(export.resume_destination(command))
+
+    def test_no_partial_filename_authorization(self):
+        for suffix in ("../out.csv", "out.csv and submit", "out.csv\nDon't actually save it", "out.exe"):
+            name = export.resume_destination("Finish my draft and save it as " + suffix)
+            self.assertIsNotNone(name)
+            self.assertIsNone(export.destination(ROOT, name))
+
+    def test_verified_user_turn_only(self):
+        from app.services import activity
+        sid = storage.create_session()["id"]
+        self.addCleanup(activity.origin.reset, activity.origin.set("chat:" + sid))
+        goal = storage.add_message(sid, "user", GOAL)
+        query = "Continue my draft and save it as a.csv"
+        current = storage.add_message(sid, "user", query)
+        self.addCleanup(activity.chat_turn.reset, activity.chat_turn.set(current["id"]))
+        with patch.object(browser_draft, "load", return_value={"turn": goal["id"], "goal": GOAL}):
+            self.assertTrue(export.confirmed_resume(query, goal["id"], GOAL))
+            self.assertFalse(export.confirmed_resume(query.replace("a.csv", "b.csv"), goal["id"], GOAL))
+            self.assertFalse(export.confirmed_resume(query, current["id"], GOAL))
+            self.assertFalse(export.confirmed_resume(query, goal["id"], GOAL + "Submit"))
+            activity.origin.set("chat:another")
+            self.assertFalse(export.confirmed_resume(query, goal["id"], GOAL))
+
     def test_csv(self):
         for value in ("=1", " +2", "@foo", "-cmd"):
             self.assertIsNone(export.serialize({"Field": value}, "x.csv"))
