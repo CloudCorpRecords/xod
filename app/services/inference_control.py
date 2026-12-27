@@ -1,6 +1,7 @@
 """One persisted pause switch for Xod's language model. Approval policies are independent."""
 import asyncio
 import json
+import os
 import re
 import subprocess
 import shutil
@@ -20,6 +21,24 @@ STARTER = "qwen3:0.6b"
 _pulling = False
 
 
+async def save_models_folder(value: str):
+    """Change the local registry without silently restarting or replacing a server."""
+    from app.services.underkeel_engine import underkeel_engine
+    if os.environ.get("UNDERKEEL_MODELS"):
+        return {"success": False, "error": "UNDERKEEL_MODELS controls the folder for this session."}
+    value = value.strip()
+    if value:
+        path = Path(value)
+        if (not path.is_absolute() or value.startswith(("//", "\\\\")) or "\0" in value
+                or not await asyncio.to_thread(path.is_dir)):
+            return {"success": False, "error": "Enter the full path to an existing local folder."}
+        value = str(path)
+    if underkeel_engine.ours_running() or await underkeel_engine.probe() or _pulling:
+        return {"success": False, "error": "Stop Underkeel and finish any downloads before changing the model folder."}
+    set_settings({"underkeel_models_dir": value})
+    return {"success": True, "folder": value}
+
+
 async def underkeel_models(download=False):
     """Use the installed runtime's own registry without starting a model server."""
     global _pulling
@@ -30,7 +49,8 @@ async def underkeel_models(download=False):
         return {"success": False, "error": "Install Underkeel on this computer first."}
     if download and _pulling:
         return {"success": False, "error": "A download is already running."}
-    if download and shutil.disk_usage(Path.home()).free < 2 * 1024**3:
+    from app.services.underkeel_engine import models_folder
+    if download and shutil.disk_usage(models_folder() or Path.home()).free < 2 * 1024**3:
         return {"success": False, "error": "Free at least 2 GB before downloading."}
     if download:
         _pulling = True
@@ -108,6 +128,9 @@ def view():
                 "servers": [{"url": s["url"].rstrip("/") + "/v1", "name": s["name"]}
                             for s in model_sources.listing()],
                 "workers": config_team["max_parallel"], "same_model": config_team["same_model_workers"],
+                "team_enabled": config_team["enabled"],
+                "models_folder": os.environ.get("UNDERKEEL_MODELS") or get_setting("underkeel_models_dir", ""),
+                "folder_override": bool(os.environ.get("UNDERKEEL_MODELS")),
                 "muse": muse_app.mode(), "grok_turbo": grokbot_approvals.turbo_mode(),
                 "local_allowed": inference_policy.allowed(),
                 "managed": underkeel_engine.ours_running(), "installed": bool(binary_path()),
@@ -125,6 +148,10 @@ async def change(action, provider="", model="", base_url=""):
     from app.services.model_hub import CLOUD_ENDPOINTS
     from app.services.llm import llm_service
     from app.services.underkeel_engine import underkeel_engine
+    if action in ("allow_same_model", "disable_same_model"):
+        from app.services import team
+        team.save(same_model_workers=action == "allow_same_model")
+        return {"success": True, "message": "Worker preference saved."}
     if action in ("fixed", "flexible"):
         with _model_lock:
             fixed = action == "fixed"

@@ -22,6 +22,28 @@ from app.services.storage import set_setting, get_setting
 
 
 class TestControl(unittest.IsolatedAsyncioTestCase):
+    async def test_models_folder_and_worker_controls(self):
+        from app.services.underkeel_engine import launch_options
+        old = get_setting("underkeel_models_dir", "")
+        self.addCleanup(set_setting, "underkeel_models_dir", old)
+        with patch.dict(os.environ, UNDERKEEL_MODELS=""), \
+             patch.object(uk, "ours_running", return_value=False), \
+             patch.object(uk, "probe", AsyncMock(return_value=None)) as probe:
+            for invalid in ("relative", str(base / "missing"), "//remote/share"):
+                self.assertFalse((await control.save_models_folder(invalid))["success"])
+            self.assertTrue((await control.save_models_folder(str(base)))["success"])
+            self.assertEqual(launch_options()["env"]["UNDERKEEL_MODELS"], str(base))
+            probe.return_value = {"engine": "underkeel"}
+            self.assertFalse((await control.save_models_folder(""))["success"])
+            self.assertEqual(control.view()["models_folder"], str(base))
+            probe.return_value = None
+            self.assertTrue((await control.save_models_folder(""))["success"])
+        with patch.dict(os.environ, UNDERKEEL_MODELS=str(base)):
+            self.assertFalse((await control.save_models_folder(""))["success"])
+        for action, expected in (("allow_same_model", True), ("disable_same_model", False)):
+            self.assertTrue((await control.change(action))["success"])
+            self.assertEqual(control.view()["same_model"], expected)
+
     async def asyncSetUp(self):
         await control.change("resume")
         await control.change("flexible")

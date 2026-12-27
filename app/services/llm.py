@@ -338,6 +338,40 @@ def _gave_up() -> EngineUnresponsive:
                               "Quitting other apps to free memory, or picking a smaller model in Settings, may help.")
 
 
+async def _recover_underkeel(info, started, *, attempted, partial):
+    """Recover a dead owned child once, before any answer or tool call escapes."""
+    if attempted or partial or started is None or info.get("provider") != "underkeel":
+        return False
+    from app.services.underkeel_engine import underkeel_engine as engine, user_off, native_base
+    from app.services import inference_policy
+
+    def selected():
+        return (not settings.inference_paused and settings.llm_provider == "underkeel"
+                and settings.llm_model == info.get("model") and not user_off()
+                and inference_policy.allowed() and not engine.adopted
+                and (info.get("base_url") or "").rstrip("/") == native_base().rstrip("/") + "/v1")
+
+    if engine.proc is None or not selected():
+        return False
+    # A broken stream can be observed just before Windows signals process exit.
+    if engine.started_at == started and engine.proc.poll() is None:
+        await asyncio.sleep(.25)
+    if not selected() or engine.proc is None or engine.started_at is None:
+        return False
+    if engine.started_at == started and engine.proc.poll() is None:
+        return False
+    try:
+        # ensure_running serializes simultaneous recoveries and probes before spawn.
+        status = await engine.ensure_running(info["model"])
+        return (selected() and engine.ours_running() and engine.started_at != started
+                and status.get("engine") == "underkeel"
+                and underkeel_base_name(status.get("loaded_model") or "").lower()
+                == underkeel_base_name(info["model"]).lower())
+    except Exception as exc:
+        logger.warning("Underkeel recovery unavailable: %s", type(exc).__name__)
+        return False
+
+
 async def _after_stall(info: Dict[str, Any], e: Exception, engine_start: Optional[float], restarted: bool, said: bool) -> Optional[str]:
     """A stream from the built-in engine stalled. Returns None after restarting it (retry the request), or the error
     to show: it was already restarted once, it won't restart, or half an answer is out (a retry would repeat it)."""
@@ -1813,6 +1847,9 @@ class LLMService:
                 except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError) as e:
                     last_err = e
                     if attempt < MAX_ATTEMPTS and not is_specialist:
+                        if await _recover_underkeel(info, engine_start, attempted=restarted, partial=False):
+                            restarted = True
+                            continue
                         logger.warning(f"LLM {type(e).__name__}, retrying ({attempt}/{MAX_ATTEMPTS})")
                         await asyncio.sleep(1.5 * attempt)
                         continue
@@ -2180,6 +2217,9 @@ class LLMService:
                     return
                 except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                     if attempt < MAX_ATTEMPTS:
+                        if await _recover_underkeel(info, engine_start, attempted=restarted, partial=bool(streamed or reasoned)):
+                            restarted = True
+                            continue
                         logger.warning(f"LLM {type(e).__name__}, retrying ({attempt}/{MAX_ATTEMPTS})")
                         await asyncio.sleep(1.5 * attempt)
                         continue
@@ -2201,6 +2241,10 @@ class LLMService:
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {LLM_TIMEOUT.read:.0f}s)."}
                     return
                 except (httpx.RemoteProtocolError, httpx.ReadError):
+                    if attempt < MAX_ATTEMPTS and await _recover_underkeel(
+                            info, engine_start, attempted=restarted, partial=bool(streamed or reasoned)):
+                        restarted = True
+                        continue
                     # The model server went away in the middle of the answer (crashed, ran out of memory, was quit).
                     yield {"type": "error", "content": f"{PROVIDER_NAMES.get(info['provider'], info['provider'])} stopped in the middle of the "
                            "answer (it may have crashed or run out of memory). Try again; if it keeps happening, pick a smaller model."}
@@ -2357,6 +2401,10 @@ class LLMService:
                     break
                 except (httpx.ConnectError, httpx.ConnectTimeout) as e:
                     if attempt < MAX_ATTEMPTS:
+                        if await _recover_underkeel(info, engine_start, attempted=restarted,
+                                                    partial=bool(full_content or full_reasoning or tool_calls_map)):
+                            restarted = True
+                            continue
                         logger.warning(f"LLM {type(e).__name__}, retrying ({attempt}/{MAX_ATTEMPTS})")
                         await asyncio.sleep(1.5 * attempt)
                         continue
@@ -2378,6 +2426,10 @@ class LLMService:
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {LLM_TIMEOUT.read:.0f}s)."}
                     return
                 except (httpx.RemoteProtocolError, httpx.ReadError):
+                    if attempt < MAX_ATTEMPTS and await _recover_underkeel(
+                            info, engine_start, attempted=restarted, partial=bool(full_content or full_reasoning or tool_calls_map)):
+                        restarted = True
+                        continue
                     # The model server went away in the middle of the answer (crashed, ran out of memory, was quit).
                     yield {"type": "error", "content": f"{PROVIDER_NAMES.get(info['provider'], info['provider'])} stopped in the middle of the "
                            "answer (it may have crashed or run out of memory). Try again; if it keeps happening, pick a smaller model."}

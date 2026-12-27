@@ -4704,6 +4704,16 @@ async def inference_control_view():
     return await asyncio.to_thread(view)
 
 
+class UnderkeelFolder(BaseModel):
+    folder: str
+
+
+@app.post("/api/inference/underkeel/folder")
+async def inference_underkeel_folder(req: UnderkeelFolder):
+    from app.services.inference_control import save_models_folder
+    return await save_models_folder(req.folder)
+
+
 @app.get("/api/inference/underkeel/models")
 async def inference_underkeel_models():
     from app.services.inference_control import underkeel_models

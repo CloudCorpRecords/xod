@@ -19,6 +19,12 @@
         <label data-xe="address">Local endpoint<input data-xe="url" type="url" spellcheck="false" placeholder="http://localhost:8080/v1"></label>
         <label data-xe="models">Model<input data-xe="model" list="xeModels" placeholder="Enter a model ID" autocomplete="off" spellcheck="false"></label>
         <datalist id="xeModels"></datalist>
+        <details data-xe="storage" hidden>
+          <summary>Already downloaded models?</summary>
+          <label>Underkeel model folder<input data-xe="folder" placeholder="Full folder path or blank for default" spellcheck="false"></label>
+          <div class="xe-actions"><button type="button" data-xe="scan">Save and scan folder</button></div>
+          <p data-xe="folderNote"></p>
+        </details>
       </div>
       <p data-xe="hint"></p>
       <div class="xe-actions">
@@ -37,6 +43,8 @@
       <dl data-xe="metrics"></dl>
       <label class="xe-check"><input type="checkbox" data-xe="fixed"> Use one model for chat and workers</label>
       <p>Quick switches turn this on. Turn it off to use tier routing and automatic fallback.</p>
+      <label class="xe-check"><input type="checkbox" data-xe="same"> Allow workers on the same model</label>
+      <p data-xe="workerNote"></p>
       <div class="xe-actions">
         <button type="button" data-xe="health">Health &amp; self-edit</button>
         <button type="button" data-xe="team">Worker settings</button>
@@ -73,6 +81,10 @@
     $("test").hidden = state.paused;
     $("resume").textContent = "Resume " + (p?.label || "AI");
     $("fixed").checked=state.fixed;
+    $("same").checked=state.same_model;
+    $("same").disabled=state.team_enabled===false;
+    $("workerNote").textContent=state.team_enabled===false ? "Enable the team in Worker settings first." :
+      "Independent tasks can share one model. Extra cloud calls may cost more.";
     $("badge").textContent = state.paused ? "Approvals only" : state.automatic ? "Auto model" : "Selected";
     $("badge").classList.toggle("xe-off",state.paused);
     $("current").textContent = state.paused ? "Xod AI is off. Your approval rules still work." :
@@ -120,6 +132,10 @@
     $("model").value=p.model;
     $("url").value=p.base_url;
     $("address").hidden=p.provider !== "local";
+    $("storage").hidden=p.provider!=="underkeel" || !state.installed;
+    $("folder").value=state.models_folder || "";
+    $("folder").disabled=$("scan").disabled=!!state.folder_override;
+    $("folderNote").textContent=state.folder_override ? "Set by UNDERKEEL_MODELS for this session." : "Stop Underkeel before changing the folder.";
     $("servers").hidden=p.provider !== "custom";
     $("models").hidden=false;
     $("apply").disabled=false;
@@ -205,7 +221,11 @@
     controls.forEach(b=>b.disabled=true);
     note(action==="test"?"Sending a short test…":action==="download"?"Downloading Qwen3. Keep Xod open…":"Applying…");
     try {
-      if(action==="test") {
+      if(action==="folder") {
+        const r=await request("/api/inference/underkeel/folder",{folder:$("folder").value});
+        state.models_folder=r.folder;
+        await editProvider();
+      } else if(action==="test") {
         const test=await request("/api/setup/test",{});
         note("Verified " + test.provider + " · " + test.seconds + " s");
       } else if(action==="download") {
@@ -219,7 +239,7 @@
         if(action==="select") await request("/api/setup/complete",{});
         if(window.loadConfig) window.loadConfig();
       }
-    } catch(e) { $("fixed").checked=state.fixed; note(e.message,true); }
+    } catch(e) { $("fixed").checked=state.fixed; $("same").checked=state.same_model; note(e.message,true); }
     finally {
       busy=false; root.removeAttribute("aria-busy");
       controls.forEach(b=>b.disabled=false);
@@ -227,6 +247,8 @@
   }
   buttons.forEach(b=>b.onclick=()=>pick(b.dataset.mode));
   $("provider").onchange=editProvider;
+  $("scan").onclick=()=>perform("folder");
+  $("same").onchange=()=>perform($("same").checked ? "allow_same_model" : "disable_same_model");
   $("fixed").onchange=()=>perform($("fixed").checked ? "fixed" : "flexible");
   $("server").onchange=()=>{$("model").value="";};
   $("apply").onclick=()=>perform($("apply").dataset.action);

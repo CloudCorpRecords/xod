@@ -19,6 +19,91 @@ from app.services import team, runtime_limits, run_mode
 
 
 class Runtime(unittest.IsolatedAsyncioTestCase):
+    def test_only_complete_single_sources_finish_lookup(self):
+        data = {"success": True, "filepath": "north.txt", "content": "record"}
+        self.assertEqual(team._complete_source("Read north.txt", data), "record")
+        for task in ("Read north.txt and south.txt", "Read south.txt", "Read both files including north.txt"):
+            self.assertIsNone(team._complete_source(task, data))
+        for change in ({"content": "x" * 6001}, {"sliced_range": "1-2"}, {"is_truncated": True}, {"success": False}):
+            self.assertIsNone(team._complete_source("Read north.txt", {**data, **change}))
+
+    async def test_cloud_lookup_recovers_missing_ids_and_rejects_bad_arguments(self):
+        from app.services.llm import llm_service
+        async def model(**kwargs):
+            if len(kwargs["messages"]) == 2:
+                self.assertEqual([t["function"]["name"] for t in kwargs["tools"]], ["computer_read_file"])
+                yield {"type": "deliberation_complete", "tool_calls": [
+                    {"function": {"name": "computer_read_file", "arguments": "[]"}},
+                    {"function": {"name": "computer_read_file", "arguments": {"path": "north.txt"}}}]}
+                return
+            msgs = kwargs["messages"]
+            ids = [c["id"] for c in msgs[2]["tool_calls"]]
+            self.assertEqual(len(set(ids)), 2)
+            self.assertEqual(ids, [m["tool_call_id"] for m in msgs if m["role"] == "tool"])
+            yield {"type": "deliberation_complete", "content": "verified"}
+        route = {"model": "fixture", "provider": "fireworks", "where": "online"}
+        execute = AsyncMock(return_value={"success": True, "content": "verified"})
+        with patch.object(team, "tiers", AsyncMock(return_value={"standard": route})), \
+             patch.object(team, "endpoint", return_value=None), \
+             patch.object(llm_service, "deliberate_stream", model):
+            r = await team.run_subagent("fixture", "Read north.txt", "standard", execute, lambda e: None)
+        self.assertTrue(r["success"])
+        execute.assert_awaited_once()
+        self.assertEqual(execute.await_args.args[1]["filepath"], "north.txt")
+
+    async def test_local_read_needs_real_evidence(self):
+        from app.services.llm import llm_service
+        calls = []
+        async def model(**kwargs):
+            calls.append({d["function"]["name"] for d in kwargs["tools"]})
+            yield {"type": "deliberation_complete", "content": "guessed"}
+        route = {"model": "fixture", "provider": "underkeel", "where": "this computer"}
+        with patch.object(team, "tiers", AsyncMock(return_value={"standard": route})), \
+             patch.object(team, "endpoint", return_value=None), \
+             patch.object(llm_service, "deliberate_stream", model):
+            r = await team.run_subagent("fixture", "Read /tmp/a.txt", "standard", None, lambda e: None)
+        self.assertFalse(r["success"])
+        self.assertNotIn("guessed", r["summary"])
+        self.assertEqual(len(calls), 2)
+        self.assertIn("computer_read_file", calls[0])
+        self.assertNotIn("computer_write_file", calls[0])
+        self.assertFalse(team._file_lookup("Read /tmp/a.txt and write /tmp/b.txt"))
+        self.assertFalse(team._file_lookup("Read https://example.org/index.html"))
+
+    async def test_batch_discovers_once_then_refreshes_for_next_batch(self):
+        from app.services.llm import llm_service
+        async def model(**kwargs):
+            yield {"type": "deliberation_complete", "content": "fixture"}
+        route = {"model": "fixture", "provider": "local", "where": "this computer"}
+        with patch.object(team, "tiers", AsyncMock(return_value={"standard": route})) as scan, \
+             patch.object(team, "endpoint", return_value=None), \
+             patch.object(llm_service, "deliberate_stream", model):
+            for count in (1, 2):
+                events = [e async for e in team.delegate_many([{"task": "fixture"}] * 3, None)]
+                self.assertEqual(scan.await_count, count)
+                self.assertEqual([r["success"] for r in events[-1]["results"]], [True] * 3)
+                self.assertIsNone(team._batch_tiers.get())
+
+    async def test_queued_worker_respects_selection_change(self):
+        from app.config import settings
+        async def change(*args):
+            settings.llm_model = "other"
+            return {"agent": args[0], "success": True}
+        with patch.object(settings, "llm_model", "initial"), \
+             patch.object(team, "load", return_value={"max_parallel": 1}), \
+             patch.object(team, "tiers", AsyncMock(return_value={})), \
+             patch.object(team, "run_subagent", AsyncMock(side_effect=change)) as run:
+            events = [e async for e in team.delegate_many([{"task": "fixture"}] * 2, None)]
+            run.assert_awaited_once()
+            self.assertIn("changed", events[-1]["results"][1]["error"])
+
+    async def test_underkeel_catalog_fallback_stays_local(self):
+        from app.config import settings
+        with patch.object(settings, "fixed_inference", False), \
+             patch.object(settings, "llm_provider", "underkeel"), \
+             patch.object(team, "brains", AsyncMock(return_value=[])):
+            self.assertTrue(team._local((await team.tiers())["standard"]))
+
     async def test_leaf_cannot_deadlock_by_delegating_again(self):
         from app.services import workers
         token = workers.envelope.set("read_only")

@@ -23,6 +23,34 @@ CLOUD = dict(provider="openai", model="fixture", base_url="https://fixture.inval
 
 
 class BackgroundTests(unittest.IsolatedAsyncioTestCase):
+    async def test_recovery_only_for_dead_owned_child_before_output(self):
+        from unittest.mock import Mock
+        from app.services import underkeel_engine as uk, inference_policy
+        from app.services.llm import _recover_underkeel
+        info = dict(provider="underkeel", model="fixture", base_url="http://127.0.0.1:11435/v1")
+        child = Mock()
+        child.poll.return_value = 1
+        engine = uk.UnderkeelEngine()
+        engine.started_at, engine.proc = 10, child
+        async def start(model):
+            engine.started_at = 20
+            child.poll.return_value = None
+            return dict(engine="underkeel", loaded_model=model)
+        engine.ensure_running = AsyncMock(side_effect=start)
+        with patch.object(uk, "underkeel_engine", engine), patch.object(uk, "user_off", return_value=False), \
+             patch.object(uk, "native_base", return_value="http://127.0.0.1:11435"), \
+             patch.object(inference_policy, "allowed", return_value=True), \
+             patch.object(settings, "llm_provider", "underkeel"), patch.object(settings, "llm_model", "fixture"):
+            for flag in ("adopted", "inference_paused"):
+                with patch.object(engine if flag == "adopted" else settings, flag, True):
+                    self.assertFalse(await _recover_underkeel(info, 10, attempted=False, partial=False))
+            self.assertFalse(await _recover_underkeel(info, 10, attempted=True, partial=False))
+            self.assertFalse(await _recover_underkeel(info, 10, attempted=False, partial=True))
+            self.assertFalse(await _recover_underkeel(info, None, attempted=False, partial=False))
+            engine.ensure_running.assert_not_awaited()
+            self.assertTrue(await _recover_underkeel(info, 10, attempted=False, partial=False))
+            engine.ensure_running.assert_awaited_once_with("fixture")
+
     def setUp(self):
         settings.inference_paused = False
         self.service = LLMService()
