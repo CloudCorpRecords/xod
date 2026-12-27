@@ -5318,6 +5318,9 @@ class BrowserSandboxService:
 
         draft_stop = ("I couldn't verify the original tab, signed-in account and draft contents. "
                       "I stopped without changing any more fields.")
+        import hashlib
+        pending_tab = getattr(self, "_pending_mail_tab", None)
+        self._pending_mail_tab = None
         prev = {} if draft_turn else (self.latest_mission or {})
         resume_here = (start_url or "").strip().lower() in ("current", "__current__")
         history: List[str] = []
@@ -5581,6 +5584,51 @@ class BrowserSandboxService:
                             or prev.get("goal") != mission_record["goal"]
                             or prev.get("mail_results", {}).get("digest") != mail_choice.get("digest")):
             return await finish("needs_input", changed)
+
+        resumed_tab = None
+        if mail_choice and mail_choice.get("popup"):
+            stop = "I couldn't verify the original message and one remaining tab. Please repeat the inbox search."
+            if (not mission_claimed or not pending_tab or not prev.get("pending_tab")
+                    or pending_tab["mission"] != prev["mission_id"]
+                    or not 0 <= time.monotonic() - pending_tab["time"] <= 600
+                    or pending_tab["mode"] != self.browser_mode):
+                return await finish("needs_input", stop)
+            origin = pending_tab["origin"]
+            link = pending_tab["link"]
+
+            async def survivor():
+                pages = (await self.manage_tabs("list")).get("tabs", [])
+                live = {p["id"]: p.get("url") for p in pages if p.get("id")}
+                ids = live.keys() & pending_tab["ids"]
+                if len(ids) == 1 and live.get(origin) == pending_tab["url"] and list(live.values()).count(link) == 1:
+                    tab = next(iter(ids))
+                    if live[tab] == link:
+                        return tab
+
+            resumed_tab = await survivor()
+            if not resumed_tab or self.claimed_tab_id not in (origin, resumed_tab):
+                return await finish("needs_input", stop)
+            for tab, url in ((origin, pending_tab["url"]), (resumed_tab, link)):
+                blocked = _sp.check_browser_allowed(url, self.browser_mode)
+                if blocked:
+                    return await finish("blocked", blocked)
+                if self.active_tab_id != tab:
+                    switched = await self.manage_tabs("switch", target_id=tab)
+                    if not switched.get("success"):
+                        return await finish("needs_input", stop)
+                await self._wait_for_page_ready()
+                if (self.active_tab_id != tab or self.claimed_tab_id != tab
+                        or self.current_url != url or await survivor() != resumed_tab):
+                    return await finish("needs_input", stop)
+                if tab == origin:
+                    source = await self._page_text_snapshot()
+                    if not source or hashlib.sha256(source.encode()).digest() != pending_tab["digest"]:
+                        return await finish("needs_input", stop)
+                    _harvest(source)
+            selection_note = pending_tab["selection"] + "The linked draft is already open. Stay on this form.\n"
+            mail_phase = ""
+            mail_choice = None
+            history.append("Verified the original message and resumed its remaining draft tab.")
 
         def engine_note(text: str) -> None:
             # The built-in model stopped answering and is being restarted (llm.py): say so on the task.
@@ -6059,6 +6107,12 @@ class BrowserSandboxService:
                     history.append("The page changed while choosing an action. Nothing was clicked or typed.")
                     continue
 
+            if resumed_tab:
+                if (self.active_tab_id != resumed_tab or self.claimed_tab_id != resumed_tab
+                        or self.current_url != pending_tab["link"] or await survivor() != resumed_tab):
+                    return await finish("needs_input", "The remaining tab changed. I stopped without submitting.")
+                if action != "finish" and (not choices or action != "type" or plan.get("press_enter") or plan.get("then")):
+                    return await finish("needs_input", "I couldn't verify a blank draft field. Nothing was submitted.")
             if (draft_turn or recovery.endpoint) and (action != "type" or plan.get("press_enter") or plan.get("then")):
                 return await finish("needs_input", "I can only resume filling verified blank fields. Nothing was submitted.")
 
@@ -6359,7 +6413,21 @@ class BrowserSandboxService:
                 matches = popup_matches(listed.get("tabs", []), tabs_before, origin_tab, link)
                 ambiguous = "I found multiple matching tabs. I stopped without repeating the click or entering anything in those tabs."
                 changed_tab = "The linked tab changed or disappeared. I stopped before repeating the click."
+                def pause_tabs(candidates):
+                    if (mail_request and not mail_phase and mission_claimed and text_before
+                            and browser_draft.owner() and re.search(r"\bdraft\b", goal, re.I)
+                            and link.startswith(("https://", "http://"))
+                            and all(p.get("url") == link for p in candidates)):
+                        self._pending_mail_tab = dict(
+                            mission=mission_record["mission_id"], time=time.monotonic(), mode=self.browser_mode,
+                            origin=origin_tab, url=url_before, link=link, ids={p["id"] for p in candidates},
+                            digest=hashlib.sha256(text_before.encode()).digest(), selection=selection_note)
+                        mission_record["pending_tab"] = True
+                        return ambiguous + " Close the extra tab, keep the message open and say “Continue with the remaining tab”. Include “and save as” and the original filename to export."
+                    return ambiguous
+
                 if len(matches) > 1:
+                    ambiguous = pause_tabs(matches)
                     record(action, False, ambiguous, index)
                     return await finish("needs_input", ambiguous)
                 if matches:
@@ -6383,7 +6451,7 @@ class BrowserSandboxService:
                             or self.active_tab_id != popup["id"]
                             or (mission_claimed and self.claimed_tab_id != popup["id"])
                             or current[0].get("url") != popup.get("url")):
-                        reason = ambiguous if len(current) > 1 else changed_tab
+                        reason = pause_tabs(current) if len(current) > 1 else changed_tab
                         record(action, False, reason, index)
                         return await finish("needs_input", reason)
                     self.current_url = current[0]["url"]

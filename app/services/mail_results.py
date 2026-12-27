@@ -104,6 +104,11 @@ def question(found):
 
 
 def reply(query, last):
+    remaining = re.fullmatch(r"(?:please )?(?:continue with|use) the remaining tab(?: and save (?:it )?as ([\w.-]+\.(?:csv|json)))?[.!]?", query.strip(), re.I)
+    if remaining:
+        if not last.get("chat_owner") or last.get("status") != "needs_input" or not last.get("pending_tab"):
+            return {}
+        return dict(popup=True, mission=last["mission_id"], destination=remaining[1])
     if last.get("mail_results") and re.fullmatch(r"(?:number |#)?[1-9][.!]?", query.strip(), re.I):
         query = "Open result " + re.search(r"[1-9]", query)[0]
     match = _REPLY.fullmatch(query.strip())

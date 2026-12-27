@@ -2782,6 +2782,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             return dict(goal=last["goal"] if selection else query, mail_choice=selection or {"invalid": True},
                         start_url="current", allow_submit=False, max_steps=20, resuming=True)
         if last.get("status") in ("blocked", "incomplete", "needs_input", "needs_confirmation", "failed") and self._CONTINUE_RE.search(query) and len(query) < 300:
+            if last.get("pending_tab"):
+                return dict(goal=query, mail_choice={"invalid": True}, start_url="current",
+                            allow_submit=False, max_steps=0, resuming=True)
             return {
                 "goal": f"{last.get('goal')}\nUser's latest message: {query}",
                 "start_url": "current",

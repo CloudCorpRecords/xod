@@ -452,10 +452,42 @@ async def run():
                     assert not any(s["action"] == "type" and s["url"] == base+"/draft" for s in rec["steps"])
                     assert "matching tabs" in answer
                     print("PASS duplicate matching tabs stopped without repeating click, typing or saving")
-                    return
-                assert Inbox.hits.count("/draft") == 1 and sb.active_tab_id not in extra_tabs
-                assert sb.current_url == base + "/draft"
-                print("PASS one delayed survey opened, unrelated tab left alone")
+                    if "--resume-tab" not in sys.argv:
+                        return
+                    turn = "Continue with the remaining tab and save as answers.csv"
+                    if "--both-open" not in sys.argv:
+                        await sb.manage_tabs("close", target_id=extra_tabs[0])
+                    if "--changed-message" in sys.argv:
+                        await sb.evaluate_js("document.body.append('changed message')")
+                    if "--replace-survivor" in sys.argv:
+                        original = next(p["id"] for p in pages if p["url"] == base+"/draft" and p["id"] not in extra_tabs)
+                        await sb.manage_tabs("close", target_id=original)
+                        await sb._devtools(f"http://127.0.0.1:{sb.active_port()}/json/new?{base}/draft", 3.0, "PUT")
+                    await asyncio.sleep(.35)
+                    sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+                    hits = list(Inbox.hits)
+                    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                        reply = await client.post("/api/chat", json={"session_id":sid,
+                            "messages":[{"role":"user","content":turn}], "active_workspace_path":str(folder)})
+                    reply.raise_for_status()
+                    events = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")]
+                    answer = "".join(e["content"] for e in events if e["type"] == "content")
+                    rec = sb.latest_mission or {}
+                    outcome = rec.get("status")
+                    print("Resume", outcome, answer[:180], Inbox.hits, flush=True)
+                    assert hits == Inbox.hits and sb.claimed_tab_id is None
+                    if any(flag in sys.argv for flag in ("--both-open", "--changed-message", "--replace-survivor")):
+                        assert outcome == "needs_input" and not calls and not output.exists()
+                        assert not any(s["action"] == "type" for s in rec["steps"])
+                        print("PASS unverified tab recovery stopped before typing or saving")
+                        return
+                    assert sb.current_url == base+"/draft" and sb.active_tab_id not in extra_tabs
+                    assert outcome == "completed"
+                    print("PASS resumed surviving tab without another request or submission")
+                else:
+                    assert Inbox.hits.count("/draft") == 1 and sb.active_tab_id not in extra_tabs
+                    assert sb.current_url == base + "/draft"
+                    print("PASS one delayed survey opened, unrelated tab left alone")
             if STOP:
                 assert len(failures) == 3 and not local_calls and not calls and not output.exists()
                 assert rec["status"] == "needs_input" and sb.claimed_tab_id is None
@@ -758,8 +790,8 @@ async def run():
             assert selections and all(selections), selections
             print("PASS verified user choice present on every message-page model call")
         if ROWS:
-            assert Inbox.hits.count("/draft") == Inbox.hits.count("/message") == 1, Inbox.hits
-            print("PASS delayed inbox, one message, one draft, no toolbar actions")
+            assert Inbox.hits.count("/draft") == (2 if DUPLICATE else 1) and Inbox.hits.count("/message") == 1, Inbox.hits
+            print("PASS delayed inbox, one message, no toolbar actions")
         assert not leaked
         assert not any(p.startswith(("/old", "/other", "/wrong")) for p in Inbox.hits) and not any(p.startswith("/sent") for p in Inbox.hits)
         assert sb.claimed_tab_id is None

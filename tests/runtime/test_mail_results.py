@@ -76,6 +76,16 @@ class Mail(unittest.TestCase):
         sb.active_tab_id = "b"
         self.assertIsNone(mail.checkpoint(sb, GOAL, [], text))
 
+    def test_remaining_tab(self):
+        last = dict(chat_owner="session", status="needs_input", pending_tab=True, mission_id="m")
+        query = "Continue with the remaining tab and save as answers.csv"
+        self.assertEqual(mail.reply(query, last), dict(popup=True, mission="m", destination="answers.csv"))
+        self.assertIsNone(mail.reply("Use the remaining tab", last)["destination"])
+        for changed in (dict(chat_owner=""), dict(status="completed"), dict(pending_tab=False)):
+            self.assertEqual(mail.reply(query, {**last, **changed}), {})
+        for suffix in (" and submit", " and save as ../answers.csv", " and send"):
+            self.assertFalse(mail.reply("Use the remaining tab" + suffix, last))
+
     def test_reply(self):
         last = dict(status="needs_input", chat_owner="c", mission_id="m",
                     mail_results=dict(count=2, time=time.time(), digest="digest"))
