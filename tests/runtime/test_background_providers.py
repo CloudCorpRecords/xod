@@ -36,6 +36,55 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             os.environ["LLM_PREFILL_BATCH"] = "16"
             self.assertEqual(launch_options(binary)["env"]["LLM_PREFILL_BATCH"], "16")
 
+    async def test_router_skips_suspended_turns(self):
+        from app.services import warmup
+        with patch.object(warmup, "warm") as start:
+            for status in ("needs_input", "needs_confirmation", "needs_steer"):
+                warmup.after_turn([{"type": "tool_result", "name": "browser_run_mission", "data": {"status": status}}])
+            warmup.after_turn([{"type":"lookup_clarification"}])
+            start.assert_not_called()
+            warmup.after_turn([{"type":"tool_result", "name":"browser_run_mission", "data":{"status":"completed"}}], spoken=True)
+            start.assert_called_once_with(spoken=True, after_answer=True)
+
+    async def test_suspension_is_short_lived_and_chat_scoped(self):
+        from app.services import warmup
+        with (patch.object(warmup, "_suspended", {}),
+              patch.object(warmup, "skip_reason", return_value="ordinary checks")):
+            paused = [{"type":"lookup_clarification"}]
+            warmup.after_turn(paused, session_id="A")
+            self.assertEqual(warmup.warm(session_id="A")["reason"], "task awaiting reply")
+            for other in (None, "B"):
+                self.assertEqual(warmup.warm(session_id=other)["reason"], "ordinary checks")
+            warmup.after_turn([], session_id="A")
+            self.assertEqual(warmup.warm(session_id="A")["reason"], "ordinary checks")
+            warmup.after_turn(paused, session_id="A")
+            warmup._suspended["A"] -= warmup.EVERY + 1
+            self.assertEqual(warmup.warm(session_id="A")["reason"], "ordinary checks")
+            warmup.after_turn([], session_id="B")
+            self.assertEqual(warmup._suspended, {})
+
+    async def test_router_yields_to_foreground_turn_and_worker(self):
+        from app.services import warmup, web_reader, soul
+        from app.services.llm import llm_service
+        with (patch.object(llm_service, "get_endpoint_info", return_value={"provider":"underkeel"}),
+              patch.object(llm_service, "prefill", AsyncMock()) as prefill,
+              patch.object(web_reader, "warm", AsyncMock()) as browser,
+              patch.object(warmup, "_task", None), patch.object(warmup, "_last", 0),
+              patch.object(warmup, "_dirty", True), patch.object(soul, "_busy", 0),
+              patch.object(run_mode, "_started_light", False), patch.object(run_mode, "_quiet_until", 0)):
+            self.assertTrue(warmup.warm(after_answer=True)["warmed"])
+            soul._busy = 1
+            await warmup._task
+            self.assertEqual(warmup.warm()["reason"], "foreground work")
+            soul._busy = 0
+            async with runtime_limits.slot("local-inference", 1):
+                self.assertEqual(warmup.warm()["reason"], "foreground work")
+            prefill.assert_not_awaited()
+            browser.assert_not_awaited()
+            self.assertTrue(warmup.warm()["warmed"])
+            await warmup._task
+            prefill.assert_awaited_once()
+
     async def test_warmup_is_foreground_only(self):
         from app.services import warmup, web_reader
         from app.services.llm import llm_service

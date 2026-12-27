@@ -2234,10 +2234,10 @@ async def about_you_keep(req: AboutKeep):
 
 
 @app.post("/api/llm/warm")
-async def llm_warm(voice: bool = False):
+async def llm_warm(request: Request, voice: bool = False):
     """Called when the user starts typing or talking: loads the local model ahead of the question (services/warmup.py)."""
     from app.services import warmup
-    return warmup.warm(spoken=voice)
+    return warmup.warm(spoken=voice, session_id=request.headers.get("x-xod-warm-session"))
 
 
 # ---- Xod's look (static/js/mascot.js): which character the companion is drawn as
@@ -2946,7 +2946,7 @@ async def chat_endpoint(request: ChatRequest):
             # prompt pushed it out of the model server's cache, and keep the browser up (services/warmup.py).
             try:
                 from app.services import warmup
-                warmup.warm(spoken=bool(request.voice), after_answer=True)
+                warmup.after_turn(tool_events, spoken=bool(request.voice), session_id=session_id)
             except Exception:
                 pass
             # Persist assistant response to SQLite database

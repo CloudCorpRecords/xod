@@ -25,6 +25,11 @@ def _gate(name):
     return loop._xod_admission[name]
 
 
+def local_inference_busy():
+    """Speculative work should skip a busy slot instead of queuing for it."""
+    return _gate("local-inference")["active"] > 0
+
+
 @asynccontextmanager
 async def slot(name, limit):
     gate = _gate(name)

@@ -587,7 +587,9 @@
     C.callTurns = [];
     stopEverything();
     showDock(source);
-    fetch("/api/llm/warm?voice=1", { method: "POST" }).catch(() => {});
+    fetch("/api/llm/warm?voice=1", { method: "POST", headers: {
+      "X-Xod-Warm-Session": typeof currentSessionId !== "undefined" && currentSessionId || ""
+    } }).catch(() => {});
     fetch("/api/voice/prepare", { method: "POST" }).catch(() => {});
     prepareLines();
     if (!quiet) chime("start");

@@ -187,7 +187,7 @@ function autoResizeTextarea() {
   const warm = () => {
     if (Date.now() - warmedAt < 8000 || isStreaming) return;   // the server decides whether it needs it
     warmedAt = Date.now();
-    fetch("/api/llm/warm", { method: "POST" }).catch(() => {});
+    fetch("/api/llm/warm", { method: "POST", headers: { "X-Xod-Warm-Session": currentSessionId || "" } }).catch(() => {});
   };
   textarea.addEventListener("focus", warm);
   textarea.addEventListener("input", function() {

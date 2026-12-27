@@ -21,16 +21,19 @@ EVERY = 60.0
 BIG_PROMPT_CHARS = 2500       # a prompt this long can push the router's prompt out of the server's cache
 _last = 0.0
 _dirty = False
+_suspended = {}
 _task: "asyncio.Task | None" = None
 
 
 def skip_reason() -> str:
     """Speculative work must never wake the browser or model in approvals-only mode."""
-    from app.services import inference_control, run_mode
+    from app.services import inference_control, run_mode, runtime_limits, soul
     if inference_control.paused():
         return "inference paused"
     if run_mode.background_active() or run_mode.lightweight_active():
         return "saving memory"
+    if soul._busy or runtime_limits.local_inference_busy():
+        return "foreground work"
     return ""
 
 
@@ -70,10 +73,28 @@ async def _warm(spoken: bool = False, delay: float = 0.0) -> None:
         logger.debug(f"warm-up skipped: {e}")
 
 
-def warm(spoken: bool = False, after_answer: bool = False) -> Dict[str, Any]:
+def after_turn(events, spoken=False, session_id=None):
+    """A suspended task resumes directly. Skip the next focus/typing warmup too."""
+    now = time.monotonic()
+    for key, until in list(_suspended.items()):
+        if until <= now or key == session_id:
+            _suspended.pop(key, None)
+    for event in reversed(events):
+        if event.get("type") == "lookup_clarification" or (
+                event.get("type") == "tool_result" and event.get("name") == "browser_run_mission"
+                and (event.get("data") or {}).get("status") in ("needs_input", "needs_confirmation", "needs_steer")):
+            if session_id:
+                _suspended[session_id] = now + EVERY
+            return
+    warm(spoken=spoken, after_answer=True)
+
+
+def warm(spoken: bool = False, after_answer: bool = False, session_id=None) -> Dict[str, Any]:
     """spoken: a conversation is starting, so warm the out-loud version of the router prompt. after_answer: an
     answer just finished; get ready for the next question while the person reads."""
     global _last, _task
+    if session_id and _suspended.get(session_id, 0) > time.monotonic():
+        return {"warmed": False, "reason": "task awaiting reply"}
     reason = skip_reason()
     if reason:
         return {"warmed": False, "reason": reason}

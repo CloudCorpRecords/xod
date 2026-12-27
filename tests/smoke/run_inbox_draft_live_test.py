@@ -213,6 +213,22 @@ async def run():
             return await original_send(client, request, **kwargs)
         httpx.AsyncClient.send = send
 
+    foreground = "--foreground" in sys.argv
+    requests = []
+    if foreground:
+        import httpx
+        assert LIVE and not OUTAGE and AMBIGUOUS and DUPLICATE and "--resume-tab" in sys.argv
+        original_send = httpx.AsyncClient.send
+
+        async def count_requests(client, request, **kwargs):
+            if request.url.path.endswith("/chat/completions"):
+                body = json.loads(request.content)
+                requests.append(body.get("max_tokens"))
+                print("Completion request", len(requests), "budget", requests[-1], flush=True)
+            return await original_send(client, request, **kwargs)
+
+        httpx.AsyncClient.send = count_requests
+
     follow = "--follow" in sys.argv
     repair = []
     selections = []
@@ -434,6 +450,13 @@ async def run():
                     elif STALE:
                         await sb.evaluate_js("const a=document.querySelector('a[href^=\"/other\"]'); a.href=a.href.slice(0,-1)+'2'")
                     choice = "Open result 2 and save as " + output.name
+                    if foreground:
+                        from app.services import web_reader
+                        from unittest.mock import AsyncMock
+                        # Allow actual router prefill but isolate the browser
+                        # fixture from speculative launches of another profile.
+                        web_reader.warm = AsyncMock()
+                        run_mode.desktop_state(False)
                     response = await client.post("/api/chat", json={"session_id":sid,
                         "messages":[{"role":"user","content":choice}], "active_workspace_path":str(folder)})
                     response.raise_for_status()
@@ -487,6 +510,11 @@ async def run():
                     sid = next(e["session_id"] for e in events if e["type"] == "session_info")
                     hits = list(Inbox.hits)
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                        if foreground:
+                            for voice in (0, 1):
+                                warm = await client.post(f"/api/llm/warm?voice={voice}", headers={"X-Xod-Warm-Session":sid})
+                                assert warm.json() == {"warmed":False, "reason":"task awaiting reply"}, warm.text
+                            print("PASS focus and voice skipped speculative work for this paused chat")
                         reply = await client.post("/api/chat", json={"session_id":sid,
                             "messages":[{"role":"user","content":turn}], "active_workspace_path":str(folder)})
                     reply.raise_for_status()
@@ -504,6 +532,11 @@ async def run():
                     assert sb.current_url == base+"/draft" and sb.active_tab_id not in extra_tabs
                     assert outcome == "completed"
                     print("PASS resumed surviving tab without another request or submission")
+                    if foreground:
+                        assert 1 not in requests, requests
+                        if check_batch:
+                            assert requests == [2, 2, 4], requests
+                        print("PASS foreground model requests without router prefill", requests)
                 else:
                     assert Inbox.hits.count("/draft") == 1 and sb.active_tab_id not in extra_tabs
                     assert sb.current_url == base + "/draft"
@@ -837,7 +870,7 @@ async def run():
             assert result.get("result") == "" and rec.get("status") == "needs_input"
             assert "other@example.test" in rec["final_answer"]
     finally:
-        if OUTAGE:
+        if OUTAGE or foreground:
             httpx.AsyncClient.send = original_send
         if LOCAL and engine.ours_running():
             await engine.stop()
