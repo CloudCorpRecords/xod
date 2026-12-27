@@ -40,9 +40,20 @@ QUERY = ("Reconcile orders.csv and payments.tsv by order_id. Sum amount for each
          "and save the differences to gaps.csv. Tell me how many.")
 
 
+MULTI = "--multi" in sys.argv
+if MULTI:
+    QUERY = ("Compare amount totals by order_id and currency across orders.csv and payments.tsv. "
+             "Save the differences to gaps.csv and tell me how many.")
+
+
 async def test():
     storage.init_db()
     run_mode.desktop_state(True)
+    from app.services import team
+    fleet = "--fleet" in sys.argv
+    team.save(enabled=fleet, same_model_workers=fleet, max_parallel=2)
+    started = set()
+    ready = asyncio.Event()
     if LOCAL:
         settings.fixed_inference = True
         assert setup_wizard.choose("underkeel", "llama3.2:1b", endpoint+"/v1", how="you")["success"]
@@ -67,6 +78,16 @@ async def test():
     payments.write_text("amount\torder_id\n" + "".join(
         f"{base}.50\t{i:05}\n-0.20\t{i:05}\n" for i in range(800, 1, -1)) +
         "0.01\t00799\n2.50\tEXTRA\n", encoding="utf8")
+    if MULTI:
+        # Each side has the same total for 00798 if currency is wrongly ignored.
+        orders.write_text("order_id,currency,amount,note\n" + "".join(
+            f"{i:05},USD,{base}.30,PRIVATE_DECOY\n" for i in range(1, 801))
+            + "00798,EUR,8.00,PRIVATE_DECOY\nZERO,USD,0.00,PRIVATE_DECOY\n", encoding="utf8")
+        payments.write_text("currency\tamount\torder_id\n" + "".join(
+            f"USD\t{base}.50\t{i:05}\nUSD\t-0.20\t{i:05}\n" for i in range(800, 1, -1)) +
+            "USD\t0.01\t00799\nEUR\t2.50\tEXTRA\nUSD\t0.05\t00798\nEUR\t7.95\t00798\n", encoding="utf8")
+    if "--missing" in sys.argv:
+        payments.unlink()
     if "--existing" in sys.argv:
         output.write_text("keep this")
     calls, reviews = [], []
@@ -96,6 +117,11 @@ async def test():
         if path == output.name and name == "computer_read_file" and "--edit" in sys.argv:
             output.write_text("newer data")
         calls.append((name, path))
+        if fleet and path in (orders.name, payments.name) and path not in started:
+            started.add(path)
+            if len(started) == 2:
+                ready.set()
+            await asyncio.wait_for(ready.wait(), timeout=5)
         return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
 
     llm.llm_service.chat_completion = review
@@ -107,7 +133,18 @@ async def test():
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
     answer = "".join(e["content"] for e in events if e["type"] == "content")
     print("Calls", calls, "Answer", answer[:440])
-    assert "PRIVATE_DECOY" not in response.text and len(reviews) == 1
+    if fleet:
+        workers = [e for e in events if e.get("type") == "subagent_tool_call"]
+        assert len(workers) == 2 and len({e["agent_id"] for e in workers}) == 2, workers
+        assert ready.is_set() and all(e["name"] == "computer_read_file" for e in workers)
+        print("PASS two overlapping read-only workers")
+    assert "PRIVATE_DECOY" not in response.text
+    if "--missing" in sys.argv:
+        assert not reviews and not output.exists() and "No report written" in answer
+        assert len(calls) == 2 and all(name == "computer_read_file" for name, _ in calls)
+        print("PASS missing source prevented inference and export")
+        return
+    assert len(reviews) == 1
     checks = [e["data"] for e in events if e.get("type") == "tool_result" and e.get("name") == "xod_self_check"]
     assert len(checks) == 1
     if "--change" in sys.argv:
@@ -118,10 +155,24 @@ async def test():
         assert not checks[0]["done"] and output.read_text() == "keep this"
         print("PASS existing file preserved")
         return
-    assert [p for _, p in calls] == [orders.name, payments.name]*2 + [output.name]*2
+    assert sorted(p for _, p in calls[:2]) == [orders.name, payments.name]
+    assert [p for _, p in calls[2:]] == [orders.name, payments.name] + [output.name]*2
     if "--edit" in sys.argv:
         assert not checks[0]["done"] and output.read_text() == "newer data"
         print("PASS concurrent edit preserved")
+        return
+    if MULTI:
+        assert checks[0]["done"] and "6 discrepancies by order_id, currency" in answer
+        with output.open(encoding="utf8", newline="") as handle:
+            assert list(csv.reader(handle)) == [
+                ["order_id", "currency", "orders.csv", "payments.tsv", "difference", "status"],
+                ["00001", "USD", f"{base}.30", "", f"{base}.30", "left_only"],
+                ["00798", "EUR", "8.00", "7.95", "0.05", "changed"],
+                ["00798", "USD", f"{base}.30", f"{base}.35", "-0.05", "changed"],
+                ["00799", "USD", f"{base}.30", f"{base}.31", "-0.01", "changed"],
+                ["EXTRA", "EUR", "", "2.50", "-2.50", "right_only"],
+                ["ZERO", "USD", "0.00", "", "0.00", "left_only"]]
+        print("PASS 802 orders and 1602 payments, six exact differences including cancelling amounts, one verified report")
         return
     assert checks[0]["done"] and "4 discrepancies" in answer
     with output.open(encoding="utf8", newline="") as handle:

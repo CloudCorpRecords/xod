@@ -40,6 +40,50 @@ class Reconcile(unittest.IsolatedAsyncioTestCase):
         await task.prepare(QUERY, check)
         return task, check
 
+    async def test_multi_column_totals(self):
+        for q in (QUERY.replace("by id", "by id, region and currency"),
+                  "Reconcile a.csv with b.tsv by id, region, and currency. Sum amount per group then save differences to gaps.csv."):
+            task = plan(q)
+            self.assertEqual(task.fields, ["id", "region", "currency", "amount"])
+            task.sources = {"a.csv": "id,region,currency,amount\nA_B,C,USD,1\nA,B_C,USD,2\nA,B_C,USD,-0.1",
+                            "b.tsv": "Currency\tID\tamount\tRegion\nUSD\tA_B\t1.90\tC\nUSD\tA\t1\tB_C"}
+            review = AsyncMock(return_value={"content": "YES"})
+            await task.prepare(q, review)
+            self.assertNotIn("A_B", str(review.call_args))
+            self.assertEqual(list(csv.reader(io.StringIO(task.body))), [
+                ["id", "region", "currency", "a.csv", "b.tsv", "difference", "status"],
+                ["A", "B_C", "USD", "1.90", "1.00", "0.90", "changed"],
+                ["A_B", "C", "USD", "1.00", "1.90", "-0.90", "changed"]])
+            self.assertIn("2 discrepancies by id, region, currency", task.summary(task.body))
+
+    async def test_bad_dimensions(self):
+        for keys in ("id and ID", "id and amount", "id and difference", "id and status"):
+            self.assertTrue(plan(QUERY.replace("by id", "by " + keys)).error)
+        self.assertIsNone(plan(QUERY.replace("by id", "by id, a, b, c and d")))
+        q = QUERY.replace("by id", "by id and region")
+        for data in (A, "id,amount,region\nx,2,\n", "id,amount,region\nx,2,=cmd\n"):
+            task = plan(q)
+            task.sources = {"a.csv": data, "b.tsv": B}
+            review = AsyncMock()
+            await task.prepare(q, review)
+            review.assert_not_awaited()
+            self.assertFalse(task.body)
+            self.assertTrue(task.error)
+
+    def test_worker_receipts(self):
+        def receipt(path):
+            return dict(success=True, verification="complete_read", evidence=[
+                dict(tool="computer_read_file", ok=True, args={"filepath": path})])
+        a, b = receipt("a.csv"), receipt("b.tsv")
+        for results in ([], [a], [a,a], [b,a], [a, dict(b, needs_approval=True)],
+                        [a, dict(b, success=False)], [a, dict(b, verification="worker_report")]):
+            task = plan(QUERY)
+            task.reads = {"a.csv": {}, "b.tsv": {}}
+            task.collect(results)
+            self.assertTrue(task.error)
+            self.assertFalse(task.sources)
+            self.assertFalse(task.calls(1))
+
     async def test_totals(self):
         task, check = await self.make("\ufeff" + A)
         self.assertNotIn("0.30", str(check.call_args))

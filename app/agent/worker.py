@@ -1212,6 +1212,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 return
             execute_tool = solo_lookup.read
             tools = [t for t in tools if t["function"]["name"] == "computer_read_file"]
+    team_available = any(t["function"]["name"] == "team_delegate" for t in tools)
     parallel = kind == "computer" and _parallel_request(query)
     if (kind == "computer" and not parallel and not decision.get("local_file_worker")
             and _folder_transfer(query)):
@@ -1368,6 +1369,29 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 yield {"type": "tool_result", "name": "xod_self_check", "id": "export_check", "data": verdict,
                        "summary": verdict.get("proof") or left}
                 break
+            # Fan out only independent, deterministic reads. Keep the raw
+            # tables inside the bound export and leave all writes and the
+            # post-review consistency check with the conductor.
+            if step == 0 and team_available and not recovery.endpoint and not run:
+                from app.agent.reconciliation import Reconciliation
+                if isinstance(export, Reconciliation) and export.can_delegate(team):
+                    results = []
+                    async with aclosing(export.read_team(team, execute_tool)) as batch:
+                        async for ev in batch:
+                            if ev.get("type") == "_results":
+                                results = ev["results"]
+                            else:
+                                yield ev
+                    subs += len(results)
+                    for result in results:
+                        log.extend(_delegated_tool_log(result))
+                    hold = next((r.get("approval") for r in results if r.get("needs_approval")), None)
+                    if hold:
+                        yield {"type": "approval_hold", "data": hold}
+                        answer = left = "Waiting for permission to read the inputs. No report written."
+                        break
+                    export.collect(results)
+                    continue
             calls = export.calls(step)
         if summarize_reads:
             offered = None
