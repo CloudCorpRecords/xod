@@ -67,6 +67,33 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(joint.project())
                 self.assertFalse(joint.sources)
 
+    def test_ordered_multi_field_lookup(self):
+        from app.agent.tabular_evidence import JointReads, lookup_question, projection_gap
+        query = "Can you get the extension, region and owner for asset #A9 from assets.csv and sites.tsv?"
+        data = {"assets.csv":"asset,site,region,notes\nA9,N,west,PRIVATE\nA3,S,east,DECOY\n",
+                "sites.tsv":"site\towner\text\nS\tKate\t0079\nN\tRay\t0098\n"}
+        plan = lookup_question(query)
+        for mode in ("solo", "parallel"):
+            goal = plan[mode]
+            batch = JointReads.plan(goal, plan["files"], None)
+            batch.sources.update(data)
+            projected = batch.project()
+            for other in ("PRIVATE", "DECOY", "Kate", "0079"):
+                self.assertNotIn(other, str(projected))
+            table = worker._linked_lookup(goal, projected)
+            expected = ["0098", "west", "Ray"]
+            for wrong in ("98, west, Ray", "0098, west, Kate", "Ray, west, 0098", "0098"):
+                candidate = []
+                self.assertTrue(projection_gap(table, goal, wrong, candidate=candidate))
+                self.assertEqual(candidate, expected)
+            receipts = []
+            self.assertFalse(projection_gap(table, goal, ", ".join(expected), receipts=receipts))
+            self.assertIn("ext=0098, region=west, owner=Ray", receipts[0])
+            for bad in ("extension, ext and owner", "extension and unknown", "asset and owner"):
+                batch = JointReads.plan(goal.replace("extension, region and owner", bad), plan["files"], None)
+                batch.sources.update(data)
+                self.assertIsNone(batch.project())
+
     def test_literal_lookup_grammar(self):
         from app.agent.tabular_evidence import lookup_question
         q = "Can you look up the shipping code for order #A-009 in orders.csv and carriers.tsv?"
@@ -75,7 +102,10 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
         self.assertIn("shipping code for order A-009", plan["solo"])
         for other in (q.replace("in orders", "in ../orders"), q.replace("carriers.tsv", "ORDERS.csv"),
                       q.replace("carriers.tsv", "notes.txt"), q + " Send it to the buyer.",
-                      q.replace("shipping code", "shipping code and cost"),
+                      q.replace("shipping code", "shipping code or cost"),
+                      q.replace("shipping code", "cost and Cost"),
+                      q.replace("shipping code", "cost and send invoice"),
+                      q.replace("shipping code", "cost, tax, fee, owner, carrier, region"),
                       q.replace("A-009", "A-009 or B-010"), "Don't " + q):
             self.assertIsNone(lookup_question(other), other)
 

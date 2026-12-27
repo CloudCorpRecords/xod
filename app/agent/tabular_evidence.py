@@ -75,23 +75,35 @@ def linked_table(sources, *, allow_unused_lookup_keys=False, _large=False, proje
     return {"base": tables[0][0], "base_fields": tables[0][1], "lookups": links, "rows": len(records), "csv": content}
 
 
+def _requested_fields(text):
+    parts = re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", text, flags=re.I)
+    if (not 1 <= len(parts) <= 5 or len({p.casefold() for p in parts}) != len(parts)
+            or not all(re.fullmatch(r"[\w-]+(?: [\w-]+){0,3}", p) for p in parts)
+            or re.search(r"\b(?:or|not|except|excluding|unless|if|without|instead|then|also|plus|only|for)\b", text, re.I)):
+        return None
+    return parts
+
+
 def lookup_question(text):
-    """Recognize a literal single-field question about an explicit list of local files."""
+    """Recognize a literal single-record question about an explicit list of local files."""
     if len(text) > 700 or not re.search(r"\.(?:csv|tsv)\b", text, re.I):
         return None
     match = re.fullmatch(
-        r"(?:(?:what|who)(?: is|['’]s)|(?:can you |could you |please )?(?:look up|get|check|tell me)) "
-        r"(?:the )?([\w-]+(?: [\w-]+){0,3}) for ([\w-]+(?: [\w-]+){0,2}) #?([\w-]+)"
+        r"(?:(?:what|who)(?: is| are|['’]s)|(?:can you |could you |please )?(?:look up|get|check|tell me)) "
+        r"(?:the )?([\w, -]+?) for ([\w-]+(?: [\w-]+){0,2}) #?([\w-]+)"
         r"(?: in | from | using |[.?] (?:use|check) )(.+?)[.?!]?", text.strip(), re.I)
     if not match:
         return None
     field, entity, value, listing = match.groups()
+    fields = _requested_fields(field)
+    if not fields:
+        return None
     files = re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", listing, flags=re.I)
     if (not 2 <= len(files) <= 6 or len(set(n.casefold() for n in files)) != len(files)
             or not all(re.fullmatch(r"[\w-][\w.-]*\.(?:csv|tsv)", n, re.I) for n in files)
             or re.search(r"\b(?:not|or|and|without|except|unless|instead|write|send|post|delete|upload|"
                          r"skip|ignore|run|change|move|edit|first|last|all|total|count|average|each)\b",
-                         f"{field} {entity} {value}", re.I)):
+                         f"{' '.join(fields)} {entity} {value}", re.I)):
         return None
     listing = ", ".join(files[:-1]) + " and " + files[-1]
     question = f"Return only the {field} for {entity} {value}. Read only."
@@ -180,8 +192,8 @@ class JointReads:
         lookup = table and _named_lookup(table, self.goal, clause)
         if not lookup or (directory and lookup[0] not in table["base_fields"]):
             return None
-        key, _, output, _, row = lookup
-        keep = {key, output, *(link for _, link in table["lookups"])}
+        key, _, outputs, _, row = lookup
+        keep = {key, *outputs, *(link for _, link in table["lookups"])}
         selected = {}
         for name in self.names:
             sep = "\t" if name.lower().endswith(".tsv") else ","
@@ -242,9 +254,9 @@ _CLAUSE = re.compile(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|onl
 
 def _lookup_request(names, goal, clause):
     """Resolve an explicit field for one named key. Leave other questions to synthesis."""
-    single = re.fullmatch(r"([\w -]+?)\s+for\s+this\s+([\w -]+)", clause[1], re.I)
-    match = re.fullmatch(r"([\w -]+?)\s+for\s+([\w -]+?)\s+#?([\w-]+)", clause[1], re.I)
-    if not (single or match):
+    single = re.fullmatch(r"([\w, -]+?)\s+for\s+this\s+([\w -]+)", clause[1], re.I)
+    match = re.fullmatch(r"([\w, -]+?)\s+for\s+([\w -]+?)\s+#?([\w-]+)", clause[1], re.I)
+    if not (single or match) or not _requested_fields((single or match)[1]):
         return None
     # Only a file-read preamble and read-only suffix may accompany the lookup.
     prefix, suffix = goal[:clause.start()].strip(), goal[clause.end():].strip()
@@ -278,18 +290,23 @@ def _named_lookup(table, goal, clause):
     rows = list(csv.DictReader(io.StringIO(table["csv"])))
     if not rows:
         return None
-    names = {label(field)}
-    if label(field) == "extension":
-        names.add("ext")
-    outputs = [key for key in rows[0] if label(key) in names]
+    outputs = []
+    for requested in _requested_fields(field):
+        names = {label(requested)}
+        if label(requested) == "extension":
+            names.add("ext")
+        choices = [key for key in rows[0] if label(key) in names]
+        if len(choices) != 1 or choices[0] in outputs:
+            return None
+        outputs.append(choices[0])
     entity = label(entity)
     keys = [key for key in rows[0] if label(key) in {entity, entity + " id"}]
     base = label(table.get("base", "").rsplit(".", 1)[0])
     if base in {entity, entity + "s"}:
         keys.extend(key for key in table.get("base_fields", []) if label(key) == "id" and key not in keys)
-    if len(outputs) != 1 or len(keys) != 1 or keys == outputs:
+    if len(keys) != 1 or keys[0] in outputs:
         return None
-    key, output = keys[0], outputs[0]
+    key = keys[0]
     if value is None:
         # "This reference code" must resolve inside the named source alone.
         if len(rows) != 1 or key not in table["base_fields"]:
@@ -300,10 +317,10 @@ def _named_lookup(table, goal, clause):
     matches = [row for row in rows if row[key].casefold() == value.casefold()]
     if len(matches) != 1 or matches[0][key] != value:
         return None
-    result = matches[0][output]
-    if not re.fullmatch(r"[\w-]{1,100}", result):
+    results = [matches[0][output] for output in outputs]
+    if not all(re.fullmatch(r"[\w-]{1,100}", result) for result in results):
         return None
-    return key, value, output, result, matches[0]
+    return key, value, outputs, results, matches[0]
 
 
 def projection_gap(table, goal, answer, *, receipts=None, columns=None, candidate=None, check=None):
@@ -313,17 +330,18 @@ def projection_gap(table, goal, answer, *, receipts=None, columns=None, candidat
         return ""
     lookup = _named_lookup(table, goal, clause)
     if lookup:
-        key, value, field, result, row = lookup
+        key, value, fields, results, row = lookup
         if candidate is not None:
-            candidate.append(result)
+            candidate.extend(results)
         if columns is not None:
-            columns.append(field)
-        if answer.strip() != result:
-            return f"Return only {field} for the unique source row with {key}={value}."
-        if check is not None:
-            check.update(key=key, value=value, field=field, row=row)
+            columns.extend(fields)
+        if answer.strip() != ", ".join(results):
+            return f"Return only {', '.join(fields)} for the unique source row with {key}={value}."
+        if check is not None and len(fields) == 1:
+            check.update(key=key, value=value, field=fields[0], row=row)
         if receipts is not None:
-            receipts.append(f"Unique joined row matching {key}={value} yielded {field}={result}")
+            evidence = ", ".join(f"{k}={v}" for k, v in zip(fields, results))
+            receipts.append(f"Unique joined row matching {key}={value} yielded {evidence}")
         return ""
     question = goal[:clause.start()].rsplit(".", 1)[-1]
     # Use only literal, positive, conjunctive selections. Aggregation, negation,

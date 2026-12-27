@@ -63,7 +63,7 @@ async def exercise(args, directory):
         settings.llm_model, settings.fireworks_api_key = json.loads(sys.stdin.read())
         settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
         assert llm_service.get_endpoint_info()["base_url"].startswith("https://api.fireworks.ai/")
-    team.save(enabled=True, same_model_workers=True, max_parallel=2)
+    team.save(enabled=not args.solo, same_model_workers=True, max_parallel=2)
     run_mode.desktop_state(True)
     files, expected = example(args.seed)
     dispatch = args.case == "dispatch"
@@ -134,6 +134,10 @@ async def exercise(args, directory):
     question = ("Have three workers read incidents.csv, owners.csv and pager.csv in parallel. "
                 "Which P1 ticket is open, who owns its service and what pager should I call? "
                 "Give only the ticket ID, owner and pager. Read only.")
+    if args.case == "natural":
+        question = (f"Can you get the owner and pager for ticket {expected[0]} "
+                    "from incidents.csv, owners.csv and pager.csv?")
+        expected = expected[1:]
     if handoff:
         question = ("I need a handoff for the open P1. Read incidents.csv, owners.csv and pager.csv "
                     "in this folder. Write handoff.json with just ticket, owner and pager as strings. "
@@ -162,6 +166,12 @@ async def exercise(args, directory):
             "saved": bool(answer.strip()) and any(m["role"] == "assistant" and answer.strip() in m["content"] for m in saved),
             "finished": any(e["type"] == "done" for e in events) and not any(e["type"] == "error" for e in events),
         }
+        if args.case == "natural":
+            proof = checks[-1].get("proof", "") if checks else ""
+            if args.solo:
+                del passed["three_workers"]
+                passed["no_workers"] = not workers
+            passed["grounded"] = all(f"{key}={value}" in proof for key, value in zip(("owner", "pager"), expected))
         if locked:
             del passed["reads_once"]
             failed = [e for e in events if e["type"] == "subagent_tool_result" and not e["data"].get("success")]
@@ -207,7 +217,7 @@ async def exercise(args, directory):
         if args.provider == "underkeel":
             passed["local_cpu"] = engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
             passed["no_restart"] = engine.restarts == 0
-        print(json.dumps({"provider": args.provider, "case": args.case, "actions": actions, "seed": args.seed, "checks": passed,
+        print(json.dumps({"provider": args.provider, "case": args.case, "solo": args.solo, "actions": actions, "seed": args.seed, "checks": passed,
                           "answer": answer.strip()[:200], "expected": expected}), flush=True)
         return all(passed.values())
     finally:
@@ -220,11 +230,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", required=True)
     parser.add_argument("--provider", choices=["fireworks", "underkeel"], required=True)
+    parser.add_argument("--solo", action="store_true", help="Run the natural lookup with teams disabled")
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch", "refresh", "unstable"), default="lookup")
+    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch", "refresh", "unstable", "natural"), default="lookup")
     args = parser.parse_args()
+    if args.solo and args.case != "natural":
+        parser.error("--solo requires --case natural")
     if args.case == "locked" and sys.platform != "win32":
         parser.error("The locked case requires Windows file sharing semantics")
     logging.disable(logging.CRITICAL)
