@@ -55,6 +55,11 @@ if "--generic" in sys.argv:
     QUERY = "Which orders don't match?"
 
 
+if "--exports" in sys.argv:
+    assert ASK and MULTI
+    QUERY = "How much are we still owed?" if "--balance" in sys.argv else "Have we been paid for every order?"
+
+
 if "--mission-step" in sys.argv:
     QUERY = ("Mission context\n\nYOUR STEP NOW (step 2 of 3):\n" + QUERY
              + "\n\nDo only this step, using your tools. Then reply with a short report.")
@@ -102,6 +107,9 @@ async def test():
         payments.write_text("currency\tamount\torder_id\n" + "".join(
             f"USD\t{base}.50\t{i:05}\nUSD\t-0.20\t{i:05}\n" for i in range(800, 1, -1)) +
             "USD\t0.01\t00799\nEUR\t2.50\tEXTRA\nUSD\t0.05\t00798\nEUR\t7.95\t00798\n", encoding="utf8")
+    if "--exports" in sys.argv:
+        orders.write_text(orders.read_text().replace("order_id,currency,amount", "Order ID,Currency Code,Total"))
+        payments.write_text(payments.read_text().replace("currency\tamount\torder_id", "CCY\tAmount Paid\tOrderID"))
     if "--clarify" in sys.argv:
         for path, sep in ((orders, ","), (payments, "\t")):
             lines = path.read_text().splitlines()
@@ -264,6 +272,12 @@ async def test():
                        f"{base}.30 vs {base}.35 (difference -0.05)", "00799 · USD", "difference -0.01",
                        "00001 · USD", "EXTRA · EUR", "missing vs 2.50", "ZERO · USD", "0.00 vs missing"):
             assert detail in answer, detail
+        if "--exports" in sys.argv:
+            for detail in ("orders.csv (total as amount)", "payments.tsv (amount paid as amount)",
+                           "EUR — 0 with no net payment, 1 partially paid. Open balance in these files **0.05**",
+                           f"USD — 1 with no net payment, 0 partially paid. Open balance in these files **{base}.30**"):
+                assert detail in answer, (detail, answer[:850])
+            print("PASS different export headers, per-currency unpaid and partial balances without netting")
         count = 4 + 2 * int("--clarify" in sys.argv) + 2 * int(repair) + 2 * int(locked)
         print(f"PASS six exact discrepancies in chat, {count} reads, no writes")
         return

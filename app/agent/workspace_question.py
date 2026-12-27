@@ -17,6 +17,11 @@ def _intent(query):
                     r"caused (?:this|the) (?:crash|failure|error))|(?:debug|diagnose|explain|investigate) "
                     r"(?:this|the) (?:crash|failure|error|traceback))", q, re.I):
         return "crash", ""
+    if re.fullmatch(r"(?:how much (?:money )?(?:are (?:we|you) |am I )(?:still )?owed|"
+                    r"how much (?:is|remains) (?:still )?(?:outstanding|unpaid)|"
+                    r"(?:are we|am I) (?:still )?missing (?:any )?payments|"
+                    r"(?:what(?:'s| is)|show me) (?:our |my |the )?(?:outstanding|unpaid) balance)", q, re.I):
+        return "balance", ""
     if re.fullmatch(r"(?:(?:did|have) (?:we|I) (?:get|got|been) paid for (?:all (?:the |our )?orders|every order)|"
                     r"(?:which|what) (?:of (?:our|my|the) )?(?:orders|invoices|payments) (?:don't match|are off|are unpaid|are missing payments|haven't been paid|didn't get paid)|"
                     r"(?:do|does) (?:the |my |our )?(?:payments|orders|invoices|totals|numbers) "
@@ -60,7 +65,7 @@ def resolve(query, workspace):
             return None, None
         return None, "I couldn't find a crash log in this folder. Where is the log or traceback?"
     tables = [n for n in names if n.lower().endswith((".csv", ".tsv", ".json"))]
-    if kind == "money":
+    if kind in {"money", "balance"}:
         tables = [n for n in tables if not n.lower().endswith(".json")]
         orders = [n for n in tables if re.search(r"(?:^|[_. -])(?:orders?|invoices?)(?=[_. -])", n, re.I)]
         payments = [n for n in tables if re.search(r"(?:^|[_. -])(?:payments?|payouts?|receipts?)(?=[_. -])", n, re.I)]
@@ -76,7 +81,12 @@ def resolve(query, workspace):
             return None, "Which two files should I compare? Name the orders and payments files."
         from app.agent import reconciliation
         question = f"Do the totals in {a} and {b} match?"
-        if entity:
+        if kind == "balance":
+            roles = re.findall(r"(?:^|[_. -])(orders?|invoices?)(?=[_. -])", a, re.I)
+            if len(roles) != 1 or not re.search(r"(?:^|[_. -])payments?(?=[_. -])", b, re.I):
+                return None, "Which files show what was billed and what was paid?"
+            kind_name = roles[0].casefold().rstrip("s")
+        if entity or kind == "balance":
             question = f"Check {a} against {b}. Which {kind_name}s don't match?"
         task = reconciliation.question(question)
         if task and not task.error and task.inputs == [a, b]:

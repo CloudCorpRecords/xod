@@ -203,9 +203,12 @@ class Reconciliation(Export):
                 f"Different totals — {counts['changed']}. Only in {self.inputs[0]} — {counts['left_only']}. "
                 f"Only in {self.inputs[1]} — {counts['right_only']}. Difference is the first total minus the second.")
 
+    def _input_fields(self, path):
+        return self.fields
+
     async def prepare(self, goal, complete):
         try:
-            left, right = [_totals(path, self.sources[path], *self.fields) for path in self.inputs]
+            left, right = [_totals(path, self.sources[path], *self._input_fields(path)) for path in self.inputs]
             out = io.StringIO()
             writer = csv.writer(out, lineterminator="\n")
             writer.writerow(self.header())
@@ -310,12 +313,59 @@ class ReadOnlyQuestion(Reconciliation):
         self.verified = bool(self.body and not self.error and self.confirmed == set(self.inputs))
 
 
+def _schema(headers):
+    """Map display labels to logical fields without changing source bytes or values."""
+    names = {}
+    for raw in headers:
+        name = re.sub(r"[ -]+", "_", raw)
+        name = {"ccy": "currency", "currency_code": "currency", "currencycode": "currency",
+                "amountpaid": "amount_paid", "paid_amount": "amount_paid",
+                "orderid": "order_id", "invoiceid": "invoice_id",
+                "paymentid": "payment_id"}.get(name, name)
+        if name in names and (is_comparison_column(name) or name == "currency"):
+            raise ValueError(f"Multiple columns could mean {name}. Use one unambiguous column.")
+        names[name] = raw
+    return names
+
+
+def _outstanding(rows, fields):
+    """Positive, uncovered groups only. Never offset across IDs or currencies."""
+    groups = {}
+    for row in rows:
+        left, right, delta, _ = row[-4:]
+        if not left or left.startswith("-") or left == "0.00" or delta.startswith("-") or delta == "0.00":
+            continue
+        unit = row[1] if len(fields) == 3 else ""
+        bucket = groups.setdefault(unit, [0, 0, 0, 0])
+        if right.startswith("-") and right != "-0.00":
+            bucket[3] += 1
+            continue
+        bucket[0 if not right or right == "0.00" else 1] += 1
+        bucket[2] += int(delta.replace(".", ""))
+    lines = []
+    for unit, (unpaid, partial, cents, reversed_count) in sorted(groups.items())[:12]:
+        prefix = f"{unit} — " if unit else ""
+        if unpaid or partial:
+            lines.append(f"{prefix}{unpaid} with no net payment, {partial} partially paid. "
+                         f"Open balance in these files **{_format(cents)}**.")
+        if reversed_count:
+            lines.append(f"{prefix}{reversed_count} with negative net payments need separate review.")
+    if len(groups) > 12:
+        lines.append(f"Showing 12 of {len(groups)} currencies.")
+    return lines
+
+
 class ComparisonQuestion(ReadOnlyQuestion):
     """Use the verified table pipeline without granting a write operation."""
     entity = ""
     expected_sources = None
     selection = ()
     retained = None
+    payment_pair = False
+    mapping_note = ""
+
+    def _input_fields(self, path):
+        return [self.schemas[path][field] for field in self.fields]
 
     def offer_repair(self):
         """Remember only a digest of the good side after one missing or locked input."""
@@ -339,7 +389,8 @@ class ComparisonQuestion(ReadOnlyQuestion):
 
     async def prepare(self, goal, complete):
         try:
-            a, b = [set(_table(path, self.sources[path], [])[1]) for path in self.inputs]
+            self.schemas = {path: _schema(_table(path, self.sources[path], [])[1]) for path in self.inputs}
+            a, b = [set(self.schemas[path]) for path in self.inputs]
         except (KeyError, csv.Error, ValueError) as exc:
             self.error = f"Could not check the headers. {exc}"
             return
@@ -354,6 +405,19 @@ class ComparisonQuestion(ReadOnlyQuestion):
         ids = {c for c in a & b if is_id(c)}
         if self.entity in {"orders", "invoices", "payments"}:
             ids &= {self.entity[:-1] + "_id"}
+        self.payment_pair = bool(self.entity in {"orders", "invoices"} and
+                                 re.search(r"(?:^|[_.-])" + self.entity[:-1] + r"s?(?=[_.-])", self.inputs[0], re.I)
+                                 and re.search(r"(?:^|[_.-])payments?(?=[_.-])", self.inputs[1], re.I))
+        if self.payment_pair and not self.selection and (a & _AMOUNTS) != (b & _AMOUNTS) and (
+                len(a & _AMOUNTS) > 1 or len(b & _AMOUNTS) > 1):
+            self.error = "Several amount columns could apply. Please identify the billed and paid amounts in each file."
+            return
+        if (self.payment_pair and (a & _AMOUNTS) in ({"amount"}, {"total"})
+                and (b & _AMOUNTS) in ({"amount_paid"}, {"amount"}) and not a & b & _AMOUNTS):
+            for path, columns in zip(self.inputs, (a, b)):
+                original = next(iter(columns & _AMOUNTS))
+                self.schemas[path]["amount"] = self.schemas[path][original]
+                columns.add("amount")
         amounts = a & b & _AMOUNTS
         units = (a | b) & {"currency", "currency_code", "ccy"}
         if len(units) > 1 or not units <= (a & b):
@@ -380,6 +444,14 @@ class ComparisonQuestion(ReadOnlyQuestion):
                           f'For example, reply "Use {min(ids)} and {min(amounts)}".')
             return
         self.fields = [*ids, *units, *amounts]
+        mappings = []
+        for path in self.inputs:
+            for logical, raw in zip(self.fields, self._input_fields(path)):
+                if raw != logical:
+                    mappings.append(f"{path} ({raw} as {logical})")
+        if mappings:
+            self.mapping_note = "Column mapping — " + ", ".join(mappings) + "."
+            goal += "\n" + self.mapping_note
         if self.selection:
             goal += f"\nUser clarification: Sum {self.fields[-1]} by {self.fields[0]}."
         await super().prepare(goal, complete)
@@ -390,6 +462,11 @@ class ComparisonQuestion(ReadOnlyQuestion):
         noun = "discrepancy" if n == 1 else "discrepancies"
         lines = [f"Found {n} {noun} by {', '.join(self.fields[:-1])}. "
                  f"I summed {self.fields[-1]} for each group in {self.inputs[0]} and {self.inputs[1]}."]
+        if self.mapping_note:
+            lines.append(self.mapping_note)
+        if self.payment_pair and self.fields[-1] in {"amount", "total"}:
+            balances = _outstanding(rows, self.fields)
+            lines.extend(balances or ["No positive shortfalls found in the matched billing and payment data."])
         if rows:
             lines.append("Differences are first minus second. Missing entries count as zero for subtraction.")
         for row in rows[:20]:
