@@ -284,38 +284,49 @@ async def _observe() -> Dict[str, Any]:
                 {"model": local_engine.repo, "gb": gb, "in_use": snap["answering"]["provider"] == "xod"}]}
     except Exception as e:
         logger.debug(f"builtin observe failed: {e}")
-    try:
-        from app.services.llm import llm_service
-        st = await llm_service.get_lmstudio_status()
-        if st.get("online"):
-            models = [{"model": m["key"], "gb": m.get("size_gb"),
-                       "in_use": snap["answering"]["provider"] == "lm_studio"}
-                      for m in st.get("models", []) if m.get("is_loaded") and m.get("type") != "embedding"]
-            snap["engines"]["lm_studio"] = {"running": True, "models": models}
-    except Exception as e:
-        logger.debug(f"lm_studio observe failed: {e}")
-    try:
-        import httpx
-        from app.services.ollama_hub import root
-        async with httpx.AsyncClient(timeout=2) as c:
-            r = await c.get(f"{root()}/api/ps")
-        if r.status_code == 200:
-            models = [{"model": m.get("name"), "gb": round((m.get("size") or 0) / GB, 2),
-                       "in_use": snap["answering"]["provider"] == "ollama"}
-                      for m in r.json().get("models", []) if "embed" not in (m.get("name") or "")]
-            snap["engines"]["ollama"] = {"running": True, "models": models}
-    except Exception as e:
-        logger.debug(f"ollama observe failed: {e}")
-    try:
-        from app.services.llm import llm_service
-        st = await llm_service.get_underkeel_status(with_models=False)
-        if st.get("online"):
-            loaded = st.get("loaded_model") or {}
-            models = [{"model": loaded["key"], "gb": st.get("weight_gb"),
-                       "in_use": snap["answering"]["provider"] == "underkeel"}] if loaded.get("key") else []
-            snap["engines"]["underkeel"] = {"running": True, "models": models}
-    except Exception as e:
-        logger.debug(f"underkeel observe failed: {e}")
+
+    async def observe_lm_studio():
+        try:
+            from app.services.llm import llm_service
+            st = await llm_service.get_lmstudio_status()
+            if st.get("online"):
+                models = [{"model": m["key"], "gb": m.get("size_gb"),
+                           "in_use": snap["answering"]["provider"] == "lm_studio"}
+                          for m in st.get("models", []) if m.get("is_loaded") and m.get("type") != "embedding"]
+                snap["engines"]["lm_studio"] = {"running": True, "models": models}
+        except Exception as e:
+            logger.debug(f"lm_studio observe failed: {e}")
+
+    async def observe_ollama():
+        try:
+            import httpx
+            from app.services.ollama_hub import root
+            from app.services import engine_probe
+            base = root()
+            async with httpx.AsyncClient(**engine_probe.options(base, 2.0)) as c:
+                r = await c.get(f"{base}/api/ps")
+            if r.status_code == 200:
+                models = [{"model": m.get("name"), "gb": round((m.get("size") or 0) / GB, 2),
+                           "in_use": snap["answering"]["provider"] == "ollama"}
+                          for m in r.json().get("models", []) if "embed" not in (m.get("name") or "")]
+                snap["engines"]["ollama"] = {"running": True, "models": models}
+        except Exception as e:
+            logger.debug(f"ollama observe failed: {e}")
+
+    async def observe_underkeel():
+        try:
+            from app.services.llm import llm_service
+            st = await llm_service.get_underkeel_status(with_models=False)
+            if st.get("online"):
+                loaded = st.get("loaded_model") or {}
+                models = [{"model": loaded["key"], "gb": st.get("weight_gb"),
+                           "in_use": snap["answering"]["provider"] == "underkeel"}] if loaded.get("key") else []
+                snap["engines"]["underkeel"] = {"running": True, "models": models}
+        except Exception as e:
+            logger.debug(f"underkeel observe failed: {e}")
+
+    # Each probe owns one entry. Wait for all three before pricing a load.
+    await asyncio.gather(observe_lm_studio(), observe_ollama(), observe_underkeel())
     return snap
 
 

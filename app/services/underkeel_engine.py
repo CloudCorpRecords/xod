@@ -279,8 +279,10 @@ class UnderkeelEngine:
         else on the port is not adopted (the port is Underkeel's by configuration, but
         the name check is what makes adoption safe)."""
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
-                res = await client.get(f"{native_base()}/api/status")
+            from app.services import engine_probe
+            base = native_base()
+            async with httpx.AsyncClient(**engine_probe.options(base, timeout)) as client:
+                res = await client.get(f"{base}/api/status")
             if res.status_code == 200:
                 st = res.json()
                 if st.get("engine") == "underkeel":
@@ -421,6 +423,15 @@ class UnderkeelEngine:
             # refusal raises ModelBudgetRefused: no partial start, no silent failure.
             from app.services import model_budget
             await model_budget.model_budget.require_load("underkeel", model, _estimate_gb(model), "underkeel_engine")
+        # A managed service can finish starting while the memory gate runs.
+        # Check again inside the cross-process lease before launching a child.
+        from app.services.inference_control import require_enabled
+        existing = await self.probe()
+        require_enabled()
+        if user_off():
+            raise RuntimeError(OFF_MESSAGE)
+        if existing is not None:
+            return self._checked(existing)
         cmd = [binary, "serve", "--port", str(_port())]
         if model:
             cmd += ["--model", model]
