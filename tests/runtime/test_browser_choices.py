@@ -104,6 +104,18 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
             call.return_value = {"content": reply}
             self.assertIsNone(await review_draft(self.goal, self.steps, self.fields, self.url, call))
 
+    async def test_recovery_reconstructs_values_before_review(self):
+        call = AsyncMock(return_value={"content":"YES"})
+        for source, amount in [([], "88.10"), (["Order ID: X111."], "88.10"),
+                               (["Order ID: E459."], "88.12"),
+                               (["Order ID: E459.", "Order ID: X111."], "88.10")]:
+            self.assertIsNone(await review_draft(self.goal, self.steps, self.fields, self.url, call,
+                                                 harvested=source, draft_total=amount))
+        call.assert_not_awaited()
+        result = await review_draft(self.goal, self.steps, self.fields, self.url, call,
+                                    harvested=["Order ID: E459."], draft_total="88.10")
+        self.assertEqual(result, {"Order ID":"E459", "Net total":"88.10"})
+
     def test_stale_or_unrequested_fields_block_completion(self):
         self.assertIsNone(draft_receipt(self.goal, self.steps, self.fields[1:], self.url))
         for change in ({"value": "E488"}, {"value": ""}, {"label": "Account"}, {"type": "password"}):

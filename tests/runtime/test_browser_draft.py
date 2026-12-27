@@ -33,6 +33,23 @@ class Draft(unittest.IsolatedAsyncioTestCase):
         self.steps = [dict(url=self.sb.current_url, action="type", target=1, verified="read-back",
                            status="success", landing='field read back: "Reference" now = "Z2345"')]
 
+    async def test_live_checkpoint_for_final_review(self):
+        self.assertIsNone(await draft.snapshot(self.sb, GOAL, self.steps, complete=True))
+        self.elements[1]["value"] = "13.75"
+        self.assertIsNone(await draft.snapshot(self.sb, GOAL, self.steps, complete=True))
+        self.steps.append(dict(url=self.sb.current_url, action="type", target=2, verified="read-back",
+                               status="success", landing='field read back: "Net total" now = "13.75"'))
+        item = await draft.snapshot(self.sb, GOAL, self.steps, complete=True)
+        self.assertTrue(await draft.validate(self.sb, GOAL, item, complete=True))
+        self.assertIsNone(await draft.validate(self.sb, GOAL, item))
+        self.assertIsNone(draft.load())
+        self.elements[0]["value"] = "REPLACED"
+        self.assertIsNone(await draft.validate(self.sb, GOAL, item, complete=True))
+
+    async def test_no_draft_checkpoint_for_submission(self):
+        for goal in (GOAL.replace("Don't submit.", "Submit."), GOAL.replace("draft", "note")):
+            self.assertIsNone(await draft.snapshot(self.sb, goal, self.steps))
+
     async def test_receipt_does_not_duplicate_sensitive_data(self):
         item = await draft.capture(self.sb, GOAL, self.steps, self.turn)
         self.assertTrue(item)

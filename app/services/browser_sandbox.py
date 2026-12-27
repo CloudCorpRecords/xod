@@ -637,6 +637,9 @@ async def _draft_completion(goal, steps, field, value, complete):
         if decision.get("done") is True and decision.get("value") == value:
             return f"I left the draft open without submitting it. The page confirms {field}."
     except Exception as exc:
+        from app.services.verification_backup import Unavailable
+        if isinstance(exc, Unavailable):
+            raise
         logger.debug("Draft review unavailable (%s)", type(exc).__name__)
     return ""
 
@@ -5283,7 +5286,26 @@ class BrowserSandboxService:
         }
         # Resuming a paused task keeps what it already found.
         from app.services import browser_draft, activity
+        from app.services import verification_backup
+        recovery = verification_backup.WorkerRecovery(draft=True)
         receipt = browser_draft.load() if draft_turn else None
+        checkpoint = receipt
+        review_checkpoint = None
+
+        async def draft_model(**kwargs):
+            if recovery.endpoint:
+                recovery.guard(recovery.endpoint)
+                kwargs.update(endpoint_override=recovery.endpoint, _draft_guard=recovery.guard)
+            elif recovery.candidate and not allow_submit and (
+                    review_checkpoint if kwargs.get("task") == "browser_draft_check" else checkpoint):
+                kwargs["_draft_recovery"] = True
+            reply = await llm_service.chat_completion(**kwargs)
+            if recovery.endpoint:
+                recovery.guard(recovery.endpoint)
+                if (reply.get("_provider"), reply.get("_model")) != (recovery.endpoint["provider"], recovery.endpoint["model"]):
+                    raise verification_backup.RecoveryDisabled("Unexpected draft model.")
+            return reply
+
         draft_stop = ("I couldn't verify the original tab, signed-in account and draft contents. "
                       "I stopped without changing any more fields.")
         prev = {} if draft_turn else (self.latest_mission or {})
@@ -5414,6 +5436,8 @@ class BrowserSandboxService:
             else:
                 mission_record["verdict"] = evaluate_mission_verdict(mission_record, self.current_url, self.current_title)
             dataset_recorder.set_group_outcome(mission_record["mission_id"], "browser_step", status)
+            if status == "completed" and mission_record.get("draft_backup"):
+                answer += " The cloud connection failed, so I verified the draft with your local model."
             mission_record["status"] = status
             mission_record["final_answer"] = answer
             mission_record["elapsed_sec"] = round(time.time() - start_time, 2)
@@ -5423,7 +5447,7 @@ class BrowserSandboxService:
             # inference on small local models. Store only observed behavior.
             if status == "completed" and receipt:
                 browser_draft.forget(receipt["tab"])
-            if draft_turn:
+            if draft_turn or recovery.endpoint:
                 return mission_record
             if compact_local and status == "completed":
                 for source in popup_sites:
@@ -5588,7 +5612,9 @@ class BrowserSandboxService:
             # Keep the tab claim honest (AGE-100): a browser restart or the
             # claimed tab closing behind the mission clears or stales the claim;
             # re-pin to the tab the mission is actually on before acting.
-            if draft_turn:
+            if recovery.endpoint and (self._mission_steers or mission_record["steers"] or self.pending_submit):
+                return await finish("needs_input", draft_stop)
+            if draft_turn or recovery.endpoint:
                 snapshot = await browser_draft.validate(self, mission_record["goal"], receipt)
                 if not snapshot:
                     return await finish("needs_input", draft_stop)
@@ -5796,9 +5822,11 @@ class BrowserSandboxService:
                     and not allow_submit and not last_failed and not last_no_change):
                 choices = browser_choices.menu(goal, elements, harvested_parts, mission_record["steps"],
                                                 draft_total=draft_total,
-                                                remaining=remaining if draft_turn else None)
+                                                remaining=remaining if draft_turn or recovery.endpoint else None)
                 if choices:
                     messages = [{"role": "user", "content": choices[0]}]
+            if recovery.endpoint and (not choices or plan):
+                return await finish("needs_input", "I could not verify a safe next entry for this draft. Nothing was submitted.")
             if draft_turn and not choices:
                 messages.append({"role": "user", "content": (
                     "Resume the draft on this page only. Already verified fields must stay unchanged. "
@@ -5827,7 +5855,7 @@ class BrowserSandboxService:
                     raise _Chained()
                 notice = engine_notice.set(engine_note)
                 try:
-                    llm_reply = await llm_service.chat_completion(
+                    llm_reply = await draft_model(
                         messages=messages,
                         temperature=0.1,
                         max_tokens=2 if choices else MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS,
@@ -5847,6 +5875,21 @@ class BrowserSandboxService:
                     mission_record["thinking_steps"] += 1
             except _Chained:
                 pass
+            except verification_backup.Unavailable as failure:
+                if (allow_submit or not checkpoint or done_gated or self.pending_submit
+                        or mission_record["steers"] or self._mission_steers
+                        or not recovery.activate(failure)
+                        or not await browser_draft.validate(self, mission_record["goal"], checkpoint)):
+                    return await finish("needs_input", draft_stop)
+                receipt = checkpoint
+                compact_local, use_vision, helper_eyes = True, False, False
+                queued.clear()
+                mission_record["draft_recovery"] = True
+                mission_record["draft_backup"] = recovery.endpoint["model"]
+                mission_record["now"] = "Cloud unavailable. Rechecking the open draft locally…"
+                continue
+            except verification_backup.RecoveryDisabled:
+                return await finish("needs_input", draft_stop)
             except EngineUnresponsive as e:
                 logger.warning(f"Browser mission: {e}")
                 pressed = [f"**\"{lbl}\"**" for (lbl, _p) in done_gated]
@@ -5927,7 +5970,7 @@ class BrowserSandboxService:
                     history.append("The page changed while choosing an action. Nothing was clicked or typed.")
                     continue
 
-            if draft_turn and (action != "type" or plan.get("press_enter") or plan.get("then")):
+            if (draft_turn or recovery.endpoint) and (action != "type" or plan.get("press_enter") or plan.get("then")):
                 return await finish("needs_input", "I can only resume filling verified blank fields. Nothing was submitted.")
 
             if action == "finish":
@@ -6117,9 +6160,10 @@ class BrowserSandboxService:
                                 f"nothing. Sign in on the already-signed-in browser surface, or tell me another route.")
                         record("ask_user", True, _msg, index, status="waiting")
                         return await finish("needs_input", _msg)
-            if draft_turn:
+            if draft_turn or recovery.endpoint:
                 verified = await browser_draft.validate(self, mission_record["goal"], receipt)
-                if not verified or index not in verified[2]:
+                if (not verified or index not in verified[2] or (recovery.endpoint and
+                        (self._mission_steers or self.pending_submit or verification_backup.worker_endpoint(draft=True) != recovery.endpoint))):
                     return await finish("needs_input", draft_stop)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
@@ -6281,6 +6325,10 @@ class BrowserSandboxService:
                                                         draft_turn or activity.chat_turn.get())
                     if saved:
                         receipt = saved
+                    if recovery.candidate:
+                        checkpoint = saved or await browser_draft.snapshot(self, mission_record["goal"], mission_record["steps"])
+                        if recovery.endpoint and checkpoint:
+                            receipt = checkpoint
                 if recovered_step:
                     _audited["recovered"] = True
 
@@ -6302,12 +6350,32 @@ class BrowserSandboxService:
                                 and not await self._invalid_form_fields()):
                             draft_tab = self.active_tab_id
                             summary = ""
-                            if compact_local and choices:
+                            local_review = compact_local and choices
+                            review_checkpoint = None
+                            if not local_review:
+                                if recovery.candidate:
+                                    review_checkpoint = await browser_draft.snapshot(
+                                        self, goal, mission_record["steps"], complete=True)
+                                try:
+                                    summary = await _draft_completion(goal, mission_record["steps"], held,
+                                                                      str(plan.get("text") or ""), draft_model)
+                                except verification_backup.Unavailable as failure:
+                                    if (not review_checkpoint or self._mission_steers or mission_record["steers"]
+                                            or self.pending_submit or not recovery.activate(failure)
+                                            or not await browser_draft.validate(self, goal, review_checkpoint, complete=True)):
+                                        return await finish("needs_input", draft_stop)
+                                    mission_record["draft_recovery"] = True
+                                    mission_record["draft_backup"] = recovery.endpoint["model"]
+                                    mission_record["now"] = "Cloud unavailable. Reviewing the draft locally…"
+                                    local_review = True
+                            if local_review:
                                 try:
                                     current = await self.observe(max_results=70)
                                     receipts = await browser_choices.review_draft(
                                         goal, mission_record["steps"], current.get("elements") or [],
-                                        url_before, llm_service.chat_completion)
+                                        url_before, draft_model,
+                                        harvested=harvested_parts if recovery.endpoint else None,
+                                        draft_total=draft_total)
                                     if receipts:
                                         latest = await self.observe(max_results=70)
                                         if (browser_choices.draft_receipt(goal, mission_record["steps"],
@@ -6317,12 +6385,15 @@ class BrowserSandboxService:
                                                        + ", ".join(f"{k} = {v}" for k, v in receipts.items()) + ".")
                                 except Exception as exc:
                                     logger.debug("Small-model draft check unavailable (%s)", type(exc).__name__)
-                            else:
-                                summary = await _draft_completion(goal, mission_record["steps"], held,
-                                                                  str(plan.get("text") or ""), llm_service.chat_completion)
+                            if recovery.endpoint and (not summary or self._mission_steers or self.pending_submit
+                                    or verification_backup.worker_endpoint(draft=True) != recovery.endpoint):
+                                return await finish("needs_input", "The local review could not confirm this draft. Nothing was submitted.")
                             if (summary and draft_tab and draft_tab == self.active_tab_id
                                     and self.current_url == url_before and held == await self._field_state(index)):
-                                if draft_turn and not await browser_draft.validate(
+                                if recovery.endpoint and review_checkpoint:
+                                    if not await browser_draft.validate(self, goal, review_checkpoint, complete=True):
+                                        return await finish("needs_input", draft_stop)
+                                elif (draft_turn or recovery.endpoint) and not await browser_draft.validate(
                                         self, mission_record["goal"], receipt, filled=(index, str(plan.get("text") or ""))):
                                     return await finish("needs_input", draft_stop)
                                 record("finish", True, "Verified the requested draft and left it open.")

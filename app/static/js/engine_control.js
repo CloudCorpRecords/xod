@@ -52,6 +52,7 @@
           <option value="continue_local">Continue work · local server</option>
         </select>
       </label>
+      <label class="xe-check" data-xe="draftOption" hidden><input type="checkbox" data-xe="drafts"> Include unsubmitted browser drafts</label>
       <p data-xe="backupNote"></p>
       <label class="xe-check"><input type="checkbox" data-xe="same"> Allow workers on the same model</label>
       <p data-xe="workerNote"></p>
@@ -93,9 +94,12 @@
     $("fixed").checked=state.fixed;
     const backup=state.verification_backup || {};
     $("backup").value=backup.provider ? (backup.continue_work ? "continue_" : "")+backup.provider : "off";
+    $("draftOption").hidden=!backup.continue_work;
+    $("drafts").checked=!!backup.drafts;
     $("backupNote").textContent=backup.active
       ? backup.continue_work
-        ? "After cloud retries, "+backup.model+" can use the worker history and tools to continue locally. Approval rules still apply."
+        ? "After cloud retries, "+backup.model+" can use the worker history and tools to continue locally. Approval rules still apply."+
+          (backup.drafts ? " Draft recovery shares field data with this model and only fills verified blanks." : "")
         : "After cloud retries, "+backup.model+" can check the same results locally without rerunning tools."
       : (backup.provider ? "Backup inactive. " : "")+"Choose a cloud model, allow local inference and turn off single-model routing to enable this.";
     $("same").checked=state.same_model;
@@ -226,7 +230,10 @@
     if (busy || !state) return;
     if (action==="advanced" || action==="catalog") return open(action);
     let body={action};
-    if(action==="verification_backup") body.provider=$("backup").value;
+    if(action==="verification_backup") {
+      body.provider=$("backup").value;
+      if($("drafts").checked) body.provider=body.provider.replace(/^continue_/, "drafts_");
+    }
     if(action==="select") {
       const p=selected();
       body={action, provider:p.provider, model:$("model").value.trim(),
@@ -266,7 +273,8 @@
   buttons.forEach(b=>b.onclick=()=>pick(b.dataset.mode));
   $("provider").onchange=editProvider;
   $("scan").onclick=()=>perform("folder");
-  $("backup").onchange=()=>perform("verification_backup");
+  $("backup").onchange=()=>{ $("drafts").checked=false; perform("verification_backup"); };
+  $("drafts").onchange=()=>perform("verification_backup");
   $("same").onchange=()=>perform($("same").checked ? "allow_same_model" : "disable_same_model");
   $("fixed").onchange=()=>perform($("fixed").checked ? "fixed" : "flexible");
   $("server").onchange=()=>{$("model").value="";};

@@ -56,9 +56,10 @@ def configure(provider):
     if not provider or provider == "off":
         storage.set_setting(KEY, "{}")
         return {"success": True, "message": "Local verification backup is off."}
-    continue_work = provider in ("continue_local", "continue_underkeel")
+    drafts = provider in ("drafts_local", "drafts_underkeel")
+    continue_work = drafts or provider in ("continue_local", "continue_underkeel")
     if continue_work:
-        provider = provider.removeprefix("continue_")
+        provider = provider.split("_", 1)[1]
     if not _eligible():
         return {"success": False, "error": "Choose a cloud model, allow local inference and turn off single-model routing first."}
     from app.services import underkeel_engine
@@ -67,7 +68,10 @@ def configure(provider):
     local = _local(provider)
     if not local:
         return {"success": False, "error": "Select and save a local model on this computer before using it as a backup."}
-    storage.set_setting(KEY, json.dumps({"primary": settings.llm_provider, "model": settings.llm_model, "local": local, "continue_work": continue_work}))
+    storage.set_setting(KEY, json.dumps({"primary": settings.llm_provider, "model": settings.llm_model,
+                                         "local": local, "continue_work": continue_work, "drafts": drafts}))
+    if drafts:
+        return {"success": True, "message": f"Workers and verified browser drafts can continue on {local['model']}. Drafts stay unsubmitted."}
     if continue_work:
         return {"success": True, "message": f"Workers can continue locally on {provider} / {local['model']} during cloud outages."}
     return {"success": True, "message": f"Cloud verification outages will use {provider} / {local['model']}."}
@@ -90,7 +94,7 @@ def status():
     provider = local.get("provider") if isinstance(local, dict) else None
     active = _active(saved)
     return {"provider": provider if provider in CHOICES else "", "active": bool(active),
-            "continue_work": saved.get("continue_work") is True,
+            "continue_work": saved.get("continue_work") is True, "drafts": saved.get("drafts") is True,
             "model": active["model"] if active else ""}
 
 
@@ -108,8 +112,10 @@ def resolve(error):
     return endpoint
 
 
-def worker_endpoint():
+def worker_endpoint(*, draft=False):
     saved = _saved()
+    if draft and saved.get("drafts") is not True:
+        return None
     return _active(saved) if saved.get("continue_work") is True else None
 
 
@@ -126,14 +132,22 @@ class RecoveryDisabled(RuntimeError):
 class WorkerRecovery:
     """One worker invocation. Never change the global endpoint or replay a step."""
 
-    def __init__(self):
-        self.candidate = worker_endpoint()
+    def __init__(self, *, draft=False):
+        self.draft = draft
+        self.candidate = worker_endpoint(draft=draft)
         self.endpoint = None
         self.synthesizing = False
 
     def guard(self, info):
-        if not self.endpoint or self.endpoint != info or self.endpoint != worker_endpoint():
+        if not self.endpoint or self.endpoint != info or self.endpoint != worker_endpoint(draft=self.draft):
             raise RecoveryDisabled("Worker backup changed or was disabled. Work stopped.")
+
+    def activate(self, failure):
+        if (self.endpoint or not self.candidate or self.candidate != resolve(failure)
+                or self.candidate != worker_endpoint(draft=self.draft)):
+            return False
+        self.endpoint = self.candidate
+        return True
 
     async def _decision(self, service, **kwargs):
         # Close in the caller's context even on revocation or a terminal error.
@@ -153,10 +167,9 @@ class WorkerRecovery:
                 yield await self._decision(service, **kwargs)
                 return
             except Unavailable as failure:
-                if not self.candidate or self.candidate != resolve(failure) or self.candidate != worker_endpoint():
+                if not self.activate(failure):
                     yield {"type": "error", "content": str(failure)}
                     return
-                self.endpoint = self.candidate
                 yield {"type": "status", "content": f"Cloud unavailable. Continuing locally with {self.endpoint['model']}."}
         try:
             self.guard(self.endpoint)

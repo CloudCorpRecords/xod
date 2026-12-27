@@ -3,6 +3,9 @@ uses a CPU executable. Add --expenses for a second field with a calculated total
 For --recover --fresh --resume-file, add --resume-fireworks after --underkeel PATH
 or --resume-underkeel PATH after --fireworks to switch providers on recovery.
 Both cross-provider tests use billable cloud inference on synthetic data.
+--underkeel PATH --export --csv --outage uses live Fireworks then CPU inference.
+Add --review-outage to interrupt final review or --follow for a same-chat lookup.
+The --stop-account, --stop-edited and --stop-disabled controls script cloud steps.
 """
 import asyncio
 import json
@@ -20,6 +23,13 @@ from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 LOCAL = "--underkeel" in sys.argv
+OUTAGE = "--outage" in sys.argv
+REVIEW = "--review-outage" in sys.argv
+STOP = next((k for k in ("account", "edited", "disabled") if "--stop-"+k in sys.argv), "")
+if (STOP or REVIEW) and not OUTAGE:
+    raise SystemExit("Use --outage for recovery checks")
+if OUTAGE and not (LOCAL and "--export" in sys.argv and "--recover" not in sys.argv):
+    raise SystemExit("Use --underkeel PATH --export --outage")
 LIVE = LOCAL or "--fireworks" in sys.argv
 # Replay the failing CPU case from the same-chat test as well as randomized inputs.
 REPLAY = "--replay-lookup" in sys.argv
@@ -46,7 +56,7 @@ if LOCAL or TO_LOCAL:
         sock.bind(("127.0.0.1", 0))
         endpoint = f"http://127.0.0.1:{sock.getsockname()[1]}"
     os.environ.update(UNDERKEEL_CPU="1", XOD_UNDERKEEL_PATH=str(binary), XOD_UNDERKEEL_URL=endpoint)
-if LIVE and (not LOCAL or TO_CLOUD) and "--child" not in sys.argv:
+if LIVE and (not LOCAL or TO_CLOUD or OUTAGE) and not STOP and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
     raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, *sys.argv[1:], "--child"],
@@ -124,6 +134,46 @@ async def run():
         settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
         settings.fixed_inference = True
 
+    failures, local_calls, cloud_calls = [], [], []
+    restored = False
+    if OUTAGE:
+        import httpx
+        from app.services import inference_control as control, inference_policy
+        storage.set_setting("inference_last_underkeel", json.dumps(control._snapshot()))
+        settings.llm_provider = "fireworks"
+        settings.llm_model, settings.fireworks_api_key = ("fixture", "unused") if STOP else json.loads(sys.stdin.read())
+        settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
+        assert (await control.change("flexible"))["success"] and inference_policy.allowed()
+        assert (await control.change("verification_backup", "drafts_underkeel"))["success"]
+        original_send = httpx.AsyncClient.send
+
+        async def send(client, request, **kwargs):
+            if request.url.path.endswith("/chat/completions"):
+                if request.url.host == "api.fireworks.ai":
+                    filled = (await sb.evaluate_js("Array.from(document.querySelectorAll('#ref,#total')).filter(el=>el.value).length"))["result"] if sb.current_url.endswith("/draft") else 0
+                    if restored:
+                        return await original_send(client, request, **kwargs)
+                    if failures or filled == (2 if REVIEW else 1):
+                        failures.append(sb.active_tab_id)
+                        print("Injected 503 after", filled, "fields, attempt", len(failures), flush=True)
+                        if len(failures) == 3:
+                            if STOP == "account":
+                                await sb.evaluate_js("document.querySelector('p').textContent='Signed in as other@example.test'")
+                            elif STOP == "edited":
+                                await sb.evaluate_js("document.querySelector('#ref').value='MANUAL'")
+                            elif STOP == "disabled":
+                                assert (await control.change("verification_backup", "off"))["success"]
+                        assert len(failures) <= 3
+                        return httpx.Response(503, headers={"Retry-After":"0.25"}, request=request)
+                    assert not STOP
+                    cloud_calls.append(sb.current_url)
+                else:
+                    assert str(request.url).startswith(endpoint+"/v1/") and len(failures) == 3
+                    assert request.headers["Authorization"] == "Bearer underkeel"
+                    local_calls.append(sb.active_tab_id)
+            return await original_send(client, request, **kwargs)
+        httpx.AsyncClient.send = send
+
     follow = "--follow" in sys.argv
     memory_calls = []
     checks = []
@@ -136,7 +186,7 @@ async def run():
                 leaked.append(True)
         if "other@example.test" in str(messages):
             leaked.append(True)
-        if LIVE:
+        if LIVE and (not STOP or kwargs.get("_draft_recovery") or kwargs.get("_draft_guard")):
             print(kwargs.get("task"), sb.current_url, "prompt chars", len(str(messages)), flush=True)
             if follow and kwargs.get("task") == "work_check":
                 checks.append(str(messages))
@@ -147,11 +197,15 @@ async def run():
             if TO_LOCAL:
                 assert result["_provider"] == "fireworks"
             if LOCAL:
-                assert result["_provider"] == "underkeel"
-                print("Local fixture reply", str(result.get("content"))[:150], flush=True)
+                assert result["_provider"] == ("fireworks" if OUTAGE and (not failures or restored) else "underkeel")
+                print(result["_provider"], "fixture reply", str(result.get("content"))[:150], flush=True)
             if kwargs.get("task") == "browser_step":
                 plan = llm.parse_llm_json(result.get("content", ""))
                 if isinstance(plan, dict):
+                    if OUTAGE and sb.current_url.endswith("/draft") and plan.get("then"):
+                        # Force a separate request between fields for the fault injection.
+                        plan.pop("then")
+                        result["content"] = json.dumps(plan)
                     allowed = {"type", "press_key", "click", "finish", "wait", "ask_user", "scroll",
                                "read_more", "extract", "hover", "switch_tab", "back", "forward"}
                     for step in [plan, *(plan.get("then") or [])]:
@@ -235,6 +289,14 @@ async def run():
             rec = sb.latest_mission or {}
             outcome, = [e["data"]["status"] for e in events
                         if e["type"] == "tool_result" and e["name"] == "browser_run_mission"]
+            if STOP:
+                assert len(failures) == 3 and not local_calls and not calls and not output.exists()
+                assert rec["status"] == "needs_input" and sb.claimed_tab_id is None
+                assert not any(p.startswith("/sent") for p in Inbox.hits)
+                assert (await sb.evaluate_js("document.querySelector('#total').value"))["result"] == ""
+                assert (await sb.evaluate_js("document.querySelector('#ref').value"))["result"] == ("MANUAL" if STOP == "edited" else CODE)
+                print("PASS stopped recovery on", STOP, "without export, submission or another write")
+                return
             assert calls == ([] if conflict else ["computer_write_file", "computer_read_file"])
             if conflict or edit:
                 assert outcome == "incomplete" and "✅ Done" not in answer
@@ -249,6 +311,14 @@ async def run():
                     data = json.loads(output.read_text(encoding="utf8"))
                 assert data == {"Reference code":CODE,"Net total":TOTAL}
             print("PASS verified export outcome", outcome, output.name)
+            if OUTAGE:
+                assert cloud_calls and failures == [sb.active_tab_id]*3 and local_calls == [sb.active_tab_id]*(1 if REVIEW else 2)
+                assert settings.llm_provider == "fireworks" and rec["draft_backup"] == model
+                assert "verified the draft with your local model" in rec["final_answer"]
+                writes = [s["target"] for s in rec["steps"] if s["action"] == "type" and s.get("url") == base+"/draft"]
+                assert len(writes) == len(set(writes)) == 2, writes
+                print("PASS live Fireworks to Underkeel draft recovery, two distinct writes and local review")
+                restored = True
             if follow:
                 from app.services import team
                 from app.agent import worker
@@ -288,6 +358,9 @@ async def run():
                 assert checks and all(TOTAL not in check for check in checks)
                 if "--reject-first" in sys.argv:
                     assert LOCAL and len(checks) == 2 and checks[0] != checks[1]
+                if OUTAGE:
+                    assert len(local_calls) == (1 if REVIEW else 2) and settings.llm_provider == "fireworks"
+                    print("PASS next turn used original cloud provider")
                 print("PASS same-chat three-file lookup, no memory extraction, seconds",
                       round(asyncio.get_running_loop().time() - start, 3))
         elif RECOVER:
@@ -480,6 +553,8 @@ async def run():
             assert result.get("result") == "" and rec.get("status") == "needs_input"
             assert "other@example.test" in rec["final_answer"]
     finally:
+        if OUTAGE:
+            httpx.AsyncClient.send = original_send
         if LOCAL and engine.ours_running():
             await engine.stop()
         server.shutdown()

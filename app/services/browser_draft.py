@@ -111,22 +111,35 @@ async def completed_fields(sb, goal, steps):
     return fields
 
 
-async def capture(sb, goal, steps, turn):
-    if (not owner() or not turn or not re.search(r"\bdraft\b", goal, re.I)
+async def snapshot(sb, goal, steps, turn=None, *, complete=False):
+    """An in-memory checkpoint scoped to one live, explicitly unsubmitted draft."""
+    if (not re.search(r"\bdraft\b", goal, re.I)
             or not re.search(r"\b(?:do not|don['’]t|never) submit\b|\bwithout submitting\b", goal, re.I)):
+        return None
+    try:
+        writes = {s["target"]: s for s in steps if s.get("url") == sb.current_url
+                  and s.get("action") == "type" and s.get("verified") == "read-back" and s.get("status") == "success"}
+        fresh = await sb.observe(max_results=70)
+        snap = fingerprint(sb, goal, fresh.get("elements") or [], await sb._page_text_snapshot(), list(writes), complete=complete)
+        if not snap or any(writes[s["target"]].get("landing") != s["landing"] for s in snap[1]):
+            return None
+        receipt = {"tab": sb.active_tab_id, "mode": sb.browser_mode, "turn": turn, "ts": time.time(),
+                   "targets": list(writes), "digest": snap[0]}
+        return receipt
+    except Exception:
+        return None
+
+
+async def capture(sb, goal, steps, turn):
+    if not owner() or not turn:
         return None
     try:
         message = storage.get_message(turn)
         if not message or message["session_id"] != owner() or message["role"] != "user" or message["content"] != goal:
             return None
-        writes = {s["target"]: s for s in steps if s.get("url") == sb.current_url
-                  and s.get("action") == "type" and s.get("verified") == "read-back" and s.get("status") == "success"}
-        fresh = await sb.observe(max_results=70)
-        snap = fingerprint(sb, goal, fresh.get("elements") or [], await sb._page_text_snapshot(), list(writes))
-        if not snap or any(writes[s["target"]].get("landing") != s["landing"] for s in snap[1]):
+        receipt = await snapshot(sb, goal, steps, turn)
+        if not receipt:
             return None
-        receipt = {"tab": sb.active_tab_id, "mode": sb.browser_mode, "turn": turn, "ts": time.time(),
-                   "targets": list(writes), "digest": snap[0]}
         with closing(storage.get_db_connection()) as db, db:
             db.execute("CREATE TABLE IF NOT EXISTS browser_draft(session TEXT PRIMARY KEY,tab TEXT,receipt TEXT)")
             db.execute("INSERT OR REPLACE INTO browser_draft VALUES(?,?,?)",
@@ -138,7 +151,7 @@ async def capture(sb, goal, steps, turn):
         return None
 
 
-async def validate(sb, goal, receipt, filled=None):
+async def validate(sb, goal, receipt, filled=None, *, complete=False):
     try:
         if (not receipt or receipt["tab"] != sb.active_tab_id or receipt["mode"] != sb.browser_mode
                 or not 0 <= time.time() - receipt["ts"] <= TTL):
@@ -153,7 +166,7 @@ async def validate(sb, goal, receipt, filled=None):
                 return None
             # Compare all other fields, labels and account against the pre-write snapshot.
             elements = [dict(e, value="") if e.get("index") == idx else e for e in elements]
-        snap = fingerprint(sb, goal, elements, await sb._page_text_snapshot(), receipt["targets"])
+        snap = fingerprint(sb, goal, elements, await sb._page_text_snapshot(), receipt["targets"], complete=complete)
         if snap and snap[0] == receipt["digest"]:
             return snap
     except Exception:

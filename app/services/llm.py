@@ -1788,6 +1788,8 @@ class LLMService:
         group_id: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
         _backup_check: bool = False,
+        _draft_recovery: bool = False,
+        _draft_guard=None,
     ) -> Dict[str, Any]:
         """
         think=False asks local reasoning models (Gemma 4, Qwen 3...) to answer without a
@@ -1829,6 +1831,10 @@ class LLMService:
             raise Exception(f"No API key configured for {info['provider'].upper()}. Please configure your {info['provider'].replace('_', ' ').title()} API key in Settings!")
 
         from app.services import verification_backup
+        if _draft_guard:
+            if task not in ("browser_step", "browser_draft_check") or tools or not endpoint_override:
+                raise RuntimeError("Invalid recovery request for a browser draft.")
+            _draft_guard(info)
         if _backup_check:
             if task != "work_check" or tools or not endpoint_override:
                 raise RuntimeError("Only an independent tool-free check may use the backup.")
@@ -1836,7 +1842,10 @@ class LLMService:
         info, engine_start = await self._ensure_local_or_route(info)
         if _backup_check:
             verification_backup.require_current(info)
-        can_fail_over = (task == "work_check" and not tools and not endpoint_override
+        if _draft_guard:
+            _draft_guard(info)
+        eligible_task = task == "work_check" or (_draft_recovery and task in ("browser_step", "browser_draft_check"))
+        can_fail_over = (eligible_task and not tools and not endpoint_override
                          and not tier and info["provider"] in CLOUD_PROVIDERS)
         url = f"{info['base_url']}/chat/completions"
         headers = {
@@ -1869,12 +1878,14 @@ class LLMService:
         timeout = (httpx.Timeout(connect=5.0, read=60.0, write=30.0, pool=5.0) if is_specialist
                    else _client_timeout(info))
         restarted = False
-        async with httpx.AsyncClient(timeout=timeout, **({"trust_env": False} if _backup_check else {})) as client:
+        async with httpx.AsyncClient(timeout=timeout, **({"trust_env": False} if _backup_check or _draft_guard else {})) as client:
             for attempt in range(1, (1 if is_specialist else MAX_ATTEMPTS) + 1):
                 try:
                     queued = time.monotonic()
                     async with inference(info):
                         run_obs.request_started(info, payload, (time.monotonic() - queued) * 1000)
+                        if _draft_guard:
+                            _draft_guard(info)
                         if _backup_check:
                             verification_backup.require_current(info)
                         res = await _watched(client.post(url, json=payload, headers=headers), info)

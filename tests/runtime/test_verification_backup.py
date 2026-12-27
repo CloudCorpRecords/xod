@@ -277,6 +277,19 @@ class Backup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[0]["type"], "error")
         send.assert_not_called()
 
+    async def test_separate_browser_opt_in(self):
+        await control.command("/engine backup continue_local")
+        self.assertFalse(backup.WorkerRecovery(draft=True).candidate)
+        await control.command("/engine backup drafts_local")
+        recovery = backup.WorkerRecovery(draft=True)
+        failure = backup.Unavailable(llm_service.get_endpoint_info(), "offline")
+        self.assertTrue(recovery.activate(failure))
+        self.assertIn("unsubmitted browser drafts", await control.command("/engine status"))
+        await control.command("/engine backup continue_local")
+        self.assertTrue(backup.worker_endpoint())
+        with self.assertRaises(backup.RecoveryDisabled):
+            recovery.guard(recovery.endpoint)
+
     def test_limits(self):
         self.assertFalse(backup.configure("fireworks")["success"])
         self.assertTrue(backup.configure("local")["success"])
