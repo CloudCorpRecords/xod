@@ -732,10 +732,30 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
     prompt = read_check or CHECK.format(finished=FINISHED.get(fin_key, FINISHED["computer"]), goal=effective_goal,
                           steps=_steps_text(log, goal=effective_goal),
                           final=(final or "(none)")[:800])
+    compact = False
+    if row_receipts:
+        from app.services.llm import LOCAL_PROVIDERS
+        from app.services.browser_choices import small_model
+        try:
+            endpoint = llm_service.get_endpoint_info()
+            compact = endpoint.get("provider") in LOCAL_PROVIDERS and small_model(endpoint.get("model"))
+        except Exception:
+            compact = False
+        if compact:
+            prompt = (_table_prompt(goal, table) + "\nProposed answer: " + json.dumps(final)
+                      + "\nDoes this answer fully satisfy the request and match a single correct row? "
+                      "Reply only YES or NO. If unsure reply NO.")
     try:
         reply = await llm_service.chat_completion(messages=[{"role": "user", "content": prompt}], temperature=0.0,
-                                                  max_tokens=240 if read_check else JSON_MIN_TOKENS, think=False, task="work_check")
-        verdict = parse_llm_json(reply.get("content", "")) or {}
+                                                  max_tokens=4 if compact else 240 if read_check else JSON_MIN_TOKENS,
+                                                  think=False, task="work_check")
+        if compact:
+            decision = re.fullmatch(r"\s*(yes|no)[.!]?\s*", reply.get("content") or "", re.I)
+            verdict = {"done": decision[1].lower() == "yes"} if decision else {}
+            if decision and not verdict["done"]:
+                verdict["missing"] = "The verifier rejected the proposed row. Check the request against the records."
+        else:
+            verdict = parse_llm_json(reply.get("content", "")) or {}
     except Exception as e:
         logger.warning(f"done-check failed: {e}")
         # D1 fix: never certify completion when the verification model call itself

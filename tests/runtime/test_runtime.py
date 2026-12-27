@@ -61,6 +61,14 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(verified["done"])
             self.assertIn("state=open", verified["proof"])
             self.assertIn("phone=003", verified["proof"])
+            with patch.object(worker.llm_service, "get_endpoint_info", return_value={"provider": "underkeel", "model": "llama3.2:1b"}):
+                for response in ("YES.", "NO", "yes but wrong", "", "unverified"):
+                    checker.return_value = {"content": response}
+                    result = await worker.done_check(goal, log, "A, Bea, 003")
+                    self.assertEqual(result["done"], response == "YES.")
+                    self.assertEqual(checker.await_args.kwargs["max_tokens"], 4)
+                    if result["done"]:
+                        self.assertIn("phone=003", result["proof"])
             self.assertFalse((await worker.done_check(goal, log, "A, Bea, -003"))["done"])
             checker.return_value = {"content": '{"done":false}'}
             self.assertFalse((await worker.done_check(goal, log, "A, Bea, 003"))["done"])
