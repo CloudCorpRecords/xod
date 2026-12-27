@@ -96,6 +96,10 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
     def test_handoff_requires_readback_after_latest_write(self):
         from app.agent import worker
         goal = "I need a handoff. Read queue.csv and leads.csv in this folder. Write next.json with the owner. Reopen next.json."
+        self.assertTrue(worker._folder_transfer(goal))
+        for extra in (" Then run the tests.", " Search online for details.", " Send the result by email.",
+                      " Commit the change.", " Use Python.", " Move it to ../archive."):
+            self.assertFalse(worker._folder_transfer(goal + extra))
         self.assertEqual(worker.route(goal, [])["kind"], "computer")
         self.assertIsNone(worker.route("How do I read queue.csv and write next.json?", []))
         def read(path):

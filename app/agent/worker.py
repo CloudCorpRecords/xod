@@ -932,6 +932,19 @@ def _parallel_request(text: str) -> bool:
         r"|(?:delegate|split)\b.{0,64}\b(?:workers|agents|team|in parallel)\b)", text, re.I))
 
 
+def _folder_transfer(query):
+    """Recognize named local data transformations without shell or network work."""
+    if not re.search(r"\b(?:this|the selected|the current) (?:folder|project|workspace)\b", query, re.I):
+        return False
+    if re.search(r"[/\\]|\b(?:web|online|browser|search|find|download|upload|mail|email|send|post|"
+                 r"command|shell|script|python|powershell|terminal|run|execute|install|delete|move|"
+                 r"rename|copy|edit|append|git|commit|publish|api|all files|subfolders?)\b", query, re.I):
+        return False
+    return bool(re.search(r"\b(?:read|inspect|compare)\s+[\w.-]+\.(?:csv|tsv|json|txt|md|log)\b"
+                          r".{1,240}?\b(?:write|create|save)\s+(?:(?:as|to)\s+)?[\w.-]+\.(?:json|txt|md|csv|tsv)\b",
+                          query, re.I | re.S))
+
+
 def _explicit_read_plan(query, names):
     """Only split an unconditional read of a flat, enumerated list of files."""
     if not (2 <= len(names) <= 6) or not _parallel_request(query):
@@ -1031,6 +1044,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             "computer_read_file", "computer_list_directory", "computer_find_files", "locate_files"}]
         team_note = "\nThis is a read-only local file check. Only use the supplied file tools."
     parallel = kind == "computer" and _parallel_request(query)
+    if (kind == "computer" and not parallel and not decision.get("local_file_worker")
+            and _folder_transfer(query)):
+        tools = [t for t in tools if t["function"]["name"] in {"computer_read_file", "computer_write_file"}]
+        team_note = ("\nThe selected project is the working directory. Use the exact relative filenames. "
+                     "Read each input before writing the requested output. Reopen it to check the result.")
     file_team = (parallel and re.search(r"\bread[- ]only\b", query, re.I)
                  and re.search(r"\.(?:txt|md|csv|json|log|tsv|rst)\b", query, re.I)
                  and not re.search(r"https?://|\b(?:web|online|browser)\b", query, re.I))
