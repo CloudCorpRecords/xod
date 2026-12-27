@@ -86,6 +86,65 @@ class Backup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ["api.fireworks.ai"]*3 + ["127.0.0.1"])
         self.assertEqual(settings.llm_provider, "fireworks")
 
+    async def comparison(self, reviewer, complete):
+        return await reviewer.review(complete, task="work_check", messages=[{"role":"user", "content":"Check totals"}],
+                                     max_tokens=8, think=False, temperature=0)
+
+    async def test_comparison_uses_verification_permission_without_worker_access(self):
+        self.assertTrue(backup.configure("local")["success"])
+        self.assertIsNone(backup.worker_endpoint())
+        reviewer = backup.ComparisonReview()
+        async def send(client, request, **kw):
+            self.calls.append(request.url.host)
+            self.assertNotIn("tools", json.loads(request.content))
+            if request.url.host == "api.fireworks.ai":
+                return httpx.Response(503, request=request, headers={"Retry-After":"0.25"})
+            self.assertEqual(str(request.url), self.saved["base_url"]+"/chat/completions")
+            self.assertNotIn("synthetic-cloud-secret", str(request.headers.raw))
+            return httpx.Response(200, request=request, json={"choices":[{"finish_reason":"stop",
+                                  "message":{"role":"assistant","content":"YES"}}]})
+        with patch.object(httpx.AsyncClient, "send", send):
+            reply = await self.comparison(reviewer, llm_service.chat_completion)
+        self.assertEqual(reply["content"], "YES")
+        self.assertEqual(reviewer.used, {"provider":"local", "model":"llama3.2:1b"})
+        self.assertEqual(self.calls, ["api.fireworks.ai"]*3 + ["127.0.0.1"])
+        self.assertEqual(settings.llm_provider, "fireworks")
+        self.assertIsNone(backup.worker_endpoint())
+
+    async def test_comparison_no_switch_on_negative_or_late_opt_in(self):
+        reviewer = backup.ComparisonReview()
+        self.assertTrue(backup.configure("local")["success"])
+        async def offline(**kw):
+            self.assertNotIn("endpoint_override", kw)
+            raise backup.Unavailable(llm_service.get_endpoint_info(), "offline")
+        with self.assertRaises(backup.Unavailable):
+            await self.comparison(reviewer, offline)
+        async def reject(**kw):
+            self.assertNotIn("endpoint_override", kw)
+            return {"content":"NO"}
+        reviewer = backup.ComparisonReview()
+        self.assertEqual(await self.comparison(reviewer, reject), {"content":"NO"})
+        self.assertIsNone(reviewer.used)
+
+    async def test_comparison_checks_backup_identity_and_revocation(self):
+        for fault in ("revoked", "wrong_model", "different_primary"):
+            self.assertTrue(backup.configure("local")["success"])
+            reviewer = backup.ComparisonReview()
+            async def complete(**kw):
+                if not kw.get("endpoint_override"):
+                    info = llm_service.get_endpoint_info()
+                    if fault == "different_primary":
+                        info = dict(info, model="unrelated")
+                    raise backup.Unavailable(info, "offline")
+                self.assertNotEqual(fault, "different_primary")
+                if fault == "revoked":
+                    backup.configure("off")
+                return {"content":"YES", "_provider":"local",
+                        "_model":"other" if fault == "wrong_model" else self.saved["model"]}
+            with self.assertRaises(backup.Unavailable if fault == "different_primary" else backup.RecoveryDisabled):
+                await self.comparison(reviewer, complete)
+            self.assertIsNone(reviewer.used)
+
     async def test_export_requires_worker_permission_and_matching_primary(self):
         for mode, model in (("off", "test-primary"), ("local", "test-primary"), ("continue_local", "different")):
             self.assertTrue(backup.configure(mode)["success"])

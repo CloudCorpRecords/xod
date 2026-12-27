@@ -1302,8 +1302,9 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     usage_log.purpose.set("worker")          # the Usage tab: these calls are the worker's
     yield {"type": "status", "content": "Working on it…"}
 
-    from app.services.verification_backup import WorkerRecovery, RecoveryDisabled
+    from app.services.verification_backup import ComparisonReview, WorkerRecovery, RecoveryDisabled
     recovery = WorkerRecovery()
+    comparison_review = ComparisonReview() if comparison else None
     export = readbacks = retries = None
     if comparison:
         from app.agent.record_export import ReadRetries
@@ -1367,7 +1368,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             if export.sources and not export.body and not export.error:
                 from functools import partial
                 was_local = bool(recovery.endpoint)
-                await export.prepare(query, partial(recovery.review_export, llm_service.chat_completion))
+                review = comparison_review.review if comparison_review else recovery.review_export
+                await export.prepare(query, partial(review, llm_service.chat_completion))
+                if comparison_review and comparison_review.used:
+                    yield {"type": "status", "content": f"Cloud unavailable. Checked the comparison plan locally with {comparison_review.used['model']}."}
                 if recovery.endpoint and not was_local and not export.error:
                     yield {"type": "status", "content": f"Cloud unavailable. Continuing locally with {recovery.endpoint['model']}."}
                 if run:
@@ -1383,6 +1387,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                            "missing": export.error, "needs_person": bool(comparison and comparison.needs_columns)}
                 if export.verified:
                     verdict = _completion_gate(goal, log, answer, verdict, kind)
+                if comparison_review and comparison_review.used:
+                    verdict["verification_backup"] = comparison_review.used
                 if not verdict.get("done"):
                     left = verdict["missing"]
                     answer = left if comparison else "Export incomplete. " + left

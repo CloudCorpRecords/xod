@@ -5,6 +5,8 @@ or --resume-underkeel PATH after --fireworks to switch providers on recovery.
 Both cross-provider tests use billable cloud inference on synthetic data.
 --underkeel PATH --export --csv --outage uses live Fireworks then CPU inference.
 Add --review-outage to interrupt final review or --follow for a same-chat lookup.
+--underkeel PATH --export --csv --batch --sender --ledger --ledger-outage --follow
+tests live cloud draft, verify-only CPU recovery, then cloud lookup in one chat.
 The --stop-account, --stop-edited and --stop-disabled controls script cloud steps.
 """
 import asyncio
@@ -35,7 +37,10 @@ STALE = LATE or SWAP or "--stale" in sys.argv
 AMBIGUOUS = SENDER or STALE or "--ambiguous" in sys.argv
 VAGUE = ROWS or AMBIGUOUS or "--vague" in sys.argv
 LOCAL = "--underkeel" in sys.argv
-OUTAGE = "--outage" in sys.argv
+LEDGER_OUTAGE = "--ledger-outage" in sys.argv
+OUTAGE = "--outage" in sys.argv or LEDGER_OUTAGE
+if LEDGER_OUTAGE and "--ledger" not in sys.argv:
+    raise SystemExit("Use --ledger-outage with --ledger")
 REVIEW = "--review-outage" in sys.argv
 STOP = next((k for k in ("account", "edited", "disabled") if "--stop-"+k in sys.argv), "")
 if (STOP or REVIEW) and not OUTAGE:
@@ -210,7 +215,8 @@ async def run():
         settings.llm_model, settings.fireworks_api_key = ("fixture", "unused") if STOP else json.loads(sys.stdin.read())
         settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
         assert (await control.change("flexible"))["success"] and inference_policy.allowed()
-        assert (await control.change("verification_backup", "drafts_underkeel"))["success"]
+        backup_mode = "underkeel" if LEDGER_OUTAGE else "drafts_underkeel"
+        assert (await control.change("verification_backup", backup_mode))["success"]
         original_send = httpx.AsyncClient.send
 
         async def send(client, request, **kwargs):
@@ -219,7 +225,8 @@ async def run():
                     filled = (await sb.evaluate_js("Array.from(document.querySelectorAll('#ref,#total')).filter(el=>el.value).length"))["result"] if sb.current_url.endswith("/draft") else 0
                     if restored:
                         return await original_send(client, request, **kwargs)
-                    if failures or filled == (2 if REVIEW else 1):
+                    inject = bool(checks) if LEDGER_OUTAGE else filled == (2 if REVIEW else 1)
+                    if failures or inject:
                         failures.append(sb.active_tab_id)
                         print("Injected 503 after", filled, "fields, attempt", len(failures), flush=True)
                         if len(failures) == 3:
@@ -236,6 +243,10 @@ async def run():
                 else:
                     assert str(request.url).startswith(endpoint+"/v1/") and len(failures) == 3
                     assert request.headers["Authorization"] == "Bearer underkeel"
+                    if LEDGER_OUTAGE:
+                        payload = json.loads(request.content)
+                        assert "tools" not in payload and "ledger.csv" in str(payload["messages"])
+                        assert all(s not in str(payload) for s in (CODE, TOTAL, "PRIVATE_DECOY"))
                     local_calls.append(sb.active_tab_id)
             return await original_send(client, request, **kwargs)
         httpx.AsyncClient.send = send
@@ -275,7 +286,7 @@ async def run():
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
-        if "--ledger" in sys.argv and kwargs.get("task") == "work_check":
+        if "--ledger" in sys.argv and not restored and kwargs.get("task") == "work_check":
             checks.append(str(messages))
             assert all(s not in str(messages) for s in ("PRIVATE_DECOY", CODE, TOTAL))
             if not LIVE:
@@ -345,7 +356,7 @@ async def run():
             if kwargs.get("task") == "browser_step":
                 plan = llm.parse_llm_json(result.get("content", ""))
                 if isinstance(plan, dict):
-                    if OUTAGE and sb.current_url.endswith("/draft") and plan.get("then"):
+                    if OUTAGE and not LEDGER_OUTAGE and sb.current_url.endswith("/draft") and plan.get("then"):
                         # Force a separate request between fields for the fault injection.
                         plan.pop("then")
                         result["content"] = json.dumps(plan)
@@ -733,7 +744,9 @@ async def run():
                 assert len(notes) == 1 and "new tab" in notes[0] and CODE not in notes[0] and TOTAL not in notes[0]
                 assert outcome == "completed"
                 print("PASS unavailable site notes did not block verified export")
-            if OUTAGE:
+            if LEDGER_OUTAGE:
+                assert cloud_calls and not failures and not local_calls
+            elif OUTAGE:
                 assert cloud_calls and failures == [sb.active_tab_id]*3 and local_calls == [sb.active_tab_id]*(1 if REVIEW else 2)
                 assert settings.llm_provider == "fireworks" and rec["draft_backup"] == model
                 assert "verified the draft with your local model" in rec["final_answer"]
@@ -784,7 +797,15 @@ async def run():
                     assert all(s in result_text for s in (CODE, TOTAL, f"{FARE+4}.74", "702, 703, 704", "0.01", "Mismatch"))
                     assert any(e["type"] == "swarm_plan" for e in turns)
                     assert any(e.get("name") == "xod_self_check" and e.get("data", {}).get("done") for e in turns)
-                    assert sorted(reads) == sorted(names * 2) and len(checks) == 1
+                    assert sorted(reads) == sorted(names * 2) and len(checks) == (2 if LEDGER_OUTAGE else 1)
+                    if LEDGER_OUTAGE:
+                        assert checks[0] == checks[1] and failures == [sb.active_tab_id]*3
+                        assert local_calls == [sb.active_tab_id] and settings.llm_provider == "fireworks"
+                        assert any(e.get("name") == "xod_self_check" and e.get("data", {}).get("verification_backup") ==
+                                   {"provider":"underkeel", "model":model} for e in turns)
+                        print("PASS verify-only backup, three injected 503s, one tool-free CPU review, primary unchanged")
+                        restored = True
+                        checks.clear()
                     print("PASS same-chat ledger, split payments and credit, four checked reads, no page changes")
             if follow:
                 from app.services import team
@@ -827,7 +848,7 @@ async def run():
                 if "--reject-first" in sys.argv:
                     assert LOCAL and len(checks) == 2 and checks[0] != checks[1]
                 if OUTAGE:
-                    assert len(local_calls) == (1 if REVIEW else 2) and settings.llm_provider == "fireworks"
+                    assert len(local_calls) == (1 if REVIEW or LEDGER_OUTAGE else 2) and settings.llm_provider == "fireworks"
                     print("PASS next turn used original cloud provider")
                 print("PASS same-chat three-file lookup, no memory extraction, seconds",
                       round(asyncio.get_running_loop().time() - start, 3))

@@ -129,6 +129,37 @@ class RecoveryDisabled(RuntimeError):
     pass
 
 
+class ComparisonReview:
+    """Tool-free fallback for a deterministic, read-only comparison."""
+
+    def __init__(self):
+        self.candidate = _active(_saved())
+        self.used = None
+
+    async def review(self, complete, *, messages, temperature, max_tokens, think, task):
+        if task != "work_check":
+            raise ValueError("Expected a comparison check.")
+        options = dict(messages=messages, temperature=temperature, max_tokens=max_tokens, think=think, task=task)
+        try:
+            return await complete(**options)
+        except Unavailable as failure:
+            if not self.candidate or resolve(failure) != self.candidate:
+                raise
+            # Check both ends of the configured pair before and after queued inference.
+            def guard(info):
+                if info != self.candidate or resolve(failure) != self.candidate:
+                    raise RecoveryDisabled("Comparison backup changed or was disabled.")
+
+            guard(self.candidate)
+            reply = await complete(**options, endpoint_override=self.candidate,
+                                   _backup_check=True, _export_guard=guard)
+            guard(self.candidate)
+            if (reply.get("_provider"), reply.get("_model")) != (self.candidate["provider"], self.candidate["model"]):
+                raise RecoveryDisabled("The selected backup did not review this comparison.")
+            self.used = {k: self.candidate[k] for k in ("provider", "model")}
+            return reply
+
+
 class WorkerRecovery:
     """One worker invocation. Never change the global endpoint or replay a step."""
 

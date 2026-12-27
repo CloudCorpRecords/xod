@@ -29,6 +29,34 @@ as successful verification. Dated snapshots of the same base model are accepted.
 If a provider omits its response model ID, that field remains null; a connection
 test cannot independently certify the provider's internal model implementation.
 
+## Checking work during a cloud outage
+
+Save a local server or Underkeel model first. Select your cloud model,
+allow local inference, and turn off single-model routing. Under **During a
+cloud outage**, choose the backup permissions that fit the task.
+
+| Setting | What Xod may do |
+| --- | --- |
+| No backup | Stop if cloud verification remains unavailable. |
+| Verify only | Ask the saved local model to check results or a read-only comparison plan without tools. |
+| Continue work | Also let the local model continue worker tasks, including pre-write reviews. Normal approvals apply. |
+
+Browser draft recovery has a separate opt-in under **Continue work**.
+A backup leaves the selected cloud model in place. A negative review is a
+decision and does not trigger a second opinion.
+
+For example, after Xod saves and verifies a browser draft as a single-row CSV,
+ask "Does that match ledger.csv?" in the same chat and folder within 30 minutes.
+The question must immediately follow the export. Both files need one shared
+identifier and amount, such as Reference code and Net total. Use matching
+currency columns when present. Each UTF-8 file can be up to 60,000 bytes.
+
+Xod checks the export receipt and sums matching ledger entries locally.
+The comparison reviewer receives the question, filenames and column names.
+The earlier browser task may send page evidence to its selected model.
+Xod rereads both files before reporting a result. If either changed during
+review, check the files and request a fresh export before trying again.
+
 ## Shared contract and compatibility
 
 - `setup_wizard.validate_choice()` performs side-effect-free normalization
