@@ -23,6 +23,30 @@ class Mail(unittest.TestCase):
         for kind in ("invoice", "booking", "receipt", "statement"):
             self.assertEqual(mail.intent(f"Find that {kind} in my inbox today, I forgot the sender."), (kind, set(), True))
 
+    def test_partial_subject_retains_sender(self):
+        for goal in ("I'm signed in as pat@example.test. Find the survey from RIDERS@example.test in my inbox. I forgot the title.",
+                     "Search my email for surveys from riders@example.test.",
+                     "Find the survey in Gmail. I think it was from riders@example.test."):
+            request = mail.intent(goal)
+            self.assertEqual(request, ("survey", set(), False, "riders@example.test"), goal)
+            row = dict(index=1, role="row", message_id="one", text="Bus survey", sender="riders@example.test")
+            preview = dict(row, index=2, text="Bus survey riders@example.test", sender="driver@example.test")
+            self.assertFalse(mail.candidates(URL, [preview, link("Bus survey"), dict(row, sender="")], request))
+            self.assertEqual(mail.candidates(URL, [preview, row], request), [(1, "Bus survey", ("row", "one", row["sender"]))])
+
+    def test_sender_combines_with_topic_and_date(self):
+        goal = "Find that receipt in my inbox today. I think it was from shop@example.test. Something about the train."
+        self.assertEqual(mail.intent(goal), ("receipt", {"train"}, True, "shop@example.test"))
+
+    def test_no_broadening_sender_instructions(self):
+        for goal in ("Find a survey from riders@example.test or staff@example.test in Gmail.",
+                     "Don't open the survey from riders@example.test in mail.",
+                     "Find the private bus survey from riders@example.test in mail.",
+                     "Find a survey in my mail. I think it was from staff@partial.",
+                     "Find that survey in mail. I forgot the title. Not from riders@example.test.",
+                     "Find the survey from riders@example.test in Gmail if it is safe."):
+            self.assertIsNone(mail.intent(goal), goal)
+
     def test_named_title_and_date(self):
         goal = "Search my mail for survey. Open today’s Transit survey invitation, follow its link."
         request = mail.intent(goal)

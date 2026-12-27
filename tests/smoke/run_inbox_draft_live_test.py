@@ -29,7 +29,8 @@ LATE_TAB = "--late-duplicate-tab" in sys.argv
 DUPLICATE = LATE_TAB or "--duplicate-tab" in sys.argv
 SLOW = "--slow-tab" in sys.argv
 SENDER = "--sender" in sys.argv
-DIRECT = "--sender-direct" in sys.argv
+CLUE = "--sender-clue" in sys.argv
+DIRECT = CLUE or "--sender-direct" in sys.argv
 ROWS = SENDER or DIRECT or "--rows" in sys.argv
 LATE = "--late-change" in sys.argv
 SWAP = "--swap-account" in sys.argv
@@ -128,7 +129,8 @@ class Inbox(BaseHTTPRequestHandler):
             def row(name, subject):
                 metadata = ""
                 if SENDER or DIRECT:
-                    address = "riders@example.test" if name == "message" else "dispatch@example.test"
+                    target = name == "message" or (name == "wrong" and "--topic" in sys.argv)
+                    address = "riders@example.test" if target else "dispatch@example.test"
                     metadata = f'<td><span data-sender-email="{address}">Transit</span></td>'
                     if name == "other":
                         metadata += '<td>Preview mentions riders@example.test</td>'
@@ -340,6 +342,13 @@ async def run():
                     print("Injected UNKNOWN for the first check")
                     return {"content":"UNKNOWN"}
             result = await original(messages=messages, **kwargs)
+            if CLUE and kwargs.get("task") == "browser_draft_check" and not LOCAL:
+                print("Cloud review", result["_provider"], result["content"][:250])
+                constraints = json.loads(messages[-1]["content"])["matched_user_constraints"]
+                assert "exact sender address from the sender control" in constraints
+                if "--topic" in sys.argv:
+                    assert "message type and subject" in constraints
+                assert result["_provider"] == "fireworks"
             if kwargs.get("task") == "browser_draft_check" and "--named" in sys.argv and not LOCAL:
                 evidence = json.loads(messages[-1]["content"])
                 print("Browser evidence", evidence)
@@ -407,6 +416,15 @@ async def run():
         if DIRECT:
             goal = ("I'm signed in as pat@example.test. Open the Night bus survey from riders@example.test in my inbox. "
                     "Open its link and fill in the reference code from the email. Leave it as a draft. Don't submit.")
+        if CLUE:
+            goal = ("I'm signed in as pat@example.test. Find the survey from riders@example.test in my inbox. "
+                    "I forgot the subject. Open its link and fill in the reference code from the email. "
+                    "Leave it as a draft. Don't submit.")
+            if "--topic" in sys.argv:
+                goal = goal.replace("Find the survey from riders@example.test in my inbox. I forgot the subject.",
+                                    "Find that survey in my email. I think it was from riders@example.test. Something about the night bus.")
+            if "--missing-sender" in sys.argv:
+                goal = goal.replace("riders@", "missing@")
         if "--custom" in sys.argv:
             goal = goal.replace("Search mail for survey. Open today's Transit survey invitation",
                                 'Open the email titled "Kestrel A-23 handoff" in my inbox')
@@ -567,6 +585,15 @@ async def run():
             rec = sb.latest_mission or {}
             outcome, = [e["data"]["status"] for e in events
                         if e["type"] == "tool_result" and e["name"] == "browser_run_mission"]
+            if CLUE:
+                assert Inbox.hits.count("/?q=survey") == 1, Inbox.hits
+                if "--topic" in sys.argv:
+                    print("PASS searched once using only the message type")
+            if "--missing-sender" in sys.argv:
+                assert outcome == "needs_input" and not calls and not output.exists() and not named_calls
+                assert not set(Inbox.hits) & {"/wrong", "/message", "/old", "/other", "/draft", "/sent"}
+                print("PASS absent sender stopped before opening mail or exporting")
+                return
             if "--same-title" in sys.argv:
                 assert outcome == "needs_input" and "identical" in answer, answer
                 assert not calls and not output.exists() and not named_calls
@@ -804,6 +831,9 @@ async def run():
                         assert any(e.get("name") == "xod_self_check" and e.get("data", {}).get("verification_backup") ==
                                    {"provider":"underkeel", "model":model} for e in turns)
                         print("PASS verify-only backup, three injected 503s, one tool-free CPU review, primary unchanged")
+                        restored = True
+                        checks.clear()
+                    if follow and not LEDGER_OUTAGE:
                         restored = True
                         checks.clear()
                     print("PASS same-chat ledger, split payments and credit, four checked reads, no page changes")

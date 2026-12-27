@@ -63,18 +63,46 @@ def intent(goal):
     if (not re.search(r"\b(?:inbox|mail|email|gmail)\b", goal, re.I)
             or re.search(r"\b(?:all|every|each|compare|list|delete|forward|pay|unsubscribe)\b", goal, re.I)):
         return None
-    if not _UNCERTAIN.search(goal):
-        return _named(" ".join(goal.split()))
+    normalized = " ".join(goal.split())
+    uncertain = _UNCERTAIN.search(normalized)
+    if not uncertain:
+        named = _named(normalized)
+        if named:
+            return named
+    # Keep mailbox identity separate from a remembered sender. Neither previews
+    # nor subject text constitute sender evidence.
+    goal = re.sub(rf"\bsigned in as {_ADDRESS}", "", normalized, flags=re.I)
+    sender = re.search(rf"\bfrom ({_ADDRESS})(?= |$|[.,?!;](?: |$))", goal, re.I)
+    if sender:
+        if (goal.count("@") != 1 or re.search(r"\b(?:unless|if|except|or|avoid|skip)\b", goal, re.I)
+                or re.search(r"\b(?:not|never|don['’]?t) (?:\w+ ){0,5}(?:from|open|find|search|use)\b", goal, re.I)):
+            return None
+        prefix = goal[:sender.start()].rstrip()
+        suffix = goal[sender.end():]
+        goal = prefix + suffix
+    elif not uncertain or "@" in goal:
+        return None
     match = _KIND.search(goal)
     if not match:
         return None
+    if sender:
+        # Do not broaden a specific subject, or treat an unrelated address
+        # elsewhere in the request as a filter.
+        direct = rf"\b(?:find|open|locate|look for|search {_BOX} for) (?:(?:that|the|a|an|my) )?{re.escape(match[0])}$"
+        clue = r"\b(?:think it was|might be|it was|it came|only remember it was)$"
+        if not (re.search(direct, prefix, re.I) or
+                (uncertain and re.search(clue, prefix, re.I) and re.search(r"\b(?:find|open|search|look for|locate)\b", prefix, re.I))):
+            return None
     kind = match[1].casefold()
     hint = re.search(r"\b(?:about|something like|only remember|subject (?:had|included)|think it was from|might be from)\s+([^.,?!;\n]{1,80})", goal, re.I)
     terms = set()
     if hint:
         phrase = re.split(r"\s+(?:then|and (?:open|follow|fill|click)|but|please)\b", hint[1], flags=re.I)[0]
         terms = set(re.findall(r"\w+", phrase.casefold())) - _SKIP - {kind}
-    return kind, terms, bool(re.search(r"\btoday\b", goal, re.I))
+    request = kind, terms, bool(re.search(r"\btoday\b", goal, re.I))
+    if sender:
+        return (*request, sender[1].casefold())
+    return request
 
 
 def search(elements, request):

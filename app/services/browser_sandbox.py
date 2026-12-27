@@ -642,9 +642,12 @@ async def _draft_completion(goal, steps, field, value, complete, *, pairs=None):
                                       for label, source, actual in pairs]
         review["form_status"] = "Draft left open without submitting."
         review["steps"] = [dict(action=e["action"], status=e["status"]) for e in evidence]
-        if any(s.get("verified_mail_open") and s.get("status") == "success" for s in steps):
+        opened = next((s for s in reversed(steps) if s.get("verified_mail_open") and s.get("status") == "success"), None)
+        if opened:
             review["mailbox"] = ("Xod verified the signed-in account, searched the inbox and opened the "
                                  "matching message. The source values were checked against the draft.")
+            if opened.get("mail_checks"):
+                review["matched_user_constraints"] = opened["mail_checks"]
     try:
         from app.services.llm import parse_llm_json
         result = await complete(messages=[
@@ -6589,7 +6592,15 @@ class BrowserSandboxService:
                 if not ok:
                     return await finish("needs_input", "The mailbox action failed. Please check the inbox before continuing.")
                 if mail_step == "results" and mission_record["steps"]:
-                    mission_record["steps"][-1]["verified_mail_open"] = True
+                    receipt_step = mission_record["steps"][-1]
+                    receipt_step["verified_mail_open"] = True
+                    # Only record the constraints actually checked by candidates()
+                    # and revalidated at click time. Keep inbox text out of the log.
+                    receipt_step["mail_checks"] = ["message type and subject" if mail_request[1] else "message type"]
+                    if mail_request[2]:
+                        receipt_step["mail_checks"].append("today")
+                    if len(mail_request) > 3:
+                        receipt_step["mail_checks"].append("exact sender address from the sender control")
                 if mail_step == "results" and mail_choice:
                     # Record only the validated ordinal, never page text or a
                     # destination from the user's reply, as trusted context.
