@@ -1794,6 +1794,10 @@ def _save_subtask(subtask_id: str, **fields: Any) -> None:
     c.execute(f"UPDATE mission_subtasks SET {cols} WHERE id = ?", (*fields.values(), subtask_id))
     c.commit()
     c.close()
+    _emit_subtask_change(subtask_id, old, fields)
+
+
+def _emit_subtask_change(subtask_id, old, fields):
     if old is not None:
         from app.services import event_log
         ids = {"mission_id": old["mission_id"], "subtask_id": subtask_id}
@@ -3184,6 +3188,10 @@ def _usage_section(mission_id: str) -> Dict[str, Any]:
 
 
 # --------------------------------------------------------------------- the runner
+class _DispatchLost(Exception):
+    """Another driver already changed the mission step."""
+
+
 class MissionRunner:
     """Drives missions through the TaskQueue, one subtask at a time.
 
@@ -3305,8 +3313,12 @@ class MissionRunner:
             if current is None:
                 self._finish(mission_id)
                 return
-            if not await self._run_subtask(mission_id, current):
-                return   # paused on a waiting task; a later drive resumes
+            try:
+                if not await self._run_subtask(mission_id, current):
+                    return   # paused on a waiting task; a later drive resumes
+            except _DispatchLost:
+                # The winning driver owns the step. A later scan can resume it.
+                return
 
     async def _delegated_outcome(self, mission_id: str, sub: Dict[str, Any],
                                  briefs: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -3558,6 +3570,43 @@ class MissionRunner:
                 _save_subtask(sub["id"], status=status)
             await asyncio.sleep(self.poll_sec)
 
+    def _dispatch(self, mission_id, sub, request, delivery, *, retry_contract=None):
+        from app.services.task_queue import TaskQueue
+        options = dict(title=f"{sub['title']} (mission step {sub['idx'] + 1})",
+                       origin=(get_mission(mission_id) or {}).get("origin") or "user")
+        fields = dict(status="queued", started_at=time.time(), input_delivery=delivery)
+        if retry_contract is not None:
+            fields["contract"] = retry_contract
+        queue = self.queue
+        if not isinstance(queue, TaskQueue):
+            # Injected queues have no shared SQLite transaction.
+            task = queue.create(request, **options)
+            _save_subtask(sub["id"], task_id=task["id"], **fields)
+            return task
+
+        def link(c, task_id):
+            # The INSERT already owns the write lock. Match the previous task
+            # as well as the step so two drivers cannot both spend a retry.
+            if retry_contract is not None:
+                prior = c.execute("SELECT status FROM tasks WHERE id=?", (sub.get("task_id"),)).fetchone()
+                if not prior or prior["status"] not in _TERMINAL_TASK:
+                    raise _DispatchLost()
+            changed = c.execute(
+                "UPDATE mission_subtasks SET task_id=?, status='queued', started_at=?, "
+                "input_delivery=?, contract=COALESCE(?, contract) "
+                "WHERE id=? AND mission_id=? AND task_id IS ? "
+                "AND status NOT IN ('done','failed','skipped','blocked') "
+                "AND EXISTS (SELECT 1 FROM missions WHERE id=? AND state='running')",
+                (task_id, fields["started_at"], json.dumps(delivery),
+                 json.dumps(retry_contract) if retry_contract is not None else None,
+                 sub["id"], mission_id, sub.get("task_id"), mission_id))
+            if changed.rowcount != 1:
+                raise _DispatchLost()
+
+        task = queue.create(request, **options, _link=link)
+        _emit_subtask_change(sub["id"], {**sub, "task_id": task["id"]}, fields)
+        return task
+
     def _outcome_retry_task(self, mission_id: str, sub: Dict[str, Any],
                             task: Optional[Dict[str, Any]],
                             outcome: Dict[str, Any]):
@@ -3662,14 +3711,8 @@ class MissionRunner:
         request, delivery, problem = assemble_step(mission_id, retry_sub)
         if problem:
             return None
-        _save_subtask(sub["id"], contract=contract)
         request = request + "\n\n" + note
-        new_task = self.queue.create(
-            request,
-            title=f"{sub['title']} (mission step {sub['idx'] + 1})",
-            origin=(get_mission(mission_id) or {}).get("origin") or "user")
-        _save_subtask(sub["id"], task_id=new_task["id"], status="queued",
-                      started_at=time.time(), input_delivery=delivery)
+        new_task = self._dispatch(mission_id, sub, request, delivery, retry_contract=contract)
         return new_task, evidence_line, contract
 
     async def _run_subtask(self, mission_id: str, sub: Dict[str, Any]) -> bool:
@@ -3787,11 +3830,7 @@ class MissionRunner:
                                      reason=f"Step {sub['idx'] + 1} ({sub['title']}) failed: "
                                             + outcome["evidence"][0])
                 return True
-            task = self.queue.create(request,
-                                     title=f"{sub['title']} (mission step {sub['idx'] + 1})",
-                                     origin=(get_mission(mission_id) or {}).get("origin") or "user")
-            _save_subtask(sub["id"], task_id=task["id"], status="queued",
-                          started_at=time.time(), input_delivery=delivery)
+            task = self._dispatch(mission_id, sub, request, delivery)
             sub = {**sub, "task_id": task["id"]}
         task, pause_exit = await self._poll_task(mission_id, sub)
         if pause_exit is not None:

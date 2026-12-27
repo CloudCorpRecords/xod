@@ -25,7 +25,7 @@ import sys
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from app.paths import DATA_DIR
 
 logger = logging.getLogger("xod.tasks")
@@ -1669,7 +1669,8 @@ class TaskQueue:
 
     # ------------------------------------------------------------------ user actions
     def create(self, request: str, title: Optional[str] = None, mode: Optional[str] = None,
-               external_ref: Optional[str] = None, origin: str = "user") -> Dict[str, Any]:
+               external_ref: Optional[str] = None, origin: str = "user", *,
+               _link: Optional[Callable[[sqlite3.Connection, str], None]] = None) -> Dict[str, Any]:
         request = (request or "").strip()
         if not request:
             raise ValueError("Tell Xod what to do.")
@@ -1677,16 +1678,22 @@ class TaskQueue:
         now = time.time()
         title = title or (request if len(request) <= 70 else request[:67].rsplit(" ", 1)[0] + "…")
         c = _conn()
-        c.execute(
-            "INSERT INTO tasks (id, created_at, updated_at, title, request, status, next_action, history, last_progress_at, mode, "
-            "external_ref, origin) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (task_id, now, now, title, request, "queued", json.dumps({"type": "start"}),
-             json.dumps([{"at": now, "text": "Acknowledged; added to your tasks" if mode == "stepwise" else "Added to your tasks",
-                          "kind": "ack" if mode == "stepwise" else None}]), now, mode, (external_ref or "").strip()[:200] or None,
-             origin or "user"),
-        )
-        c.commit()
-        c.close()
+        try:
+            with c:
+                c.execute(
+                    "INSERT INTO tasks (id, created_at, updated_at, title, request, status, next_action, history, last_progress_at, mode, "
+                    "external_ref, origin) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (task_id, now, now, title, request, "queued", json.dumps({"type": "start"}),
+                     json.dumps([{"at": now, "text": "Acknowledged; added to your tasks" if mode == "stepwise" else "Added to your tasks",
+                                  "kind": "ack" if mode == "stepwise" else None}]), now, mode, (external_ref or "").strip()[:200] or None,
+                     origin or "user"),
+                )
+                # Mission ownership must become durable in the same transaction
+                # as the task, before this or another process can run it.
+                if _link is not None:
+                    _link(c, task_id)
+        finally:
+            c.close()
         self._kick()
         made = self.get(task_id)
         from app.services import event_log
