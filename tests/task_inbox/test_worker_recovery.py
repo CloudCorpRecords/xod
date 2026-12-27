@@ -60,6 +60,39 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
     async def coordinated(self, spec, reuse=None, parent="parent"):
         return await W.coordinate(parent, "Check the source", [spec], timeout=2, reuse_from=reuse)
 
+    async def test_read_retry_bounds_and_policy(self):
+        from unittest.mock import AsyncMock
+        from app.agent import tools
+        W.agent = W._default_agent
+        task = "Read /fixture/input.txt and report the release code"
+        busy = {"success": False, "transient_read": True, "error": "busy"}
+        for extra, attempts, success in [({}, 3, True), ({}, 3, False), ({"refused": True}, 1, False),
+                                         ({"needs_approval": True}, 1, False),
+                                         ({"embedded_instructions": True}, 1, False),
+                                         ({"transient_read": False}, 1, False)]:
+            replies = [dict(busy, **extra)] * (2 if success else 3)
+            replies.append({"success": True, "content": "Code R1123"})
+            execute = AsyncMock(side_effect=replies)
+            answer = AsyncMock(return_value="Confirmed code R1123.")
+            with self.subTest(extra=extra, success=success), patch.object(
+                    TQ.task_queue, "get", return_value={"request": task}), patch.object(
+                    tools, "execute_tool", execute), patch.object(W, "_answer_file", answer):
+                result = await W.coordinate("parent", task, [{"task": task}], timeout=6)
+                self.assertEqual(execute.await_count, attempts)
+                self.assertEqual(answer.await_count, int(success))
+                self.assertEqual(result["outcome"], "done" if success else "failed")
+                worker = W.get(result["workers"][0]["id"])
+                reads = [f for f in worker["result"]["failures"] if f["tool"] == "computer_read_file"]
+                self.assertEqual(len(reads), attempts - int(success))
+
+    async def test_inherited_ids_require_same_task(self):
+        foreign = await self.coordinated({"task": "check beta"}, parent="other")
+        first = await self.coordinated({"task": "check alpha"})
+        wid = foreign["workers"][0]["id"]
+        W._save(first["coordinator"], result_json={"reused": [None, {}, "missing", wid, wid]})
+        result = await self.coordinated({"task": "check beta"}, first["coordinator"])
+        self.assertEqual(result["reused"], [])
+
     def seed(self, state="done", result=None):
         wid = "wrk-persisted"
         now = time.time()
@@ -80,6 +113,54 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         second = await self.coordinated(copy.deepcopy(spec), first["coordinator"])
         self.assertEqual(second["reused"], [first["workers"][0]["id"]])
         self.assertEqual(len(self.calls), 1)
+
+    async def test_two_interruptions_reuse_old_and_new_results(self):
+        jobs = [{"task": f"Check source {n}"} for n in range(3)]
+        original = W.agent
+        phase = 0
+
+        async def agent(brief, wid):
+            n = int(W._task_from_brief(brief).split()[-1])
+            if n > phase:
+                await asyncio.Event().wait()
+            async for event in original(brief, wid):
+                yield event
+
+        W.agent = agent
+        previous = None
+        finished = []
+        for phase in range(2):
+            run = asyncio.create_task(W.coordinate("parent", "Sources", jobs, reuse_from=previous))
+            await self.until(lambda: len(self.calls) >= phase + 1)
+            current = W.list_workers("parent")[-1]["id"]
+            await self.until(lambda: any(w["state"] == "done" for w in W.list_workers(current)))
+            finished.append(next(w["id"] for w in W.list_workers(current) if w["state"] == "done"))
+            run.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await run
+            self.assertEqual(W.get(current)["state"], "interrupted")
+            previous = current
+        phase = 2
+        final = await W.coordinate("parent", "Sources", jobs, reuse_from=previous, timeout=3)
+        self.assertEqual(final["reused"], finished)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(final["outcome"], "done")
+
+    async def test_another_file_does_not_cover_a_failed_read(self):
+        def item(path):
+            return {"tool": "computer_read_file", "args": {"filepath": path}, "summary": "result"}
+        result = {"report":"Confirmed 42", "failures":[item("first.txt")], "evidence":[item("second.txt")]}
+        self.assertEqual(W._evaluate_worker_result("Read both files", "done", result, False)[0], "failed")
+        result["evidence"].append(item("first.txt"))
+        self.assertEqual(W._evaluate_worker_result("Read both files", "done", result, False)[0], "done")
+
+    async def test_different_range_cannot_confirm_failed_read(self):
+        def item(start):
+            return {"tool": "computer_read_file", "args": {"filepath": "a.txt", "start_line": start}}
+        result = {"report": "Confirmed 42", "failures": [item(10)], "evidence": [item(1)]}
+        self.assertEqual(W._evaluate_worker_result("Read lines", "done", result, False)[0], "failed")
+        result["evidence"].append(item(10))
+        self.assertEqual(W._evaluate_worker_result("Read lines", "done", result, False)[0], "done")
 
     async def test_changed_brief_fields_do_not_reuse(self):
         spec = {"task": "Check source", "outcome": "A sourced value",

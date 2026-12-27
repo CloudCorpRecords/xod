@@ -1,0 +1,148 @@
+"""Cancel two coordinators. Live modes use real file analysis and synthesis."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+LOCAL = "--underkeel" in sys.argv
+CLOUD = "--fireworks" in sys.argv
+if CLOUD and "--child" not in sys.argv:
+    from app.config import settings
+    assert not LOCAL and settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
+    raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, *sys.argv[1:], "--child"],
+        input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=480).returncode)
+if LOCAL:
+    binary = Path(sys.argv[sys.argv.index("--underkeel")+1]).resolve(strict=True)
+    assert "cpu" in binary.name.lower()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        endpoint = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    os.environ.update(UNDERKEEL_CPU="1", XOD_UNDERKEEL_PATH=str(binary), XOD_UNDERKEEL_URL=endpoint)
+
+tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ.update(XOD_DATA_DIR=tmp.name, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
+                  PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+from app.config import settings
+from app.services import storage, run_mode, llm, setup_wizard
+from app.services.underkeel_engine import underkeel_engine as engine
+from app import main
+from app.agent import tools
+
+async def test():
+    storage.init_db()
+    run_mode.desktop_state(True)
+    if LOCAL:
+        settings.fixed_inference = True
+        assert setup_wizard.choose("underkeel", "llama3.2:1b", endpoint+"/v1", how="you")["success"]
+        assert llm.llm_service.get_endpoint_info()["base_url"].startswith(endpoint+"/")
+    elif CLOUD:
+        settings.llm_provider = "fireworks"
+        settings.llm_model, settings.fireworks_api_key = json.loads(sys.stdin.read())
+        settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
+        settings.fixed_inference = True
+
+
+    from app.services import workers as W, task_queue as TQ
+    from unittest.mock import patch
+    folder = Path(tmp.name).resolve() / "fixtures"
+    folder.mkdir()
+    codes = ["R"+str(1000 + i*2000 + secrets.randbelow(2000)) for i in range(3)]
+    paths = [folder / name for name in ("alpha.txt", "beta.txt", "gamma.txt")]
+    for path, code in zip(paths, codes):
+        path.write_text("Release code: "+code, encoding="utf8")
+    jobs = [{"task": f"Read {path} and return the exact release code."} for path in paths]
+    request = " ".join(spec["task"] for spec in jobs)
+    job = "List all three release codes in order, alpha, beta, gamma."
+    counts = [0, 0, 0]
+    calls = []
+    execute = tools.execute_tool
+    chat = llm.llm_service.chat_completion
+
+    async def scoped(name, args):
+        assert name == "computer_read_file"
+        index = paths.index(Path(args["filepath"]))
+        counts[index] += 1
+        if index == 1 and counts[index] == 1:
+            return {"success": False, "error": "busy", "transient_read": True}
+        result = await execute(name, args, active_workspace_path=str(folder))
+        assert result.get("success"), result.get("error")
+        return result
+
+    async def complete(messages, **kwargs):
+        assert kwargs["task"] == "coordinator"
+        calls.append(messages[0]["role"])
+        if not LOCAL and not CLOUD:
+            if messages[0]["role"] == "system":
+                code = next(c for c in codes if c in messages[1]["content"])
+                return {"content": json.dumps({"answer": code, "missing": ""})}
+            return {"content": " ".join(c for c in codes if c in messages[0]["content"])}
+        clean = []
+        for message in messages:
+            content = message["content"]
+            for prefix in (folder.as_uri(), json.dumps(str(folder))[1:-1], str(folder)):
+                content = content.replace(prefix, "/fixtures")
+            clean.append(dict(message, content=content))
+        return await chat(messages=clean, **kwargs)
+
+    async def gated(brief, wid):
+        index = paths.index(Path(W._single_source(W._task_from_brief(brief))))
+        if index > phase:
+            await asyncio.Event().wait()
+        async for event in W._default_agent(brief, wid):
+            yield event
+
+    previous, finished = None, []
+    with patch.object(TQ.task_queue, "get", return_value={"request": request}), \
+            patch.object(tools, "execute_tool", scoped), patch.object(W, "agent", gated), \
+            patch.object(llm.llm_service, "chat_completion", complete):
+        for phase in range(3):
+            run = asyncio.create_task(W.coordinate("fixture", job, jobs, reuse_from=previous, timeout=150))
+            if phase == 2:
+                final = await run
+                break
+            await asyncio.sleep(0)
+            current = W.list_workers("fixture")[-1]["id"]
+            while True:
+                rows = W.list_workers(current)
+                done = [w for w in rows if w["state"] == "done"]
+                if done:
+                    finished.append(done[0]["id"])
+                    break
+                assert not run.done(), run.result()
+                assert not any(w["state"] == "failed" for w in rows), [w["result"] for w in rows]
+                await asyncio.sleep(.05)
+            run.cancel()
+            try:
+                await run
+            except asyncio.CancelledError:
+                pass
+            assert W.get(current)["state"] == "interrupted"
+            previous = current
+            W._done_events.clear()
+            print("Interrupted", phase+1, counts)
+    print("Reads", counts, "Model calls", calls, "Reused", len(final["reused"]))
+    assert counts == [1, 2, 1] and final["reused"] == finished
+    assert calls == ["system"] * 3 + ["user"]
+    assert final["outcome"] == "done" and len({w["id"] for w in final["workers"]}) == 3, final
+    reply = final["synthesis"]
+    print("Expected", codes, "Received", reply[:500])
+    assert all(c in reply for c in codes)
+    assert [reply.index(c) for c in codes] == sorted(reply.index(c) for c in codes)
+    print("PASS two interruptions, one transient failure, three ordered codes", settings.llm_model if LOCAL or CLOUD else "scripted")
+
+
+async def run():
+    try:
+        await test()
+    finally:
+        if LOCAL and engine.ours_running():
+            await engine.stop()
+
+
+asyncio.run(run())

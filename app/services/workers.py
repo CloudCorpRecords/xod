@@ -206,10 +206,20 @@ async def _default_agent(brief: str, worker_id: str):
             original = task_queue.get(parent["parent_id"]) if parent.get("role") == "coordinator" else None
             if original and re.search(r"""(?:^|[\s"'(])""" + re.escape(path) + r"""(?=[\s"'),;:]|[.](?:\s|$)|$)""", original["request"]):
                 args = {"filepath": path}
-                yield {"type": "status", "content": "Reading the requested file"}
-                yield {"type": "tool_call", "name": "computer_read_file", "args": args, "id": worker_id}
-                data = await execute_tool("computer_read_file", args)
-                yield {"type": "tool_result", "name": "computer_read_file", "id": worker_id, "data": data}
+                from app.agent.record_export import transient_read
+                for attempt in range(3):
+                    if attempt:
+                        yield {"type": "status", "content": "Retrying a temporarily unavailable file"}
+                        await asyncio.sleep(0.25 * attempt)
+                        _raise_if_cancelled(worker_id)
+                    else:
+                        yield {"type": "status", "content": "Reading the requested file"}
+                    call_id = f"{worker_id}-{attempt}" if attempt else worker_id
+                    yield {"type": "tool_call", "name": "computer_read_file", "args": args, "id": call_id}
+                    data = await execute_tool("computer_read_file", args)
+                    yield {"type": "tool_result", "name": "computer_read_file", "id": call_id, "data": data}
+                    if not transient_read(data):
+                        break
                 if not isinstance(data, dict) or not data.get("success") or data.get("error"):
                     return
                 if not data.get("is_truncated") and isinstance(data.get("content"), str) and len(data["content"]) <= 12000:
@@ -560,11 +570,17 @@ def _evaluate_worker_result(task: str, outcome: str, r: Dict[str, Any],
         return outcome, why_failed, caveat
     meta = {"xod_self_check", "memory_search", "memory_list", "notebook_search", None}
     # Interchangeable sources count as one: a search provider that failed is covered by one that answered.
-    group = lambda t: "search" if t in ("web_search", "tavily_search", "you_search") else t
-    ok_groups = {group(e.get("tool")) for e in r.get("evidence") or []}
+    def group(entry):
+        tool = entry.get("tool")
+        if tool == "computer_read_file":
+            # Include range options too: a different slice cannot confirm a failed one.
+            return tool, json.dumps(entry.get("args"), sort_keys=True, default=str)
+        return "search" if tool in ("web_search", "tavily_search", "you_search") else tool
+
+    ok_groups = {group(e) for e in r.get("evidence") or []}
     # A step the envelope refused ran nothing: it is not a source that failed.
     refused = [f for f in r.get("failures") or [] if "permission envelope" in str(f.get("summary") or "")]
-    unread = [f for f in r.get("failures") or [] if f.get("tool") not in meta and group(f.get("tool")) not in ok_groups
+    unread = [f for f in r.get("failures") or [] if f.get("tool") not in meta and group(f) not in ok_groups
               and f not in refused]
     report = r.get("report") or ""
     if not report.strip():
@@ -572,7 +588,7 @@ def _evaluate_worker_result(task: str, outcome: str, r: Dict[str, Any],
     if r.get("failures") and not r.get("evidence"):
         return "failed", why_failed, None
     if unread:
-        return "failed", f"{unread[0]['tool']} failed and never succeeded: {unread[0]['summary'][:200]}", None
+        return "failed", f"{unread[0]['tool']} failed and never succeeded: {str(unread[0].get('summary') or 'no details')[:200]}", None
     if _contents_without_read(task, r.get("evidence") or []):
         # A contents-demanding task answered from directory listings or filenames alone, with no
         # successful content read, is a failure even when the report reads confidently
@@ -890,6 +906,28 @@ def _job_key(brief: str, needs: List[str]) -> str:
     return "brief-v1:" + hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _resume_candidates(previous):
+    """Include completed workers inherited across earlier restarts, once per ID."""
+    direct = list_workers(previous["id"])
+    yield from direct
+    seen = {row["id"] for row in direct}
+    result = previous.get("result")
+    inherited = result.get("reused") if isinstance(result, dict) else None
+    if not isinstance(inherited, list):
+        return
+    for wid in inherited:
+        if not isinstance(wid, str) or wid in seen:
+            continue
+        seen.add(wid)
+        worker = get(wid)
+        if not worker or worker["parent_type"] != "coordinator":
+            continue
+        owner = get(worker["parent_id"])
+        if (owner and owner["role"] == "coordinator" and owner["parent_type"] == "task"
+                and owner["parent_id"] == previous["parent_id"]):
+            yield worker
+
+
 async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
                      timeout: Optional[float] = WORKER_TIMEOUT_SEC, reuse_from: Optional[str] = None) -> Dict[str, Any]:
     """Runs one coordinated job: a coordinator record, one read-only worker per subtask, all in
@@ -907,14 +945,16 @@ async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
     # finished keeps its result; only the jobs that did not finish run again.
     reuse: Dict[str, List[str]] = {}
     previous = get(reuse_from) if reuse_from else None
-    if previous and previous["role"] == "coordinator" and previous["parent_id"] == parent_id:
-        for w in list_workers(reuse_from):
-            result = w.get("result") or {}
+    if previous and previous["role"] == "coordinator" and previous["parent_type"] == "task" and previous["parent_id"] == parent_id:
+        for w in _resume_candidates(previous):
+            result = w.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("report"), str):
+                continue
             try:
                 needs = json.loads(w.get("needs") or "null")
             except (TypeError, ValueError):
                 continue
-            if (w["state"] == "done" and w["role"] == "worker"
+            if (w["state"] == "done" and w["role"] == "worker" and w["parent_type"] == "coordinator"
                     and w["envelope"] == "read_only" and isinstance(needs, list)
                     and result.get("outcome") == "done" and (result.get("report") or "").strip()
                     and w.get("job_key") == _job_key(w["brief"], needs)):
@@ -936,6 +976,10 @@ async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
                         parent_type="coordinator", role="worker", needs=s_.get("needs"))
             _save(wid, job_key=key)
             ids.append(wid)
+        # Persist only the references actually selected for this generation.
+        # Cancellation or process loss during wait must not lose earlier work.
+        if reused:
+            _save(cid, result_json={"reused": reused})
     finally:
         current_worker.reset(tok)
     try:
