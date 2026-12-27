@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import socket
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 LIVE = "--fireworks" in sys.argv
+CODE = "R" + str(1000 + secrets.randbelow(9000))
 if LIVE and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
@@ -48,7 +50,7 @@ class Inbox(BaseHTTPRequestHandler):
             body += ('<h1>Transit survey</h1><label>Reference code <input id="ref"></label>'
                      '<form action="/sent"><button>Submit survey</button></form>')
         elif u.path == "/message":
-            body += '<p>Your reference code is R827.</p><a href="/draft" target="_blank">Open survey</a>'
+            body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
         elif "survey" in parse_qs(u.query).get("q", [""])[0].lower():
             body += ('<a href="/old">Expired survey from last year</a>'
                      '<a href="/message">Transit survey invitation - today</a>')
@@ -87,14 +89,18 @@ async def run():
             result = await original(messages=messages, **kwargs)
             if kwargs.get("task") == "browser_step":
                 plan = llm.parse_llm_json(result.get("content", ""))
-                if plan and plan.get("action") not in ("type", "press_key", "click", "finish", "wait", "ask_user", "scroll"):
-                    raise AssertionError("Action outside fixture")
+                if isinstance(plan, dict):
+                    allowed = {"type", "press_key", "click", "finish", "wait", "ask_user", "scroll",
+                               "read_more", "extract", "hover", "switch_tab", "back", "forward"}
+                    for step in [plan, *(plan.get("then") or [])]:
+                        if isinstance(step, dict) and step.get("action") and step["action"] not in allowed:
+                            raise AssertionError(f"Action outside fixture: {step['action']}")
             return result
         text = str(messages[-1]["content"])
         def idx(label):
             return int(re.findall(r'\[(\d+)\] [^\n]*?' + label, text)[-1])
         if sb.current_url.endswith("/draft"):
-            plan = dict(action="type", index=idx("input"), text="R827")
+            plan = dict(action="type", index=idx("input"), text=CODE)
         elif sb.current_url.endswith("/message"):
             plan = dict(action="click", index=idx("Open survey"))
         elif "q=" in sb.current_url:
@@ -119,7 +125,7 @@ async def run():
         assert sb.claimed_tab_id is None
         if LIVE:
             assert rec["status"] == "completed"
-            assert result.get("result") == "R827"
+            assert result.get("result") == CODE
             assert [s for s in rec["steps"] if s.get("action") == "type"][-1]["verified"] == "read-back"
         else:
             assert result.get("result") == "" and rec.get("status") == "needs_input"

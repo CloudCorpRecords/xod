@@ -63,6 +63,22 @@ async def checks():
     assert bc.needs_session("Open Facebook", "facebook")
     assert not bc.needs_session("Look up public docs for my report", "github")
     from app.services.browser_sandbox import _guess_start_url
+    from app.services.browser_sandbox import _draft_completion
+    reviewed = mock.AsyncMock(return_value={"content": '{"done": true, "value":"B53"}'})
+    step = {"action": "type", "verified": "read-back", "status": "success"}
+    draft_goal = "Fill in the code. Don't submit."
+    held = '"Code" now = "B53"'
+    for request, last, value in (("Fill in the code, then submit", step, "B53"),
+                                 (draft_goal, dict(step, verified="state-read"), "B53"),
+                                 (draft_goal, dict(step, status="failed"), "B53"),
+                                 (draft_goal, step, "different")):
+        assert not await _draft_completion(request, [last], held, value, reviewed)
+    reviewed.assert_not_awaited()
+    assert "B53" in await _draft_completion(draft_goal, [step], held, "B53", reviewed)
+    for bad in ("", "{}", '{"done":false}', '{"done":true,"value":"B54"}'):
+        reviewed.return_value = {"content": bad}
+        assert not await _draft_completion(draft_goal, [step], held, "B53", reviewed)
+    print("PASS draft review requires explicit intent, exact read-back and a matching verdict")
     from app.agent.researcher import AgenticResearcher
     router = AgenticResearcher()
     for goal in ("Search my Gmail for a survey from hello@research.example.com",

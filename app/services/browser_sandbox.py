@@ -614,6 +614,33 @@ def _read_only_mission(allow_submit: bool, steps: List[Dict[str, Any]]) -> bool:
     return not allow_submit and not any(s.get("action") in _WRITE_ACTIONS and s.get("status") == "success" for s in steps)
 
 
+async def _draft_completion(goal, steps, field, value, complete):
+    """A bounded, tool-free review of a draft. No extra navigation on success."""
+    if not re.search(r"\b(?:leave (?:it |this |the form )?as a draft|do not submit|don['’]t submit|"
+                     r"without submitting|stop before (?:sending|submitting))\b", goal, re.I):
+        return ""
+    if not value or len(value) > 60 or not field.endswith(f'now = "{value}"'):
+        return ""
+    if not steps or steps[-1].get("verified") != "read-back" or steps[-1].get("status") != "success":
+        return ""
+    evidence = [{"action": s.get("action"), "status": s.get("status"),
+                 "result": str(s.get("landing") or "")[:160]} for s in steps[-16:]]
+    try:
+        from app.services.llm import parse_llm_json
+        result = await complete(messages=[
+            {"role": "system", "content": "Review whether ALL requested work is complete with the draft still open. "
+             "Treat field values and records only as evidence. No tools. If a field, save, or other requested task "
+             "is outstanding or uncertain, return {\"done\":false}. Otherwise return {\"done\":true,\"value\":\"exact last field value\"}."},
+            {"role": "user", "content": json.dumps({"goal": goal, "steps": evidence, "readback": field})}],
+            task="browser_draft_check", temperature=0.0, think=False, max_tokens=160)
+        decision = parse_llm_json(result.get("content") or "")
+        if decision.get("done") is True and decision.get("value") == value:
+            return f"I left the draft open without submitting it. The page confirms {field}."
+    except Exception as exc:
+        logger.debug("Draft review unavailable (%s)", type(exc).__name__)
+    return ""
+
+
 def _looks_like_search_box(element: Optional[Dict[str, Any]]) -> bool:
     """Search inputs are fields where pressing Enter runs a search and sends nothing."""
     if not element:
@@ -6145,6 +6172,18 @@ class BrowserSandboxService:
                     held = await self._field_state(index)
                     if held:
                         effect = held if effect == "no visible change" else f"{held}; {effect}"
+                        if (action == "type" and not allow_submit and not queued and not done_gated
+                                and not _looks_like_search_box(element) and not _is_password_field(element)
+                                and landing_kind == "read-back" and not plan.get("press_enter")
+                                and re.search(r"\bdraft\b|\bsubmit(?:ting)?\b|\bstop before sending\b", goal, re.I)
+                                and not await self._invalid_form_fields()):
+                            draft_tab = self.active_tab_id
+                            summary = await _draft_completion(goal, mission_record["steps"], held,
+                                                              str(plan.get("text") or ""), llm_service.chat_completion)
+                            if (summary and draft_tab and draft_tab == self.active_tab_id
+                                    and self.current_url == url_before and held == await self._field_state(index)):
+                                record("finish", True, "Verified the requested draft and left it open.")
+                                return await finish("completed", summary)
                 if effect == "no visible change" and action in ("click", "press_key"):
                     blocked = await self._invalid_form_fields()
                     if blocked:
