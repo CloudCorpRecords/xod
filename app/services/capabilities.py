@@ -43,12 +43,13 @@ async def _chat_model() -> Dict[str, Any]:
             info["problem"] = f"there's no {PROVIDER_NAMES.get(p, p)} key saved"
         return info
     from app.services import autoconnect, model_sources
-    servers = await autoconnect.discover()
-    try:
-        servers += [s for s in await model_sources.discover() if s["online"]]
-    except Exception:
-        pass
-    info["problem"] = await autoconnect._usable(p, m, servers)
+    if p != "underkeel":
+        servers = await autoconnect.discover()
+        try:
+            servers += [s for s in await model_sources.discover() if s["online"]]
+        except Exception:
+            pass
+        info["problem"] = await autoconnect._usable(p, m, servers)
     if p == "ollama":
         from app.services import ollama_hub
         try:
@@ -68,18 +69,26 @@ async def _chat_model() -> Dict[str, Any]:
             pass
     elif p == "underkeel":
         from app.services.llm import llm_service
+        from app.services import underkeel_engine, inference_policy
         low = (m or "").lower()
         tool_ready = any(k in low for k in (
             "qwen", "phi4", "phi-4", "gpt-oss", "llama3", "llama-3", "mistral",
             "mixtral", "gemma", "deepseek", "glm", "command-r", "devstral", "codestral",
         ))
         thinks = any(k in low for k in ("qwen3", "qwen4", "r1", "qwq", "gpt-oss", "thinking"))
-        ctx = None
+        # The server can load a different model on demand. The currently resident
+        # model is not an inventory, and unrelated model servers cannot help here.
+        st = {}
         try:
-            st = await llm_service.get_underkeel_status(with_models=False)
-            ctx = st.get("max_ctx")
+            st = await llm_service.get_underkeel_status(with_models=False) or {}
         except Exception:
             pass
+        if settings.inference_paused or underkeel_engine.user_off() or not inference_policy.allowed():
+            info["problem"] = "Underkeel inference is off"
+        elif not st.get("online") and not underkeel_engine.binary_path():
+            info["problem"] = "Underkeel isn't running and its executable wasn't found"
+        loaded = st.get("loaded_model") or {}
+        ctx = st.get("max_ctx") or (loaded.get("context_length") if loaded.get("key") == m else None)
         info.update(tools=tool_ready, vision=False, thinking=thinks, context=ctx)
     elif p == "xod":
         info.update(tools=True, vision=False)

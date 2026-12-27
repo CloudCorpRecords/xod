@@ -235,7 +235,9 @@ def _complete_source(task, result):
     files = re.findall(r"(?<![\w.-])([\w.-]+\.(?:txt|md|csv|json|log|tsv|rst))\b", task, re.I)
     if len(set(files)) != 1 or files[0] != Path(result.get("filepath") or "").name:
         return None
-    if re.search(r"\b(?:other|related|compare|multiple|additional|files|also|both)\b", task, re.I):
+    if re.search(r"\b(?:other|related|compare|multiple|additional|also|(?:both|all|remaining|several|these) files)\b", task, re.I):
+        return None
+    if re.search(r"\bfiles\b", task, re.I) and not _direct_read(task):
         return None
     return content
 

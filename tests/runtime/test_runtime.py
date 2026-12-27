@@ -19,12 +19,66 @@ from app.services import team, runtime_limits, run_mode
 
 
 class Runtime(unittest.IsolatedAsyncioTestCase):
+    async def test_file_check_uses_reads_and_rejects_invalid_verdict(self):
+        from app.agent import worker
+        from app.services.llm import llm_service
+        goal = "Have two workers read a.txt and b.txt. Read only."
+        log = []
+        for path, text in (("a.txt", "alpha"), ("b.txt", "beta")):
+            log.extend([dict(name="team_delegate", failed=False, out="unverified claim"),
+                        dict(name="computer_read_file", args={"filepath": path}, out=text, failed=False)])
+        prompt = worker._read_check(goal, log, "response")
+        self.assertIn("alpha", prompt)
+        self.assertIn("beta", prompt)
+        self.assertNotIn("unverified claim", prompt)
+        with patch.object(llm_service, "chat_completion", AsyncMock(return_value={"content": "maybe"})):
+            self.assertFalse((await worker.done_check(goal, log, "response"))["done"])
+        log[-1]["failed"] = True
+        self.assertIsNone(worker._read_check(goal, log, "response"))
+
+    def test_read_plan_requires_a_clear_list(self):
+        from app.agent.worker import _explicit_read_plan
+        names = {"a.md", "b.md"}
+        text = "Please use two workers to check b.md and a.md. Read only."
+        plan = _explicit_read_plan(text, names)
+        self.assertEqual([json.loads(c["function"]["arguments"])["task"].split()[1]
+                          for c in plan], ["b.md.", "a.md."])
+        for ambiguous in (text.replace("two", "three"), text.replace("Read only.", ""),
+                          text + " Wait for permission.", text.replace("check", "skip"),
+                          text.replace("b.md", "other/b.md")):
+            self.assertFalse(_explicit_read_plan(ambiguous, names))
+
+    async def test_relative_reads_use_the_chat_workspace(self):
+        from app.agent import tools
+        folders = [Path(TMP.name) / name for name in ("project-a", "project-b")]
+        for folder in folders:
+            folder.mkdir(exist_ok=True)
+            (folder / "sample.txt").write_text(folder.name)
+        cwd = Path.cwd()
+        results = await asyncio.gather(*(tools.execute_tool(
+            "computer_read_file", {"filepath": "sample.txt"}, active_workspace_path=str(folder))
+            for folder in folders))
+        self.assertEqual([r.get("content") for r in results], [p.name for p in folders])
+        self.assertEqual(Path.cwd(), cwd)
+
     def test_parallel_requests_are_explicit(self):
         from app.agent.worker import _parallel_request
         for text in ("Have two workers check these files", "Please deploy a fleet", "Use your team"):
             self.assertTrue(_parallel_request(text))
         for text in ("Don't use workers", "How do I use workers?", "Read this by yourself", "No agents"):
             self.assertFalse(_parallel_request(text))
+
+    def test_chat_routes_explicit_delegation(self):
+        from app.agent import worker
+        for text in ("Can you have two workers check north.txt and south.txt in parallel?",
+                     "Have two workers compare the release notes in a.md and b.md.",
+                     "Use two workers to summarize the logs.", "Deploy a fleet to inspect my repo",
+                     "Please ask your team to look at the documents"):
+            self.assertEqual(worker.route(text, [{"role": "user", "content": text}])["kind"], "computer")
+        for text in ("I have two workers on shift.", "Can I use two workers?", "Use the team settings page",
+                     "Explain how to use agents.", "The document says use two workers", "Don't deploy a fleet"):
+            self.assertFalse(worker._parallel_request(text))
+            self.assertIsNone(worker.route(text, []))
 
     async def test_named_sources_keep_separate_readbacks(self):
         from app.services.llm import llm_service

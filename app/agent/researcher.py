@@ -363,7 +363,10 @@ class AgenticResearcher:
             from app.agent import worker
             job = worker.route(user_query, messages)
             if job:
-                async for ev in worker.stream(user_query, messages, job, execute_tool, spoken=spoken):
+                async def chat_tool(name, arguments):
+                    return await execute_tool(name, arguments, active_workspace_path=active_workspace_path)
+
+                async for ev in worker.stream(user_query, messages, job, chat_tool if active_workspace_path else execute_tool, spoken=spoken):
                     yield ev
                 return
 

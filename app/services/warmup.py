@@ -24,6 +24,16 @@ _dirty = False
 _task: "asyncio.Task | None" = None
 
 
+def skip_reason() -> str:
+    """Speculative work must never wake the browser or model in approvals-only mode."""
+    from app.services import inference_control, run_mode
+    if inference_control.paused():
+        return "inference paused"
+    if run_mode.background_active() or run_mode.lightweight_active():
+        return "saving memory"
+    return ""
+
+
 def note_prompt(messages: Any, task: "str | None" = None) -> None:
     """Called by llm_service for every request: a long one means the router's prompt may no longer be cached."""
     global _dirty
@@ -41,9 +51,14 @@ async def _warm(spoken: bool = False, delay: float = 0.0) -> None:
     from app.agent.researcher import AgenticResearcher
     from app.services.llm import llm_service
     from app.services import web_reader
-    global _dirty
+    global _dirty, _last
     if delay:
         await asyncio.sleep(delay)
+    # Closing the window or pausing inference during the post-answer delay
+    # invalidates the pending warmup. Allow the next foreground request immediately.
+    if skip_reason():
+        _last = 0.0
+        return
     asyncio.ensure_future(web_reader.warm())
     _dirty = False
     try:
@@ -59,6 +74,9 @@ def warm(spoken: bool = False, after_answer: bool = False) -> Dict[str, Any]:
     """spoken: a conversation is starting, so warm the out-loud version of the router prompt. after_answer: an
     answer just finished; get ready for the next question while the person reads."""
     global _last, _task
+    reason = skip_reason()
+    if reason:
+        return {"warmed": False, "reason": reason}
     from app.services.llm import llm_service, LOCAL_PROVIDERS
     info = llm_service.get_endpoint_info()
     if info.get("provider") not in LOCAL_PROVIDERS:

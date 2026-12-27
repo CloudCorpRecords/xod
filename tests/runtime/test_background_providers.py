@@ -23,6 +23,64 @@ CLOUD = dict(provider="openai", model="fixture", base_url="https://fixture.inval
 
 
 class BackgroundTests(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows CUDA server")
+    def test_prefill_setting_only_applies_to_affected_child(self):
+        from app.services.underkeel_engine import launch_options
+        binary = "underkeel-0.4.2-windows-x64-cuda.exe"
+        with patch.dict(os.environ, UNDERKEEL_MODELS=str(base)):
+            os.environ.pop("LLM_PREFILL_BATCH", None)
+            self.assertEqual(launch_options(binary)["env"]["LLM_PREFILL_BATCH"], "2")
+            self.assertNotIn("LLM_PREFILL_BATCH", launch_options()["env"])
+            self.assertNotIn("LLM_PREFILL_BATCH", launch_options("underkeel.exe")["env"])
+            self.assertNotIn("LLM_PREFILL_BATCH", os.environ)
+            os.environ["LLM_PREFILL_BATCH"] = "16"
+            self.assertEqual(launch_options(binary)["env"]["LLM_PREFILL_BATCH"], "16")
+
+    async def test_warmup_is_foreground_only(self):
+        from app.services import warmup, web_reader
+        from app.services.llm import llm_service
+        from app.services.browser_sandbox import browser_sandbox_service
+        with patch.object(llm_service, "get_endpoint_info", return_value={"provider": "underkeel"}), \
+             patch.object(llm_service, "prefill", AsyncMock()) as prefill, \
+             patch.object(browser_sandbox_service, "ensure_browser_running", AsyncMock()) as launch, \
+             patch.object(warmup, "_task", None), patch.object(warmup, "_last", 0), \
+             patch.object(run_mode, "_started_light", False), patch.object(web_reader, "_launch_lock", None):
+            self.assertTrue(warmup.warm(after_answer=True)["warmed"])
+            run_mode.desktop_state(True)
+            await warmup._task
+            self.assertFalse(warmup.warm()["warmed"])
+            self.assertFalse(await web_reader.warm())
+            run_mode.desktop_state(False)
+            with patch.object(settings, "inference_paused", True):
+                self.assertFalse(warmup.warm()["warmed"])
+            with patch.object(run_mode, "_started_light", True):
+                self.assertFalse(warmup.warm()["warmed"])
+            launch.assert_not_awaited()
+            prefill.assert_not_awaited()
+            self.assertTrue(warmup.warm()["warmed"])
+            await warmup._task
+            await asyncio.sleep(0)
+            prefill.assert_awaited_once()
+            launch.assert_awaited_once()
+
+    async def test_underkeel_readiness_skips_unrelated_servers(self):
+        from app.services import capabilities, autoconnect, inference_policy, underkeel_engine
+        from app.services.llm import llm_service
+        with patch.object(settings, "llm_provider", "underkeel"), patch.object(settings, "llm_model", "llama3.2:3b"), \
+             patch.object(autoconnect, "discover", AsyncMock()) as scan, \
+             patch.object(underkeel_engine, "user_off", return_value=False), \
+             patch.object(inference_policy, "allowed", return_value=True), \
+             patch.object(underkeel_engine, "binary_path", return_value="fixture.exe") as binary, \
+             patch.object(llm_service, "get_underkeel_status", AsyncMock(return_value={"online": False})) as probe:
+            self.assertIsNone((await capabilities._chat_model())["problem"])
+            binary.return_value = None
+            self.assertTrue((await capabilities._chat_model())["problem"])
+            probe.return_value = {"online": True, "loaded_model": {"key": "other"}}
+            self.assertIsNone((await capabilities._chat_model())["problem"])
+            with patch.object(settings, "inference_paused", True):
+                self.assertTrue((await capabilities._chat_model())["problem"])
+            scan.assert_not_awaited()
+
     async def test_recovery_only_for_dead_owned_child_before_output(self):
         from unittest.mock import Mock
         from app.services import underkeel_engine as uk, inference_policy

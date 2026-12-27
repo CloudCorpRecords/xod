@@ -190,11 +190,19 @@ def models_folder() -> str:
     return ""
 
 
-def launch_options() -> Dict[str, Any]:
+def launch_options(server_binary: Optional[str] = None) -> Dict[str, Any]:
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     folder = models_folder()
+    overrides = {}
     if folder:
-        options["env"] = {**os.environ, "UNDERKEEL_MODELS": folder}
+        overrides["UNDERKEEL_MODELS"] = folder
+    # On Windows the 0.4.2 CUDA server can exit during batched prompt prefill.
+    # Apply the smaller batch only to that server, respecting explicit tuning.
+    if (server_binary and os.name == "nt" and "LLM_PREFILL_BATCH" not in os.environ
+            and Path(server_binary).name.lower() == "underkeel-0.4.2-windows-x64-cuda.exe"):
+        overrides["LLM_PREFILL_BATCH"] = "2"
+    if overrides:
+        options["env"] = {**os.environ, **overrides}
     return options
 
 
@@ -419,7 +427,7 @@ class UnderkeelEngine:
         SERVER_LOG.parent.mkdir(parents=True, exist_ok=True)
         with open(SERVER_LOG, "wb") as log:     # the child keeps its own handle; a fresh log each start
             self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=log,
-                                         cwd=str(Path.home()), **launch_options())
+                                         cwd=str(Path.home()), **launch_options(binary))
         self.model = model
         deadline = time.time() + 240
         while time.time() < deadline:

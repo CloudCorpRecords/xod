@@ -486,6 +486,9 @@ async def warm() -> bool:
         _launch_lock = asyncio.Lock()
     try:
         async with _launch_lock:
+            from app.services.warmup import skip_reason
+            if skip_reason():
+                return False
             return bool(await sb.ensure_browser_running())
     except Exception:
         return False

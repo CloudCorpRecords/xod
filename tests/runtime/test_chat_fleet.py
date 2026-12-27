@@ -1,0 +1,79 @@
+"""Exercise the same ASGI route as desktop chat with isolated files and synthetic replies."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+profile = Path(tempfile.mkdtemp(prefix="xod-chat-test-"))
+os.environ.update(XOD_DATA_DIR=str(profile), HOME=str(profile), XOD_SPEECH="off",
+                  XOD_NO_UPDATE_CHECK="1", PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+from app import main
+from app.agent import worker, researcher, tools
+from app.config import settings
+from app.services import run_mode, storage, team
+from app.services.llm import llm_service
+
+storage.init_db()
+
+
+class ChatFleet(unittest.IsolatedAsyncioTestCase):
+    async def test_selected_workspace_and_saved_response(self):
+        workspace = profile / "project"
+        workspace.mkdir(exist_ok=True)
+        values = {"east.txt": "19412", "west.txt": "38932"}
+        for name, value in values.items():
+            (workspace / name).write_text(value)
+        team.save(enabled=True, same_model_workers=True, max_parallel=2)
+        run_mode.desktop_state(True)
+        self.addCleanup(run_mode.desktop_state, False)
+        ready = dict(os="fixture", shell="fixture", home=str(profile), languages=[], online=False,
+                     free_gb=100, admin=False, notes=[], blockers=[])
+        ready["package managers"] = []
+        seen = []
+
+        async def scoped(name, arguments, active_workspace_path=None):
+            self.assertEqual(name, "computer_read_file")
+            self.assertIn(arguments["filepath"], values)
+            self.assertEqual(active_workspace_path, str(workspace))
+            seen.append(arguments["filepath"])
+            return await tools.execute_tool(name, arguments, active_workspace_path=active_workspace_path)
+
+        async def fixture(messages, tools=None, **kwargs):
+            self.assertIsNone(tools)
+            text = messages[-1]["content"]
+            if "Worker results:" in text:
+                for v in values.values():
+                    self.assertIn(v, text)
+                answer = "east.txt 19412 and west.txt 38932"
+            else:
+                answer = json.loads(text.splitlines()[-1])
+            yield dict(type="deliberation_complete", content=answer)
+
+        query = "Have two workers read east.txt and west.txt in parallel and tell me both values. The files are in this folder. Read only."
+        with patch.object(settings, "fixed_inference", True), patch.object(settings, "inference_paused", False), \
+             patch.object(researcher, "execute_tool", scoped), patch.object(worker, "readiness", AsyncMock(return_value=ready)), \
+             patch.object(worker, "done_check", AsyncMock(return_value={"done": True})), \
+             patch.object(llm_service, "deliberate_stream", fixture), \
+             patch.object(llm_service, "chat_completion", AsyncMock(return_value={"content": "{}"})):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
+                                                               "active_workspace_path": str(workspace)})
+        response.raise_for_status()
+        events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+        self.assertEqual([len(e["subagents"]) for e in events if e["type"] == "swarm_plan"], [2])
+        self.assertCountEqual(seen, list(values))
+        self.assertFalse(any(e["type"] == "error" for e in events))
+        self.assertTrue(any(e["type"] == "done" for e in events))
+        sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+        saved = storage.get_session_messages(sid)
+        self.assertTrue(any(m["role"] == "assistant" and all(v in m["content"] for v in values.values()) for m in saved))
+
+
+if __name__ == "__main__":
+    unittest.main()
