@@ -215,6 +215,12 @@ class Export:
             return
         self.error = "The model could not confirm the proposed record. No output written."
 
+def transient_read(result):
+    return (isinstance(result, dict) and result.get("success") is False
+            and result.get("transient_read") is True and not result.get("needs_approval")
+            and not result.get("refused") and not result.get("embedded_instructions"))
+
+
 @dataclass
 class ReadRetries:
     """Retry only transient failures of harness-planned, read-only file calls."""
@@ -227,10 +233,7 @@ class ReadRetries:
         path = args["filepath"]
         if not isinstance(path, str) or not path:
             return False
-        if (not isinstance(result, dict)
-                or result.get("success") is not False or result.get("transient_read") is not True
-                or result.get("needs_approval") or result.get("refused")
-                or result.get("embedded_instructions")):
+        if not transient_read(result):
             self.attempts.pop(path, None)
             return False
         count = self.attempts.get(path, 0)

@@ -1,4 +1,5 @@
 """Browser-to-workspace boundaries and evidence checks."""
+import asyncio
 import os
 from pathlib import Path
 import sys
@@ -87,6 +88,48 @@ class Export(unittest.IsolatedAsyncioTestCase):
         with patch.object(export.obs, "execute_tool", AsyncMock(return_value={"needs_approval": True})):
             events = [e async for e in export.deliver(ROOT / "hold.csv", {"A": "1"}, None)]
         self.assertEqual([e["type"] for e in events], ["tool_call", "tool_result", "approval_hold", "file_failed"])
+
+    async def test_export_checks_page_again_and_releases_on_cancel(self):
+        from unittest.mock import Mock
+        text = "Signed in as owner@example.test"
+        element = dict(index=1, tag="input", label="Reference", value="Z2345")
+        sb = SimpleNamespace(active_tab_id="t", claimed_tab_id="t", browser_mode="sandbox",
+                             current_url="https://example.test/form", _invalid_form_fields=AsyncMock(return_value=[]),
+                             observe=AsyncMock(return_value={"elements": [element]}),
+                             _page_text_snapshot=AsyncMock(return_value=text), _mission_lock=asyncio.Lock(),
+                             _mission_steers=[], pending_submit=None, claim_owner=None)
+        steps = [dict(url=sb.current_url, action="type", target=1, verified="read-back",
+                      status="success", landing='field read back: "Reference" now = "Z2345"')]
+        sb.latest_mission = dict(mission_id="original", status="completed", steps=steps)
+        receipt = {}
+        await browser_draft.completed_fields(sb, GOAL, steps, checkpoint=receipt)
+        self.assertEqual(receipt["fields"], {"Reference":"Z2345"})
+        def release():
+            sb.claim_owner = sb.claimed_tab_id = None
+        async def claim(tab, owner):
+            sb.claim_owner, sb.claimed_tab_id = owner, tab
+            return {"success":True}
+        sb.claim_tab = AsyncMock(side_effect=claim)
+        sb.release_tab_claim = Mock(side_effect=release)
+        release()
+        with self.assertRaises(asyncio.CancelledError):
+            async with browser_draft.export_guard(sb, receipt) as current:
+                self.assertTrue(current)
+                self.assertTrue(sb._mission_lock.locked())
+                raise asyncio.CancelledError()
+        self.assertIsNone(sb.claimed_tab_id)
+        self.assertFalse(sb._mission_lock.locked())
+        for altered in (text + " New amount", text.replace("owner", "other")):
+            sb._page_text_snapshot.return_value = altered
+            async with browser_draft.export_guard(sb, receipt) as current:
+                self.assertFalse(current)
+            self.assertIsNone(sb.claimed_tab_id)
+        sb.claim_tab.reset_mock()
+        sb._page_text_snapshot.return_value = text
+        sb.latest_mission["mission_id"] = "another"
+        async with browser_draft.export_guard(sb, receipt) as current:
+            self.assertFalse(current)
+        sb.claim_tab.assert_not_called()
 
     async def test_changed_account(self):
         text = "Signed in as owner@example.test"

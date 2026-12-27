@@ -3074,6 +3074,12 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         verified = False
 
         async def scoped(name, arguments):
+            if export and name == "computer_write_file":
+                from app.services import browser_draft
+                async with browser_draft.export_guard(sandbox, export_fields) as current:
+                    if not current:
+                        return {"success": False, "draft_changed": True}
+                    return await execute_tool(name, arguments, active_workspace_path=workspace)
             return await execute_tool(name, arguments, active_workspace_path=workspace)
 
         if follow_on and result.get("status") == "completed":
@@ -3082,9 +3088,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 if target is None:
                     follow_report = "The draft was resumed. I did not create a file without a fresh destination request."
                 else:
-                    async for event in browser_export.deliver(target, export_fields, scoped):
+                    async for event in browser_export.deliver(target, export_fields.get("fields"), scoped):
                         if event["type"] in ("file_verified", "file_failed"):
                             verified = event["type"] == "file_verified"
+                            if event.get("draft_changed"):
+                                result = {**result, "final_answer": "I stopped before saving. Please check the open draft."}
                             follow_report = event["content"]
                         else:
                             yield event

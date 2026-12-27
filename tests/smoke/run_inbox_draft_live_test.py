@@ -307,6 +307,7 @@ async def run():
             output = folder / ("answers.csv" if "--csv" in sys.argv else "answers.json")
             conflict = "--conflict" in sys.argv
             edit = "--changed" in sys.argv
+            locked = "--locked-output" in sys.argv
             if conflict:
                 output.write_text("keep me")
             calls = []
@@ -322,10 +323,30 @@ async def run():
                 calls.append(name)
                 if name == "computer_write_file":
                     assert args["create_only"]
+                elif locked and calls.count(name) <= 2:
+                    import win32file
+                    lock = win32file.CreateFile(str(output), win32file.GENERIC_READ, 0,
+                                                None, win32file.OPEN_EXISTING, 0, None)
+                    try:
+                        res = await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
+                        assert res.get("transient_read") is True and res["success"] is False
+                        return res
+                    finally:
+                        lock.Close()
                 elif edit:
                     output.write_text("changed")
                 return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
 
+            if "--before-write" in sys.argv:
+                from app.agent import browser_export
+                deliver = browser_export.deliver
+
+                async def change_before_write(*args, **kwargs):
+                    async for event in deliver(*args, **kwargs):
+                        if event["type"] == "tool_call" and event["name"] == "computer_write_file":
+                            await sb.evaluate_js("document.querySelector('#ref').value='MANUAL'")
+                        yield event
+                browser_export.deliver = change_before_write
             sb.navigate = fixture
             researcher.execute_tool = scoped
             query = f"Open {base}/ in the browser. {goal} Save the filled fields as {output.name}."
@@ -381,7 +402,19 @@ async def run():
                 assert (await sb.evaluate_js("document.querySelector('#ref').value"))["result"] == ("MANUAL" if STOP == "edited" else CODE)
                 print("PASS stopped recovery on", STOP, "without export, submission or another write")
                 return
-            assert calls == ([] if conflict else ["computer_write_file", "computer_read_file"])
+            if "--before-write" in sys.argv:
+                assert (await sb.evaluate_js("document.querySelector('#ref').value"))["result"] == "MANUAL"
+                assert not calls and not output.exists() and outcome == "incomplete", (calls, outcome)
+                assert "No file was created" in answer and "The page confirms" not in answer
+                assert sb.claimed_tab_id is None and not sb._mission_lock.locked()
+                assert not any(p.startswith("/sent") for p in Inbox.hits)
+                print("PASS late manual edit preserved without file or submission")
+                return
+            assert calls == ([] if conflict else ["computer_write_file"] + ["computer_read_file"]*(3 if locked else 1))
+            if locked:
+                reads = [e for e in events if e["type"] == "tool_result" and e.get("name") == "computer_read_file"]
+                assert len({e["id"] for e in reads}) == 3 and [e["data"]["success"] for e in reads] == [False, False, not edit]
+                print("PASS two real Windows read locks, one write and three distinct read attempts")
             if conflict or edit:
                 assert outcome == "incomplete" and "✅ Done" not in answer
                 assert output.read_text() == ("keep me" if conflict else "changed")

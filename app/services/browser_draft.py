@@ -3,7 +3,7 @@
 Only store a tab identifier, chat message reference and fingerprints. Recover
 values from the live page, never from a stored copy of the form.
 """
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 import hashlib
 import json
 import re
@@ -94,7 +94,7 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False):
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest(), completed, empty
 
 
-async def completed_fields(sb, goal, steps):
+async def completed_fields(sb, goal, steps, *, checkpoint=None):
     """Require stable, pinned observations matching the mission's verified writes."""
     from app.services.browser_choices import draft_receipt
     previous = None
@@ -108,7 +108,42 @@ async def completed_fields(sb, goal, steps):
         if not snap or (previous and snap[0] != previous):
             return None
         previous = snap[0]
+    if checkpoint is not None:
+        checkpoint.update(tab=sb.active_tab_id, mode=sb.browser_mode, digest=previous, goal=goal,
+                          mission=(sb.latest_mission or {}).get("mission_id"), fields=fields)
     return fields
+
+
+@asynccontextmanager
+async def export_guard(sb, checkpoint):
+    """Re-pin the completed mission only during the final check and file write."""
+    lock = sb._mission_lock
+    if not checkpoint or not lock or lock.locked():
+        yield False
+        return
+    async with lock:
+        tab = checkpoint["tab"]
+        mission = sb.latest_mission or {}
+        if (not tab or sb.active_tab_id != tab or sb.browser_mode != checkpoint["mode"]
+                or not checkpoint["mission"] or mission.get("mission_id") != checkpoint["mission"]
+                or mission.get("status") != "completed" or sb.claimed_tab_id or sb.pending_submit
+                or sb._mission_steers):
+            yield False
+            return
+        claim = "export:" + checkpoint["mission"]
+        try:
+            fresh = {}
+            try:
+                pinned = await sb.claim_tab(tab, owner=claim)
+                if pinned.get("success") and sb.claimed_tab_id == tab:
+                    await completed_fields(sb, checkpoint["goal"], mission["steps"], checkpoint=fresh)
+            except Exception:
+                fresh = {}
+            yield (fresh == checkpoint and sb.claimed_tab_id == tab and sb.claim_owner == claim
+                   and not sb.pending_submit and not sb._mission_steers)
+        finally:
+            if sb.claim_owner == claim:
+                sb.release_tab_claim()
 
 
 async def snapshot(sb, goal, steps, turn=None, *, complete=False):

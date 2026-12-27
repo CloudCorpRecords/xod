@@ -5217,7 +5217,7 @@ class BrowserSandboxService:
         max_steps: int = MISSION_DEFAULT_STEPS,
         allow_submit: bool = False,
         draft_turn: Optional[str] = None,
-        export_fields: Optional[Dict[str, str]] = None,
+        export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
@@ -5258,7 +5258,7 @@ class BrowserSandboxService:
         max_steps: int = MISSION_DEFAULT_STEPS,
         allow_submit: bool = False,
         draft_turn: Optional[str] = None,
-        export_fields: Optional[Dict[str, str]] = None,
+        export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
@@ -5397,9 +5397,7 @@ class BrowserSandboxService:
         async def finish(status: str, answer: str) -> Dict[str, Any]:
             if export_fields is not None and status == "completed" and not allow_submit:
                 try:
-                    values = await browser_draft.completed_fields(self, goal, mission_record["steps"])
-                    if values:
-                        export_fields.update(values)
+                    await browser_draft.completed_fields(self, goal, mission_record["steps"], checkpoint=export_fields)
                 except Exception:
                     logger.warning("Could not confirm the final draft for export")
             # The mission's tab claim (AGE-100) ends with the mission, on every

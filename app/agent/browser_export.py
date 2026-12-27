@@ -1,4 +1,5 @@
 """Deliver a read-back of an unsubmitted form through the normal workspace tools."""
+import asyncio
 import csv
 import hashlib
 import io
@@ -110,7 +111,9 @@ async def deliver(target, fields, execute):
         yield {"type": "file_failed", "content": "I couldn't verify safe, complete form values to save."}
         return
     expected = hashlib.sha256(body.encode("utf8")).hexdigest()
-    for op in ("write", "read"):
+    from app.agent.record_export import transient_read
+    op, retries = "write", 0
+    while True:
         try:
             stable = target.parent.resolve(strict=True) == target.parent and not target.is_symlink()
         except (OSError, RuntimeError):
@@ -119,7 +122,7 @@ async def deliver(target, fields, execute):
             yield {"type": "file_failed", "content": f"{target.name} already exists or its path changed. I stopped the file step."}
             return
         name = f"computer_{op}_file"
-        cid = f"draft_{op}"
+        cid = f"draft_{op}" + (f"_{retries}" if retries else "")
         args = {"filepath": target.name}
         if op == "write":
             args.update(content=body, create_only=True)
@@ -139,8 +142,19 @@ async def deliver(target, fields, execute):
         yield {"type": "tool_result", "id": cid, "name": name, "summary": summary,
                "data": {"success": ok, "filepath": str(target), "sha256": expected if ok else None}}
         if not ok:
+            if op == "read" and retries < 2 and transient_read(result):
+                retries += 1
+                yield {"type": "status", "content": f"Retrying the read of {target.name} ({retries}/2)…"}
+                await asyncio.sleep(0.25 * retries)
+                continue
+            if isinstance(result, dict) and result.get("draft_changed"):
+                yield {"type": "file_failed", "draft_changed": True, "content": "I couldn't confirm the same open draft before saving. No file was created."}
+                return
             if isinstance(result, dict) and result.get("needs_approval"):
                 yield {"type": "approval_hold", "data": result}
             yield {"type": "file_failed", "content": f"I couldn't verify the {op} of {target.name}. Check it before retrying."}
             return
+        if op == "read":
+            break
+        op = "read"
     yield {"type": "file_verified", "content": f"Saved and reopened {target.name}. All {len(fields)} fields matched."}
