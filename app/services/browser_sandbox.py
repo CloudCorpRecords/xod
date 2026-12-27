@@ -5258,6 +5258,7 @@ class BrowserSandboxService:
         draft_turn: Optional[str] = None,
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
+        approval: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
@@ -5267,6 +5268,7 @@ class BrowserSandboxService:
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
+                    **({"approval": approval} if approval else {}),
                     **({"draft_turn": draft_turn} if draft_turn else {}),
                     **({"mail_choice": mail_choice} if mail_choice else {}),
                     **({"export_fields": export_fields} if export_fields is not None else {}))
@@ -5299,6 +5301,7 @@ class BrowserSandboxService:
         draft_turn: Optional[str] = None,
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
+        approval: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5875,7 +5878,12 @@ class BrowserSandboxService:
             # page is still the one they were planned for and the element is still the same one.
             plan: Dict[str, Any] = {}
             step_example = ""
-            if queued:
+            from app.services import browser_approval
+            if allow_submit and approval:
+                # The person chose this exact action. Do not ask a model to
+                # choose a new target or modify the form before submitting.
+                plan = {"action": "click", "index": approval["index"], "reasoning": "Checking the approved button"}
+            elif queued:
                 nxt = queued.pop(0)
                 el = _match_element(elements, nxt.get("_sig"), nxt.get("index"))
                 gated_next = nxt.get("action") in ("click", "choose") and el is not None and \
@@ -6238,6 +6246,7 @@ class BrowserSandboxService:
             gated = (action in ("click", "choose") and _looks_like_final_submit(label, element)) or enter_in_form
             page_path = urllib.parse.urlparse(self.current_url).path
             approved_now = False
+            bound_click = False
             # An approved action that already worked must not happen again (e.g. a second Send).
             if gated and (label, page_path) in done_gated:
                 dataset_recorder.label(step_example, -1, f"tried to repeat '{label}' after it worked")
@@ -6263,7 +6272,12 @@ class BrowserSandboxService:
                 turbo_auto = bool(_sent.permissionless_mode())
             except Exception:
                 turbo_auto = False
+            if allow_submit and approval and (not gated or action != "click" or label != approval["label"]
+                                              or index != approval["index"]):
+                return await finish("needs_input", browser_approval.STOP)
             if gated and allow_submit:
+                if not approval:
+                    return await finish("needs_input", browser_approval.STOP)
                 # The user's approval covers exactly one click.
                 allow_submit = False
                 approved_now = True
@@ -6277,10 +6291,14 @@ class BrowserSandboxService:
                 retry_ok = None
                 history.append(f"NOTE: the site rejected the form, so retrying \"{label}\" once.")
             elif gated:
+                token = await browser_approval.stage(self, index, label, browser_draft.owner()) if action == "click" else None
+                if not token:
+                    return await finish("needs_input", "I couldn't bind this action to a stable button. Review the page directly.")
                 self.pending_submit = {
+                    "approval_token": token,
                     "chat_owner": browser_draft.owner(),
                     "goal": goal.split("\nThe user approved")[0], "url": self.current_url, "title": self.current_title,
-                    "index": index, "label": label, "created_at": time.time(),
+                    "index": int(index), "label": label, "created_at": time.time(),
                 }
                 dataset_recorder.label(step_example, 1, "reached a step that needs approval")
                 record("paused_before_submit", True, f"Ready to press \"{label}\". Waiting for your OK.", index, status="waiting")
@@ -6392,7 +6410,13 @@ class BrowserSandboxService:
                 return await finish("needs_input", batch_stop)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
-                if action == "click":
+                if action == "click" and approved_now and approval:
+                    if not await browser_approval.consume(self, approval, browser_draft.owner()):
+                        return await finish("needs_input", browser_approval.STOP)
+                    step_res = {"success": True}
+                    approval = None
+                    bound_click = True
+                elif action == "click":
                     step_res = await self.interact_by_index(index=index, action="click",
                         **({"mail_state": mail_state} if mail_step == "results" else {}))
                 elif action == "type" and _is_password_field(element):
@@ -6557,7 +6581,7 @@ class BrowserSandboxService:
             if draft_guard is not None and (not step_res.get("success") or not landed):
                 record(action, False, batch_stop, index)
                 return await finish("needs_input", batch_stop)
-            if not mail_step and not landed and action in _MISSION_RECOVERABLE:
+            if not bound_click and not mail_step and not landed and action in _MISSION_RECOVERABLE:
                 step_res2 = await self._mission_step_recover(action, plan, index, element, step_res)
                 if step_res2 is not None:
                     step_res = step_res2
@@ -6773,6 +6797,10 @@ class BrowserSandboxService:
                     # Typing/selecting doesn't change page text, so success is the signal there.
                     dataset_recorder.label(step_example, 1, effect[:120])
 
+                # A lost response is not evidence that it is safe to click again.
+                if bound_click and (not ok or effect == "no visible change" or _ERROR_TEXT.search(effect)):
+                    return await finish("needs_input", "I clicked once but could not verify the outcome. "
+                                        "Check the destination before trying again.")
                 # Follow-up on an approved irreversible click.
                 if approved_now and _ERROR_TEXT.search(effect) and not _OUTWARD_WORDS.search(label) \
                         and urllib.parse.urlparse(self.current_url).path == page_path:

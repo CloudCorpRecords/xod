@@ -39,6 +39,15 @@ DISCOVER = "--discover" in sys.argv
 QUERY = "Can you look at crash.log and tell me why it crashed?" if DISCOVER else "Why did this crash? Check crash.log, ingest.py and billing.py."
 
 
+if "--generic" in sys.argv:
+    QUERY = "Why did this crash?"
+
+
+if "--mission-step" in sys.argv:
+    QUERY = ("Mission context\n\nYOUR STEP NOW (step 2 of 3):\n" + QUERY
+             + "\n\nDo only this step, using your tools. Then reply with a short report.")
+
+
 async def test():
     storage.init_db()
     run_mode.desktop_state(True)

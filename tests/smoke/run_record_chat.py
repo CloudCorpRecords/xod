@@ -82,6 +82,8 @@ async def test():
                 ("Can you check the tracking number for invoice ID INV-0042 in shipments.csv?", "Multiple records"),
                 ("the west one", "table changed" if stale else new),
             ]):
+                if "--generic" in sys.argv:
+                    question = question.replace(" in shipments.csv", "")
                 text = "invoice_id,region,tracking_number,note\nINV-42,west,WRONG,PRIVATE\n"
                 text += f"INV-0042,west,{old if step == 0 else new},PRIVATE\n"
                 if step:

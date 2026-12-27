@@ -39,6 +39,13 @@ def _digest(text):
     return hashlib.sha256(text.strip().encode("utf8")).hexdigest()
 
 
+def bind_question(event, prompt, resolved):
+    """Bind a filename-free request to both the actual prompt and the selected inputs."""
+    if event.get("request") != _digest(resolved):
+        return event
+    return {**event, "request": _digest(prompt), "resolved_request": _digest(resolved)}
+
+
 def receipt(workspace, goal):
     """Stored with the assistant message. No raw directory, field values or table contents."""
     folder = _folder(workspace)
@@ -106,6 +113,12 @@ def resolve(text, workspace):
         folder = _folder(workspace)
         if not folder or receipts[0].get("folder") != folder:
             return None, "The workspace changed. Please ask again in the original folder."
+        if "resolved_request" in receipts[0]:
+            from app.agent.workspace_question import resolve as infer
+            resolved, _ = infer(request["content"], workspace)
+            if not resolved or _digest(resolved) != receipts[0]["resolved_request"]:
+                return None, "The file selection changed. Please repeat the question with the filenames."
+            request = {**dict(request), "content": resolved}
         if field is not None:
             return record_lookup.resume(request["content"], field, receipts[0].get("record_digest"), short)
         if repair is not None:

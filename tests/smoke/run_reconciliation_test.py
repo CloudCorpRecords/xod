@@ -51,6 +51,15 @@ if ASK:
     QUERY = "Can you check orders.csv against payments.tsv? Which orders don't match?"
 
 
+if "--generic" in sys.argv:
+    QUERY = "Which orders don't match?"
+
+
+if "--mission-step" in sys.argv:
+    QUERY = ("Mission context\n\nYOUR STEP NOW (step 2 of 3):\n" + QUERY
+             + "\n\nDo only this step, using your tools. Then reply with a short report.")
+
+
 async def test():
     storage.init_db()
     run_mode.desktop_state(True)

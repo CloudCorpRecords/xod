@@ -384,6 +384,18 @@ class AgenticResearcher:
                 yield {"type": "content", "content": notice}
                 yield {"type": "done"}
                 return
+            resolved = None
+            if not job and active_workspace_path:
+                from app.agent import workspace_question
+                resolved, clarification = await asyncio.to_thread(
+                    workspace_question.resolve, route_query if user_query == person_query else person_query,
+                    active_workspace_path)
+                if clarification:
+                    yield {"type": "content", "content": clarification}
+                    yield {"type": "done"}
+                    return
+                if resolved:
+                    user_query = resolved
             if not job:
                 job = worker.route(user_query, messages)
             if job:
@@ -392,6 +404,8 @@ class AgenticResearcher:
                     return await execute_tool(name, arguments, active_workspace_path=active_workspace_path)
 
                 async for ev in worker.stream(user_query, messages, job, chat_tool if active_workspace_path else execute_tool, spoken=spoken):
+                    if resolved and ev.get("type") == "lookup_clarification":
+                        ev = lookup_reply.bind_question(ev, person_query, resolved)
                     yield ev
                 return
 
@@ -2772,6 +2786,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         "Finish once the goal is done and report what the page confirms.",
                 "start_url": "current",
                 "allow_submit": True,
+                "approval": pending,
                 "max_steps": 25,
                 "resuming": True,
             }
@@ -2879,7 +2894,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         self, goal: str, start_url: Optional[str], allow_submit: bool, max_steps: int, resuming: bool,
         messages: Optional[List[Dict[str, Any]]] = None, draft_turn: Optional[str] = None,
         workspace: Optional[str] = None, user_request: Optional[str] = None,
-        mail_choice: Optional[Dict[str, Any]] = None,
+        mail_choice: Optional[Dict[str, Any]] = None, approval: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
@@ -3006,10 +3021,16 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 elif sandbox.browser_mode == "user_chrome":
                     sandbox.detach_user_chrome()
 
+            if allow_submit and (not approval or sandbox.pending_submit is not approval
+                                 or not approval.get("approval_token")):
+                from app.services.browser_approval import STOP
+                yield {"type": "content", "content": STOP}
+                return
             if not resuming or allow_submit:
                 sandbox.pending_submit = None
             task = asyncio.create_task(sandbox.run_browser_mission(
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
+                **({"approval": approval} if approval else {}),
                 **({"draft_turn": draft_turn} if draft_turn else {}),
                 **({"mail_choice": mail_choice} if mail_choice else {}),
                 **({"export_fields": export_fields} if export else {})

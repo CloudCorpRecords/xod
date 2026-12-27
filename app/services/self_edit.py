@@ -50,6 +50,7 @@ CHECK_TIMEOUT_SEC = 240
 
 EDITABLE_ROOTS = ("app/", "tests/")
 PROTECTED_FILES = {
+    "app/services/browser_approval.py",
     "app/services/self_edit.py",          # the gate can't loosen itself
     "app/services/secret_store.py",       # API keys
     "app/services/keychain.py",           # the one Keychain item all secrets live in
