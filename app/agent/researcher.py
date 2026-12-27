@@ -229,6 +229,15 @@ class AgenticResearcher:
         # year and a document kind, which reads exactly like a name-plus-year file hunt.
         person_query = user_query
 
+        comparison = getattr(self, "comparison_reply", None)
+        if comparison:
+            self.comparison_reply = None
+            from app.agent import comparison_reply
+            yield {"type": "status", "content": "Checking the earlier comparison…"}
+            yield {"type": "content", "content": await comparison_reply.answer(comparison)}
+            yield {"type": "done"}
+            return
+
         excerpt = getattr(self, "thread_excerpt", None)
         if excerpt:
             self.thread_excerpt = None

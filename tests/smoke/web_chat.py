@@ -187,3 +187,85 @@ async def exercise(app, provider):
     if not provider:
         assert "[1] [Harbor](" + harbor in answer and "[2] [Linden](" + linden in answer
     print("PASS chat API, bounded prefill and answer")
+    if "--follow" in sys.argv:
+        sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+        await follow(app, sid, provider)
+
+
+async def follow(app, sid, provider):
+    from app.services import setup_wizard, storage
+    import os
+    if "--switch-to-local" in sys.argv:
+        assert setup_wizard.choose("underkeel","llama3.2:1b",os.environ["XOD_UNDERKEEL_URL"]+"/v1",how="you")["success"]
+        assert llm.llm_service.get_endpoint_info()["provider"]=="underkeel"
+        provider = "underkeel"
+    real = llm.llm_service.chat_completion
+    models, searches, replies_seen = [], [], []
+    async def answer(**kwargs):
+        models.append(kwargs)
+        if provider and kwargs.get("task") == "thread_answer":
+            result = await real(**kwargs)
+            replies_seen.append(result.get("_provider"))
+            print("Live follow-up",provider,str(result["content"])[:100])
+            return result
+        return {"content":"not in any evidence"}
+    async def stream(**kwargs):
+        yield dict(type="content",content="No source")
+    async def unavailable(*args, **kw):
+        searches.append(args)
+        return dict(results=[],error="offline")
+    async def ask(q):
+        response = await client.post("/api/chat",json={"session_id":sid,"messages":[dict(role="user",content=q)]})
+        response.raise_for_status()
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        assert not any(e["type"] in ("error","tool_call") for e in events), [e["type"] for e in events]
+        return "".join(e["content"] for e in events if e["type"]=="content")
+    with patch.object(search_providers,"search_for_chat",unavailable), patch.object(web_reader,"search",unavailable), \
+            patch.object(llm.llm_service,"chat_completion",answer), patch.object(llm.llm_service,"stream_chat_completion",stream):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://127.0.0.1") as client:
+            longer = await ask("Which one gives me more time?")
+            assert longer.startswith("Harbor gives you 14 days more.") and all(
+                domain in longer for domain in ("harbor.example","linden.example")), longer[:200]
+            first = await ask("What about the first one?")
+            assert "28 days" in first and "harbor.example" in first and "14 days" not in first, first[:180]
+            second = await ask("What about the other one?")
+            assert "14 days" in second and "linden.example" in second and "28 days" not in second, second[:180]
+    if provider:
+        assert replies_seen == [provider,provider], replies_seen
+    assert not searches and [kw["task"] for kw in models]==["thread_answer"]*2, (searches,len(models))
+    for call, expected, excluded in zip(models, ["28 days","14 days"], ["14 days","28 days"]):
+        body = str(call["messages"])
+        assert expected in body and excluded not in body and "90 days" not in body and len(body)<900, body[:140]
+    print("PASS same-session comparison, duration arithmetic and follow-ups without history replay or another search")
+    from app.agent import comparison_reply as replies
+    history = storage.get_session_messages(sid)
+    q, a = history[:2]
+    def replay(text, prior=None, shown=None):
+        session = storage.create_session("test comparison")["id"]
+        for record in prior if prior is not None else [q, a]:
+            storage.add_message(session,record["role"],record["content"],tool_events=record.get("tool_events"))
+        turn = storage.add_message(session, "user",text)
+        visible = (shown or []) + [dict(role="user",content=text)]
+        return replies.select(session,turn["id"],text,visible)
+    assert replay("And the other one?")["notice"] == "Which did you mean, Harbor or Linden?"
+    assert replay("Which is shorter?")["winner"]=="Linden"
+    assert replay("And Harbor?")["name"] == "Harbor"
+    assert not replay("What about the first one?", [])
+    assert not replay("What about the first one?", shown=[dict(role="assistant",content="Different comparison")])
+    assert not replay("What about the first one?",[q,a,dict(role="user",content="Stop"),dict(role="assistant",content="Ok")])
+    assert not replay("Check the latest for the second one")
+    with patch.object(replies,"time") as clock:
+        clock.time.return_value=q["created_at"]+7200
+        assert not replay("What about the first one?")
+    import copy
+    # Use the actual latest turn for the replay/identity check.
+    other = storage.add_message(sid,"user","And the other one?")
+    assert replies.select(sid,other["id"],other["content"],[other])["name"] == "Harbor"
+    assert not replies.select(sid,"unrelated",other["content"],[other])
+    assert not replies.select("other-session",other["id"],other["content"],[other])
+    conflict = copy.deepcopy(a)
+    event = next(e for e in conflict["tool_events"] if e["type"]=="tool_result" and e["id"]=="fast_0")
+    event["data"]["results"].append(dict(url="https://harbor.example/alternate",content="Harbor allows returns within 90 days."))
+    assert "reliably" in replay("Which one gives me more time?",[q,conflict])["notice"]
+    assert "single supporting" in replay("What about the first one?",[q,conflict])["notice"]
+    print("PASS ambiguous, conflicting, missing, unrelated and mismatched history")

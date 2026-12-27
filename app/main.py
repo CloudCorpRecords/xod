@@ -2862,8 +2862,13 @@ async def chat_endpoint(request: ChatRequest):
             excerpt = None
             if (not request.attached_document and not request.active_workspace_path and not request.voice
                     and isinstance(last_msg, str) and request.persona in (None, "", "ultimate_researcher")):
+                from app.agent import comparison_reply
+                researcher.comparison_reply = await asyncio.to_thread(
+                    comparison_reply.select, session_id, chat_turn_id, last_msg, request.messages)
                 excerpt = thread_answer.select(request.messages)
-            if excerpt:
+            if getattr(researcher, "comparison_reply", None):
+                chat_messages = request.messages[-1:]
+            elif excerpt:
                 researcher.thread_excerpt = excerpt
                 chat_messages = request.messages[-1:]
             else:

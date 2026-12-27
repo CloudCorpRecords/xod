@@ -28,6 +28,14 @@ This recognizes a limited set of two-subject comparisons. Names, topic words, pr
 
 Append `--gap` to the `--web-chat` test above. The fixture withholds one page until the focused retry. The scripted run also tests failed retries, a single-search constraint, distracting quantities and inaccessible pages.
 
+### Follow-ups after a model change
+
+For an immediately preceding two-subject comparison, try “Which one gives me more time?”, “What about the first one?” and “What about the other one?” The chat API can resolve these with the same session ID even when the client sends only the latest message. It looks back at most four exchanges within 30 minutes. References follow the order of subjects in the original question. If neither subject has been selected, XOD asks which one you mean.
+
+The follow-up checks page text in the saved search events. It skips previews, conflicting passages and links with query parameters or fragments. For duration arithmetic it requires a single number in the same requested unit on each page. The selected inference provider may receive a short supporting sentence for a single-subject reply. An unsupported model answer falls back to that sentence. This path does not perform a fresh search. Ask for an updated check to start new research.
+
+To test, run `python tests/smoke/run_job_context.py --context --web-chat --gap --follow`. Add `--fireworks --switch-to-local PATH_TO_CPU_EXE` for a live cloud comparison and two local follow-ups using the configured test model folder. The fixture disables external search for those replies. It tests public page evidence and leaves personal chats untouched.
+
 ## Resuming a fleet
 
 A matching assignment is only the first check. XOD reads workspace searches, directories, browser state, memory, running jobs and other changing sources again when a coordinator resumes. For a supported single-file read, it can reuse the analysis after checking the content digest. A failed refresh is reported as a failure.

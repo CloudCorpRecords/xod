@@ -17,8 +17,12 @@ if CLOUD and "--child" not in sys.argv:
     assert not LOCAL and settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
     raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, *sys.argv[1:], "--child"],
         input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=480).returncode)
-if LOCAL:
-    binary = Path(sys.argv[sys.argv.index("--underkeel")+1]).resolve(strict=True)
+SWITCH = "--switch-to-local" in sys.argv
+if SWITCH:
+    assert CLOUD and "--follow" in sys.argv and "--web-chat" in sys.argv
+if LOCAL or SWITCH:
+    flag = "--switch-to-local" if SWITCH else "--underkeel"
+    binary = Path(sys.argv[sys.argv.index(flag)+1]).resolve(strict=True)
     assert "cpu" in binary.name.lower()
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -141,7 +145,7 @@ async def run():
             else:
                 await exercise("underkeel" if LOCAL else "fireworks" if CLOUD else None)
         finally:
-            if LOCAL and engine.ours_running():
+            if (LOCAL or SWITCH) and engine.ours_running():
                 await engine.stop()
         return
     server = ThreadingHTTPServer(("127.0.0.1", 0), Form)
