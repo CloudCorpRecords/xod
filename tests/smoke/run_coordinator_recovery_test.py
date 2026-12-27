@@ -1,4 +1,4 @@
-"""Cancel two coordinators. Live modes use model analysis and source-ordered assembly."""
+"""Cancel two coordinators. Use --hybrid for reasoning over prose alongside exact table lookups."""
 import asyncio
 import json
 import os
@@ -53,11 +53,12 @@ async def test():
     folder = Path(tmp.name).resolve() / "fixtures"
     folder.mkdir()
     codes = ["R"+str(1000 + i*2000 + secrets.randbelow(2000)) for i in range(3)]
-    records = "--records" in sys.argv
+    hybrid = "--hybrid" in sys.argv
+    records = "--records" in sys.argv or hybrid
     mixed = "--mixed" in sys.argv or records
     names = ("alpha.json", "beta.csv", "gamma.md") if mixed else ("alpha.txt", "beta.txt", "gamma.txt")
     if records:
-        names = ("alpha.json", "beta.csv", "gamma.tsv")
+        names = ("alpha.json", "beta.txt" if hybrid else "beta.csv", "gamma.tsv")
     paths = [folder / name for name in names]
     def write(index):
         code = codes[index]
@@ -75,11 +76,15 @@ async def test():
             sep = "\t" if index == 2 else ","
             text = (json.dumps([dict(zip(header, row)) for row in rows]) if index == 0 else
                     "\n".join(sep.join(row) for row in [header, *rows]))
+        if hybrid and index == 1:
+            text = f"Release review. The committee rejected R0920. After testing, it approved {code} for deployment."
         paths[index].write_text(text, encoding="utf8")
     for index in range(3):
         write(index)
     condition = " where ticket ID is 0042 and region is west" if records else ""
     jobs = [{"task": f"Read {path} and return the exact release code{condition}."} for path in paths]
+    if hybrid:
+        jobs[1]["task"] = f"Read {paths[1]} and identify the release code approved for deployment. Return only that code."
     request = " ".join(spec["task"] for spec in jobs)
     order = [2, 0, 1] if "--reorder" in sys.argv else [0, 1, 2]
     job = "List all three release codes in order, " + ", ".join(paths[i].stem for i in order) + "."
@@ -106,13 +111,11 @@ async def test():
                            for token in ("R0123", "R0002", "R0999", "unrelated-private-note")), "unrelated data in prompt"
         if obsolete:
             assert all(obsolete not in m["content"] for m in messages), "stale code in model input"
+        assert hybrid and len(calls) == 1 and messages[0]["role"] == "system", "unnecessary inference"
+        assert codes[1] in messages[1]["content"]
+        assert all(code not in str(messages) for code in (codes[0], codes[2]))
         if not LOCAL and not CLOUD:
-            if messages[0]["role"] == "system":
-                if mixed and len(calls) == 1:
-                    return {"content": json.dumps({"answer": "R0123", "missing": ""})}
-                code = next(c for c in codes if c in messages[1]["content"])
-                return {"content": json.dumps({"answer": code, "missing": ""})}
-            return {"content": " ".join(c for c in codes if c in messages[0]["content"])}
+            return {"content": json.dumps({"answer": codes[1], "missing": ""})}
         clean = []
         for message in messages:
             content = message["content"]
@@ -171,21 +174,20 @@ async def test():
     if obsolete:
         assert obsolete not in final["synthesis"], "stale release code after resume"
     assert counts == [3, 3, 1]
-    analyses = 4 if changed else 3
-    assert set(calls) == {"system"} and analyses <= len(calls) <= analyses * (2 if mixed else 1)
-    if mixed and not (LOCAL or CLOUD):
-        assert all("R0123" not in W.get(wid)["result"]["report"] for wid in finished)
-        assert len(calls) == analyses + 1
+    assert calls == (["system"] if hybrid else []), calls
     assert final["outcome"] == "done" and len({w["id"] for w in final["workers"]}) == 3, final
     reply = final["synthesis"]
     codes = [codes[i] for i in order]
     print("Expected", codes, "Received", [line for line in reply.splitlines() if "Confirmed:" in line])
     assert all(c in reply for c in codes)
     assert not mixed or not any(token in reply for token in ("R0123", "R0002", "R0999"))
-    if records:
-        print("Verified exact row and field across JSON, CSV and TSV. No unrelated fields in model input.")
+    if hybrid:
+        assert "R0920" not in reply
+        print("Verified two table lookups and reused one analysis of the approval memo.")
+    elif records:
+        print("Verified exact row and field across JSON, CSV and TSV without inference.")
     assert [reply.index(c) for c in codes] == sorted(reply.index(c) for c in codes)
-    print("PASS two interruptions, one transient failure, three ordered codes", settings.llm_model if LOCAL or CLOUD else "scripted")
+    print("PASS two interruptions, one transient failure, three ordered codes", settings.llm_model if hybrid and (LOCAL or CLOUD) else "scripted" if hybrid else "no inference")
 
 
 async def run():

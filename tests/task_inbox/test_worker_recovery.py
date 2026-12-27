@@ -216,23 +216,26 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
         from app.services.llm import llm_service
         from unittest.mock import AsyncMock
         W.agent = W._default_agent
-        task = "Read /work/receipt.csv and report the payment reference"
+        path = str(Path(self.tmp.name).resolve() / "receipt.csv")
+        task = f"Read {path} and report the payment reference"
         read = AsyncMock(return_value={"success": True, "content": "payment_reference,backup\n0012,12"})
         chat = AsyncMock(return_value={"content": '{"answer":"12","missing":""}'})
         synth = AsyncMock(return_value="unexpected")
         with patch.object(TQ.task_queue, "get", return_value={"request": task}), patch.object(
                 tools, "execute_tool", read), patch.object(llm_service, "chat_completion", chat), patch.object(
                 W, "synthesize", synth):
+            answer = await W._answer_file(task, path, read.return_value)
+            self.assertEqual(answer, f"**Confirmed:** 0012\nSource: [{path}]({Path(path).as_uri()})")
+            chat.assert_not_awaited()
+            read.return_value = {"success": True, "content": "payment_reference,payment reference\n0012,12"}
             result = await W.coordinate("parent", "Check payment", [{"task": task}], timeout=6)
             self.assertEqual(result["outcome"], "failed")
             self.assertFalse(result["synthesis"])
-            self.assertIn("could not be verified", result["failures"][0]["why"])
+            self.assertIn("absent or conflicting", result["failures"][0]["why"])
             self.assertNotIn("crashed", result["failures"][0]["why"])
             self.assertEqual(read.await_count, 1)
-            self.assertEqual(chat.await_count, 2)
+            chat.assert_not_awaited()
             synth.assert_not_awaited()
-            for call in chat.await_args_list:
-                self.assertEqual([m["role"] for m in call.kwargs["messages"]], ["system", "user"])
 
     def test_explicit_file_order_requires_unambiguous_sources(self):
         def item(path, code):
