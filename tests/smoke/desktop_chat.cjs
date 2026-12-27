@@ -4,6 +4,39 @@ const assert = require("node:assert/strict");
 const path = require("node:path");
 const [binary, shell, folder, field] = process.argv.slice(2);
 const base = "http://127.0.0.1:" + process.env.XOD_PORT;
+async function inbox(page, input, sent) {
+  const lines = require("node:readline").createInterface({input:process.stdin});
+  let turn = 0;
+  const chat = page.locator("#chatMessages");
+  for await (const line of lines) {
+    const {prompt, session, expected} = JSON.parse(line);
+    if (turn === 1) {
+      await page.reload();
+      await page.locator('[data-kind="chat"]:visible').first().click({timeout:15000});
+      await chat.getByText("answers.csv", {exact:false}).first().waitFor({timeout:15000});
+      console.error("Reopened saved export");
+    }
+    await input.fill(prompt);
+    const [response] = await Promise.all([
+      page.waitForResponse(r=>r.url()===base+"/api/chat" && r.request().method()==="POST", {timeout:30000}),
+      page.locator("#sendButton").click({timeout:10000})
+    ]);
+    const body = response.request().postDataJSON();
+    assert.equal(body.session_id || null,session);
+    assert.equal(body.messages.at(-1).content,prompt);
+    assert.equal(response.status(),200);
+    const stream = await response.text();
+    assert.deepEqual(sent, Array(++turn).fill(folder));
+    try {
+      await page.waitForFunction(expected => expected.every(s =>
+        document.querySelector("#chatMessages").innerText.includes(s)),expected,{timeout:10000});
+    } catch(e) {
+      console.error("Visible chat", (await chat.innerText()).slice(-600));
+      throw e;
+    }
+    console.log("TURN "+JSON.stringify(stream));
+  }
+}
 async function run() {
   const hello = await (await fetch(base + "/api/cli/hello")).json();
   assert.equal(hello.data_dir, process.env.XOD_DATA_DIR);
@@ -38,6 +71,10 @@ async function run() {
       if(r.url()===base+"/api/chat" && r.method()==="POST") sent.push(r.postDataJSON().active_workspace_path);
     });
     console.log("Ready",hello.version);
+    if (field === "--inbox") {
+      await inbox(page, input, sent);
+      return;
+    }
     await input.fill("Can you look at crash.log and tell me why it crashed?");
     await page.locator("#sendButton").click({timeout:10000});
     try {

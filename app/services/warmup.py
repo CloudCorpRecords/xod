@@ -74,13 +74,18 @@ async def _warm(spoken: bool = False, delay: float = 0.0) -> None:
 
 
 def after_turn(events, spoken=False, session_id=None):
-    """A suspended task resumes directly. Skip the next focus/typing warmup too."""
+    """Direct continuations do not use the router. Skip focus/typing warmup too."""
     now = time.monotonic()
     for key, until in list(_suspended.items()):
         if until <= now or key == session_id:
             _suspended.pop(key, None)
     for event in reversed(events):
-        if event.get("type") == "lookup_clarification" or (
+        # A verified draft export can lead directly to ledger reconciliation.
+        # On single-slot engines a router prefill here delays that review.
+        draft_read = (event.get("type") == "tool_result" and event.get("name") == "computer_read_file"
+                      and event.get("id") in ("draft_read", "draft_read_1", "draft_read_2")
+                      and isinstance(event.get("data"), dict) and event["data"].get("success") is True)
+        if draft_read or event.get("type") == "lookup_clarification" or (
                 event.get("type") == "tool_result" and event.get("name") == "browser_run_mission"
                 and (event.get("data") or {}).get("status") in ("needs_input", "needs_confirmation", "needs_steer")):
             if session_id:

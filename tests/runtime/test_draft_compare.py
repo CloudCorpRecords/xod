@@ -59,8 +59,9 @@ class Draft(unittest.IsolatedAsyncioTestCase):
         storage.add_message(self.sid, "assistant", "Intervening reply")
         self.assertTrue((await reply.resolve(QUERY, self.folder))[1])
 
-    async def compare(self, draft=DRAFT, ledger=LEDGER, review="YES"):
+    async def compare(self, draft=DRAFT, ledger=LEDGER, review="YES", breakdown=False):
         task = reply.DraftComparison(["answers.csv", "payments.tsv"], "", [], "", [])
+        task.breakdown = breakdown
         task.digest = hashlib.sha256(draft.encode()).hexdigest()
         task.sources.update(zip(task.inputs, (draft, ledger)))
         check = AsyncMock(return_value={"content":review})
@@ -68,6 +69,29 @@ class Draft(unittest.IsolatedAsyncioTestCase):
         if check.called:
             self.assertNotIn("001", str(check.call_args))
         return task, check
+
+    async def test_breakdown_request(self):
+        for suffix in ("? Show me the math.", " and break it down", ", please show the calculation"):
+            query = "Does that match payments.tsv" + suffix
+            with patch.object(reply, "_receipt", return_value=("answers.csv", "a"*64)):
+                plan, notice = await reply.resolve(query, self.folder)
+                self.assertFalse(notice)
+                self.assertTrue(plan["comparison_reply"].breakdown)
+        self.assertEqual(await reply.resolve(QUERY + " Show the math and pay it.", self.folder), (None, None))
+
+    async def test_math_filters_keys_and_preserves_negative_amounts(self):
+        task, check = await self.compare(ledger=LEDGER + "001\t-0.01\n", breakdown=True)
+        self.assertIn("0.10 + 0.20 - 0.01 = 0.29", task.body)
+        self.assertNotIn("5.00", task.body)
+        self.assertNotIn("0.29", str(check.call_args))
+        task, _ = await self.compare(ledger=LEDGER.replace("0.10", "-0.20"), breakdown=True)
+        self.assertIn("-0.20 + 0.20 = 0.00", task.body)
+
+    async def test_many_entries_are_summarized_without_rounding(self):
+        task, _ = await self.compare(ledger=LEDGER + "001\t-0.01\n"*701, breakdown=True)
+        self.assertIn("703 matching entries", task.body)
+        self.assertIn("0.30 - 7.01 = -6.71", task.body)
+        self.assertLess(len(task.body), 500)
 
     async def test_split_and_credit(self):
         task, _ = await self.compare()

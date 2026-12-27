@@ -8,6 +8,9 @@ Add --review-outage to interrupt final review or --follow for a same-chat lookup
 --underkeel PATH --export --csv --batch --sender --ledger --ledger-outage --follow
 tests live cloud draft, verify-only CPU recovery, then cloud lookup in one chat.
 The --stop-account, --stop-edited and --stop-disabled controls script cloud steps.
+For desktop, use stock Electron and the source shell with Node playwright installed:
+--desktop PATH_TO_ELECTRON PATH_TO_SHELL --sender-clue --topic --export --csv --batch --ledger --math
+Add --follow with --fireworks or --underkeel PATH to include the approver lookup.
 """
 import asyncio
 import json
@@ -183,6 +186,9 @@ class Inbox(BaseHTTPRequestHandler):
         pass
 
 async def run():
+    desktop = None
+    if "--follow" in sys.argv and not LIVE:
+        raise ValueError("--follow requires --fireworks or --underkeel PATH")
     server = ThreadingHTTPServer(("127.0.0.1", 0), Inbox)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
@@ -282,8 +288,8 @@ async def run():
         bs.save_site_tips = fail_note
     check_batch = "--batch" in sys.argv
     if check_batch and not LIVE:
-        llm.llm_service.get_endpoint_info = lambda: ({"provider":"fireworks","model":"fixture"}
-            if "--cloud-batch" in sys.argv else {"provider":"underkeel","model":"llama3.2:1b"})
+        llm.llm_service.get_endpoint_info = lambda: ({"provider":"fireworks","model":"fixture","base_url":""}
+            if "--cloud-batch" in sys.argv else {"provider":"underkeel","model":"llama3.2:1b","base_url":""})
     draft_tasks = []
     memory_calls = []
     checks = []
@@ -441,6 +447,23 @@ async def run():
             bs.browser_sandbox_service = sb
             folder = Path(tmp.name) / "project"
             folder.mkdir()
+            if "--desktop" in sys.argv:
+                from desktop_inbox import DesktopInbox
+                assert CLUE and "--csv" in sys.argv and "--ledger" in sys.argv
+                storage.set_setting("setup_complete", "1")
+                desktop = DesktopInbox(main.app, folder)
+                if LOCAL and not OUTAGE:
+                    prefill = llm.llm_service.prefill
+                    async def observed_prefill(*args, **kwargs):
+                        print("Desktop prefill", len(calls), flush=True)
+                        return await prefill(*args, **kwargs)
+                    llm.llm_service.prefill = observed_prefill
+                desktop.expected = [TOTAL, "answers.csv"]
+
+            def chat_client():
+                return desktop or httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                                     base_url="http://127.0.0.1:8000")
+
             output = folder / ("answers.csv" if "--csv" in sys.argv else "answers.json")
             retry_export = "--retry-export" in sys.argv
             conflict = retry_export or "--conflict" in sys.argv
@@ -525,7 +548,7 @@ async def run():
             sb.navigate = fixture
             researcher.execute_tool = scoped
             query = f"Open {base}/ in the browser. {goal} Save the filled fields as {output.name}."
-            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+            async with chat_client() as client:
                 response = await client.post("/api/chat", json={"messages":[{"role":"user","content":query}],
                                                                "active_workspace_path":str(folder)})
                 response.raise_for_status()
@@ -807,14 +830,21 @@ async def run():
                     assert active_workspace_path == str(folder)
                     return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
                 researcher.execute_tool = read_only
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                math = "--math" in sys.argv
+                ledger_start = asyncio.get_running_loop().time()
+                ledger_query = "Does that match ledger.csv?" + (" Show me the math." if math else "")
+                formula = f"{FARE}.50 + 8.25 - 4.01 = {FARE+4}.74"
+                if desktop:
+                    desktop.expected = ["export changed"] if edited else ["Mismatch", "0.01", CODE] + ([formula] if math else [])
+                async with chat_client() as client:
                     reply = await client.post("/api/chat", json={"session_id":sid,
-                        "messages":[{"role":"user","content":"Does that match ledger.csv?"}],
+                        "messages":[{"role":"user","content":ledger_query}],
                         "active_workspace_path":str(folder)})
                 reply.raise_for_status()
                 turns = [json.loads(line[6:]) for line in reply.text.splitlines() if line.startswith("data: ")]
                 result_text = "".join(e["content"] for e in turns if e["type"] == "content")
                 print("Ledger", reads, result_text[:300])
+                print("Ledger seconds", round(asyncio.get_running_loop().time() - ledger_start, 2))
                 assert hits == Inbox.hits and (await sb.evaluate_js("window.changes"))["result"] == 0
                 assert "PRIVATE_DECOY" not in reply.text
                 if edited:
@@ -836,6 +866,9 @@ async def run():
                     if follow and not LEDGER_OUTAGE:
                         restored = True
                         checks.clear()
+                    if math:
+                        assert formula in result_text
+                        print("PASS exact signed breakdown", formula)
                     print("PASS same-chat ledger, split payments and credit, four checked reads, no page changes")
             if follow:
                 from app.services import team
@@ -861,7 +894,9 @@ async def run():
                     return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
                 researcher.execute_tool = read
                 question = "Who's the approver for this reference code? Use answers.csv, claims.tsv and teams.csv."
-                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                if desktop:
+                    desktop.expected = [expected]
+                async with chat_client() as client:
                     reply = await client.post("/api/chat", json={"session_id":sid,"messages":[
                         {"role":"user","content":query},{"role":"assistant","content":answer},
                         {"role":"user","content":question}],"active_workspace_path":str(folder)})
@@ -1087,13 +1122,17 @@ async def run():
             assert result.get("result") == "" and rec.get("status") == "needs_input"
             assert "other@example.test" in rec["final_answer"]
     finally:
-        if OUTAGE or foreground:
-            httpx.AsyncClient.send = original_send
-        if LOCAL and engine.ours_running():
-            await engine.stop()
-        server.shutdown()
-        launch_service.close()
-        server.server_close()
+        try:
+            if desktop:
+                await desktop.close()
+        finally:
+            if OUTAGE or foreground:
+                httpx.AsyncClient.send = original_send
+            if LOCAL and engine.ours_running():
+                await engine.stop()
+            server.shutdown()
+            launch_service.close()
+            server.server_close()
 
 if __name__ == "__main__":
     asyncio.run(run())

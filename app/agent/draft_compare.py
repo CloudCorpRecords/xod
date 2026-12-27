@@ -15,7 +15,8 @@ from app.services import activity, storage
 _REQUEST = re.compile(
     r"(?:does (?:that|it|the draft|the export) (?:match|agree with|line up with)|"
     r"(?:(?:can|could) you |please )?(?:check|compare|reconcile) (?:that|it|the draft|the export) (?:against|with))"
-    rf" ({_FILE})[.?]?", re.I)
+    rf" ({_FILE})(?:(?:[.?,] | and )(?P<math>(?:please )?(?:show (?:me )?the (?:math|calculation|breakdown)|"
+    r"break (?:it|that) down)))?[.?]?", re.I)
 
 
 def _receipt(query, workspace):
@@ -72,6 +73,7 @@ async def resolve(query, workspace):
         return None, "Choose a distinct ledger in this folder."
     task = DraftComparison([first, second], "", [], "", [])
     task.digest = digest
+    task.breakdown = bool(match["math"])
     return {"goal": query, "kind": "computer", "comparison_reply": task}, None
 
 
@@ -83,7 +85,23 @@ def _columns(name, text):
     return mapping
 
 
+def _breakdown(entries, total):
+    """Keep the arithmetic exact and bounded even with thousands of split payments."""
+    if len(entries) > 12:
+        positive = sum(value for _, value in entries if value > 0)
+        negative = sum(value for _, value in entries if value < 0)
+        return (f"Across {len(entries)} matching entries, positive amounts total {_format(positive)} "
+                f"and negative amounts total {_format(negative)}. "
+                f"{_format(positive)} - {_format(-negative)} = {_format(total)}.")
+    terms = [_format(entries[0][1])]
+    for _, value in entries[1:]:
+        terms.append(("- " if value < 0 else "+ ") + _format(abs(value)))
+    return "In line order, " + " ".join(terms) + " = " + _format(total) + "."
+
+
 class DraftComparison(ComparisonQuestion):
+    breakdown = False
+
     def summary(self, body):
         return body
 
@@ -125,8 +143,11 @@ class DraftComparison(ComparisonQuestion):
                 locations += f" and {len(lines)-12} more"
             body += (f"{second} totals {_format(right[key])} (lines {locations}). "
                      + ("Match." if delta == 0 else f"Mismatch. Draft minus ledger is {_format(delta)}."))
+            if self.breakdown:
+                body += "\n\n" + _breakdown(lines, right[key])
+        detail = " Show the signed calculation for matching entries." if self.breakdown else ""
         prompt = ("Does this plan match the user request? Reply YES or NO only.\nRequest: " + goal +
                   f"\nContext: The last draft was exported to {first}."
                   f"\nPlan: Compare its {self.fields[-1]} with the sum for the same "
-                  f"{', '.join(self.fields[:-1])} in {second}. Recheck both files and report in chat.")
+                  f"{', '.join(self.fields[:-1])} in {second}.{detail} Recheck both files and report in chat.")
         await self._review(prompt, body, complete)

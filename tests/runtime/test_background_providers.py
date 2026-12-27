@@ -46,6 +46,19 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             warmup.after_turn([{"type":"tool_result", "name":"browser_run_mission", "data":{"status":"completed"}}], spoken=True)
             start.assert_called_once_with(spoken=True, after_answer=True)
 
+    async def test_export_verification_does_not_queue_router_before_ledger(self):
+        from app.services import warmup
+        event = {"type":"tool_result", "name":"computer_read_file", "id":"draft_read_1", "data":{"success":True}}
+        with patch.object(warmup, "_suspended", {}):
+            with patch.object(warmup, "warm") as start:
+                for key in ("draft_read", "draft_read_1", "draft_read_2"):
+                    warmup.after_turn([dict(event, id=key)], session_id=key)
+                start.assert_not_called()
+                for other in (dict(event, id="ordinary"), dict(event, data={"success":False})):
+                    warmup.after_turn([other], session_id="other")
+                self.assertEqual(start.call_count, 2)
+            self.assertFalse(warmup.warm(session_id="draft_read_1")["warmed"])
+
     async def test_suspension_is_short_lived_and_chat_scoped(self):
         from app.services import warmup
         with (patch.object(warmup, "_suspended", {}),
