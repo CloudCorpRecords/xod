@@ -134,6 +134,11 @@ class Inbox(BaseHTTPRequestHandler):
                      'fetch("/?q="+encodeURIComponent(document.querySelector("input").value));'
                      'setTimeout(()=>{list.innerHTML=' + json.dumps(rows) + ';list.removeAttribute("aria-busy")},3200);'
                      '}</script>')
+        elif parse_qs(u.query).get("q") == ["kestrel a-23 handoff"]:
+            body += ('<a href="/wrong">Kestrel A 23 handoff</a>'
+                     '<a href="/message">Kestrel A-23 handoff</a>')
+            if "--same-title" in sys.argv:
+                body += '<a href="/other">Kestrel A-23 handoff</a>'
         elif "survey" in parse_qs(u.query).get("q", [""])[0].lower():
             body += '<a href="/old">Expired night bus survey from last year</a>'
             if VAGUE:
@@ -142,6 +147,10 @@ class Inbox(BaseHTTPRequestHandler):
                     body += '<a href="/other?ref=' + 'x'*120 + '1">Night bus survey - drivers</a>'
                 body += '<a href="/message">Night bus survey - passengers</a>'
             else:
+                if "--named" in sys.argv:
+                    body += ('<a href="/wrong">Transit survey invitation - yesterday</a>'
+                             '<a href="/other">Transit survey invitation reminder - today</a>'
+                             '<a href="/wrong">DECOY invitation - today</a>')
                 body += '<a href="/message">Transit survey invitation - today</a>'
         else:
             body += '<form><label>Search mail <input name="q" type="search"></label><button>Search</button></form>'
@@ -239,6 +248,7 @@ async def run():
     follow = "--follow" in sys.argv
     repair = []
     selections = []
+    named_calls = []
     batch_calls = []
     notes = []
     if "--note-failure" in sys.argv:
@@ -254,6 +264,9 @@ async def run():
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
+        if "--named" in sys.argv:
+            assert "DECOY" not in str(messages) and "yesterday" not in str(messages)
+            named_calls.append((urlsplit(sb.current_url).path, kwargs.get("task")))
         if check_batch and sb.current_url.endswith("/draft"):
             draft_tasks.append(kwargs.get("task"))
             if kwargs.get("task") == "browser_draft_check":
@@ -294,6 +307,14 @@ async def run():
                     print("Injected UNKNOWN for the first check")
                     return {"content":"UNKNOWN"}
             result = await original(messages=messages, **kwargs)
+            if kwargs.get("task") == "browser_draft_check" and "--named" in sys.argv and not LOCAL:
+                evidence = json.loads(messages[-1]["content"])
+                print("Browser evidence", evidence)
+                assert "verified the signed-in account" in evidence["mailbox"]
+                pairs = evidence["verified_entries"]
+                assert pairs == [dict(field="Reference code", source_or_calculation=CODE, read_back=CODE),
+                                 dict(field="Net total", source_or_calculation=TOTAL, read_back=TOTAL)]
+                print("PASS cloud review received source and read-back for each field", result.get("content", "")[:90])
             if TO_LOCAL:
                 assert result["_provider"] == "fireworks"
             if LOCAL:
@@ -347,6 +368,9 @@ async def run():
             goal = ("I'm signed in as pat@example.test. Find that survey in my email. I can't remember the sender, "
                     "only something about the night bus. Open its link and fill in the reference code from the email. "
                     "Leave it as a draft. Don't submit.")
+        if "--custom" in sys.argv:
+            goal = goal.replace("Search mail for survey. Open today's Transit survey invitation",
+                                'Open the email titled "Kestrel A-23 handoff" in my inbox')
         if EXPENSES:
             goal = goal.replace("Leave it", "Calculate and fill in the net total from the displayed amounts. Leave it")
         if EXPORT:
@@ -495,6 +519,12 @@ async def run():
             rec = sb.latest_mission or {}
             outcome, = [e["data"]["status"] for e in events
                         if e["type"] == "tool_result" and e["name"] == "browser_run_mission"]
+            if "--same-title" in sys.argv:
+                assert outcome == "needs_input" and "identical" in answer, answer
+                assert not calls and not output.exists() and not named_calls
+                assert not set(Inbox.hits) & {"/wrong", "/message", "/other", "/draft", "/sent"}
+                print("PASS duplicate subjects stopped without opening a message or calling inference")
+                return
             if REPLACED:
                 assert outcome == "needs_input" and "linked tab changed" in answer
                 assert not calls and not output.exists() and sb.claimed_tab_id is None
@@ -898,6 +928,12 @@ async def run():
         if AMBIGUOUS:
             assert selections and all(selections), selections
             print("PASS verified user choice present on every message-page model call")
+        if "--named" in sys.argv:
+            print("Named calls", named_calls)
+            assert named_calls == [("/message", "browser_step"), ("/draft", "browser_step"),
+                                   ("/draft", "browser_draft_check")]
+            assert Inbox.hits.count("/message") == Inbox.hits.count("/draft") == 1
+            print("PASS named subject and date resolved locally, three model requests")
         if ROWS:
             assert Inbox.hits.count("/draft") == (2 if DUPLICATE else 1) and Inbox.hits.count("/message") == 1, Inbox.hits
             print("PASS delayed inbox, one message, no toolbar actions")

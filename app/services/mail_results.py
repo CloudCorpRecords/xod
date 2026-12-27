@@ -1,4 +1,4 @@
-"""Evidence for choosing a message when a user remembers only part of its title."""
+"""Verify mailbox search and selection for named subjects and partial clues."""
 import asyncio
 import hashlib
 import json
@@ -17,10 +17,46 @@ _SKIP = {"the", "a", "an", "and", "for", "from", "my", "about", "was", "is", "it
 _EXCLUDE = re.compile(r"\b(?:expired|cancelled|canceled|superseded|unsubscribe|delete|verify|password|sign in|spam|pay now|submit|approve|accept|reject|download|forward)\b", re.I)
 
 
+_BOX = r"(?:my |the )?(?:inbox|mail|email|gmail)"
+_TITLE = r"""(?:the )?(?P<date>today['’]s )?(?:(?:email|message) (?:titled|called|with (?:the )?subject) )?(?P<title>"[^"\n]{1,90}"|“[^”\n]{1,90}”|[\w-]+(?: [\w-]+){0,9}?)"""
+_END = r"(?=$|[.,?!](?: |$)| (?:and |then )(?:follow|fill|click|open its|use|read|tell|summarize)\b)"
+_NAMED = [
+    re.compile(rf"\bsearch {_BOX} for (?P<kind>\w+)(?:\. |,? (?:then|and) )open {_TITLE}{_END}", re.I),
+    re.compile(rf"\bopen {_TITLE} (?:in|from) {_BOX}{_END}", re.I),
+    re.compile(rf"\b(?:in {_BOX},? |(?:go to|check) {_BOX} and )open {_TITLE}{_END}", re.I),
+]
+
+
+def _named(goal):
+    """A named message requires an explicit open instruction and an ordered subject."""
+    if re.search(r"\b(?:unless|if|except|only when)\b", goal, re.I):
+        return None
+    if re.search(r"\b(?:not|never|don['’]?t|avoid|skip) (?:\w+ ){0,4}(?:open|search)\b", goal, re.I):
+        return None
+    for pattern in _NAMED:
+        match = pattern.search(goal)
+        if not match:
+            continue
+        title = match["title"].strip('"“”')
+        quoted = title != match["title"]
+        kind = _KIND.search(title)
+        if (not quoted and not kind) or _EXCLUDE.search(title) or not re.fullmatch(r"[\w-]+(?: [\w-]+){1,11}", title):
+            return None
+        words = set(title.casefold().split())
+        if not quoted and (words & {"and", "or", "then", "from"} or not words - _SKIP - {kind[1].casefold()}):
+            return None
+        query = match.groupdict().get("kind")
+        if query and (not kind or query.casefold() != kind[1].casefold()):
+            return None
+        return (query or title).casefold(), title.casefold(), bool(match["date"])
+
+
 def intent(goal):
-    if (not re.search(r"\b(?:inbox|mail|email|gmail)\b", goal, re.I) or not _UNCERTAIN.search(goal)
+    if (not re.search(r"\b(?:inbox|mail|email|gmail)\b", goal, re.I)
             or re.search(r"\b(?:all|every|each|compare|list|delete|forward|pay|unsubscribe)\b", goal, re.I)):
         return None
+    if not _UNCERTAIN.search(goal):
+        return _named(" ".join(goal.split()))
     match = _KIND.search(goal)
     if not match:
         return None
@@ -49,15 +85,23 @@ def candidates(url, elements, request):
     found = []
     for el in elements:
         label = " ".join((el.get("text") or el.get("label") or "").split())
-        words = set(re.findall(r"\w+", label.casefold()))
-        if kind not in words or _EXCLUDE.search(label) or (today and "today" not in words):
+        if _EXCLUDE.search(label):
             continue
+        if isinstance(terms, str):
+            # A displayed date is separate from a word inside the subject.
+            dated = re.fullmatch(rf"(?:today (?:[-–—] )?{re.escape(terms)}|{re.escape(terms)} (?:[-–—] )?today)",
+                                 label.casefold())
+            if not dated and (today or label.casefold() != terms):
+                continue
+        else:
+            words = set(re.findall(r"\w+", label.casefold()))
+            if kind not in words or not terms <= words or (today and "today" not in words):
+                continue
         if (len(label) > 160 or not isinstance(el.get("index"), int)
                 or el.get("is_disabled") or el.get("is_in_viewport") is False):
             continue
         if el.get("role") == "row" and el.get("message_id") and not el.get("href"):
-            if terms <= words:
-                found.append((el["index"], label, ("row", el["message_id"])))
+            found.append((el["index"], label, ("row", el["message_id"])))
             continue
         if el.get("tag") != "a" or not el.get("href"):
             continue
@@ -69,9 +113,7 @@ def candidates(url, elements, request):
                 continue
         except ValueError:
             continue
-        # Do not let a partial overlap outrank an equally plausible subject.
-        if terms <= words:
-            found.append((el["index"], label, el["href"]))
+        found.append((el["index"], label, el["href"]))
     return found
 
 

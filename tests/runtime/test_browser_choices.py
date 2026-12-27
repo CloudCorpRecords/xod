@@ -136,6 +136,20 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
             call.return_value = {"content": reply}
             self.assertIsNone(await review_draft(self.goal, self.steps, self.fields, self.url, call))
 
+    async def test_cloud_review_requires_affirmation_and_exact_readback(self):
+        import json
+        from app.services.browser_sandbox import _draft_completion
+        from app.services.browser_choices import draft_evidence
+        fields = draft_receipt(self.goal, self.steps, self.fields, self.url)
+        pairs = draft_evidence(self.goal, self.fields, fields, ["Order ID: E459."], "88.10")
+        self.assertEqual(pairs, [["Order ID", "E459", "E459"], ["Net total", "88.10", "88.10"]])
+        for done, value, expected in [(False, "88.10", False), (True, "88.01", False), (True, "88.10", True)]:
+            call = AsyncMock(return_value={"content": json.dumps({"done":done, "value":value})})
+            result = await _draft_completion(self.goal, self.steps, self.steps[-1]["landing"], "88.10", call, pairs=pairs)
+            self.assertEqual(bool(result), expected)
+            payload = json.loads(call.await_args.kwargs["messages"][-1]["content"])
+            self.assertEqual(payload["verified_entries"][0]["source_or_calculation"], "E459")
+
     async def test_review_reuses_only_stable_context(self):
         selection = "The user selected inbox result 2.\n"
         pending = [self.fields[0], dict(self.fields[1], value="")]

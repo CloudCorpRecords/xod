@@ -23,6 +23,42 @@ class Mail(unittest.TestCase):
         for kind in ("invoice", "booking", "receipt", "statement"):
             self.assertEqual(mail.intent(f"Find that {kind} in my inbox today, I forgot the sender."), (kind, set(), True))
 
+    def test_named_title_and_date(self):
+        goal = "Search my mail for survey. Open today’s Transit survey invitation, follow its link."
+        request = mail.intent(goal)
+        self.assertEqual(request, ("survey", "transit survey invitation", True))
+        labels = ["Transit survey invitation – yesterday", "Transit survey invitation reminder today",
+                  "Transit invitation survey today", "Transit survey invitation", "Transit survey invitation — Today"]
+        choices = [link(t, index=i) for i, t in enumerate(labels, 1)]
+        self.assertEqual(mail.candidates(URL, choices, request), [(5, labels[-1], "/message")])
+
+    def test_named_rows_and_multiple_records(self):
+        for q in ('Open "June hotel receipt" in Gmail.', "In my inbox, open the June hotel receipt.",
+                  "Check my email and open “June hotel receipt” and tell me the total."):
+            request = mail.intent(q)
+            self.assertEqual(request, ("june hotel receipt", "june hotel receipt", False))
+            row = dict(index=4, tag="tr", role="row", text="June hotel receipt", message_id="m1")
+            found = mail.candidates(URL, [row, dict(row, index=5, message_id="m2")], request)
+            self.assertEqual(len(found), 2)
+            self.assertIn("identical", mail.question(found))
+
+    def test_custom_subject_preserves_identifiers(self):
+        request = mail.intent('Open the email titled "Kestrel A-23 handoff" in my inbox.')
+        self.assertEqual(request, ("kestrel a-23 handoff", "kestrel a-23 handoff", False))
+        self.assertEqual(mail.search([dict(index=1, type="search", label="Search mail")], request)["text"],
+                         "kestrel a-23 handoff")
+        self.assertFalse(mail.candidates(URL, [link("Kestrel A 23 handoff")], request))
+        self.assertTrue(mail.candidates(URL, [link("Kestrel A-23 handoff")], request))
+
+    def test_named_limits(self):
+        for q in ("Don't open the Transit survey in my inbox.", "Open the survey in my inbox.",
+                  "Open the Transit survey or hotel receipt from my mail.",
+                  "Search my inbox for invoice. Open the Transit survey.",
+                  "Open the transit survey in email from someone else.",
+                  "Find a survey from transit in Gmail.", "Open all June receipts in my email.",
+                  "Open the Transit survey in Gmail and forward it."):
+            self.assertIsNone(mail.intent(q), q)
+
     def test_unrelated(self):
         for goal in ("Search mail for survey", "I forgot my invoice", "Compare all invoices in mail", "Delete that survey in mail, I forgot why"):
             self.assertIsNone(mail.intent(goal))

@@ -179,6 +179,27 @@ def draft_receipt(goal, steps, elements, url):
     return fields or None
 
 
+def draft_evidence(goal, elements, fields, harvested, draft_total):
+    # Reconstruct expected values without using current input values. A
+    # successful DOM write alone does not prove the right value was used.
+    inputs = [dict(e, value="") for e in elements if e.get("tag") == "input"]
+    options = menu(goal, inputs, harvested, [], draft_total=draft_total,
+                   remaining=[e["index"] for e in inputs])
+    if not options:
+        return None
+    expected = {item["index"]: item["text"] for item in options[1]}
+    if len(expected) != len(inputs):
+        return None
+    pairs = []
+    for e in inputs:
+        label = e.get("label") or e.get("text")
+        source = expected.get(e["index"])
+        if not source or fields.get(label) != source:
+            return None
+        pairs.append([label, source, fields[label]])
+    return pairs
+
+
 async def review_draft(goal, steps, elements, url, complete, *, harvested=None, draft_total="", selection_note=""):
     fields = draft_receipt(goal, steps, elements, url)
     if not fields:
@@ -188,23 +209,9 @@ async def review_draft(goal, steps, elements, url, complete, *, harvested=None, 
     prompt = (context + "Verified fields in open, unsubmitted draft: " + json.dumps(fields)
               + "\nIs all requested draft work complete? Answer only YES or NO. If anything is missing, answer NO.")
     if harvested is not None:
-        # Reconstruct expected values without using current input values. A
-        # successful DOM write alone does not prove the right value was used.
-        inputs = [dict(e, value="") for e in elements if e.get("tag") == "input"]
-        options = menu(goal, inputs, harvested, [], draft_total=draft_total,
-                       remaining=[e["index"] for e in inputs])
-        if not options:
+        pairs = draft_evidence(goal, elements, fields, harvested, draft_total)
+        if not pairs:
             return None
-        expected = {item["index"]: item["text"] for item in options[1]}
-        if len(expected) != len(inputs):
-            return None
-        pairs = []
-        for e in inputs:
-            label = e.get("label") or e.get("text")
-            source = expected.get(e["index"])
-            if not source or fields.get(label) != source:
-                return None
-            pairs.append([label, source, fields[label]])
         prompt = (context + "Draft open, not submitted. [field, source or calculation, read-back]: "
                   + json.dumps(pairs)
                   + "\nAre all requested entries present and correct? Answer YES or NO only.")
