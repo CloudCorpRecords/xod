@@ -63,6 +63,28 @@ async def exercise(args, directory):
         settings.llm_model, settings.fireworks_api_key = json.loads(sys.stdin.read())
         settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
         assert llm_service.get_endpoint_info()["base_url"].startswith("https://api.fireworks.ai/")
+    outage_calls = []
+    if args.outage:
+        from app.services import inference_control as control
+        storage.set_setting("inference_last_underkeel", json.dumps(control._snapshot()))
+        settings.llm_provider = "fireworks"
+        settings.llm_model, settings.fireworks_api_key = "test-primary", "synthetic-secret"
+        settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
+        assert (await control.change("flexible"))["success"]
+        assert (await control.change("verification_backup", "continue_underkeel"))["success"]
+        send = httpx.AsyncClient.send
+
+        async def interrupt(client, request, **kwargs):
+            if request.url.path.endswith("/chat/completions"):
+                if request.url.host == "api.fireworks.ai":
+                    outage_calls.append("503")
+                    return httpx.Response(503, headers={"Retry-After":"0.25"}, request=request)
+                assert str(request.url) == base + "/v1/chat/completions"
+                assert "synthetic-secret" not in str(request.headers.raw)
+                assert "tools" not in json.loads(request.content)
+                outage_calls.append("local")
+            return await send(client, request, **kwargs)
+        httpx.AsyncClient.send = interrupt
     team.save(enabled=not args.solo, same_model_workers=True, max_parallel=2)
     run_mode.desktop_state(True)
     files, expected = example(args.seed)
@@ -88,7 +110,8 @@ async def exercise(args, directory):
     refresh = unstable or raced or args.case == "refresh"
     busy = args.case == "busy"
     stalled = args.case == "stalled"
-    handoff = stalled or busy or refresh or args.case in ("handoff", "changed", "dispatch")
+    revoke = args.case == "revoke"
+    handoff = revoke or stalled or busy or refresh or args.case in ("handoff", "changed", "dispatch")
     locked = args.case == "locked"
     lock_errors = []
     output = directory / ("dispatch.json" if dispatch else "handoff.json")
@@ -133,6 +156,8 @@ async def exercise(args, directory):
                     expected[2] = "0999"
         if result.get("success"):
             actions.append((name, leaf))
+            if revoke and leaf == "pager.csv" and seen.count(leaf) == 2:
+                assert (await control.change("verification_backup", "underkeel"))["success"]
             if refresh and not raced and leaf == "pager.csv" and seen.count(leaf) == 1:
                 updated = files[leaf].replace("," + expected[2], ",0999")
                 (directory / leaf).write_text(updated, encoding="utf8")
@@ -255,13 +280,28 @@ async def exercise(args, directory):
             passed.update(rejected=bool(checks and all(c.get("done") is False for c in checks)),
                           preserved=data == {"edited": "by another user"},
                           explained="changed after writing" in answer and expected[0] not in answer)
-        if args.provider == "underkeel":
+        if revoke:
+            for key in ("verified", "sources_before_write", "correct_file", "reopened", "reported", "one_write", "finished"):
+                del passed[key]
+            passed.update(read_twice=Counter(seen) == Counter(list(files)*2),
+                          no_write=not output.exists() and output.name not in seen,
+                          stopped="backup changed" in answer and "No output written" in answer,
+                          no_write_event=not any(e.get("name") == "computer_write_file" for e in events),
+                          completed_stream=any(e["type"] == "done" for e in events),
+                          no_success=not any(c.get("done") for c in checks))
+        if args.outage:
+            passed.update(sticky_review=outage_calls == ["503"]*3 + ["local"]*(2 if refresh else 1),
+                          primary_preserved=settings.llm_provider == "fireworks" and settings.llm_model == "test-primary",
+                          notified=any("Continuing locally" in e.get("content", "") for e in events if e["type"] == "status"))
+        if args.provider == "underkeel" and (not args.outage or "local" in outage_calls):
             passed["local_cpu"] = engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
             passed["no_restart"] = engine.restarts == 0
-        print(json.dumps({"provider": args.provider, "case": args.case, "solo": args.solo, "actions": actions, "seed": args.seed, "checks": passed,
+        print(json.dumps({"provider": args.provider, "outage_calls": outage_calls, "case": args.case, "solo": args.solo, "actions": actions, "seed": args.seed, "checks": passed,
                           "answer": answer.strip()[:200], "expected": expected}), flush=True)
         return all(passed.values())
     finally:
+        if args.outage:
+            httpx.AsyncClient.send = send
         if engine.ours_running():
             await engine.stop()
         run_mode.desktop_state(False)
@@ -275,8 +315,13 @@ def main():
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch", "refresh", "unstable", "natural", "busy", "stalled", "race"), default="lookup")
+    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch", "refresh", "unstable", "natural", "busy", "stalled", "race", "revoke"), default="lookup")
+    parser.add_argument("--outage", action="store_true", help="Simulate cloud 503 errors during prewrite review")
     args = parser.parse_args()
+    if args.case == "revoke" and not args.outage:
+        parser.error("--case revoke requires --outage")
+    if args.outage and (args.provider != "underkeel" or args.case not in ("handoff", "busy", "race", "refresh", "revoke")):
+        parser.error("--outage requires Underkeel and a supported handoff case")
     if args.solo and args.case != "natural":
         parser.error("--solo requires --case natural")
     if args.case in ("locked", "busy", "stalled", "race") and sys.platform != "win32":

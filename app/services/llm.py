@@ -1791,6 +1791,7 @@ class LLMService:
         group_id: Optional[str] = None,
         meta: Optional[Dict[str, Any]] = None,
         _backup_check: bool = False,
+        _export_guard=None,
         _draft_recovery: bool = False,
         _draft_guard=None,
     ) -> Dict[str, Any]:
@@ -1838,13 +1839,19 @@ class LLMService:
             if task not in ("browser_step", "browser_draft_check") or tools or not endpoint_override:
                 raise RuntimeError("Invalid recovery request for a browser draft.")
             _draft_guard(info)
+        if _export_guard and not _backup_check:
+            raise RuntimeError("An export guard requires a backup check.")
         if _backup_check:
             if task != "work_check" or tools or not endpoint_override:
                 raise RuntimeError("Only an independent tool-free check may use the backup.")
             verification_backup.require_current(info)
+            if _export_guard:
+                _export_guard(info)
         info, engine_start = await self._ensure_local_or_route(info)
         if _backup_check:
             verification_backup.require_current(info)
+            if _export_guard:
+                _export_guard(info)
         if _draft_guard:
             _draft_guard(info)
         eligible_task = task == "work_check" or (_draft_recovery and task in ("browser_step", "browser_draft_check"))
@@ -1891,6 +1898,8 @@ class LLMService:
                             _draft_guard(info)
                         if _backup_check:
                             verification_backup.require_current(info)
+                            if _export_guard:
+                                _export_guard(info)
                         res = await _watched(client.post(url, json=payload, headers=headers), info)
                     run_obs.response_received(res)
                     if res.status_code in RETRYABLE_STATUS and attempt < MAX_ATTEMPTS and not is_specialist:

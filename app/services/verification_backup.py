@@ -149,6 +149,24 @@ class WorkerRecovery:
         self.endpoint = self.candidate
         return True
 
+    async def review_export(self, complete, **kwargs):
+        """A prewrite decision needs worker continuation, not just verification backup."""
+        if kwargs.get("task") != "work_check" or kwargs.get("tools") or kwargs.get("endpoint_override"):
+            raise ValueError("Expected a tool-free export review.")
+        if not self.endpoint:
+            try:
+                return await complete(**kwargs)
+            except Unavailable as failure:
+                if not self.activate(failure):
+                    raise
+        self.guard(self.endpoint)
+        reply = await complete(**kwargs, endpoint_override=self.endpoint, _backup_check=True,
+                               _export_guard=self.guard)
+        self.guard(self.endpoint)
+        if (reply.get("_provider"), reply.get("_model")) != (self.endpoint["provider"], self.endpoint["model"]):
+            raise RecoveryDisabled("The selected backup did not review this export.")
+        return reply
+
     async def _decision(self, service, **kwargs):
         # Close in the caller's context even on revocation or a terminal error.
         async with aclosing(service.deliberate_stream(**kwargs)) as events:

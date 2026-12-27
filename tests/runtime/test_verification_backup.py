@@ -86,6 +86,57 @@ class Backup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, ["api.fireworks.ai"]*3 + ["127.0.0.1"])
         self.assertEqual(settings.llm_provider, "fireworks")
 
+    async def test_export_requires_worker_permission_and_matching_primary(self):
+        for mode, model in (("off", "test-primary"), ("local", "test-primary"), ("continue_local", "different")):
+            self.assertTrue(backup.configure(mode)["success"])
+            recovery = backup.WorkerRecovery()
+            async def unavailable(**kw):
+                self.assertNotIn("endpoint_override", kw)
+                raise backup.Unavailable(dict(provider="fireworks", model=model), "offline")
+            with self.assertRaises(backup.Unavailable):
+                await recovery.review_export(unavailable, task="work_check")
+            self.assertIsNone(recovery.endpoint)
+
+    async def test_export_rejects_wrong_backup_and_revocation(self):
+        for revoke in (False, True):
+            self.assertTrue(backup.configure("continue_local")["success"])
+            recovery = backup.WorkerRecovery()
+            async def complete(**kw):
+                if "endpoint_override" not in kw:
+                    raise backup.Unavailable(llm_service.get_endpoint_info(), "offline")
+                self.assertTrue(kw["_backup_check"])
+                if revoke:
+                    backup.configure("local")
+                return {"content": "YES", "_model": self.saved["model"] if revoke else "wrong", "_provider":"local"}
+            with self.assertRaises(backup.RecoveryDisabled):
+                await recovery.review_export(complete, task="work_check")
+
+    async def test_export_cannot_turn_a_negative_decision_into_an_outage(self):
+        self.assertTrue(backup.configure("continue_local")["success"])
+        recovery = backup.WorkerRecovery()
+        async def reject(**kw):
+            self.assertNotIn("endpoint_override", kw)
+            return {"content": "NO"}
+        self.assertEqual(await recovery.review_export(reject, task="work_check"), {"content": "NO"})
+        self.assertIsNone(recovery.endpoint)
+        with self.assertRaises(ValueError):
+            await recovery.review_export(reject, task="work_check", tools=[{}])
+
+    async def test_export_downgrade_during_startup_blocks_local_request(self):
+        self.assertTrue(backup.configure("continue_local")["success"])
+        recovery = backup.WorkerRecovery()
+        self.assertTrue(recovery.activate(backup.Unavailable(llm_service.get_endpoint_info(), "offline")))
+
+        async def start(info):
+            self.assertTrue(backup.configure("local")["success"])
+            return info, None
+
+        with patch.object(llm_service, "_ensure_local_or_route", start), patch.object(httpx.AsyncClient, "send") as send:
+            with self.assertRaises(backup.RecoveryDisabled):
+                await recovery.review_export(llm_service.chat_completion, task="work_check", think=False,
+                                             messages=[{"role":"user","content":"Confirm the export."}])
+            send.assert_not_called()
+
     async def test_quota_on_final_attempt(self):
         backup.configure("local")
         self.assertFalse((await self.check(code=429))["done"])

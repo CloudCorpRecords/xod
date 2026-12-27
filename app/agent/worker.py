@@ -1345,7 +1345,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             calls = readbacks.calls(step)
         elif export:
             if export.sources and not export.body and not export.error:
-                await export.prepare(query, llm_service.chat_completion)
+                from functools import partial
+                was_local = bool(recovery.endpoint)
+                await export.prepare(query, partial(recovery.review_export, llm_service.chat_completion))
+                if recovery.endpoint and not was_local and not export.error:
+                    yield {"type": "status", "content": f"Cloud unavailable. Continuing locally with {recovery.endpoint['model']}."}
                 if run:
                     run.check()
             if export.error or export.verified:
@@ -1504,7 +1508,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 arguments, error = parse_tool_arguments(fn.get("arguments") or "{}")
                 name = fn.get("name")
                 fingerprint = _fp(name, arguments or {})
-                if name == "team_delegate" or (not error and fingerprint in previous):
+                # A deterministic export rechecks its inputs after review. The
+                # model cannot issue these calls or specify a different path.
+                recheck = (export and not error and name == "computer_read_file"
+                           and set(arguments or {}) == {"filepath"} and arguments["filepath"] in export.inputs)
+                if name == "team_delegate" or (not error and fingerprint in previous and not recheck):
                     stopped = "Local recovery stopped before repeating or delegating an action. Check the existing results."
                     break
                 previous.add(fingerprint)
@@ -1647,13 +1655,24 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             if name not in allowed:
                 res: Any = {"success": False, "error": f"{name} isn't a tool here. Use one of: {', '.join(sorted(allowed))}."}
             else:
-                yield {"type": "tool_call", "name": name, "args": args, "id": cid}
+                announced = False
                 try:
+                    if recovery.endpoint:
+                        recovery.guard(recovery.endpoint)
+                    announced = True
+                    yield {"type": "tool_call", "name": name, "args": args, "id": cid}
                     if recovery.endpoint:
                         recovery.guard(recovery.endpoint)
                     res = refused(name, args) or await run_obs.execute_tool(name, args, cid, execute_tool)
                 except RecoveryDisabled as e:
-                    yield {"type": "error", "content": str(e)}
+                    if announced:
+                        yield {"type": "tool_result", "name": name, "id": cid, "summary": str(e),
+                               "data": {"success": False, "error": str(e)}}
+                    note = str(e)
+                    if export:
+                        note += (f" I saved {export.output} but did not finish verification."
+                                 if export.written else " No output written.")
+                    yield {"type": "content", "content": note}
                     yield {"type": "done"}
                     return
                 except Exception as e:
