@@ -5647,6 +5647,8 @@ class BrowserSandboxService:
         page_offset = 0
         last_page_key = None
         page_traps: Dict[str, Dict[str, Any]] = {}     # instructions for AI found hidden in pages (sentinel.page_orders)
+        batch = None
+        batch_stop = "I couldn't verify the same draft and field values. I stopped without submitting."
         queued: List[Dict[str, Any]] = []      # chained actions still to do on this page
         queued_url = ""
         look_next = False
@@ -5896,6 +5898,7 @@ class BrowserSandboxService:
                 {"role": "user", "content": user_content},
             ]
             choices = None
+            proposal = None
             observed_page = self.active_tab_id, self.current_url
             mail_step = mail_phase
             if mail_step:
@@ -5947,6 +5950,20 @@ class BrowserSandboxService:
                     choices = None
                 if choices:
                     messages = [{"role": "user", "content": selection_note + choices[0]}]
+            if batch:
+                if (not choices or choices[1] != batch.pending or plan or self.pending_submit
+                        or self._mission_steers or mission_record["steers"]):
+                    return await finish("needs_input", batch_stop)
+                plan = batch.pending[0].copy()
+            elif (compact_local and choices and len(choices[1]) > 1 and not draft_turn and not recovery.endpoint
+                  and not queued and not done_gated and not mission_record["steers"] and not self.pending_submit):
+                proposal = browser_draft.DraftBatch.propose(
+                    self, goal, elements, await self._page_text_snapshot(), choices[1])
+                if proposal:
+                    # Keep the compact planner's familiar numbered menu. A single
+                    # option describes every entry, including its evidence label.
+                    prompt = browser_choices.grouped_prompt(choices)
+                    messages = [{"role": "user", "content": selection_note + prompt}]
             if recovery.endpoint and (not choices or plan):
                 return await finish("needs_input", "I could not verify a safe next entry for this draft. Nothing was submitted.")
             if draft_turn and not choices:
@@ -5990,6 +6007,10 @@ class BrowserSandboxService:
                     engine_notice.reset(notice)
                 plan = (browser_choices.decode(llm_reply.get("content"), choices[1])
                         if choices else parse_llm_json(llm_reply.get("content", "")))
+                if proposal:
+                    if plan != proposal.pending[0]:
+                        return await finish("needs_input", "I couldn't confirm all draft entries. I left them blank.")
+                    batch = proposal
                 retry_menu = bool(choices and not plan and not llm_failures
                                   and str(llm_reply.get("content", "")).strip() not in ("0", "0."))
                 step_example = llm_reply.get("_example_id", "")
@@ -6308,6 +6329,9 @@ class BrowserSandboxService:
                 if (not verified or index not in verified[2] or (recovery.endpoint and
                         (self._mission_steers or self.pending_submit or verification_backup.worker_endpoint(draft=True) != recovery.endpoint))):
                     return await finish("needs_input", draft_stop)
+            if batch and (plan != batch.pending[0] or not await batch.valid(self, goal)
+                          or self.pending_submit or self._mission_steers or mission_record["steers"]):
+                return await finish("needs_input", batch_stop)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
                 if action == "click":
@@ -6527,6 +6551,16 @@ class BrowserSandboxService:
                             receipt = checkpoint
                 if recovered_step:
                     _audited["recovered"] = True
+
+            if batch:
+                if not ok or landing_kind != "read-back":
+                    return await finish("needs_input", batch_stop)
+                batch.advance()
+                if not batch.pending:
+                    if not await batch.valid(self, goal):
+                        return await finish("needs_input", batch_stop)
+                    mission_record["batched_fields"] = len(batch.written)
+                    batch = None
 
             # Tell the model what its action actually did, so it doesn't repeat things that worked.
             if action == "extract":

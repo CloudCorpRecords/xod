@@ -216,9 +216,21 @@ async def run():
     follow = "--follow" in sys.argv
     repair = []
     selections = []
+    batch_calls = []
+    check_batch = "--batch" in sys.argv
+    if check_batch and not LIVE:
+        llm.llm_service.get_endpoint_info = lambda: {"provider":"underkeel","model":"llama3.2:1b"}
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
+        if check_batch and kwargs.get("task") == "browser_step":
+            if sb.current_url.endswith("/draft"):
+                batch_calls.append("1. Fill " in str(messages) and " and Fill " in str(messages) and "2. Fill " not in str(messages))
+                print("Grouped decision", batch_calls, flush=True)
+                if "--reject-batch" in sys.argv:
+                    return {"content": "0"}
+            if not LIVE and "Answer with one digit:" in str(messages):
+                return {"content": "1"}
         if follow:
             from app.services.user_memory import EXTRACT_PROMPT
             if any(m.get("content") == EXTRACT_PROMPT for m in messages):
@@ -384,6 +396,14 @@ async def run():
                         extra_tabs.append(extra["id"])
                     return result
                 sb.interact_by_index = concurrent_tab
+            if "--edit-batch" in sys.argv:
+                interact = sb.interact_by_index
+                async def changed_field(*args, **kwargs):
+                    result = await interact(*args, **kwargs)
+                    if kwargs.get("action") == "type" and sb.current_url.endswith("/draft"):
+                        await sb.evaluate_js("document.querySelector('#total').value='123'")
+                    return result
+                sb.interact_by_index = changed_field
             sb.navigate = fixture
             researcher.execute_tool = scoped
             query = f"Open {base}/ in the browser. {goal} Save the filled fields as {output.name}."
@@ -488,6 +508,17 @@ async def run():
                     assert Inbox.hits.count("/draft") == 1 and sb.active_tab_id not in extra_tabs
                     assert sb.current_url == base + "/draft"
                     print("PASS one delayed survey opened, unrelated tab left alone")
+            if check_batch:
+                assert batch_calls == [True], batch_calls
+                if "--edit-batch" in sys.argv or "--reject-batch" in sys.argv:
+                    assert outcome == "needs_input" and not calls and not output.exists()
+                    assert not any(p.startswith("/sent") for p in Inbox.hits)
+                    expected = [CODE, "123"] if "--edit-batch" in sys.argv else ["", ""]
+                    assert (await sb.evaluate_js("[document.querySelector('#ref').value, document.querySelector('#total').value]"))["result"] == expected
+                    print("PASS stopped batch and preserved live fields")
+                    return
+                assert rec.get("batched_fields") == 2, rec.get("final_answer")
+                print("PASS one model decision for two verified draft entries")
             if STOP:
                 assert len(failures) == 3 and not local_calls and not calls and not output.exists()
                 assert rec["status"] == "needs_input" and sb.claimed_tab_id is None

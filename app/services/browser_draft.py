@@ -50,7 +50,7 @@ def forget(tab=None):
         pass
 
 
-def fingerprint(sb, goal, elements, text, targets, *, complete=False):
+def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=False):
     """Demand the same positive identity, URL, labels, controls and visible text."""
     identity = surface_policy.extract_signed_in_identity(text)
     expected = surface_policy.expected_account_for(sb.current_url, {}, goal)
@@ -88,10 +88,53 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False):
                               "recovered": True, "step_num": len(completed) + 1})
         else:
             empty.append(idx)
-    if bool(empty) == complete or not completed or sorted(targets) != sorted(s["target"] for s in completed):
+    if blank:
+        if targets or complete or completed or not empty:
+            return None
+    elif bool(empty) == complete or not completed or sorted(targets) != sorted(s["target"] for s in completed):
         return None
     data = [sb.browser_mode, sb.active_tab_id, sb.current_url, text, controls, goal]
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest(), completed, empty
+
+
+class DraftBatch:
+    """One explicit model decision, executed one verified field at a time."""
+
+    @classmethod
+    def propose(cls, sb, goal, elements, text, options):
+        if (not 2 <= len(options) <= 9 or not re.search(r"\bdraft\b", goal, re.I)
+                or not re.search(r"\b(?:do not|don['’]t|never) submit\b|\bwithout submitting\b", goal, re.I)
+                or any(o.get("action") != "type" or set(o) != {"action", "index", "text"}
+                       or not re.fullmatch(r"[\w.-]{1,60}", o["text"]) for o in options)):
+            return None
+        snap = fingerprint(sb, goal, elements, text, [], blank=True)
+        if not snap or snap[2] != [o["index"] for o in options]:
+            return None
+        return cls(snap[0], options)
+
+    def __init__(self, digest, options):
+        self.digest = digest
+        self.pending = [o.copy() for o in options]
+        self.written = {}
+        self.started = time.monotonic()
+
+    def advance(self):
+        done = self.pending.pop(0)
+        self.written[done["index"]] = done["text"]
+
+    async def valid(self, sb, goal):
+        fresh = await sb.observe(max_results=70)
+        elements = fresh.get("elements") or []
+        normalized = []
+        for el in elements:
+            if el.get("tag") == "input":
+                if (el.get("value", "") != self.written.get(el.get("index"), "")
+                        or el.get("is_disabled") or el.get("is_in_viewport") is False):
+                    return False
+                el = dict(el, value="")
+            normalized.append(el)
+        snap = fingerprint(sb, goal, normalized, await sb._page_text_snapshot(), [], blank=True)
+        return bool(snap and snap[0] == self.digest and 0 <= time.monotonic() - self.started <= 300)
 
 
 async def completed_fields(sb, goal, steps, *, checkpoint=None):

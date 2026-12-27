@@ -9,6 +9,18 @@ from app.services.browser_choices import menu, decode, small_model, still_curren
 
 
 class Choices(unittest.TestCase):
+    def test_group_preserves_user_numbering_and_each_entry(self):
+        from app.services.browser_choices import grouped_prompt
+        goal = "1. Read the message.\n2. Fill reference, invoice and net total. Leave a draft. Don't submit."
+        elements = [dict(index=i, tag="input", label=label) for i, label in
+                    enumerate(["Reference", "Invoice", "Net total"])]
+        choices = menu(goal, elements, ["Reference: T9944\nInvoice: A9933"], [], draft_total="37.50")
+        prompt = grouped_prompt(choices)
+        self.assertIn(goal, prompt)
+        self.assertEqual(prompt.count("\n2. Fill "), 1)
+        self.assertIn('1. Fill "Reference" with "T9944" and Fill "Invoice" with "A9933" and Fill "Net total" with calculated 37.50', prompt)
+        self.assertTrue(prompt.endswith("Answer with one digit:"))
+
     def test_bounded_scope_and_stale_page(self):
         for model in ("llama3.2:1b", "Qwen3-0.6B-Q8_0", "3B", "llama3.2:3b-instruct"):
             self.assertTrue(small_model(model))

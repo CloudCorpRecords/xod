@@ -120,6 +120,14 @@ def menu(goal, elements, harvested, steps, *, draft_total="", remaining=None):
     return prompt, options
 
 
+def grouped_prompt(choices):
+    """Combine only the trailing menu entries, preserving the user's request."""
+    prompt, options = choices
+    prefix, *lines = prompt.rsplit("\n", len(options) + 1)
+    *rows, suffix = lines
+    return prefix + "\n1. " + " and ".join(row.split(". ", 1)[1] for row in rows) + "\n" + suffix
+
+
 def decode(text, options):
     if not isinstance(text, str):
         return {}

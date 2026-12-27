@@ -33,6 +33,45 @@ class Draft(unittest.IsolatedAsyncioTestCase):
         self.steps = [dict(url=self.sb.current_url, action="type", target=1, verified="read-back",
                            status="success", landing='field read back: "Reference" now = "Z2345"')]
 
+    async def test_batch_revalidates_every_entry(self):
+        self.elements[0]["value"] = ""
+        opts = [dict(action="type", index=1, text="Z2345"), dict(action="type", index=2, text="13.75")]
+        batch = draft.DraftBatch.propose(self.sb, GOAL, self.elements, TEXT, opts)
+        self.assertTrue(await batch.valid(self.sb, GOAL))
+        batch.advance()
+        self.assertFalse(await batch.valid(self.sb, GOAL))
+        self.elements[0]["value"] = "Z2345"
+        self.assertTrue(await batch.valid(self.sb, GOAL))
+        for idx, key, value in ((0, "value", "manual"), (1, "value", "2"), (1, "label", "Other"),
+                                (1, "is_disabled", True), (1, "is_in_viewport", False)):
+            original = self.elements[idx]
+            self.elements[idx] = dict(original, **{key: value})
+            self.assertFalse(await batch.valid(self.sb, GOAL))
+            self.elements[idx] = original
+        self.sb._page_text_snapshot.return_value = TEXT.replace("13.75", "19.75")
+        self.assertFalse(await batch.valid(self.sb, GOAL))
+        self.sb._page_text_snapshot.return_value = TEXT.replace("owner", "other")
+        self.assertFalse(await batch.valid(self.sb, GOAL))
+        self.sb._page_text_snapshot.return_value = TEXT
+        self.sb.active_tab_id = self.sb.claimed_tab_id = "replacement"
+        self.assertFalse(await batch.valid(self.sb, GOAL))
+        self.sb.active_tab_id = self.sb.claimed_tab_id = "target"
+        self.assertTrue(await batch.valid(self.sb, GOAL))
+        batch.started -= 301
+        self.assertFalse(await batch.valid(self.sb, GOAL))
+
+    def test_batch_requires_exact_blank_draft(self):
+        self.elements[0]["value"] = ""
+        opts = [dict(action="type", index=1, text="Z2345"), dict(action="type", index=2, text="13.75")]
+        for options in (opts[:1], opts[::-1], [opts[0], opts[0]], [opts[0], dict(opts[1], press_enter=True)],
+                        [opts[0], dict(opts[1], action="click")]):
+            self.assertIsNone(draft.DraftBatch.propose(self.sb, GOAL, self.elements, TEXT, options))
+        for goal in (GOAL.replace("Don't submit.", "Submit."), GOAL.replace("reference", "details")):
+            self.assertIsNone(draft.DraftBatch.propose(self.sb, goal, self.elements, TEXT, opts))
+        self.assertIsNone(draft.fingerprint(self.sb, GOAL, self.elements, TEXT, []))
+        self.elements[0]["value"] = "prefilled"
+        self.assertIsNone(draft.DraftBatch.propose(self.sb, GOAL, self.elements, TEXT, opts))
+
     async def test_live_checkpoint_for_final_review(self):
         self.assertIsNone(await draft.snapshot(self.sb, GOAL, self.steps, complete=True))
         self.elements[1]["value"] = "13.75"
