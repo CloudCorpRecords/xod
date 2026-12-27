@@ -191,6 +191,15 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
             self.assertIn("value of ext?", prompt)
             self.assertEqual(prompt.count("009"), 1)
             self.assertNotIn("237", prompt)
+            self.assertEqual(checks.call_args.kwargs["max_tokens"], 9)
+            checks.side_effect = [{"content":"UNKNOWN"}, {"content":"9"}, {"content":"009"}]
+            for expected in (False, False, True):
+                retry = await worker.done_check(query, log, "009", retry_lookup=True)
+                self.assertEqual(retry["done"], expected)
+            second = checks.call_args.kwargs["messages"][0]["content"]
+            self.assertNotEqual(prompt, second)
+            self.assertIn("Field: ext", second)
+            self.assertEqual(second.count("009"), 1)
 
     async def test_uses_original_evidence_on_bad_answer_and_bad_check(self):
         workspace = profile / "lookup"

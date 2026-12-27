@@ -18,11 +18,13 @@ from urllib.parse import urlsplit, parse_qs
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 LOCAL = "--underkeel" in sys.argv
 LIVE = LOCAL or "--fireworks" in sys.argv
-CODE = "R" + str(1000 + secrets.randbelow(9000))
+# Replay the failing CPU case from the same-chat test as well as randomized inputs.
+REPLAY = "--replay-lookup" in sys.argv
+CODE = "R3951" if REPLAY else "R" + str(1000 + secrets.randbelow(9000))
 RECOVER = "--recover" in sys.argv
 EXPORT = "--export" in sys.argv
 EXPENSES = RECOVER or EXPORT or "--expenses" in sys.argv
-FARE = 100 + secrets.randbelow(800)
+FARE = 531 if REPLAY else 100 + secrets.randbelow(800)
 TOTAL = f"{FARE + 4}.75"
 if LOCAL:
     if "--fireworks" in sys.argv:
@@ -112,6 +114,7 @@ async def run():
 
     follow = "--follow" in sys.argv
     memory_calls = []
+    checks = []
     async def brain(messages, **kwargs):
         if follow:
             from app.services.user_memory import EXTRACT_PROMPT
@@ -123,6 +126,11 @@ async def run():
             leaked.append(True)
         if LIVE:
             print(kwargs.get("task"), sb.current_url, "prompt chars", len(str(messages)), flush=True)
+            if follow and kwargs.get("task") == "work_check":
+                checks.append(str(messages))
+                if "--reject-first" in sys.argv and len(checks) == 1:
+                    print("Injected UNKNOWN for the first check")
+                    return {"content":"UNKNOWN"}
             result = await original(messages=messages, **kwargs)
             if LOCAL:
                 assert result["_provider"] == "underkeel"
@@ -233,7 +241,7 @@ async def run():
                 assert LIVE and output.suffix == ".csv" and outcome == "completed"
                 assert not memory_calls and not any(e["type"] == "memory_pending" for e in events)
                 sid, = [e["session_id"] for e in events if e["type"] == "session_info"]
-                expected = secrets.choice(["Hazel", "Jules", "Imani", "Leo"])
+                expected = "Leo" if REPLAY else secrets.choice(["Hazel", "Jules", "Imani", "Leo"])
                 team.save(enabled=True, same_model_workers=True, max_parallel=3)
                 (folder / "claims.tsv").write_text("Reference code\tTeam\n" + "".join(
                     f"{CODE if i == 318 else 'D'+str(i)}\tT{i}\n" for i in range(700)))
@@ -263,6 +271,9 @@ async def run():
                 assert sorted(reads) == sorted(names) and result_text == expected
                 assert any(e["type"] == "swarm_plan" for e in turns)
                 assert "DECOY" not in reply.text and not memory_calls and not leaked
+                assert checks and all(TOTAL not in check for check in checks)
+                if "--reject-first" in sys.argv:
+                    assert LOCAL and len(checks) == 2 and checks[0] != checks[1]
                 print("PASS same-chat three-file lookup, no memory extraction, seconds",
                       round(asyncio.get_running_loop().time() - start, 3))
         elif RECOVER:
