@@ -178,6 +178,10 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     from app.agent import crash_report, reconciliation
     if reconciliation.plan(q) or reconciliation.question(q) or crash_report.question(q):
         return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
+    from app.agent import record_lookup
+    record = record_lookup.plan(q)
+    if record:
+        return {"goal": q, "kind": "computer", "record_lookup": record}
     from app.agent.tabular_evidence import lookup_question
     lookup = lookup_question(q)
     if lookup:
@@ -1131,6 +1135,12 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     goal = run.state["goal"] if run else decision["goal"]
     kind = run.state["kind"] if run else decision.get("kind") or "computer"
     started = time.time()
+
+    if decision.get("record_lookup") and not run:
+        from app.agent import record_lookup
+        async for event in record_lookup.stream(decision["record_lookup"], decision.get("workspace"), execute_tool):
+            yield event
+        return
 
     # Ready first: what's here, and can this model do it at all? (Reading the web only needs the model check.)
     if kind == "computer":

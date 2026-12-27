@@ -1,0 +1,82 @@
+"""A scoped chat question about one identifier in a named workspace table."""
+import asyncio
+from pathlib import Path
+import re
+
+from app.agent.tabular_evidence import JointReads
+from app.services.file_fields import FieldVerificationError
+
+
+def plan(text):
+    if len(text) > 700:
+        return None
+    match = re.fullmatch(
+        r"(?:what(?: is|['’]s)|(?:can you |could you |please )?(?:look up|get|check|tell me|find)) "
+        r"(?:the )?((?:[^\W_]{1,32}[ _-]){0,5}(?:id|identifier|code|number|reference|sku)) "
+        r"(?:for|where) (.+?) (?:in|from|using) ([\w-][\w.-]*\.(?:csv|tsv|json))[.?!]?",
+        text.strip(), re.I)
+    if not match:
+        return None
+    field, condition, name = match.groups()
+    if (re.search(r"\b(?:not|or|except|instead|without|ignore|send|write|delete|upload|run|edit)\b",
+                  field + " " + condition, re.I) or re.search(r"\band\b", field, re.I)
+            or re.search(r"\.(?:csv|tsv|json)\b", condition, re.I)):
+        return None
+    # Turn a bare reference into equality, keeping additional explicit filters.
+    first, *remaining = re.split(r"\s+and\s+", condition, maxsplit=1, flags=re.I)
+    implicit = re.fullmatch(r"([\w -]{1,64}?)\s+#?([\w.-]{1,128})", first)
+    if implicit and re.search(r"\d", implicit[2]) and not re.search(r"\bis\b", implicit[1], re.I):
+        condition = " and ".join([f"{implicit[1]}={implicit[2]}", *remaining])
+    return name, f"Read {name} and return the exact {field} where {condition}."
+
+
+async def stream(lookup, workspace, execute):
+    from app.agent.record_export import transient_read
+    from app.services.file_fields import identifier_evidence
+    name, task = lookup
+    root = Path(workspace) if workspace else None
+    try:
+        if (not root or not root.is_absolute() or not root.is_dir()
+                or (root / name).resolve().parent != root.resolve() or (root / name).is_symlink()):
+            raise FieldVerificationError("Select the folder containing the original table and try again.")
+        source = (root / name).resolve()
+
+        async def scoped(tool, arguments):
+            result = await execute(tool, arguments)
+            if isinstance(result, dict) and result.get("success"):
+                if (result.get("refused") or result.get("error") or not result.get("filepath")
+                        or Path(result["filepath"]) != source):
+                    return {"success": False, "error": "Unable to verify this file."}
+            return result
+
+        batch = JointReads(task, [name], scoped)
+        args = {"filepath": name}
+        for attempt in range(3):
+            if attempt:
+                await asyncio.sleep(.25 * attempt)
+            call = {"name": "computer_read_file", "id": f"record_{attempt}"}
+            yield {"type": "tool_call", **call, "args": args}
+            result = await batch.read(call["name"], args)
+            ok = (isinstance(result, dict) and result.get("success") and not result.get("error")
+                  and name in batch.sources)
+            summary = f"Read {name} for local matching." if ok else f"Could not read {name}."
+            yield {"type": "tool_result", **call, "summary": summary,
+                   "data": {"success": bool(ok), "summary": summary}}
+            if ok or not transient_read(result):
+                break
+        if not ok:
+            raise FieldVerificationError(batch.failure or f"I couldn't verify a complete read of {name}.")
+        yield {"type": "status", "content": "Checking the matching record…"}
+        evidence = identifier_evidence(task, name, batch.sources.pop(name))
+        if not evidence:
+            raise FieldVerificationError("Please specify the identifier and the exact matching fields.")
+        # A single literal value already proved by an exact match requires no inference.
+        answer = f"**{evidence[0]}**\n\nSource: {name}"
+    except FieldVerificationError as exc:
+        answer = str(exc)
+        if answer.startswith("Multiple records"):
+            answer += ". Repeat the question with another column and its exact value to narrow it down."
+    except OSError:
+        answer = "I couldn't access the selected workspace."
+    yield {"type": "content", "content": answer}
+    yield {"type": "done"}

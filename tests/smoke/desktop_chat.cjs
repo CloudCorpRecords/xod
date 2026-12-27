@@ -8,13 +8,14 @@ async function inbox(page, input, sent) {
   const lines = require("node:readline").createInterface({input:process.stdin});
   let turn = 0;
   const chat = page.locator("#chatMessages");
+  let restore = "answers.csv";
   for await (const line of lines) {
-    const {prompt, session, expected} = JSON.parse(line);
+    const {prompt, session, expected, restore: target} = JSON.parse(line);
     if (turn === 1) {
       await page.reload();
       await page.locator('[data-kind="chat"]:visible').first().click({timeout:15000});
-      await chat.getByText("answers.csv", {exact:false}).first().waitFor({timeout:15000});
-      console.error("Reopened saved export");
+      await chat.getByText(restore, {exact:false}).first().waitFor({timeout:15000});
+      console.error("Reopened saved chat");
     }
     await input.fill(prompt);
     const [response] = await Promise.all([
@@ -34,6 +35,7 @@ async function inbox(page, input, sent) {
       console.error("Visible chat", (await chat.innerText()).slice(-600));
       throw e;
     }
+    if (turn === 1) restore = target || restore;
     console.log("TURN "+JSON.stringify(stream));
   }
 }

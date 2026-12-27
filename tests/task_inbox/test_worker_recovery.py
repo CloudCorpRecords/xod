@@ -85,6 +85,53 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
                 reads = [f for f in worker["result"]["failures"] if f["tool"] == "computer_read_file"]
                 self.assertEqual(len(reads), attempts - int(success))
 
+    def test_chat_lookup_is_one_read_only_question(self):
+        from app.agent import record_lookup
+        self.assertEqual(record_lookup.plan("What's the tracking number for order #0042 AND team is west in jobs.csv?"),
+                         ("jobs.csv", "Read jobs.csv and return the exact tracking number where order=0042 and team is west."))
+        for question in ("Get ID for order 42 in ../jobs.csv", "Get ID for order 42 in /jobs.json",
+                         "Get ID for order 42 in jobs.csv and mail.tsv", "Get ID for order 42 in jobs.csv and email it",
+                         "Find ID for order 42 or 43 in jobs.csv", "Delete ID for order 42 in jobs.csv",
+                         "Find ID and SKU for order 42 in jobs.csv"):
+            self.assertIsNone(record_lookup.plan(question), question)
+
+    async def test_chat_record_scope_and_denials(self):
+        from app.agent import record_lookup
+        from app.services.llm import llm_service
+        from unittest.mock import AsyncMock
+        folder = Path(self.tmp.name).resolve()
+        plan = record_lookup.plan("Find ID for order 42 in jobs.csv")
+        good = {"success": True, "filepath": str(folder / "jobs.csv"), "content": "order,id\n42,PRIVATE"}
+        with patch.object(llm_service, "chat_completion", AsyncMock()) as model:
+            for change in ({"needs_approval": True}, {"refused": True}, {"is_truncated": True},
+                           {"filepath": str(folder.parent / "jobs.csv")}, {"embedded_instructions": True},
+                           {"sliced_range": "1-2"}, {"error": "unavailable"}):
+                read = AsyncMock(return_value=dict(good, **change))
+                events = [e async for e in record_lookup.stream(plan, str(folder), read)]
+                self.assertNotIn("PRIVATE", str(events))
+                self.assertEqual(read.await_count, 1)
+            read = AsyncMock()
+            events = [e async for e in record_lookup.stream(plan, None, read)]
+            self.assertIn("Select the folder", str(events))
+            read.assert_not_awaited()
+            model.assert_not_awaited()
+
+    async def test_chat_record_retries_busy_and_redacts(self):
+        from app.agent import record_lookup
+        from app.services.llm import llm_service
+        from unittest.mock import AsyncMock
+        folder = Path(self.tmp.name).resolve()
+        plan = record_lookup.plan("Find ID for order 42 in jobs.csv")
+        read = AsyncMock(side_effect=[{"success": False, "error": "busy", "transient_read": True},
+            {"success": True, "filepath": str(folder / "jobs.csv"), "content": "order,id\n042,PRIVATE\n42,AB37"}])
+        with patch.object(llm_service, "chat_completion", AsyncMock(return_value={"content": '{"answer":"AB37"}'})) as model:
+            events = [e async for e in record_lookup.stream(plan, str(folder), read)]
+            self.assertEqual(read.await_count, 2)
+            model.assert_not_awaited()
+            self.assertIn("AB37", str(events))
+            self.assertNotIn("PRIVATE", str(events) + str(model.await_args))
+            self.assertEqual(len({e["id"] for e in events if e["type"] == "tool_call"}), 2)
+
     def test_record_lookup_preserves_literal_keys(self):
         from app.services.file_fields import identifier_evidence
         path = "/work/cases.csv"
