@@ -230,14 +230,17 @@ async def _answer_file(brief: str, path: str, data: Dict[str, Any]) -> str:
 async def _default_agent(brief: str, worker_id: str):
     # Route on the job, not the boilerplate (which always mentions the web).
     task = _task_from_brief(brief)
+    from app.services.task_queue import task_queue
+    parent = get((get(worker_id) or {}).get("parent_id")) or {}
+    owner = parent.get("parent_id") if parent.get("role") == "coordinator" else None
+    original = task_queue.get(owner) if owner else None
+    folder = await task_queue.workspace_for(owner) if original else None
+    scope = {"active_workspace_path": folder} if folder else {}
     if _local_read(task):
         from app.agent import worker
         from app.agent.tools import execute_tool
-        from app.services.task_queue import task_queue
         path = _single_source(task)
         if path:
-            parent = get((get(worker_id) or {}).get("parent_id")) or {}
-            original = task_queue.get(parent["parent_id"]) if parent.get("role") == "coordinator" else None
             if original and _requested_source(original["request"], path):
                 args = {"filepath": path}
                 from app.agent.record_export import transient_read
@@ -250,7 +253,7 @@ async def _default_agent(brief: str, worker_id: str):
                         yield {"type": "status", "content": "Reading the requested file"}
                     call_id = f"{worker_id}-{attempt}" if attempt else worker_id
                     yield {"type": "tool_call", "name": "computer_read_file", "args": args, "id": call_id}
-                    data = await execute_tool("computer_read_file", args)
+                    data = await execute_tool("computer_read_file", args, **scope)
                     yield {"type": "tool_result", "name": "computer_read_file", "id": call_id, "data": data}
                     if not transient_read(data):
                         break
@@ -276,11 +279,15 @@ async def _default_agent(brief: str, worker_id: str):
                     yield {"type": "content", "content": answer}
                     return
         decision = {"goal": brief, "kind": "computer", "local_file_worker": True}
+        if folder:
+            from functools import partial
+            decision["workspace"] = folder
+            execute_tool = partial(execute_tool, **scope)
         async for ev in worker.stream(brief, [{"role": "user", "content": brief}], decision, execute_tool):
             yield ev
         return
     from app.agent.researcher import AgenticResearcher
-    async for ev in AgenticResearcher().run_research_stream([{"role": "user", "content": brief}]):
+    async for ev in AgenticResearcher().run_research_stream([{"role": "user", "content": brief}], **scope):
         yield ev
 
 

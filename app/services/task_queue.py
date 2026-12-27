@@ -266,6 +266,8 @@ def _init() -> None:
     if "external_ref" not in cols:         # another agent's id for this same task (a later Xod and Tree sync matches on it)
         c.execute("ALTER TABLE tasks ADD COLUMN external_ref TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS tasks_external_ref ON tasks(external_ref)")
+    if "workspace_json" not in cols:
+        c.execute("ALTER TABLE tasks ADD COLUMN workspace_json TEXT")
     if "origin" not in cols:
         c.execute("ALTER TABLE tasks ADD COLUMN origin TEXT DEFAULT 'user'")
     c.commit()
@@ -274,6 +276,7 @@ def _init() -> None:
 
 def _row(r: sqlite3.Row) -> Dict[str, Any]:
     d = dict(r)
+    d.pop("workspace_json", None)
     if "stalled" in d:
         d["stalled"] = bool(d["stalled"])
     d["origin"] = d.get("origin") or "user"
@@ -1679,10 +1682,13 @@ class TaskQueue:
     # ------------------------------------------------------------------ user actions
     def create(self, request: str, title: Optional[str] = None, mode: Optional[str] = None,
                external_ref: Optional[str] = None, origin: str = "user", *,
+               active_workspace_path: Optional[str] = None,
                _link: Optional[Callable[[sqlite3.Connection, str], None]] = None) -> Dict[str, Any]:
         request = (request or "").strip()
         if not request:
             raise ValueError("Tell Xod what to do.")
+        from app.services import task_workspace
+        binding = task_workspace.capture(active_workspace_path)
         task_id = f"task-{uuid.uuid4().hex[:10]}"
         now = time.time()
         title = title or (request if len(request) <= 70 else request[:67].rsplit(" ", 1)[0] + "…")
@@ -1691,11 +1697,11 @@ class TaskQueue:
             with c:
                 c.execute(
                     "INSERT INTO tasks (id, created_at, updated_at, title, request, status, next_action, history, last_progress_at, mode, "
-                    "external_ref, origin) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "external_ref, origin, workspace_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (task_id, now, now, title, request, "queued", json.dumps({"type": "start"}),
                      json.dumps([{"at": now, "text": "Acknowledged; added to your tasks" if mode == "stepwise" else "Added to your tasks",
                                   "kind": "ack" if mode == "stepwise" else None}]), now, mode, (external_ref or "").strip()[:200] or None,
-                     origin or "user"),
+                     origin or "user", binding),
                 )
                 # Mission ownership must become durable in the same transaction
                 # as the task, before this or another process can run it.
@@ -2432,6 +2438,17 @@ class TaskQueue:
         request as the person's message, the framing as system context."""
         return self._task_framing() + (task.get("request") or "")
 
+    async def workspace_for(self, task_id: str) -> Optional[str]:
+        from app.services import task_workspace
+        c = _conn()
+        try:
+            row = c.execute("SELECT workspace_json FROM tasks WHERE id=?", (task_id,)).fetchone()
+        finally:
+            c.close()
+        if row is None:
+            raise ValueError("Task no longer exists.")
+        return await asyncio.to_thread(task_workspace.restore, row[0]) if row[0] is not None else None
+
     async def _stream(self, task_id: str, message: str, steps: int, system_extra: str = ""):
         """Runs the agent for one stretch of a task; returns (report_text, steps, decisive_payloads).
         Raises whatever the stream raises; the caller finishes the task as crashed.
@@ -2445,6 +2462,9 @@ class TaskQueue:
         held_approval: Optional[Dict[str, Any]] = None
         researcher = AgenticResearcher()
         stream_kwargs: Dict[str, Any] = {}
+        folder = await self.workspace_for(task_id)
+        if folder:
+            stream_kwargs["active_workspace_path"] = folder
         if system_extra:
             # Pass the framing only to researcher implementations whose
             # signature takes it; simpler implementations (older builds,

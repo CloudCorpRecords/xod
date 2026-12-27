@@ -8739,6 +8739,7 @@ function copyAllEventLogs() {
 // ACTIVE CONTROLLED WORKSPACE & FOLDER SCOPE
 // ==============================================================
 
+window.xodWorkFolder = () => activeWorkingScope?.path || null;
 let activeWorkingScope = null; // { name, path, type, slug, icon, color, total_folders, total_files }
 
 async function initActiveWorkingScope() {

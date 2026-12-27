@@ -511,6 +511,7 @@ async def secrets_list():
 # Task inbox: jobs that run in the background (see services/task_queue.py)
 # --------------------------------------------------------------
 class NewTaskRequest(BaseModel):
+    active_workspace_path: Optional[str] = None
     request: str
     external_ref: Optional[str] = None     # another agent's id for this task, kept for matching (a later Xod-Tree sync)
     origin: Optional[str] = None          # "user" for real work; scratch/test/proving for Playground jobs
@@ -563,7 +564,7 @@ async def create_task(req: NewTaskRequest):
         from app.services.orchestrator import requests_fleet
         origin = req.origin or "user"
         mode = "stepwise" if origin == "user" and requests_fleet(req.request) else None
-        return {"success": True, "task": task_queue.create(req.request, origin=origin, mode=mode)}
+        return {"success": True, "task": task_queue.create(req.request, origin=origin, mode=mode, active_workspace_path=req.active_workspace_path)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -580,7 +581,7 @@ async def orchestrator_submit(req: NewTaskRequest):
     the task id and the scope, before anything has run."""
     from app.services import orchestrator
     try:
-        return {"success": True, "ack": orchestrator.submit(req.request, external_ref=req.external_ref)}
+        return {"success": True, "ack": orchestrator.submit(req.request, external_ref=req.external_ref, active_workspace_path=req.active_workspace_path)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -777,6 +778,7 @@ async def show_task_page(task_id: str):
 # Missions: the parent orchestrator (see services/missions.py)
 # --------------------------------------------------------------
 class NewMissionRequest(BaseModel):
+    active_workspace_path: Optional[str] = None
     goal: str
     continue_on_failure: bool = False
     origin: Optional[str] = None          # "user" for real work; scratch/test/proving for Playground jobs
@@ -786,7 +788,7 @@ class NewMissionRequest(BaseModel):
 async def create_mission(req: NewMissionRequest):
     from app.services import missions
     try:
-        return {"success": True, "mission": missions.create_mission(req.goal, req.continue_on_failure, origin=req.origin or "user")}
+        return {"success": True, "mission": missions.create_mission(req.goal, req.continue_on_failure, origin=req.origin or "user", active_workspace_path=req.active_workspace_path)}
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -1697,6 +1697,8 @@ def _conn() -> sqlite3.Connection:
     # added for projects, so proving-run missions can be filtered out of
     # the Work feed into the Playground. Display-only; nothing is deleted.
     mcols = [r[1] for r in c.execute("PRAGMA table_info(missions)").fetchall()]
+    if "workspace_json" not in mcols:
+        c.execute("ALTER TABLE missions ADD COLUMN workspace_json TEXT")
     if "origin" not in mcols:
         c.execute("ALTER TABLE missions ADD COLUMN origin TEXT DEFAULT 'user'")
     c.commit()
@@ -1715,6 +1717,7 @@ def is_scratch_mission(goal: str = "", origin: str = "") -> bool:
 
 def _mission_row(r: sqlite3.Row) -> Dict[str, Any]:
     d = dict(r)
+    d.pop("workspace_json", None)
     d["continue_on_failure"] = bool(d.get("continue_on_failure"))
     d["origin"] = d.get("origin") or "user"
     d["scratch"] = is_scratch_mission(d.get("goal") or "", d["origin"])
@@ -3609,6 +3612,9 @@ class MissionRunner:
                  sub["id"], mission_id, sub.get("task_id"), mission_id))
             if changed.rowcount != 1:
                 raise _DispatchLost()
+            # Copy the original identity, never rebind a replaced directory on retries.
+            c.execute("UPDATE tasks SET workspace_json=(SELECT workspace_json FROM missions WHERE id=?) "
+                      "WHERE id=?", (mission_id, task_id))
 
         task = queue.create(request, **options, _link=link)
         _emit_subtask_change(sub["id"], {**sub, "task_id": task["id"]}, fields)
@@ -4209,15 +4215,18 @@ def build_report(mission: Dict[str, Any]) -> Dict[str, Any]:
 runner = MissionRunner()
 
 
-def create_mission(goal: str, continue_on_failure: bool = False, origin: str = "user") -> Dict[str, Any]:
+def create_mission(goal: str, continue_on_failure: bool = False, origin: str = "user",
+                   active_workspace_path: Optional[str] = None) -> Dict[str, Any]:
+    from app.services import task_workspace
+    binding = task_workspace.capture(active_workspace_path)
     goal = (goal or "").strip()
     if not goal:
         raise ValueError("Tell Xod the goal first.")
     mid = f"mission-{uuid.uuid4().hex[:10]}"
     now = time.time()
     c = _conn()
-    c.execute("INSERT INTO missions (id, goal, state, continue_on_failure, created_at, updated_at, origin) "
-              "VALUES (?,?,?,?,?,?,?)", (mid, goal, "planning", 1 if continue_on_failure else 0, now, now, origin or "user"))
+    c.execute("INSERT INTO missions (id, goal, state, continue_on_failure, created_at, updated_at, origin, workspace_json) "
+              "VALUES (?,?,?,?,?,?,?,?)", (mid, goal, "planning", 1 if continue_on_failure else 0, now, now, origin or "user", binding))
     c.commit()
     c.close()
     from app.services import event_log

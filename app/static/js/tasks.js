@@ -394,9 +394,9 @@
     $("taskShotViewer").classList.remove("hidden");
   };
 
-  async function createTask(text) {
+  async function createTask(text, folder = window.xodWorkFolder?.() ?? null) {
     // Orchestrated: the ack (task id + scope) comes back before anything runs.
-    const res = await api("/api/orchestrator/tasks", { method: "POST", body: JSON.stringify({ request: text }) });
+    const res = await api("/api/orchestrator/tasks", { method: "POST", body: JSON.stringify({ request: text, active_workspace_path: folder }) });
     if (!res.success) { alert((res.detail || res.error) || "Couldn't add that task."); return false; }
     lastStatus[res.ack.task_id] = res.ack.status;
     toast(`Acknowledged ${res.ack.task_id}: ${res.ack.scope}`, () => openTasksPanel());

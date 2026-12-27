@@ -119,15 +119,32 @@ async def test():
 
     llm.llm_service.chat_completion = review
     researcher.execute_tool = scoped
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
-        response = await client.post("/api/chat", json={"messages":[{"role":"user","content":QUERY}],
-                                                        "active_workspace_path":str(folder)})
-        response.raise_for_status()
-    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
-    answer = "".join(e["content"] for e in events if e["type"] == "content")
+    if "--queue" in sys.argv:
+        from app.services import task_queue as tq, orchestrator
+        tq.notify = tq._phone = lambda *args: None
+        orchestrator._search_memory_first = AsyncMock(return_value={})
+        seed = Path(__file__).resolve().parents[1] / "task_inbox" / "seed_workspace_task.py"
+        subprocess.run([sys.executable, "-B", "-X", "utf8", str(seed), str(folder), QUERY],
+                       check=True, timeout=90)
+        queue = tq.task_queue
+        tid = queue.list()[0]["id"]
+        await asyncio.wait_for(orchestrator.run_stepwise(queue, tid), timeout=240)
+        task = queue.get(tid)
+        print("Restarted", task["status"], str(task.get("result"))[:360])
+        assert task["status"] == "done", str(task.get("result"))[:360]
+        answer = task["result"]
+        assert "PRIVATE" not in answer
+    else:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+            response = await client.post("/api/chat", json={"messages":[{"role":"user","content":QUERY}],
+                                                            "active_workspace_path":str(folder)})
+            response.raise_for_status()
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        answer = "".join(e["content"] for e in events if e["type"] == "content")
     team.tiers.assert_not_awaited()
     print("Calls", calls, "Answer", answer[:360])
-    assert "PRIVATE" not in response.text
+    if "--queue" not in sys.argv:
+        assert "PRIVATE" not in response.text
     if fleet:
         assert ready.is_set()
     if "--wrong" in sys.argv:

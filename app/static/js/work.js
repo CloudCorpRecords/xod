@@ -35,9 +35,9 @@
   };
 
   // ---------- dispatch ----------
-  async function dispatch(text, route) {
+  async function dispatch(text, route, folder) {
     if (route.kind === "mission" && window.__xodCreateMission) {
-      const m = await window.__xodCreateMission(text, window.workContinueOnFailure());
+      const m = await window.__xodCreateMission(text, window.workContinueOnFailure(), folder);
       if (m) {
         if (typeof showToast === "function") showToast("On it — Xod planned the steps and started.");
         return true;
@@ -45,8 +45,8 @@
       // Planning failed server-side: fall through to a plain task
       // so the job itself is never lost.
     }
-    if (window.__xodCreateTask) return window.__xodCreateTask(text);
-    const res = await api("/api/tasks", { method: "POST", body: JSON.stringify({ request: text }) });
+    if (window.__xodCreateTask) return window.__xodCreateTask(text, folder);
+    const res = await api("/api/tasks", { method: "POST", body: JSON.stringify({ request: text, active_workspace_path: folder }) });
     return !!res.success;
   }
 
@@ -56,7 +56,7 @@
   function showPlanCard(text, route, steps, loading) {
     const card = $("workPlanCard");
     if (!card) return;
-    pending = { text, route };
+    pending = { text, route, folder: route.folder };
     const reason = window.WorkRouter ? WorkRouter.confirmReason(route) : "Check the plan before it runs.";
     let body = "";
     if (loading) {
@@ -74,6 +74,7 @@
     card.innerHTML = `
       <div class="rounded-lg border border-amber-400/30 bg-amber-400/[0.06] px-3 py-2.5">
         <p class="text-[13px] font-medium text-amber-100">${esc(reason)}</p>
+        ${route.folder ? `<p class="text-xs break-all mt-2">Project folder · ${esc(route.folder)}</p>` : ""}
         ${body}
         <div class="flex flex-wrap gap-2 mt-3">
           <button type="button" class="task-btn task-btn-primary" onclick="confirmWorkPlan()" ${loading ? "disabled" : ""}>Go</button>
@@ -93,7 +94,7 @@
     const p = pending;
     pending = null;
     hidePlanCard();
-    if (p) await dispatch(p.text, p.route);
+    if (p) await dispatch(p.text, p.route, p.folder);
   };
   window.cancelWorkPlan = () => {
     pending = null;
@@ -106,9 +107,10 @@
   window.submitWorkText = async (text) => {
     text = String(text || "").trim();
     if (!text || !window.WorkRouter) return false;
-    const route = WorkRouter.classifyWorkRequest(text);
-    if (!route) return false;
-    if (!route.needsConfirm) { await dispatch(text, route); return true; }
+    const classification = WorkRouter.classifyWorkRequest(text);
+    if (!classification) return false;
+    const route = { ...classification, folder: window.xodWorkFolder?.() ?? null };
+    if (!route.needsConfirm) return dispatch(text, route, route.folder);
     // Big or sensitive: show the plan in plain words first.
     if (typeof openTasksPanel === "function") openTasksPanel();
     if (route.kind === "mission") {
@@ -118,7 +120,7 @@
         const res = await api("/api/missions/plan", { method: "POST", body: JSON.stringify({ goal: text }) });
         if (res.success && Array.isArray(res.steps) && res.steps.length) steps = res.steps;
       } catch (_) { /* no preview: the confirm card falls back to the goal in plain words */ }
-      if (pending) showPlanCard(text, route, steps, false);
+      if (pending?.route === route) showPlanCard(text, route, steps, false);
     } else {
       showPlanCard(text, route, null, false);
     }

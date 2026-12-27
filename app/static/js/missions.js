@@ -165,10 +165,10 @@
     refresh();
   };
 
-  async function createMission(goal, continueOnFailure) {
+  async function createMission(goal, continueOnFailure, folder = window.xodWorkFolder?.() ?? null) {
     const res = await api("/api/missions", {
       method: "POST",
-      body: JSON.stringify({ goal, continue_on_failure: !!continueOnFailure }),
+      body: JSON.stringify({ goal, continue_on_failure: !!continueOnFailure, active_workspace_path: folder }),
     });
     if (res.success) {
       selectedId = res.mission.id;
