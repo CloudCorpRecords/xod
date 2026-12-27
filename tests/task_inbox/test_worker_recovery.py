@@ -85,6 +85,59 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
                 reads = [f for f in worker["result"]["failures"] if f["tool"] == "computer_read_file"]
                 self.assertEqual(len(reads), attempts - int(success))
 
+    def test_record_lookup_preserves_literal_keys(self):
+        from app.services.file_fields import identifier_evidence
+        path = "/work/cases.csv"
+        text = ('\ufefforder_id,team,Tracking Number,notes\n'
+                '42,"Red and Blue",wrong1,a\n'
+                '0042,"red and blue",wrong2,b\n'
+                '0042,"Red and Blue",TTL-002,"private, unrelated"\n')
+        for condition in ('where order ID is 0042 and team = "Red and Blue"',
+                          'for team: "Red and Blue" AND order_id=0042'):
+            task = f"Inspect {path} and find the tracking number {condition}."
+            self.assertEqual(identifier_evidence(task, path, text),
+                             ("TTL-002", {"tracking number": "TTL-002"}))
+
+    def test_lookup_by_plain_reference(self):
+        from app.services.file_fields import identifier_evidence, FieldVerificationError
+        path = "/work/dispatch.csv"
+        text = "invoice_id,tracking_number\nINV-0037,ZX008\nINV-37,ZX031"
+        task = f"Read {path} and find the tracking number for invoice ID INV-0037."
+        self.assertEqual(identifier_evidence(task, path, text), ("ZX008", {"tracking number": "ZX008"}))
+        with self.assertRaises(FieldVerificationError):
+            identifier_evidence(task.replace("ID INV", "ID not INV"), path, text)
+
+    def test_record_lookup_rejects_ambiguous_selection(self):
+        from app.services.file_fields import requested_identifier, FieldVerificationError
+        for ext, source, reason in [
+            ("csv", "order,id\n42,A\n42,A", "Multiple records"),
+            ("csv", "order,id\n042,A", "No record"),
+            ("csv", "order,id\n42,A\n43", "malformed"),
+            ("csv", "order,Order,id\n42,43,A", "Duplicate"),
+            ("tsv", "order\tid\n42\tB\n42\tA", "Multiple records"),
+            ("json", '[{"order":42,"order":"43","id":"B"}]', "Duplicate"),
+            ("json", '[{"order":42,"id":"B"},{"id":"A"}]', "lookup field"),
+            ("json", '[{"order":true,"id":"A"}]', "lookup field"),
+            ("json", '[{"order":42,"id":["A"]}]', "Expected one"),
+        ]:
+            path = "/work/data." + ext
+            with self.subTest(source=source), self.assertRaisesRegex(FieldVerificationError, reason):
+                requested_identifier(f"Read {path} and return the ID where order=42", path, source)
+
+    async def test_uncertain_selection_stops_before_model(self):
+        from app.services.llm import llm_service
+        from app.services.file_fields import FieldVerificationError
+        from unittest.mock import AsyncMock
+        path = str(Path(self.tmp.name).resolve() / "cases.csv")
+        data = {"content": "region,ticket_id\nwest,A\nwest,B\neast,C"}
+        with patch.object(llm_service, "chat_completion", AsyncMock()) as chat:
+            for condition in ("region is west", "region is north", "region=east and region=west",
+                              "region=east or region=west", "region=east and", "missing=123"):
+                task = f"Read {path} and return the ticket ID where {condition}."
+                with self.subTest(condition=condition), self.assertRaises(FieldVerificationError):
+                    await W._answer_file(task, path, data)
+            chat.assert_not_awaited()
+
     def test_exact_identifier_sources(self):
         from app.services.file_fields import requested_identifier
         for ext, source in [("json", '{"old_id":"ab13","order_id":"Ab-0013"}'),

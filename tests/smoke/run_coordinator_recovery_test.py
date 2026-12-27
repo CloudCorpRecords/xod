@@ -53,8 +53,11 @@ async def test():
     folder = Path(tmp.name).resolve() / "fixtures"
     folder.mkdir()
     codes = ["R"+str(1000 + i*2000 + secrets.randbelow(2000)) for i in range(3)]
-    mixed = "--mixed" in sys.argv
+    records = "--records" in sys.argv
+    mixed = "--mixed" in sys.argv or records
     names = ("alpha.json", "beta.csv", "gamma.md") if mixed else ("alpha.txt", "beta.txt", "gamma.txt")
+    if records:
+        names = ("alpha.json", "beta.csv", "gamma.tsv")
     paths = [folder / name for name in names]
     def write(index):
         code = codes[index]
@@ -63,10 +66,20 @@ async def test():
             text = (json.dumps({"previous_code": "R0123", "release_code": code, "build": "R0002"}),
                     f"previous code,release code,build\nR0123,{code},R0002\n",
                     f"- Previous code: R0123\n- **Release code:** {code}\n- Build: R0002")[index]
+        if records:
+            rows = [("42", "west", "R0123"), ("0042", "east", "R0002"),
+                    ("0042", "west", code), ("0042", "West", "R0999")]
+            rows = rows[index:] + rows[:index]
+            header = ("ticket_id", "region", "release_code", "note")
+            rows = [(*row, "unrelated-private-note") for row in rows]
+            sep = "\t" if index == 2 else ","
+            text = (json.dumps([dict(zip(header, row)) for row in rows]) if index == 0 else
+                    "\n".join(sep.join(row) for row in [header, *rows]))
         paths[index].write_text(text, encoding="utf8")
     for index in range(3):
         write(index)
-    jobs = [{"task": f"Read {path} and return the exact release code."} for path in paths]
+    condition = " where ticket ID is 0042 and region is west" if records else ""
+    jobs = [{"task": f"Read {path} and return the exact release code{condition}."} for path in paths]
     request = " ".join(spec["task"] for spec in jobs)
     order = [2, 0, 1] if "--reorder" in sys.argv else [0, 1, 2]
     job = "List all three release codes in order, " + ", ".join(paths[i].stem for i in order) + "."
@@ -88,6 +101,9 @@ async def test():
     async def complete(messages, **kwargs):
         assert kwargs["task"] == "coordinator"
         calls.append(messages[0]["role"])
+        if mixed:
+            assert not any(token in m["content"] for m in messages
+                           for token in ("R0123", "R0002", "R0999", "unrelated-private-note")), "unrelated data in prompt"
         if obsolete:
             assert all(obsolete not in m["content"] for m in messages), "stale code in model input"
         if not LOCAL and not CLOUD:
@@ -132,7 +148,7 @@ async def test():
                     finished = [next(w["id"] for w in done if str(p) in w["brief"]) for p in paths[:phase+1]]
                     break
                 assert not run.done(), run.result()
-                assert not any(w["state"] == "failed" for w in rows), [w["result"] for w in rows]
+                assert not any(w["state"] == "failed" for w in rows), [(w.get("result") or {}).get("failures") for w in rows]
                 await asyncio.sleep(.05)
             run.cancel()
             try:
@@ -165,7 +181,9 @@ async def test():
     codes = [codes[i] for i in order]
     print("Expected", codes, "Received", [line for line in reply.splitlines() if "Confirmed:" in line])
     assert all(c in reply for c in codes)
-    assert not mixed or ("R0123" not in reply and "R0002" not in reply)
+    assert not mixed or not any(token in reply for token in ("R0123", "R0002", "R0999"))
+    if records:
+        print("Verified exact row and field across JSON, CSV and TSV. No unrelated fields in model input.")
     assert [reply.index(c) for c in codes] == sorted(reply.index(c) for c in codes)
     print("PASS two interruptions, one transient failure, three ordered codes", settings.llm_model if LOCAL or CLOUD else "scripted")
 
