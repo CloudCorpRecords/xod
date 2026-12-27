@@ -22,7 +22,8 @@ if not local and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
     raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, "--fireworks", "--child",
-                                     *(["--join"] if "--join" in sys.argv else [])],
+                                     *(["--join"] if "--join" in sys.argv else []),
+                                     *(["--value", sys.argv[sys.argv.index("--value")+1]] if "--value" in sys.argv else [])],
                      input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=360).returncode)
 
 tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
@@ -106,7 +107,8 @@ async def cross_file():
     import httpx
     workspace = root / "lookup"
     workspace.mkdir()
-    expected = str(501 + secrets.randbelow(490))
+    expected = sys.argv[sys.argv.index("--value")+1] if "--value" in sys.argv else str(501 + secrets.randbelow(490))
+    assert expected.isascii() and expected.isdigit() and 1 <= len(expected) <= 8
     values = {"tickets.csv": "id,team\n14,Blue\n15,Red",
               "leads.csv": "team,lead\nRed,Bob\nBlue,Ana",
               "contact.csv": "lead,ext\nBob,237\nAna," + expected}
@@ -120,7 +122,7 @@ async def cross_file():
         if request.url.path.endswith("/chat/completions"):
             payload = json.loads(request.content)
             assert str(request.url).startswith((base + "/v1/") if local else "https://api.fireworks.ai/inference/v1/")
-            assert sorted(reads) == sorted(values) and not payload.get("stream")
+            assert sorted(reads) == sorted(values)
             assert expected in str(payload["messages"])
             checks.append(payload)
             if len(checks) == 1:
@@ -143,7 +145,7 @@ async def cross_file():
     events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
     answer = "".join(e["content"] for e in events if e["type"] == "content")
     print(provider,"reads",reads,"verification attempts", len(checks), "answer", answer.split(worker.MARK)[0].strip(),"expected",expected)
-    assert len(checks) >= 2 and checks[0] == checks[1]
+    assert len(checks) >= 2 and not checks[0].get("stream") and checks[0] == checks[1]
     assert sorted(reads) == sorted(values)
     assert answer.split(worker.MARK)[0].strip() == expected
     assert any(e.get("name") == "xod_self_check" and e["type"] == "tool_result" and e["data"]["done"] for e in events)

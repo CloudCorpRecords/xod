@@ -23,6 +23,32 @@ storage.init_db()
 
 
 class ChatFleet(unittest.IsolatedAsyncioTestCase):
+    async def test_small_verifier_must_extract_the_exact_value(self):
+        query = ("Have three workers read tickets.csv, leads.csv and contact.csv in parallel. "
+                 "Give only the extension for ticket 14. Read only.")
+        log = []
+        for name, data in {"tickets.csv":"id,team\n14,Blue\n15,Red",
+                           "leads.csv":"team,lead\nRed,Bob\nBlue,Ana",
+                           "contact.csv":"lead,ext\nBob,237\nAna,009"}.items():
+            log.append(dict(name="team_delegate", args={}, out="", failed=False))
+            log.append(dict(name="computer_read_file", args={"filepath":name}, out=data,
+                            failed=False, delegated_by=name))
+        checks = AsyncMock(side_effect=[{"content":s} for s in ("9", "YES", "237", "009")])
+        with patch.object(llm_service, "get_endpoint_info", return_value=dict(provider="underkeel", model="llama3.2:1b")), \
+             patch.object(llm_service, "chat_completion", checks):
+            wrong = await worker.done_check(query, log, "237")
+            self.assertTrue(wrong["row_mismatch"])
+            checks.assert_not_awaited()
+            for _ in range(3):
+                verdict = await worker.done_check(query, log, "009")
+                self.assertTrue(verdict["row_mismatch"] and not verdict["done"])
+            confirmed = await worker.done_check(query, log, "009")
+            self.assertTrue(confirmed["done"])
+            self.assertIn("ext=009", confirmed["proof"])
+            prompt = checks.call_args.kwargs["messages"][0]["content"]
+            self.assertEqual(prompt.count("009"), 1)
+            self.assertNotIn("237", prompt)
+
     async def test_uses_original_evidence_on_bad_answer_and_bad_check(self):
         workspace = profile / "lookup"
         workspace.mkdir(exist_ok=True)

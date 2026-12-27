@@ -142,23 +142,25 @@ def _named_lookup(table, goal, clause):
     result = matches[0][output]
     if not re.fullmatch(r"[\w-]{1,100}", result):
         return None
-    return key, value, output, result
+    return key, value, output, result, matches[0]
 
 
-def projection_gap(table, goal, answer, *, receipts=None, columns=None, candidate=None):
+def projection_gap(table, goal, answer, *, receipts=None, columns=None, candidate=None, check=None):
     """Veto inconsistent single-record lookups. Never certify the entire task here."""
     clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
     if not clause:
         return ""
     lookup = _named_lookup(table, goal, clause)
     if lookup:
-        key, value, field, result = lookup
+        key, value, field, result, row = lookup
         if candidate is not None:
             candidate.append(result)
         if columns is not None:
             columns.append(field)
         if answer.strip() != result:
             return f"Return only {field} for the unique source row with {key}={value}."
+        if check is not None:
+            check.update(key=key, value=value, field=field, row=row)
         if receipts is not None:
             receipts.append(f"Unique joined row matching {key}={value} yielded {field}={result}")
         return ""
