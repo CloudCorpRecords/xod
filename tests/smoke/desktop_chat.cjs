@@ -58,7 +58,8 @@ async function run() {
     }
     assert.ok(page,"No chat window on the isolated server");
     page.on("pageerror", e => console.log("Renderer error",e.message.slice(0,150)));
-    await page.waitForLoadState("load");
+    // Let the initial settings requests finish before restoring the workspace.
+    await page.waitForLoadState("networkidle", {timeout:20000});
     await page.evaluate(folder => localStorage.setItem("xod_active_scope",JSON.stringify({
       name:"Demo", type:"folder", path:folder
     })), folder);

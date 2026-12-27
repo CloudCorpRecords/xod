@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import closing
 import csv
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -19,7 +20,7 @@ _REQUEST = re.compile(
     r"break (?:it|that) down)))?[.?]?", re.I)
 
 
-def _receipt(query, workspace):
+def _receipt(query, workspace, retry_turn=None):
     owner = activity.origin.get()
     if not workspace or not owner.startswith("chat:") or not activity.chat_turn.get():
         return
@@ -27,12 +28,20 @@ def _receipt(query, workspace):
         rows = db.execute(
             "SELECT id, role, CASE WHEN role='user' THEN substr(content,1,701) END AS content, "
             "CASE WHEN role='assistant' THEN tool_events END AS events, created_at "
-            "FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 3", (owner[5:],)).fetchall()
+            "FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT ?",
+            (owner[5:], 5 if retry_turn else 3)).fetchall()
+    if retry_turn:
+        # The caller has checked the clarification against this chat and folder.
+        # Revalidate the export directly preceding the original ledger question.
+        if (len(rows) != 5 or rows[0]["id"] != activity.chat_turn.get()
+                or rows[1]["role"] != "assistant" or rows[2]["id"] != retry_turn):
+            return
+        rows = rows[2:]
     if len(rows) != 3:
         return
     current, previous, source = rows
     if ([r["role"] for r in rows] != ["user", "assistant", "user"]
-            or current["id"] != activity.chat_turn.get() or current["content"].strip() != query.strip()
+            or current["id"] != (retry_turn or activity.chat_turn.get()) or current["content"].strip() != query.strip()
             or not 0 <= time.time() - previous["created_at"] <= 1800):
         return
     op = write_recovery.latest(owner)
@@ -67,6 +76,30 @@ async def resolve(query, workspace):
         receipt = None
     if not receipt:
         return None, "I couldn't verify a recent browser CSV export in this chat and folder. Please name both files."
+    return _job(query, match, receipt)
+
+
+def repair_job(request, workspace, marker, replacement):
+    invalid = (None, "Please repeat the comparison with both filenames.")
+    query = " ".join(request["content"].split())
+    match = _REQUEST.fullmatch(query)
+    if not match or len(query) > 700:
+        return invalid
+    receipt = _receipt(request["content"], workspace, retry_turn=request["id"])
+    if not receipt or marker != {"draft_ledger": receipt[1]}:
+        return invalid
+    if replacement:
+        query = query[:match.start(1)] + replacement + query[match.end(1):]
+        match = _REQUEST.fullmatch(query)
+        if len(query) > 700 or not match or match[1] != replacement:
+            return invalid
+    job, notice = _job(query, match, receipt)
+    if job:
+        job["comparison_reply"].retried = True
+    return job, notice
+
+
+def _job(query, match, receipt):
     first, digest = receipt
     second = match[1]
     if second.casefold() == first.casefold() or second.startswith("-") or Path(second).is_reserved():
@@ -101,6 +134,22 @@ def _breakdown(entries, total):
 
 class DraftComparison(ComparisonQuestion):
     breakdown = False
+    retried = False
+
+    def offer_repair(self):
+        first, ledger = self.inputs
+        if (self.retried or not self.error or self.body or self.unavailable != ledger
+                or ledger in self.sources or ledger in self.reads):
+            return
+        text = self.sources.get(first, self.reads.get(first, {}).get("content"))
+        if not isinstance(text, str):
+            return
+        if hashlib.sha256(text.encode()).hexdigest() != self.digest:
+            self.error = "The browser export changed. Please check it before comparing."
+            return
+        self.repair = {"draft_ledger": self.digest}
+        self.error = (f"I couldn't read {ledger}. I kept {first} unchanged. "
+                      'Say "Retry the comparison" when the ledger is ready, or "Use another.csv instead".')
 
     def summary(self, body):
         return body

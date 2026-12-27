@@ -11,6 +11,7 @@ The --stop-account, --stop-edited and --stop-disabled controls script cloud step
 For desktop, use stock Electron and the source shell with Node playwright installed:
 --desktop PATH_TO_ELECTRON PATH_TO_SHELL --sender-clue --topic --export --csv --batch --ledger --math
 Add --follow with --fireworks or --underkeel PATH to include the approver lookup.
+Use --ledger-repair to correct a missing filename or --ledger-restored to retry it unchanged.
 """
 import asyncio
 import json
@@ -818,7 +819,9 @@ async def run():
                     f"D{i},9.90,PRIVATE_DECOY\n" for i in range(700)) +
                     f"{CODE},{FARE}.50,x\n{CODE},8.25,y\n{CODE},-4.01,z\n")
                 edited = "--ledger-edit" in sys.argv
-                if edited:
+                restore = "--ledger-restored" in sys.argv
+                repair = "--ledger-repair" in sys.argv or restore
+                if edited and not repair:
                     output.write_text(output.read_text().replace(TOTAL, "0.00"))
                 hits = list(Inbox.hits)
                 await sb.evaluate_js("window.changes=0; document.addEventListener('input',()=>window.changes++)")
@@ -834,6 +837,36 @@ async def run():
                 ledger_start = asyncio.get_running_loop().time()
                 ledger_query = "Does that match ledger.csv?" + (" Show me the math." if math else "")
                 formula = f"{FARE}.50 + 8.25 - 4.01 = {FARE+4}.74"
+                if repair:
+                    names[1] = "missing.csv"
+                    if desktop:
+                        desktop.expected = ["missing.csv", "Retry the comparison"]
+                    async with chat_client() as client:
+                        failed = await client.post("/api/chat", json={"session_id":sid,
+                            "messages":[{"role":"user","content":ledger_query.replace("ledger.csv","missing.csv")}],
+                            "active_workspace_path":str(folder)})
+                    failed.raise_for_status()
+                    print("Missing ledger", reads, flush=True)
+                    assert "Retry the comparison" in failed.text and "lookup_clarification" not in failed.text
+                    from contextlib import closing
+                    with closing(storage.get_db_connection()) as db:
+                        saved = db.execute("SELECT tool_events FROM messages WHERE session_id=? AND role='assistant' "
+                                           "ORDER BY rowid DESC LIMIT 1", (sid,)).fetchone()
+                    marker, = [e for e in json.loads(saved["tool_events"]) if e["type"] == "lookup_clarification"]
+                    import hashlib
+                    assert marker["comparison_repair"] == {"draft_ledger": hashlib.sha256(output.read_bytes()).hexdigest()}
+                    assert sorted(reads) == sorted(names) and not checks and hits == Inbox.hits
+                    assert TOTAL in output.read_text()
+                    reads.clear()
+                    if restore:
+                        (folder / names[1]).write_bytes(ledger.read_bytes())
+                        ledger_query = "Retry the comparison"
+                    else:
+                        names[1] = ledger.name
+                        ledger_query = "Use ledger.csv instead."
+                    if edited:
+                        output.write_text(output.read_text().replace(TOTAL, "0.00"))
+                    print("PASS missing ledger requested a correction without review or browser replay")
                 if desktop:
                     desktop.expected = ["export changed"] if edited else ["Mismatch", "0.01", CODE] + ([formula] if math else [])
                 async with chat_client() as client:

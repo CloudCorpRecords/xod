@@ -101,6 +101,11 @@ def resolve(text, workspace):
         if not folder or receipts[0].get("folder") != folder:
             return None, "The workspace changed. Please ask again in the original folder."
         if repair is not None:
+            if isinstance(repair, dict) and "draft_ledger" in repair:
+                from app.agent.draft_compare import repair_job
+                if hashes is not None:
+                    return None, "Please repeat the comparison with both filenames."
+                return repair_job(request, workspace, repair, replace[1] if replace else None)
             from app.agent.reconciliation import question
             original = request["content"]
             task = question(original)
@@ -143,6 +148,6 @@ def resolve(text, workspace):
         if not plan or plan["files"] != original["files"] or plan.get("clarify"):
             return None, "Please repeat the question with the full reference and filenames."
         return {"goal": query, "kind": "computer", "lookup_request": plan}, None
-    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError, sqlite3.Error):
         logger.warning("Unable to validate a pending lookup", exc_info=True)
         return None, None

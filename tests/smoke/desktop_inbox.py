@@ -15,7 +15,8 @@ class DesktopInbox:
         index = sys.argv.index("--desktop")
         self.binary, self.shell = [str(Path(a).resolve(strict=True)) for a in sys.argv[index+1:index+3]]
         self.folder = folder
-        self.server = uvicorn.Server(uvicorn.Config(app, lifespan="off", timeout_graceful_shutdown=12,
+        self.server = uvicorn.Server(uvicorn.Config(app, lifespan="off", timeout_keep_alive=1,
+                                                    timeout_graceful_shutdown=15,
                                                     access_log=False, log_level="warning"))
         self.node = self.task = None
         self.expected = []
@@ -69,4 +70,6 @@ class DesktopInbox:
         finally:
             if self.task:
                 self.server.should_exit = True
-                await asyncio.wait_for(self.task,timeout=20)
+                await asyncio.wait_for(self.task, timeout=25)
+                assert not self.server.server_state.tasks and not self.server.server_state.connections
+                print("PASS desktop test server drained")

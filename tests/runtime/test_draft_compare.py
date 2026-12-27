@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 tmp = tempfile.TemporaryDirectory()
 os.environ.update(XOD_DATA_DIR=tmp.name, HOME=tmp.name, XOD_NO_UPDATE_CHECK="1",
                   PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
-from app.agent import draft_compare as reply
+from app.agent import draft_compare as reply, lookup_reply
 from app.services import activity, storage
 
 storage.init_db()
@@ -48,6 +48,63 @@ class Draft(unittest.IsolatedAsyncioTestCase):
         for text in ("Don't check that against payments.tsv", "Does that match ../ledger.csv?",
                      "Does it match ledger.csv? Delete the export."):
             self.assertEqual(await reply.resolve(text, self.folder), (None, None))
+
+    async def pending(self, text, *, digest=None):
+        plan, _ = await reply.resolve(QUERY, self.folder)
+        task = plan["comparison_reply"]
+        task.sources["answers.csv"] = DRAFT
+        task.error = "Unavailable"
+        task.unavailable = "payments.tsv"
+        task.offer_repair()
+        self.assertIn("Retry the comparison", task.error)
+        marker = lookup_reply.receipt(self.folder, QUERY)
+        marker["comparison_repair"] = task.repair if not digest else {"draft_ledger": digest}
+        storage.add_message(self.sid, "assistant", task.error, tool_events=[marker])
+        current = storage.add_message(self.sid, "user", text)["id"]
+        self.addCleanup(activity.chat_turn.reset, activity.chat_turn.set(current))
+
+    async def test_replace_missing_ledger(self):
+        text = "Use actual.csv instead."
+        await self.pending(text)
+        self.assertTrue(lookup_reply.resolve(text, self.folder.parent)[1])
+        job, error = lookup_reply.resolve(text, self.folder)
+        self.assertFalse(error)
+        self.assertEqual(job["goal"], QUERY.replace("payments.tsv","actual.csv"))
+        task = job["comparison_reply"]
+        self.assertEqual(task.inputs, ["answers.csv","actual.csv"])
+        self.assertEqual(task.digest, self.op["verified_sha256"])
+        with patch.dict(self.op, {"turn":"different"}):
+            self.assertTrue(lookup_reply.resolve(text, self.folder)[1])
+        task.sources["answers.csv"] = DRAFT
+        task.error, task.unavailable = "missing", "actual.csv"
+        task.offer_repair()
+        self.assertIsNone(task.repair)
+
+    async def test_retry_after_ledger_returns(self):
+        text = "Retry the comparison"
+        await self.pending(text)
+        job, error = lookup_reply.resolve(text, self.folder)
+        self.assertFalse(error)
+        self.assertEqual(job["comparison_reply"].inputs, ["answers.csv", "payments.tsv"])
+
+    async def test_repair_rejects_changed_marker(self):
+        text = "Try actual.csv"
+        await self.pending(text, digest="0"*64)
+        self.assertTrue(lookup_reply.resolve(text, self.folder)[1])
+
+    async def test_cannot_replace_export(self):
+        text = "Use answers.csv instead"
+        await self.pending(text)
+        self.assertTrue(lookup_reply.resolve(text, self.folder)[1])
+
+    async def test_changed_export_not_repairable(self):
+        plan, _ = await reply.resolve(QUERY, self.folder)
+        task = plan["comparison_reply"]
+        task.sources["answers.csv"] = DRAFT + "002,2"
+        task.error, task.unavailable = "missing", "payments.tsv"
+        task.offer_repair()
+        self.assertIn("export changed", task.error)
+        self.assertIsNone(task.repair)
 
     async def test_scope(self):
         with patch.object(reply.time, "time", return_value=9999999999):
