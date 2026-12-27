@@ -98,6 +98,13 @@ async def test():
             lines = path.read_text().splitlines()
             path.write_text("\n".join(line + sep + ("total" if i == 0 else "0.00")
                                       for i, line in enumerate(lines)) + "\n")
+    repair = "--repair" in sys.argv
+    locked = "--locked-repair" in sys.argv
+    if repair:
+        assert MULTI and ASK
+        saved_payments = payments.read_bytes()
+        if not locked:
+            payments.unlink()
     if "--missing" in sys.argv:
         payments.unlink()
     if "--existing" in sys.argv:
@@ -114,6 +121,10 @@ async def test():
         reviews.append(True)
         if "--change" in sys.argv:
             payments.write_text("amount\torder_id\n0\tNEW\n")
+        if repair:
+            assert payments.name in str(messages)
+            if payments.name == "settled.tsv":
+                assert "payments.tsv" not in str(messages)
         if LOCAL or CLOUD:
             result = await original(messages=messages, **kwargs)
             assert result["_provider"] == ("underkeel" if LOCAL else "fireworks")
@@ -142,13 +153,52 @@ async def test():
 
     llm.llm_service.chat_completion = review
     researcher.execute_tool = scoped
-    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
-        response = await client.post("/api/chat", json={"messages":[{"role":"user","content":QUERY}],
-                                                        "active_workspace_path":str(folder)})
-        response.raise_for_status()
+    handle = None
+    if locked:
+        import win32file
+        assert repair and "--retry" in sys.argv
+        handle = win32file.CreateFile(str(payments), win32file.GENERIC_READ, 0, None,
+                                      win32file.OPEN_EXISTING, 0, None)
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+            response = await client.post("/api/chat", json={"messages":[{"role":"user","content":QUERY}],
+                                                            "active_workspace_path":str(folder)})
+            response.raise_for_status()
+    finally:
+        if handle is not None:
+            handle.Close()
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
     answer = "".join(e["content"] for e in events if e["type"] == "content")
     team.tiers.assert_not_awaited()
+    if repair:
+        print("First answer", answer[:310], calls)
+        assert "I read orders.csv" in answer and "couldn't read payments.tsv" in answer
+        assert "comparison_repair" not in response.text and "PRIVATE_DECOY" not in response.text
+        assert not reviews and not output.exists()
+        assert calls.count(("computer_read_file", orders.name)) == 1
+        assert calls.count(("computer_read_file", payments.name)) == (3 if locked else 1)
+        if locked:
+            print("PASS Windows lock, two bounded retries, successful sibling read once")
+        sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+        calls.clear()
+        started.clear()
+        ready.clear()
+        retry = "--retry" in sys.argv
+        if not retry:
+            payments = folder / "settled.tsv"
+        if not locked:
+            payments.write_bytes(saved_payments)
+        if "--stale" in sys.argv:
+            orders.write_bytes(orders.read_bytes().replace(b"PRIVATE_DECOY", b"OTHER", 1))
+        text = "Retry the comparison" if retry else "Use settled.tsv instead."
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+            response = await client.post("/api/chat", json={"session_id":sid,
+                "messages":[{"role":"user","content":text}], "active_workspace_path":str(folder)})
+            response.raise_for_status()
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+        answer = "".join(e["content"] for e in events if e["type"] == "content")
+        team.tiers.assert_not_awaited()
+        print("PASS unavailable table named and no inference before user correction", text)
     if "--clarify" in sys.argv:
         print("Question", answer[:310])
         assert not reviews and len(calls) == 2 and "Use order_id and amount" in answer
@@ -205,7 +255,7 @@ async def test():
                        f"{base}.30 vs {base}.35 (difference -0.05)", "00799 · USD", "difference -0.01",
                        "00001 · USD", "EXTRA · EUR", "missing vs 2.50", "ZERO · USD", "0.00 vs missing"):
             assert detail in answer, detail
-        count = 6 if "--clarify" in sys.argv else 4
+        count = 4 + 2 * int("--clarify" in sys.argv) + 2 * int(repair) + 2 * int(locked)
         print(f"PASS six exact discrepancies in chat, {count} reads, no writes")
         return
     assert [p for _, p in calls[2:]] == [orders.name, payments.name] + [output.name]*2

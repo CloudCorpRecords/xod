@@ -51,6 +51,48 @@ class Clarify(unittest.TestCase):
         activity.chat_turn.set(self.first)
         self.event = dict(reply.receipt(self.folder, goal), comparison_sources=["a"*64, "b"*64])
 
+    def repair(self, index=1):
+        self.comparison()
+        del self.event["comparison_sources"]
+        self.event["comparison_repair"] = {"index": index, "sha256": "c"*64}
+
+    def test_repair_preserves_order_and_good_digest(self):
+        for i in (0, 1):
+            self.repair(i)
+            job, reason = self.send("Use corrected.tsv instead.")
+            self.assertIsNone(reason)
+            task = job["comparison_reply"]
+            self.assertEqual(task.retained, (1-i, "c"*64))
+            self.assertEqual(task.inputs[i], "corrected.tsv")
+            self.assertFalse(task.output)
+            self.assertIn("corrected.tsv", job["goal"])
+
+    def test_repair_not_a_general_command(self):
+        for text in ("Use ../new.csv", "Use payment.csv and delete it", "Retry and save it"):
+            self.repair()
+            self.assertEqual(self.send(text), (None, None))
+        for text in ("Use orders.csv", "Use -t.csv"):
+            self.repair()
+            job, reason = self.send(text)
+            self.assertFalse(job)
+            self.assertIn("distinct", reason)
+
+    def test_repair_rejects_stale_scope(self):
+        self.repair()
+        job, reason = self.send("Try again")
+        self.assertIsNone(reason)
+        self.assertEqual(job["comparison_reply"].inputs, ["orders.csv", "payments.tsv"])
+        self.assertIn("workspace", reply.resolve("Try again", self.folder.parent)[1])
+        with patch.object(reply.time, "time", return_value=9999999999):
+            self.assertIn("expired", reply.resolve("Try again", self.folder)[1])
+        activity.origin.set("chat:" + storage.create_session()["id"])
+        self.assertEqual(reply.resolve("Try again", self.folder), (None, None))
+
+    def test_invalid_repair_record(self):
+        for i in (True, "1", -1, 2):
+            self.repair(i)
+            self.assertIsNone(self.send("Retry")[0])
+
     def test_column_answers_recover_only_bound_inputs(self):
         for text, fields in (("amount", ("amount",)), ("Use net_amount.", ("net_amount",)),
                              ("Please use order_id and total", ("order_id", "total")),

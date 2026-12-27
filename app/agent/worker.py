@@ -1381,10 +1381,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                          + f"Rechecked {len(export.sources)} inputs before writing. "
                          + f"Reopened {export.output} and verified the saved contents.")
                 if comparison:
+                    comparison.offer_repair()
                     proof = "Verified totals against two complete, unchanged input files."
                 answer = export.error or export.summary(export.body)
                 verdict = {"done": export.verified, "proof": proof if export.verified else "",
-                           "missing": export.error, "needs_person": bool(comparison and comparison.needs_columns)}
+                           "missing": export.error, "needs_person": bool(comparison and (comparison.needs_columns or comparison.repair))}
                 if export.verified:
                     verdict = _completion_gate(goal, log, answer, verdict, kind)
                 if comparison_review and comparison_review.used:
@@ -1827,13 +1828,19 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         run.state["status"] = ("waiting_for_approval" if held or run.state["status"] == "waiting_for_approval"
                                else "completed" if verdict and verdict.get("done") else "ended_unverified")
         run.sync(convo, log)
-    if (comparison and comparison.needs_columns) or (needs_key and decision.get("lookup_request", {}).get("clarify")):
+    if (comparison and (comparison.needs_columns or comparison.repair)) or (needs_key and decision.get("lookup_request", {}).get("clarify")):
         from app.agent import lookup_reply
         # Use a scoped receipt instead of the generic free-form job continuation.
-        pending = lookup_reply.receipt(decision.get("workspace"), decision["goal"])
+        pending = lookup_reply.receipt(decision.get("workspace"), decision.get("reply_text") or decision["goal"])
         if pending:
-            if comparison:
+            if comparison and comparison.repair:
+                pending["comparison_repair"] = comparison.repair
+            elif comparison:
                 pending["comparison_sources"] = comparison.fingerprints()
+                if comparison.retained:
+                    # Bind a second clarification to the actual repair reply, keeping
+                    # the already parsed read-only question for column selection.
+                    pending["comparison_goal"] = decision["goal"]
             yield pending
         yield {"type": "content", "content": answer}
         yield {"type": "done"}

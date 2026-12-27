@@ -281,6 +281,25 @@ class ComparisonQuestion(Reconciliation):
     needs_columns = False
     expected_sources = None
     selection = ()
+    repair = None
+    retained = None
+
+    def offer_repair(self):
+        """Remember only a digest of the good side after one missing or locked input."""
+        if (type(self) is not ComparisonQuestion or self.body or not self.error
+                or self.expected_sources is not None or self.retained or not self.unavailable):
+            return
+        missing = self.unavailable
+        good = self.inputs[1 - self.inputs.index(missing)]
+        text = self.sources.get(good, self.reads.get(good, {}).get("content"))
+        if not isinstance(text, str) or missing in self.sources or missing in self.reads:
+            return
+        self.repair = {"index": self.inputs.index(missing), "sha256": hashlib.sha256(text.encode()).hexdigest()}
+        self.error = (f"I read {good} but couldn't read {missing}. No report written. "
+                      'Fix the file and say "Retry the comparison", or name a replacement, '
+                      'for example "Use another.csv instead". I will recheck both files.')
+
+    unavailable = None
 
     def fingerprints(self):
         return [hashlib.sha256(self.sources[path].encode()).hexdigest() for path in self.inputs]
@@ -292,7 +311,13 @@ class ComparisonQuestion(Reconciliation):
             if (self.error or name != "computer_read_file" or set(args) != {"filepath"}
                     or args["filepath"] not in self.inputs):
                 return {"success": False, "error": "Only the two input files may be read."}
-            return await scoped(name, args)
+            result = await scoped(name, args)
+            if isinstance(result, dict) and result.get("success") is False and not any(
+                    result.get(k) for k in ("refused", "needs_approval", "embedded_instructions")):
+                from app.agent.record_export import transient_read
+                if result.get("file_missing") is True or transient_read(result):
+                    self.unavailable = args["filepath"]
+            return result
         return read
 
     def calls(self, step):
@@ -308,6 +333,11 @@ class ComparisonQuestion(Reconciliation):
         except (KeyError, csv.Error, ValueError) as exc:
             self.error = f"Could not check the headers. {exc}"
             return
+        if self.retained:
+            index, digest = self.retained
+            if self.fingerprints()[index] != digest:
+                self.error = f"{self.inputs[index]} changed while I waited. Please repeat the comparison with both filenames."
+                return
         if self.expected_sources is not None and self.fingerprints() != self.expected_sources:
             self.error = "An input changed while I waited for your answer. Please repeat the comparison."
             return

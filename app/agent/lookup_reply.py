@@ -53,19 +53,22 @@ def resolve(text, workspace):
     turn = activity.chat_turn.get()
     match = _REPLY.fullmatch(text.strip())
     columns = _COLUMNS.fullmatch(text.strip())
+    from app.agent.reconciliation import _FILE
+    retry = re.fullmatch(r"(?:please )?(?:retry (?:the )?comparison|try again|retry)[.!?]?", text.strip(), re.I)
+    replace = re.fullmatch(rf"(?:please )?(?:use|try) ({_FILE})(?: instead)?[.!?]?", text.strip(), re.I)
     selection = ()
     if columns:
         from app.agent.reconciliation import is_comparison_column
         selection = tuple(v.casefold() for v in columns.groups() if v)
         if not all(map(is_comparison_column, selection)):
             selection = ()
-    if not turn or not origin.startswith("chat:") or not (match or selection):
+    if not turn or not origin.startswith("chat:") or not (match or selection or retry or replace):
         return None, None
     value = match[1] if match else ""
     if match and not re.search(r"\d", value) and (
             match.start(1) == 0 or value.lower() in {"again", "cancel", "stop", "it", "that", "this", "instead"}):
         match = None
-        if not selection:
+        if not (selection or retry or replace):
             return None, None
     try:
         with closing(storage.get_db_connection()) as db:
@@ -84,7 +87,11 @@ def resolve(text, workspace):
         if len(receipts) != 1 or receipts[0].get("turn") != request["id"]:
             return None, None
         hashes = receipts[0].get("comparison_sources")
-        if (hashes is None and not match) or (hashes is not None and not selection):
+        repair = receipts[0].get("comparison_repair")
+        if repair is not None:
+            if not (retry or replace):
+                return None, None
+        elif (hashes is None and not match) or (hashes is not None and not selection):
             return None, None
         if len(request["content"]) > 700 or receipts[0].get("request") != _digest(request["content"]):
             return None, "The original question changed. Please repeat the lookup with the filenames."
@@ -93,15 +100,40 @@ def resolve(text, workspace):
         folder = _folder(workspace)
         if not folder or receipts[0].get("folder") != folder:
             return None, "The workspace changed. Please ask again in the original folder."
+        if repair is not None:
+            from app.agent.reconciliation import question
+            original = request["content"]
+            task = question(original)
+            invalid = "Please repeat the comparison with two distinct filenames."
+            if (not task or task.error or hashes is not None or not isinstance(repair, dict)
+                    or type(repair.get("index")) is not int or repair["index"] not in (0, 1)
+                    or not isinstance(repair.get("sha256"), str)
+                    or not re.fullmatch("[a-f0-9]{64}", repair["sha256"])):
+                return None, invalid
+            index = repair["index"]
+            if replace:
+                old = task.inputs[index]
+                start = original.find(old) if index == 0 else original.rfind(old)
+                if start < 0:
+                    return None, invalid
+                corrected = original[:start] + replace[1] + original[start + len(old):]
+                updated = question(corrected)
+                if (not updated or updated.error or updated.inputs[index] != replace[1]
+                        or updated.inputs[1-index] != task.inputs[1-index]):
+                    return None, invalid
+                task, original = updated, corrected
+            task.retained = (1-index, repair["sha256"])
+            return {"goal": original, "kind": "computer", "comparison_reply": task, "reply_text": text}, None
         if hashes is not None:
             from app.agent.reconciliation import question
-            task = question(request["content"])
+            goal = receipts[0].get("comparison_goal", request["content"])
+            task = question(goal)
             if (not task or task.error or not isinstance(hashes, list) or len(hashes) != 2
                     or not all(isinstance(h, str) and re.fullmatch("[a-f0-9]{64}", h) for h in hashes)):
                 return None, "Please repeat the comparison with both filenames."
             task.selection = selection
             task.expected_sources = hashes
-            return {"goal": request["content"], "kind": "computer", "comparison_reply": task}, None
+            return {"goal": goal, "kind": "computer", "comparison_reply": task}, None
         original = lookup_question(request["content"])
         if not original or not original.get("clarify"):
             return None, None

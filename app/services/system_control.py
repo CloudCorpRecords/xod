@@ -1450,7 +1450,7 @@ class SystemControlService:
         try:
             p = Path(os.path.expanduser(filepath)).resolve()
             if not p.exists():
-                return {"success": False, "error": f"File not found: {filepath}"}
+                return {"success": False, "error": f"File not found: {filepath}", "file_missing": True}
             if not p.is_file():
                 return {"success": False, "error": f"Path is not a regular file: {filepath}"}
 
