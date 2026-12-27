@@ -46,6 +46,9 @@ async def main():
             return response
         if kwargs.get("task") == "browser_draft_check":
             return {"content": json.dumps({"done": True, "value": payload["total"]})}
+        if str(messages[-1]["content"]).endswith("Answer with one digit:"):
+            assert "1. Fill" in messages[-1]["content"] and "2. " not in messages[-1]["content"]
+            return {"content": "1"}
         elements = (await sb.observe(max_results=70))["elements"]
         blank = next(e for e in elements if e.get("tag") == "input" and not e.get("value"))
         return {"content": json.dumps(dict(action="type", index=blank["index"], text=payload["total"]))}

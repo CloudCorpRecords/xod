@@ -16,7 +16,7 @@ def small_model(model):
     return bool(size and 0 < float(size[1]) <= 4)
 
 
-def menu(goal, elements, harvested, steps, *, draft_total=""):
+def menu(goal, elements, harvested, steps, *, draft_total="", remaining=None):
     """Only propose actions grounded in the goal, visible links and prior evidence.
 
     Nothing here executes an action. The browser mission checks the returned
@@ -90,6 +90,14 @@ def menu(goal, elements, harvested, steps, *, draft_total=""):
             return None
     if not options or len(options) > 9:
         return None
+    if remaining is not None:
+        # A resumed draft can only propose writes on verified blanks.
+        eligible = [(label, option) for label, option in zip(labels, options)
+                    if option["action"] == "type" and not option.get("press_enter")
+                    and option["index"] in remaining]
+        if not eligible:
+            return None
+        labels, options = map(list, zip(*eligible))
     if all(o["action"] == "click" for o in options):
         requested = _terms(goal)
         # Order by requested words. A model leaning toward the first item

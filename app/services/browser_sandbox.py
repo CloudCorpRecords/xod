@@ -5569,8 +5569,10 @@ class BrowserSandboxService:
             # claimed tab closing behind the mission clears or stales the claim;
             # re-pin to the tab the mission is actually on before acting.
             if draft_turn:
-                if not await browser_draft.validate(self, goal, receipt):
+                snapshot = await browser_draft.validate(self, goal, receipt)
+                if not snapshot:
                     return await finish("needs_input", draft_stop)
+                remaining = snapshot[2]
             elif mission_claimed and self.claimed_tab_id is None:
                 try:
                     re_claim = await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
@@ -5769,13 +5771,20 @@ class BrowserSandboxService:
             ]
             choices = None
             observed_page = self.active_tab_id, self.current_url
-            if (compact_local and not plan
+            if ((compact_local or draft_turn) and not plan
                     and (not think or retry_menu) and not send_shot and not page_traps and not walled
                     and not allow_submit and not last_failed and not last_no_change):
                 choices = browser_choices.menu(goal, elements, harvested_parts, mission_record["steps"],
-                                                draft_total=draft_total)
+                                                draft_total=draft_total,
+                                                remaining=remaining if draft_turn else None)
                 if choices:
                     messages = [{"role": "user", "content": choices[0]}]
+            if draft_turn and not choices:
+                messages.append({"role": "user", "content": (
+                    "Resume the draft on this page only. Already verified fields must stay unchanged. "
+                    f"Only blank input indices {remaining} are eligible. Return one type action for a "
+                    "requested field with evidence for its value, without Enter or chained actions. "
+                    "If uncertain, ask the user. Do not navigate, click or submit.")})
             if choices and retry_menu:
                 messages[0]["content"] += " No words or explanation."
             elif llm_failures:

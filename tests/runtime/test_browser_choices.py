@@ -21,6 +21,16 @@ class Choices(unittest.TestCase):
             self.assertFalse(still_current([el], actual, 3))
         self.assertIsNone(menu("Open the report", [dict(el, href="javascript:void(0)")], [], []))
 
+    def test_recovery_excludes_navigation_and_enter(self):
+        elements = [dict(index=0, tag="a", text="Old expenses", href="/archive"),
+                    dict(index=1, tag="input", type="search", label="Search"),
+                    dict(index=2, tag="input", type="number", label="Net total")]
+        goal = "Search mail for expenses. Fill net total. Leave a draft."
+        prompt, options = menu(goal, elements, [], [], draft_total="17.25", remaining=[1, 2])
+        self.assertEqual(options, [dict(action="type", index=2, text="17.25")])
+        self.assertNotIn("Old expenses", prompt)
+        self.assertIsNone(menu(goal, elements, [], [], draft_total="17.25", remaining=[1]))
+
     def test_rank_recent_name_over_first_match(self):
         elements = [dict(index=2, tag="a", text="Old expenses", href="/archive"),
                     dict(index=7, tag="a", text="June expenses", href="/jun")]

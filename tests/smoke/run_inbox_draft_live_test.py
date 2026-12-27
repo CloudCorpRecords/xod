@@ -134,6 +134,9 @@ async def run():
             if "--review-edit" in sys.argv:
                 await sb.evaluate_js("document.getElementById('ref').value = 'LATEEDIT'")
             return {"content": json.dumps({"done": True, "value": TOTAL})}
+        if str(messages[-1]["content"]).endswith("Answer with one digit:"):
+            assert "1. Fill" in messages[-1]["content"] and "2. " not in messages[-1]["content"]
+            return {"content": "1"}
         if sb.current_url.endswith("/draft") and RECOVER:
             els = (await sb.observe(max_results=70))["elements"]
             blank = next(e for e in els if e["tag"] == "input" and not e.get("value"))
