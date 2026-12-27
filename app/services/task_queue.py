@@ -2735,6 +2735,12 @@ class TaskQueue:
                          "Check the destination before retrying. I did not repeat the action.",
                          note="Interrupted approval needs review")
             return
+        from app.services import outcomes
+        uncertain_tools = await asyncio.to_thread(outcomes.recover_dispatches, f"task:{task_id}")
+        if uncertain_tools:
+            self._finish(task_id, "failed", outcomes.interruption_message(uncertain_tools),
+                         note="Interrupted action needs review")
+            return
         self._running_id = task_id
         self._touch_progress(task_id)  # the progress clock starts when the run does
 

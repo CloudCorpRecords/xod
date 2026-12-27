@@ -1358,6 +1358,20 @@ async def run_stepwise(q: Any, task_id: str) -> None:
             q._finish(task_id, "failed", "An approved action was interrupted. Check the destination before retrying.",
                       note="Interrupted approval needs review")
             return
+        from app.services import outcomes
+        saved, _, instructions = load_plan(task_id)
+        interrupted_at = next((item.get("started_at") for item in saved
+                               if item.get("status") == "in_progress" and not item.get("retry_pending")), None)
+        uncertain_tools = await asyncio.to_thread(outcomes.recover_dispatches, f"task:{task_id}", interrupted_at)
+        if uncertain_tools:
+            msg = outcomes.interruption_message(uncertain_tools)
+            for item in saved:
+                if item.get("status") == "in_progress":
+                    item.update(status="blocked", waiting=False, blocker=msg)
+            if saved:
+                save_plan(task_id, saved, instructions)
+            q._finish(task_id, "failed", msg, note="Interrupted action needs review")
+            return
         await _search_memory_first(q, task_id, task["request"])
         items, version, instr = load_plan(task_id)
         if not items:
@@ -1418,6 +1432,9 @@ async def run_stepwise(q: Any, task_id: str) -> None:
                 # In flight when the run stopped (a restart, a crash, an interrupt): resume it,
                 # carrying the actions it already took so they are not repeated.
                 prior_ops = _ops_summary(task_id, step["started_at"])
+                prior_ops.extend(row["evidence"] for row in outcomes.history(f"task:{task_id}")
+                                 if row["created_at"] >= step["started_at"] and
+                                 (row.get("evidence") or "").startswith("Recovered by exact readback"))
                 resumed = not step.pop("retry_pending", False)
                 if resumed:
                     step["note"] = "resumed after an interruption"

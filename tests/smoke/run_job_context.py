@@ -105,7 +105,10 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--draft-interruption" in sys.argv:
+            if "--recovered" in sys.argv:
+                from recovered_answer import exercise as recovered
+                await recovered("underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            elif "--draft-interruption" in sys.argv:
                 from draft_interruption import exercise as interrupt
                 await interrupt()
             elif "--read-repair" in sys.argv:

@@ -3765,7 +3765,7 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
     arguments = _expand_path_args(_alias_args(name, arguments))
     # Bind file operations to this chat's selected folder before policy checks and logging.
     # Never change the process working directory, which other chats share.
-    if name in {"computer_read_file", "computer_write_file", "computer_edit_file"} and active_workspace_path:
+    if name in {"computer_read_file", "computer_write_file", "computer_edit_file", "fs_write_workspace_file"} and active_workspace_path:
         raw = arguments.get("filepath") or arguments.get("file_path") or arguments.get("path")
         if isinstance(raw, str) and raw:
             workspace = Path(os.path.expanduser(active_workspace_path))
@@ -3858,17 +3858,24 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
             return {"success": False, "deferred": True, "resource": _res,
                     "error": f"{_res} is busy ({_got.get('reason') or 'held by another lane'}). Nothing was done; "
                              "it can be tried again once that work finishes."}
+    ticket, conflict = _outcomes.reserve(_origin, name, arguments or {})
+    if conflict is not None:
+        return conflict
     try:
         result = await _execute_tool(name, arguments, active_workspace_path)
     except asyncio.CancelledError:
-        _outcomes.settle(_origin, name, arguments or {}, error=asyncio.CancelledError("cancelled mid-call"))
+        _outcomes.settle(_origin, name, arguments or {}, error=asyncio.CancelledError("cancelled mid-call"), ticket=ticket)
         raise
     except (asyncio.TimeoutError, TimeoutError, ConnectionError, OSError) as e:
         if name not in _outcomes.SIDE_EFFECT_TOOLS:
             raise
-        result = _outcomes.settle(_origin, name, arguments or {}, error=e)
+        result = _outcomes.settle(_origin, name, arguments or {}, error=e, ticket=ticket)
+    except Exception as e:
+        if ticket:
+            _outcomes.settle(_origin, name, arguments or {}, error=e, ticket=ticket)
+        raise
     else:
-        result = _outcomes.settle(_origin, name, arguments or {}, result=result)
+        result = _outcomes.settle(_origin, name, arguments or {}, result=result, ticket=ticket)
     try:
         await asyncio.to_thread(activity.after, ctx, result)
     except Exception as e:

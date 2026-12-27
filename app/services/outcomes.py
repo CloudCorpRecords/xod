@@ -17,6 +17,8 @@ A non-idempotent action (a send) that was CONFIRMED is never repeated with the s
 in the same task or worker either: that would be the duplicate the rule exists to prevent.
 """
 import hashlib
+import os
+from contextlib import closing
 import json
 import logging
 import sqlite3
@@ -167,6 +169,9 @@ def _conn() -> sqlite3.Connection:
         id TEXT PRIMARY KEY, origin TEXT, tool TEXT, args_hash TEXT, outcome TEXT, evidence TEXT,
         created_at REAL, resolved_at REAL, resolved_outcome TEXT)""")
     c.execute("CREATE INDEX IF NOT EXISTS tool_outcomes_key ON tool_outcomes(origin, tool, args_hash)")
+    c.execute("""CREATE TABLE IF NOT EXISTS pending_dispatch (
+        origin TEXT, tool TEXT, args_hash TEXT, ticket TEXT UNIQUE, started REAL,
+        pid INTEGER, destination TEXT, digest TEXT, PRIMARY KEY(origin, tool, args_hash))""")
     return c
 
 
@@ -185,12 +190,14 @@ def args_hash(args: Dict[str, Any], tool: str = "") -> str:
 ARGS_SEEN: Dict[str, Dict[str, Any]] = {}     # args_hash -> args, so an UNKNOWN can be re-checked later
 
 
-def _record(origin: str, tool: str, h: str, outcome: str, evidence: str) -> None:
-    c = _conn()
-    c.execute("INSERT INTO tool_outcomes (id, origin, tool, args_hash, outcome, evidence, created_at) VALUES (?,?,?,?,?,?,?)",
-              (uuid.uuid4().hex[:12], origin, tool, h, outcome, evidence[:500], time.time()))
-    c.commit()
-    c.close()
+def _record(origin: str, tool: str, h: str, outcome: str, evidence: str, ticket=None) -> None:
+    with closing(_conn()) as c, c:
+        if ticket and not c.execute(
+                "DELETE FROM pending_dispatch WHERE ticket=? AND origin=? AND tool=? AND args_hash=?",
+                (ticket, origin, tool, h)).rowcount:
+            raise RuntimeError("Action reservation no longer belongs to this call")
+        c.execute("INSERT INTO tool_outcomes (id, origin, tool, args_hash, outcome, evidence, created_at) VALUES (?,?,?,?,?,?,?)",
+                  (uuid.uuid4().hex[:12], origin, tool, h, outcome, evidence[:500], time.time()))
     try:
         from app.services import event_log
         kind = "outcome.unknown" if outcome == UNKNOWN else "outcome.verified" if outcome in (CONFIRMED, FAILED) else "outcome.unverified"
@@ -222,6 +229,95 @@ def history(origin: str) -> list:
     return [dict(r) for r in rows]
 
 
+def _proof(tool, args):
+    """Keep only a destination and expected digest for plain replacement writes."""
+    if tool not in ("computer_write_file", "fs_write_workspace_file"):
+        return None, None
+    raw = args.get("filepath") or args.get("file_path") or args.get("path")
+    content = args.get("content")
+    if not raw or not isinstance(content, str) or args.get("create_only"):
+        return None, None
+    path = Path(os.path.expanduser(str(raw)))
+    if not path.is_absolute() or path.is_symlink():
+        return None, None
+    if tool == "computer_write_file":
+        from app.agent.tools import _real_newlines
+        content = _real_newlines(str(raw), content)
+    return str(path.resolve()), hashlib.sha256(content.encode()).hexdigest()
+
+
+def reserve(origin, tool, args):
+    """Commit before dispatch. A crash cannot erase the fact that a call may have run."""
+    if not origin.startswith(("task:","worker:")) or tool not in SIDE_EFFECT_TOOLS:
+        return None, None
+    h = args_hash(args, tool)
+    destination, digest = _proof(tool, args)
+    ticket = uuid.uuid4().hex
+    with closing(_conn()) as c, c:
+        c.execute("BEGIN IMMEDIATE")
+        if c.execute("SELECT 1 FROM pending_dispatch WHERE origin=? AND tool=? AND args_hash=?",
+                     (origin, tool, h)).fetchone():
+            return None, {"success":False, "outcome":UNKNOWN, "error":
+                          "This action may already be running or interrupted. Check its destination before retrying."}
+        # The first guard preceded the resource wait. Another worker may have
+        # finished in that interval. Never run a verifier inside this transaction.
+        last = c.execute("SELECT * FROM tool_outcomes WHERE origin=? AND tool=? AND args_hash=? "
+                         "ORDER BY created_at DESC, rowid DESC LIMIT 1", (origin, tool, h)).fetchone()
+        state = (last["resolved_outcome"] or last["outcome"]) if last else None
+        if state == UNKNOWN or (tool in NON_IDEMPOTENT and state in (CONFIRMED, UNVERIFIED)):
+            return None, {"success":state == CONFIRMED, "already_done":True, "outcome":state,
+                          "message" if state == CONFIRMED else "error":"A previous attempt was recorded. Not repeated."}
+        c.execute("INSERT INTO pending_dispatch VALUES(?,?,?,?,?,?,?,?)",
+                  (origin, tool, h, ticket, time.time(), os.getpid(), destination, digest))
+    return ticket, None
+
+
+def interruption_message(tools):
+    return ("An interruption left the outcome of " + ", ".join(sorted(set(tools))) +
+            " uncertain. Check the destination before retrying. I did not repeat the action.")
+
+
+def _matches(destination, digest):
+    path = Path(destination)
+    try:
+        if path.resolve() != path or not path.is_file():
+            return False
+        actual = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                actual.update(chunk)
+        return actual.hexdigest() == digest
+    except (OSError, RuntimeError):
+        return False
+
+
+def recover_dispatches(origin, step_started=None):
+    """Run before resuming a task. Only exact readback can settle an interrupted dispatch."""
+    import psutil
+    with closing(_conn()) as c:
+        pending = c.execute("SELECT * FROM pending_dispatch WHERE origin=?", (origin,)).fetchall()
+    uncertain = []
+    for row in pending:
+        if (not psutil.pid_exists(row["pid"]) and row["destination"]
+                and _matches(row["destination"], row["digest"])):
+            _record(origin, row["tool"], row["args_hash"], CONFIRMED,
+                    f"Recovered by exact readback of {row['destination']}", row["ticket"])
+            continue
+        uncertain.append(row["tool"])
+    # A crash can also occur after tool settlement but before the step is
+    # committed. An unverified effect in that interrupted step is not a
+    # license to repeat the command with different arguments.
+    if step_started is not None:
+        for row in history(origin):
+            if row["created_at"] < step_started:
+                continue
+            state = row.get("resolved_outcome") or row["outcome"]
+            if state == UNKNOWN or (state == UNVERIFIED and row["tool"] in
+                                    NON_IDEMPOTENT | {"computer_run_command", "browser_interact"}):
+                uncertain.append(row["tool"])
+    return uncertain
+
+
 # --------------------------------------------------------------------- the guard around a call
 def guard(origin: str, tool: str, args: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Before a side-effecting call: None lets it run; a dict answers it without running.
@@ -250,6 +346,11 @@ def guard(origin: str, tool: str, args: Dict[str, Any]) -> Optional[Dict[str, An
             return None          # verifiably not done: the retry may run, once
         return {"success": False, "outcome": UNKNOWN,
                 "error": f"The earlier attempt's outcome is still UNKNOWN ({evidence}). Not retried blindly."}
+    if state == CONFIRMED and (last.get("evidence") or "").startswith("Recovered by exact readback"):
+        destination, digest = _proof(tool, args)
+        if destination and _matches(destination, digest):
+            return {"success":True, "already_done":True, "outcome":CONFIRMED, "message":last["evidence"]}
+        return {"success":False, "outcome":UNKNOWN, "error":"The recovered file changed. Check it before writing again."}
     if state == CONFIRMED and tool in NON_IDEMPOTENT:
         return {"success": True, "outcome": CONFIRMED, "already_done": True,
                 "message": "This exact action was already done and confirmed in this task. Not repeated."}
@@ -329,7 +430,7 @@ async def resolve_unknowns(origin: str, args_by_hash: Dict[str, Dict[str, Any]],
 
 
 def settle(origin: str, tool: str, args: Dict[str, Any], result: Any = None,
-           error: Optional[BaseException] = None) -> Dict[str, Any]:
+           error: Optional[BaseException] = None, *, ticket=None) -> Dict[str, Any]:
     """After a side-effecting call (or its exception): records and returns its outcome, adding
     the outcome to the result the agent sees."""
     if tool not in SIDE_EFFECT_TOOLS:
@@ -348,12 +449,15 @@ def settle(origin: str, tool: str, args: Dict[str, Any], result: Any = None,
                 evidence = f"the call broke off ({type(error).__name__}) but it landed: {evidence}"
         else:
             outcome, evidence = UNKNOWN, f"the call broke off ({type(error).__name__}: {error}); the destination was not read"
-        _record(origin, tool, h, outcome, evidence)
+        _record(origin, tool, h, outcome, evidence, ticket)
         return {"success": outcome == CONFIRMED, "outcome": outcome, "evidence": evidence,
                 **({} if outcome == CONFIRMED else {"error": evidence})}
     res = result if isinstance(result, dict) else {"result": result}
     ok = not res.get("error") and res.get("success", True) is not False
-    if res.get("already_done"):
+    if res.get("already_done") or res.get("needs_approval") or res.get("deferred"):
+        if ticket:
+            with closing(_conn()) as c, c:
+                c.execute("DELETE FROM pending_dispatch WHERE ticket=?", (ticket,))
         return res
     if verify:
         outcome, evidence = verify(args)
@@ -364,5 +468,5 @@ def settle(origin: str, tool: str, args: Dict[str, Any], result: Any = None,
             else (FAILED, f"the tool reported it did not happen: {str(res.get('error'))[:200]}")
         if ok and tool == "computer_start_job" and res.get("job_id"):
             evidence += f" (job_id={res['job_id']})"
-    _record(origin, tool, h, outcome, evidence)
+    _record(origin, tool, h, outcome, evidence, ticket)
     return {**res, "outcome": outcome, "outcome_evidence": evidence}
