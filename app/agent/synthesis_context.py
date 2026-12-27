@@ -120,6 +120,60 @@ def valid_action(decision, schemas):
     return bool(pc.parse(json.dumps({"steps":[step]}), schemas))
 
 
+def fit_search(base, blocks, query, output, limits):
+    """Fit the chat search prompt without renumbering its citation labels."""
+    window, margin, maximum, _ = limits
+    reserve = min(output, maximum, max(64, window // 3)) if window else output
+    limit = window - margin - reserve
+
+    def pack(history, body):
+        return [base[0], *history, dict(role="user", content=base[-1]["content"] + body)]
+
+    body = "\n\n".join(blocks) or "(nothing came back)"
+    full = pack(base[1:-1], body)
+    visible = set(range(1, len(blocks) + 1))
+    if not window or pc.cost(full) <= limit:
+        return full, reserve, visible
+    if pc.cost(pack([], body)) > limit:
+        note = "(Partial excerpts)\n"
+        available = (limit - pc.cost(pack([], note))) * 3 - 6
+        if available < 0 or not blocks:
+            raise ValueError("The search request and constraints exceed the model context window.")
+        # Keep stable indices even if a single URL is too large to include.
+        parts = []
+        visible.clear()
+        room = available
+        for index, block in enumerate(blocks, 1):
+            label, _, value = block.partition("\n")
+            remaining = room - len(label.encode()) - 3
+            if remaining >= 100 * (len(parts) + 1):
+                parts.append((label, value))
+                visible.add(index)
+                room = remaining
+        if not parts:
+            raise ValueError("The question and a labelled source cannot fit in this model's context window.")
+        share = room // len(parts)
+        lines = []
+        for label, value in parts:
+            size = share
+            passage = excerpt(value, query, size)
+            while len(passage.encode()) > share:
+                size = max(1, size * share // len(passage.encode()))
+                passage = excerpt(value, query, size)
+            lines.append(label + "\n" + passage)
+        body = note + "\n\n".join(lines)
+    result = pack([], body)
+    for turn in reversed(base[1:-1]):
+        if pc.cost([turn]) + pc.cost(result) > limit:
+            break
+        result.insert(1, turn)
+    if result[1]["role"] == "assistant":
+        result.pop(1)
+    if pc.cost(result) > limit:
+        raise ValueError("The search prompt exceeds the model context window.")
+    return result, reserve, visible
+
+
 def fit(messages, board, query, instruction, reference="", output=None):
     """Leave fitting requests and multimodal accounting to the existing provider path."""
     if any(not isinstance(m.get("content"), str) for m in messages):

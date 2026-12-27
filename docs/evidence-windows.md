@@ -14,6 +14,12 @@ For explicit standalone online lookups with a small local model, the compact pla
 
 To exercise model planning, web tool execution and synthesis with synthetic store policies, run `python tests/smoke/run_job_context.py --context --web-plan --fireworks` or replace `--fireworks` with `--underkeel PATH_TO_CPU_BINARY`. This calls the selected model and substitutes the search providers. It does not contact the stores.
 
+## Ordinary chat searches
+
+The chat search path budgets the question, source labels, excerpts, recent history, and response together. Its initial prompt, read-ahead prompts and a single retry after an empty reply all respect the configured text window. When an entire source cannot fit, remaining citations keep their original numbers. If opening a page fails, the search provider’s returned text can still supply evidence. This can be older than the live page.
+
+Run `python tests/smoke/run_job_context.py --context --web-chat` for the chat API test. It uses simulated search and page transports. The default run also simulates an empty stream and tests retry behavior. The same live model flags as above exercise the answer through the chat API. The test checks read-ahead prompt sizes without sending speculative reads to the model.
+
 ## Resuming a fleet
 
 A matching assignment is only the first check. XOD reads workspace searches, directories, browser state, memory, running jobs and other changing sources again when a coordinator resumes. For a supported single-file read, it can reuse the analysis after checking the content digest. A failed refresh is reported as a failure.

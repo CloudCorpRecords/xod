@@ -105,7 +105,10 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--web-plan" in sys.argv:
+            if "--web-chat" in sys.argv:
+                from web_chat import exercise as web_chat
+                await web_chat(main.app, "underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            elif "--web-plan" in sys.argv:
                 from web_plan import exercise as web_plan
                 await web_plan("underkeel" if LOCAL else "fireworks" if CLOUD else None)
             elif "--fleet-refresh" in sys.argv:
