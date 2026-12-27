@@ -102,6 +102,14 @@ async def run():
         from app.services import capabilities
         capabilities._chat_model = AsyncMock(return_value={"model":"scripted", "server":"test", "tools":True})
 
+    if "--context" in sys.argv:
+        from thread_context import exercise
+        try:
+            await exercise("underkeel" if LOCAL else "fireworks" if CLOUD else None)
+        finally:
+            if LOCAL and engine.ours_running():
+                await engine.stop()
+        return
     server = ThreadingHTTPServer(("127.0.0.1", 0), Form)
     pipeline = "--pipeline" in sys.argv
     if pipeline:

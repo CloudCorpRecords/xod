@@ -171,6 +171,25 @@ def main():
     got7 = lf.recall("zebrafish", budget_tokens=1000, session_id="s-mixed")
     check("structured content is recallable", "zebrafish" in got7["text"], got7["text"][:120])
 
+    print("L8 small windows, tool groups and multibyte text")
+    tool_turn = [
+        {"role":"system", "content":"Read only."},
+        {"role":"assistant", "content":"", "tool_calls":[{"id":"a", "function":{"arguments":"x"*6000}}]},
+        {"role":"tool", "tool_call_id":"a", "content":"Done."},
+        {"role":"user", "content":"Continue."},
+    ]
+    reduced = asyncio.run(lf.fit_budget("tools", tool_turn, 256))
+    check("large tool arguments count and no orphan results survive",
+          all(m["role"] != "tool" for m in reduced) and sum(map(lf._cost, reduced)) <= 256)
+    multilingual = [tool_turn[0], {"role":"assistant","content":"世界"*3000}, tool_turn[-1]]
+    reduced = asyncio.run(lf.fit_budget("unicode", multilingual, 256))
+    check("three-turn multibyte input fits and preserves request",
+          sum(map(lf._cost, reduced)) <= 256 and reduced[0] == multilingual[0] and reduced[-1] == multilingual[-1])
+    from unittest.mock import patch
+    with patch.object(lf, "ingest_messages", side_effect=OSError("storage unavailable")):
+        reduced = asyncio.run(lf.fit_budget("unavailable", multilingual, 256))
+        check("failed storage never promises recall", "unavailable" in str(reduced) and "available in long-form" not in str(reduced))
+
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0

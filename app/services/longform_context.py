@@ -20,6 +20,7 @@ work stays with services/recall.py):
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -143,6 +144,17 @@ def ingest_messages(session_id: str, messages: List[Dict[str, Any]]) -> Dict[str
                        session_id=session_id, source_id=f"chat-{session_id}")
 
 
+def forget_chat(session_id):
+    """Remove the chat copy and search index without touching uploaded documents."""
+    if not DB.exists():
+        return
+    source = f"chat-{session_id}"
+    with _conn() as c:
+        c.execute("DELETE FROM chunks_fts WHERE id IN (SELECT id FROM chunks WHERE source_id=?)", (source,))
+        c.execute("DELETE FROM chunks WHERE source_id=?", (source,))
+        c.execute("DELETE FROM sources WHERE id=?", (source,))
+
+
 def status() -> Dict[str, Any]:
     with _conn() as c:
         sources = c.execute("SELECT COUNT(*) AS n FROM sources").fetchone()["n"]
@@ -218,6 +230,75 @@ async def _default_summarizer(older: List[Dict[str, Any]], prior: str) -> str:
 summarizer: Callable[[List[Dict[str, Any]], str], Awaitable[str]] = _default_summarizer
 
 
+def _cost(message):
+    text = _content_text(message.get("content"))
+    calls = message.get("tool_calls")
+    if calls:
+        text += json.dumps(calls, ensure_ascii=False)
+    return 6 + math.ceil(len(text.encode("utf-8")) / 4)
+
+
+def _anchors(messages, cap):
+    """Keep short user constraints even if the rolling summary overlooked them."""
+    lines = []
+    for m in messages:
+        if m.get("role") != "user" or not isinstance(m.get("content"), str):
+            continue
+        for line in m["content"].splitlines():
+            line = line.strip()
+            if 0 < len(line) <= 320 and re.search(
+                    r"\b(?:never|do not|don['’]t|must|only|without|avoid|instead|limit|at most|"
+                    r"stop before|ask before|no more than|leave .{0,30}open)\b", line, re.I):
+                lines.append(line)
+    kept = []
+    for line in reversed(lines):
+        if line not in kept and len(line) + 1 <= cap:
+            kept.append(line)
+            cap -= len(line) + 1
+    return "\n".join(reversed(kept))
+
+
+async def prepare_chat(session_id, messages, budget_tokens=None):
+    """Keep the original thread available across both stages of compaction."""
+    from app.services import memory_layers
+    if budget_tokens is None:
+        try:
+            budget_tokens = history_budget()
+        except Exception:
+            logger.warning("Using fallback history budget", exc_info=True)
+            budget_tokens = 2048
+    if not messages:
+        return messages
+    head = 0
+    while head < len(messages) and messages[head].get("role") == "system":
+        head += 1
+    turns = messages[head:]
+    compact = messages
+    if session_id and len(turns) > memory_layers.CHECKPOINT_AFTER:
+        try:
+            checked = await memory_layers.checkpointed(session_id, turns)
+            if checked is not turns:
+                compact = messages[:head] + checked
+        except Exception:
+            logger.warning("Checkpoint unavailable, using full thread for fitting", exc_info=True)
+    if compact is messages and sum(map(_cost, messages)) <= budget_tokens:
+        return messages
+    stored = False
+    if session_id:
+        try:
+            await asyncio.to_thread(ingest_messages, session_id, messages)
+            stored = True
+        except Exception:
+            logger.warning("Could not archive original thread", exc_info=True)
+    if compact is not messages:
+        replaced = len(turns) - (len(checked) - 2)
+        anchors = _anchors(turns[:replaced], min(1200, budget_tokens // 2))
+        if anchors:
+            checkpoint = compact[head]
+            compact[head] = dict(checkpoint, content=checkpoint["content"] + "\nEarlier user constraints:\n" + anchors)
+    return await fit_budget(session_id, compact, budget_tokens, archived=stored)
+
+
 def _digest(middle: List[Dict[str, Any]], budget_tokens: int) -> str:
     """Deterministic extractive fallback: the head of each middle message, capped."""
     cap = max(200, int(budget_tokens * DIGEST_FRACTION) * 4)
@@ -241,23 +322,25 @@ def history_budget():
     if cfg.get("enabled") and long_execution.matches(cfg, info):
         available = cfg["context_tokens"] - cfg["output_tokens"] - cfg["safety_tokens"]
         return min(DEFAULT_HISTORY_BUDGET, max(256, available // 2))
-    if info.get("provider") in LOCAL_PROVIDERS:
+    if info.get("context_length") or info.get("provider") in LOCAL_PROVIDERS:
         return min(DEFAULT_HISTORY_BUDGET, max(256, int(info.get("context_length") or 8192) // 2))
     return DEFAULT_HISTORY_BUDGET
 
 
 async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
-                     budget_tokens: int = DEFAULT_HISTORY_BUDGET) -> List[Dict[str, Any]]:
+                     budget_tokens: int = DEFAULT_HISTORY_BUDGET, *,
+                     archived: Optional[bool] = None) -> List[Dict[str, Any]]:
     """Fits a chat history to a token budget without hard truncation. Under budget: unchanged.
     Over budget: the full history is ingested into the chunk store first, leading system
     messages and the newest tail (TAIL_FRACTION of the budget) stay verbatim, and the middle
     becomes one checkpoint message (summarizer seam; extractive digest if that fails)."""
-    total = sum(estimate_tokens(_content_text(m.get("content"))) for m in messages)
-    if total <= budget_tokens or len(messages) < 4:
+    total = sum(map(_cost, messages))
+    if total <= budget_tokens or not messages:
         return messages
-    if session_id:
+    if session_id and archived is None:
         try:
-            ingest_messages(session_id, messages)
+            await asyncio.to_thread(ingest_messages, session_id, messages)
+            archived = True
         except Exception as e:
             logger.debug(f"longform ingest before compaction: {e}")
     head: List[Dict[str, Any]] = []
@@ -268,14 +351,18 @@ async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
     rest = messages[i:]
     tail: List[Dict[str, Any]] = []
     tail_tokens = 0
-    tail_cap = int(budget_tokens * TAIL_FRACTION)
+    tail_cap = min(int(budget_tokens * TAIL_FRACTION), budget_tokens - sum(map(_cost, head)) - 70)
     for m in reversed(rest):
-        cost = estimate_tokens(_content_text(m.get("content")))
+        cost = _cost(m)
         if tail and tail_tokens + cost > tail_cap:
             break
         tail.append(m)
         tail_tokens += cost
     tail.reverse()
+    # A tool result without its assistant call is invalid for several providers.
+    # Move partial groups into the digest rather than sending an orphan result.
+    while len(tail) > 1 and tail[0].get("role") in ("tool", "function"):
+        tail.pop(0)
     middle = rest[:len(rest) - len(tail)]
     if not middle:
         return messages
@@ -283,16 +370,21 @@ async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
     # synchronous LLM summarization call before the first token can even start.
     summary = _digest(middle, budget_tokens)
     if summarizer is not _default_summarizer:
-        import asyncio
         try:
             custom = await asyncio.wait_for(summarizer(middle, ""), timeout=1.0)
             if isinstance(custom, str) and custom.strip():
                 summary = custom.strip()[:int(budget_tokens * DIGEST_FRACTION) * 4]
         except Exception:
             logger.debug("Using extractive context digest", exc_info=True)
-    preserved = sum(estimate_tokens(_content_text(m.get("content"))) for m in head + tail)
-    summary = summary[:max(0, budget_tokens - preserved - 64) * 4]
-    note = {"role": "user", "content": "(Earlier conversation compacted to fit; the full text is "
-            f"kept in long-form context and can be recalled.)\n{summary}"}
-    ack = {"role": "assistant", "content": "Understood; continuing from that summary."}
+    available = budget_tokens - sum(map(_cost, head + tail))
+    notice = ("Earlier conversation compacted to fit. Original text available in long-form context."
+              if archived else "Earlier conversation compacted to fit. Some details are unavailable.")
+    note = {"role": "user", "content": notice + "\n"}
+    ack = {"role": "assistant", "content": "Continuing from that summary."}
+    room = available - _cost(note) - _cost(ack)
+    if room <= 0:
+        return head + tail
+    anchors = _anchors(middle, min(room * 2, 1200))
+    body = ("Earlier user constraints:\n" + anchors + "\n" if anchors else "") + summary
+    note["content"] += body.encode("utf-8")[:room * 4].decode("utf-8", "ignore")
     return head + [note, ack] + tail

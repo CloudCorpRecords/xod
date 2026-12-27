@@ -373,7 +373,12 @@ def update_session(session_id: str, title: Optional[str] = None, persona: Option
     conn.close()
 
 def delete_session(session_id: str):
+    from app.services import longform_context, memory_layers
+    memory_layers._refreshing_sessions.discard(session_id)
+    longform_context.forget_chat(session_id)
     conn = get_db_connection()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_checkpoints'").fetchone():
+        conn.execute("DELETE FROM chat_checkpoints WHERE session_id=?", (session_id,))
     cursor = conn.cursor()
     cursor.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
     cursor.execute("DELETE FROM sessions WHERE id = ?", (session_id,))

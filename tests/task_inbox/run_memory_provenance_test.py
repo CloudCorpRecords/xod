@@ -154,7 +154,7 @@ async def m3_checkpoint():
         raise TimeoutError("background checkpoint did not finish")
 
     first = await ML.checkpointed(sid, msgs)
-    check("recent messages available while refreshing", first == msgs[-ML.KEEP_RECENT:])
+    check("full history available to budget fitter while refreshing", first == msgs)
     await wait_refresh()
     out = await ML.checkpointed(sid, msgs)
     check("older turns replaced by one checkpoint", out[0]["content"].startswith("(Checkpoint") and len(out) < len(msgs))
