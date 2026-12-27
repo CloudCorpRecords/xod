@@ -292,12 +292,25 @@ async def run():
             if "--lost" in sys.argv:
                 await sb.manage_tabs("close", target_id=queue.get(ids[0])["tab_id"])
             for key, answer in zip(ids, ("First answer", "Second answer")):
+                message = f'Use "{answer}"'
+                if "--batch" in sys.argv:
+                    first_draft = key == ids[0]
+                    start = "tomorrow" if first_draft else "next Monday"
+                    nights = "three" if first_draft else "four"
+                    message = (f"Work authorization: {answer}\nI can start {start}. "
+                               f"I prefer remote. I prefer nights. I can work {nights} nights per week.")
+                    if first_draft:
+                        assert queue.answer(key, message + " I prefer days.")["success"]
+                        conflict = await wait_for_pause(key)
+                        assert conflict["waiting_kind"]=="question" and "couldn't use" in conflict["result"]
+                        assert answer not in str(conflict) and not posts
+                        print("PASS conflicting batch stopped before the first write")
                 if pipeline:
                     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
-                        response = await client.post(f"/api/tasks/{key}/answer", json={"text":f'Use "{answer}"'})
+                        response = await client.post(f"/api/tasks/{key}/answer", json={"text":message})
                         assert response.json()["success"], response.text
                 else:
-                    assert queue.answer(key, f'Use "{answer}"')["success"]
+                    assert queue.answer(key, message)["success"]
                 assert not queue.answer(key, 'Use "duplicate"')["success"]
                 assert answer not in str(queue.get(key))
                 job = await wait_for_pause(key)
@@ -322,7 +335,13 @@ async def run():
                         application_reply.forget_answer(receipt)
                     assert not application_reply._answers
                 assert sb.active_tab_id == job["tab_id"]
-                values = [e.get("value") for e in (await sb.observe())["elements"] if e["tag"] == "input"]
+                elements = (await sb.observe())["elements"]
+                values = [e.get("value") for e in elements if e["tag"] == "input"]
+                if "--batch" in sys.argv:
+                    assert [e.get("value") for e in elements if e["tag"]=="textarea"] == [start]
+                    assert [e.get("value") for e in elements if e["tag"]=="select"] == ["R","N"]
+                    assert values.pop() == ("3" if first_draft else "4")
+                    print("PASS current preference overrides earlier chat and dynamic answers stayed on their draft")
                 assert values == ["Riley Park", "riley@example.test", "Portland", "7", answer], values
             if pipeline:
                 async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
@@ -365,16 +384,39 @@ async def run():
                     if "--change" in sys.argv:
                         await sb.evaluate_js("const i=document.querySelector('[name=authorization]');i.replaceWith(i.cloneNode())")
                     answer = "I am authorized to work in the United States."
+                    batch = "--batch" in sys.argv
+                    message = answer
+                    if batch:
+                        message += " I can start in two weeks, I prefer nights, and I can work three nights a week."
+                        for extra in (" I am not sure.", " Please send the document.", " I need to check."):
+                            assert not application_reply._answer(answer + extra, "Work authorization")
+                        assert not application_reply._answer("I am authorized to work in Canada but unsure", "Work authorization")
+                        assert application_reply._answer("Department: Manufacturing", "Department") == "Manufacturing"
+                        for text in ("submit it", "cancel", "I prefer nights. Send it now.", "what does that mean?"):
+                            assert not application_reply._answer(text, "Preferred schedule", ["Days","Nights"])
+                        assert application_reply._answer("I prefer nights. I prefer days.", "Preferred schedule",
+                                                         ["Days","Nights"]) == ""
                     response = await client.post("/api/chat", json={"session_id":sid,
-                        "messages":[{"role":"user","content":answer}]})
+                        "messages":[{"role":"user","content":message}]})
                     print("Reply", response.text[-480:])
                     assert "memory_pending" not in response.text and answer not in response.text
-                    if "--multi" in sys.argv:
+                    if batch and "--reset" in sys.argv:
+                        assert "could not verify" in response.text and sb.application_question is None
+                        observed = (await sb.observe())["elements"]
+                        assert [e.get("value") for e in observed if e["tag"]=="input"][-1] == ""
+                        assert not posts
+                        print("PASS changed form stopped remaining batch before the next answer")
+                        return
+                    if batch:
+                        for label in ("Earliest start date","Preferred schedule","How many nights per week"):
+                            assert label in response.text, response.text[-800:]
+                        assert "Daytime availability" not in response.text
+                    if "--multi" in sys.argv and not batch:
                         assert "Earliest start date" in response.text
                         response = await client.post("/api/chat", json={"session_id":sid,
                             "messages":[{"role":"user","content":'Use "Two weeks after an offer"'}]})
                         assert "memory_pending" not in response.text
-                    if "--select" in sys.argv:
+                    if "--select" in sys.argv and not batch:
                         assert "Preferred schedule" in response.text and "Days" in response.text, response.text[-600:]
                         assert "Weekend" not in response.text
                         async def reply(text):
@@ -414,7 +456,7 @@ async def run():
             return
         last = answer if "--reply" in sys.argv and "--change" not in sys.argv else ""
         if "--multi" in sys.argv:
-            assert [e.get("value") for e in elements if e["tag"] == "textarea"] == ["Two weeks after an offer"]
+            assert [e.get("value") for e in elements if e["tag"] == "textarea"] == ["in two weeks" if "--batch" in sys.argv else "Two weeks after an offer"]
         if "--select" in sys.argv:
             expected = ["H"] if "--preference" in sys.argv else []
             expected.append("" if "--swap" in sys.argv else "N")

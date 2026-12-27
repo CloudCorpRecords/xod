@@ -6,6 +6,19 @@ With recall and learning enabled, explicitly requesting earlier chats lets XOD c
 
 When XOD asks for a missing text field, answer in the same chat within ten minutes. For example, reply `Use "Two weeks after an offer"` to a start date question. A direct statement like “I am authorized to work in the United States.” also works on a work authorization field. XOD copies the answer as written. This path skips automatic profile extraction for matched answers. The chat transcript still contains your answers.
 
+You can answer several questions in one reply, starting with the pending field. For example, if the form asks for your start date, try “I can start in two weeks. I prefer nights. I can work three nights a week.” XOD can also match labels directly.
+
+```text
+Earliest start date: March 15
+Preferred work arrangement: Remote
+Preferred schedule: Nights
+How many nights per week?: 3
+```
+
+The same reply format works in Tasks. XOD matches up to eight statements locally. It recognizes a limited set of phrases for work authorization, start dates, work arrangements, shifts and weekly counts. For other questions use the exact visible label and a colon. A current reply takes precedence over an older saved preference. Conflicting answers for the same field stop the batch.
+
+XOD checks each field in form order, including questions that appear after selecting an option. It stops if the form changes unexpectedly or an answer is missing or invalid. Earlier edits can remain on the page. Unused answers are discarded, so include them again in your next reply if needed. Always review the draft.
+
 For a standard single-choice dropdown, reply with the visible option, such as “Nights”. XOD ignores capitalization and checks the option list again before selecting. If a quoted answer such as `Use "Weekend"` is unavailable, XOD leaves the dropdown blank and lets you correct it. It can also use an exact preference such as “My preferred work arrangement is hybrid.” from a prior chat when requested. This applies to preferred schedule, work arrangement, and employment type. Conflicting preferences require your answer.
 
 XOD checks the same form again after each answer. If “Nights” reveals “How many nights per week?”, reply with a number. XOD checks the field’s range and step before entering it. A rejected number leaves the field blank for correction. XOD waits at least half a second for dependent fields to appear and stops if the form keeps changing for over 2.4 seconds. It can miss later updates.
@@ -43,5 +56,7 @@ To exercise the queue, run `python tests/smoke/run_job_launch.py` for the job se
 For an integrated run, use `python tests/smoke/run_job_context.py --queue --pipeline --clarify`. This requires the Python cryptography package. The test replaces the job listing service with synthetic results. It sends messages through the chat API, exercises task scheduling and Chrome on two local HTTPS forms, answers each through the task API, and checks that draft review handles unavailable tabs. The browser fixture pins an ephemeral loopback certificate in its temporary Chrome profile. Omit `--clarify` to test a remembered job target.
 
 Add `--restart --fresh-worker` to the integrated run to interrupt the queue after it receives an answer, then start a separate Python process on the same temporary database and Chrome instance. The test checks that the pending question survives, the interrupted reply stays unused and each draft receives the new answer. Use `--queue --restart --changed` or `--queue --restart --lost` without the pipeline to test manual edits or a closed tab.
+
+Add `--multi --select --preference --dynamic --batch` to the integrated restart test to check two nine-field drafts, conflicting preferences and different answers across tabs. For a single draft run `python tests/smoke/run_job_context.py --chat --reply --multi --select --preference --dynamic --batch`. Append `--reset` to test a page changing an earlier field while filling the schedule.
 
 For live inference, add `--fireworks` to the first command with Fireworks configured (uses API credits), or pass `--underkeel PATH_TO_CPU_BINARY` with a local model available. The form and applicant records remain synthetic.

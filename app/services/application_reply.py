@@ -7,7 +7,7 @@ import re
 import secrets
 import time
 
-from app.services import activity, browser_approval, job_context, storage, surface_policy
+from app.services import activity, application_answers, browser_approval, job_context, storage, surface_policy
 
 # Task rows carry only an opaque id. A field answer never survives a restart.
 _answers = {}
@@ -60,8 +60,10 @@ _PREFERENCES = {"preferred schedule": "preferred_schedule", "preferred work sche
                 "preferred work arrangement": "preferred_work_arrangement"}
 
 
-async def stage(sb, mission, questions, previous=None):
+async def stage(sb, mission, questions, previous=None, answers=None):
     if not questions:
+        if answers:
+            return "I couldn't match every answer to a field. Please review the draft."
         return
     label, index = questions[0]
     owner = str(activity.origin.get() or "")
@@ -75,8 +77,23 @@ async def stage(sb, mission, questions, previous=None):
         return
     if not target or (previous and any(target[k] != previous[k] for k in ("tab", "url", "loader"))):
         return
+    supplied = application_answers.take(answers, label, target.get("choices")) if answers else None
+    if supplied:
+        if (sb.pending_submit or sb.claimed_tab_id or sb._mission_steers
+                or surface_policy.check_browser_allowed(target["url"], sb.browser_mode)):
+            return "I stopped before entering the remaining answers. Please review the draft."
+        try:
+            checked = await asyncio.wait_for(browser_approval._check(
+                sb, index, target, field={"label":label, "value":supplied}), 6)
+        except Exception:
+            checked = None
+        if not checked:
+            return f'I could not verify “{label}”. Please check the draft.'
+        if not checked.get("invalidNumber"):
+            more = await stage(sb, mission, checked["questions"], target, answers) or "Please review the draft."
+            return f'I filled “{label}”. {more}'
     key = _PREFERENCES.get(label.strip(" *").casefold())
-    if target.get("choices") and key and key not in mission.get("application_sources", {}):
+    if supplied is None and target.get("choices") and key and key not in mission.get("application_sources", {}):
         from app.services.browser_sandbox import load_user_profile
         profile = load_user_profile()
         extra, sources = await asyncio.to_thread(job_context.collect, profile, mission["goal"])
@@ -93,13 +110,14 @@ async def stage(sb, mission, questions, previous=None):
                 return f'Please check “{label}” on the draft. I could not verify the selection.'
             source = sources.get(key, "your profile")
             mission.setdefault("application_sources", {})[key] = source
-            more = await stage(sb, mission, ok["questions"], target) or "Please review the draft."
+            more = await stage(sb, mission, ok["questions"], target, answers) or "Please review the draft."
             return f'I selected “{matching[0]}” for “{label}” from {source}. {more}'
     if task:
         mission["application_question"] = _save_question(owner, label, target)
     else:
         sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600)
-    return _prompt(label, target)
+    notice = "I couldn't use all your answers. " if answers or supplied is not None else ""
+    return notice + _prompt(label, target)
 
 
 def _prompt(label, target):
@@ -109,10 +127,25 @@ def _prompt(label, target):
         if len(choices) <= 8 and all(re.fullmatch(r"[\w .+&/'()-]{1,40}", c) for c in choices):
             hint = "Options include " + ", ".join(f"“{c}”" for c in choices) + "."
         return f"Which option should I select for “{label}”? {hint}"
-    return f'What should I enter for “{label}”? You can reply with Use "your answer".'
+    return f'What should I enter for “{label}”? You can reply with Use "your answer". To answer several fields, put each label and its answer on a separate line.'
 
 
-def _answer(text, label, choices=None):
+def _answer(text, label, choices=None, *, remaining=None):
+    answers = application_answers.collect(text)
+    if answers is not None:
+        if not answers:
+            return ""
+        value = application_answers.take(answers, label, choices)
+        if value is not None:
+            if remaining is not None:
+                remaining.update(answers)
+            return value
+        if len(answers) > 1:
+            return ""
+    if not text:
+        return
+    if application_answers.ACTION.search(text) and not re.match(r'^(?:please )?(?:use|put|enter|type) ["“]', text, re.I):
+        return
     if not text or len(text) > 500 or not text.isprintable():
         return
     explicit = re.fullmatch(r'(?:please )?(?:use|put|enter|type) ["“](.+?)["”][.!]?', text, re.I)
@@ -130,9 +163,8 @@ def _answer(text, label, choices=None):
         return explicit[1]
     if re.fullmatch(r"\d{1,5}", text) and re.search(r"\b(years|months|days|weeks|hours|nights|how many)\b", label, re.I):
         return text
-    if re.search(r"authori[sz]|eligible|right to work", label, re.I) and re.fullmatch(
-            r"I(?: am|['’]m) (?:not )?(?:legally )?(?:authori[sz]ed|eligible) to work"
-            r"(?: in [\w .'’-]{1,70})?\.?", text, re.I):
+    if (answers and set(answers) == {"authorization"} and answers["authorization"] == text
+            and re.search(r"authori[sz]|eligible|right to work", label, re.I)):
         return text
 
 
@@ -198,7 +230,8 @@ async def resume_task(sb, task):
     if not answer or answer[0] != token or time.monotonic() >= answer[2]:
         mission["application_question"] = token
         return "I lost your unsaved answer before entering it. " + _prompt(label, target)
-    value = _answer(answer[1], label, target.get("choices"))
+    remaining = {}
+    value = _answer(answer[1], label, target.get("choices"), remaining=remaining)
     if not value:
         mission["application_question"] = token
         return "I couldn't use that answer. " + _prompt(label, target)
@@ -212,7 +245,7 @@ async def resume_task(sb, task):
     if result.get("invalidNumber"):
         mission["application_question"] = _save_question(item["owner"], label, target)
         return "I couldn't use that answer. " + _prompt(label, target)
-    more = await stage(sb, mission, result["questions"], target)
+    more = await stage(sb, mission, result["questions"], target, remaining)
     return f'I filled “{label}”. ' + (more or "Please review this draft. Nothing was submitted.")
 
 
@@ -223,7 +256,8 @@ async def consume(query):
         return
     owner, turn, mission, label, target, expires = pending
     text = query.strip()
-    value = _answer(text, label, target.get("choices"))
+    remaining = {}
+    value = _answer(text, label, target.get("choices"), remaining=remaining)
     if value is None:
         return
     stop = "I couldn't verify the original field. Please check the draft before continuing."
@@ -240,7 +274,7 @@ async def consume(query):
                 return stop
             if not value:
                 sb.application_question = (owner, activity.chat_turn.get(), mission, label, target, expires)
-                return "I couldn't match that to one option. " + _prompt(label, target)
+                return "I couldn't match that to one answer. " + _prompt(label, target)
             ok = await asyncio.wait_for(browser_approval._check(
                 sb, target["index"], target, field={"label": label, "value": value}), 6)
             if not ok:
@@ -251,7 +285,7 @@ async def consume(query):
                 return f'The field “{label}” needs a valid number{limits}. What number should I use?'
         except Exception:
             return stop
-        followup = await stage(sb, mission, ok["questions"], target) or "Please review it."
+        followup = await stage(sb, mission, ok["questions"], target, remaining) or "Please review it."
         message = f"I filled “{label}” in the same draft. {followup} Nothing was submitted."
         mission.update(final_answer=message)
         return message
