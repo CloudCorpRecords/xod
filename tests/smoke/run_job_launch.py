@@ -27,6 +27,41 @@ async def run():
     assert jobs.route("Apply for remote Python developer jobs", [])["target"].startswith("remote")
     assert jobs.route("Go do job applications", [])["mode"] == "applications"
     assert job_context.target(query) == "remote Python developer jobs"
+    for prompt in ("Prepare applications for remote Python developer jobs using my other chats",
+                   "Could you apply for remote Python developer jobs from our previous conversations?"):
+        assert jobs.route(prompt, []) == {"mode": "applications", "target": "remote Python developer jobs"}
+    from app.services import activity
+    other = storage.create_session("Role clarification")["id"]
+    owner = activity.origin.set("chat:" + other)
+    try:
+        prior = "Draft my job applications using my other chats"
+        storage.add_message(other, "user", prior)
+        storage.add_message(other, "assistant", jobs._ROLE_QUESTION)
+        title = "Remote Python developer"
+        turn = activity.chat_turn.set(storage.add_message(other, "user", title)["id"])
+        try:
+            assert jobs.route(title, []) == {"mode":"applications", "target":title + " jobs", "request":prior}
+            assert jobs._role_reply("Remote Python engineer") is None
+            cross = activity.origin.set("chat:" + session)
+            try:
+                assert jobs._role_reply(title) is None
+            finally:
+                activity.origin.reset(cross)
+            storage.add_message(other, "assistant", "Done.")
+            assert jobs._role_reply(title) is None
+        finally:
+            activity.chat_turn.reset(turn)
+        for text in ("Cancel", "Don't apply", "Show me developer jobs", "What is a developer", "No manager roles"):
+            storage.add_message(other, "user", prior)
+            storage.add_message(other, "assistant", jobs._ROLE_QUESTION)
+            turn = activity.chat_turn.set(storage.add_message(other, "user", text)["id"])
+            try:
+                assert jobs._role_reply(text) is None
+            finally:
+                activity.chat_turn.reset(turn)
+    finally:
+        activity.origin.reset(owner)
+    print("PASS role follow-up preserves request, rejects cross-chat, stale and unrelated replies")
     user_memory.settings({"recall": False})
     assert not job_context.target(query)
     user_memory.settings({"recall": True})

@@ -43,20 +43,74 @@ def _last_jobs_turn(messages: List[Dict[str, Any]]) -> bool:
     return False
 
 
+_ROLE_QUESTION = "What kind of job should I apply for? For example, say “Apply for remote Python developer jobs.”"
+
+
+_HISTORY_SUFFIX = (
+    r"(?:[ ,]+(?:using|use|from) (?:what you know (?:about me )?from )?(?:my|our|previous|earlier|other) "
+    r"(?:(?:previous|earlier|other|past) )?(?:chats|conversations))?[.!?]*"
+)
+
+
+def _launch(q):
+    return re.fullmatch(
+        r"(?:(?:please|can you|could you|go|ahead and|start|just) )*"
+        r"(?:(?:do|handle|prepare|draft|fill out|start) (?:my |some |the )?job applications|"
+        r"apply (?:to|for) (?:some )?jobs)(?: for me)?"
+        + _HISTORY_SUFFIX, q, re.I)
+
+
+def _role_reply(text):
+    """Trust only a fresh server-recorded clarification in the originating chat."""
+    from app.services import activity
+    owner = str(activity.origin.get() or "")
+    turn = activity.chat_turn.get()
+    if not owner.startswith("chat:") or not turn:
+        return
+    # A title on its own is enough after we asked. Don't reinterpret corrections,
+    # commands or open questions as authorization to begin applications.
+    title = re.sub(r"^(?:i(?:'m| am) looking for |i want |ideally )", "", text.rstrip(".!"), flags=re.I)
+    if not re.fullmatch(r"[a-z][a-z0-9+# .-]{1,69}", title, re.I) or re.search(
+            r"\b(?:no|not|never|stop|cancel|instead|avoid|only|except|without|or|and|ignore|"
+            r"can|could|should|what|who|why|how|is|do|are|show|apply|prepare|draft|tell|find|list|send|delete|use)\b", title, re.I):
+        return
+    if not re.search(r"\b(?:jobs|roles|positions)(?: (?:in|near) [a-z -]+)?$", title, re.I):
+        if not re.search(r"\b(?:developer|engineer|designer|manager|analyst|accountant|writer|"
+                         r"teacher|assistant|nurse|technician|specialist|consultant|scientist|"
+                         r"director|coordinator|architect|recruiter|mechanic|driver|intern|fde|swe)$", title, re.I):
+            return
+        title += " jobs"
+    from contextlib import closing
+    import time
+    from app.services import storage
+    with closing(storage.get_db_connection()) as db:
+        rows = db.execute("SELECT id,role,substr(content,1,601) AS content,created_at FROM messages "
+                          "WHERE session_id=? ORDER BY rowid DESC LIMIT 3", (owner[5:],)).fetchall()
+    if len(rows) != 3:
+        return
+    current, question, original = rows
+    if (current["id"] == turn and current["role"] == "user" and current["content"].strip() == text
+            and question["role"] == "assistant" and question["content"].strip() == _ROLE_QUESTION
+            and 0 <= time.time() - question["created_at"] < 1800
+            and original["role"] == "user" and _launch(original["content"].strip())):
+        return {"mode": "applications", "target": title, "request": original["content"].strip()}
+
+
 def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
     q = (query or "").strip()
     if not q or len(q) > 600 or re.search(r"https?://", q):
         return None                   # "apply to … <url>" is a browser task, not a search
-    launch = re.fullmatch(
+    launch = _launch(q)
+    targeted = re.fullmatch(
         r"(?:(?:please|can you|could you|go|ahead and|start|just) )*"
-        r"(?:(?:do|handle|prepare|draft|fill out|start) (?:my |some |the )?job applications|"
-        r"apply (?:to|for) (?:some )?jobs)(?: for me)?"
-        r"(?:[ ,]+(?:using|use|from) (?:what you know (?:about me )?from )?(?:my|our|previous|earlier|other) "
-        r"(?:(?:previous|earlier|other|past) )?(?:chats|conversations))?[.!?]*", q, re.I)
-    targeted = re.fullmatch(r"(?:please |can you |go )*apply (?:to|for) (?:some )?"
-                            r"([a-z][a-z +#-]{2,55} (?:jobs|roles|positions)(?: (?:in|near) [a-z -]{2,35})?)(?: for me)?[.!?]*", q, re.I)
+        r"(?:apply (?:to|for)|(?:prepare|draft) (?:my |some )?(?:job )?applications for) (?:some )?"
+        r"([a-z][a-z0-9 +#-]{2,55} (?:jobs|roles|positions)(?: (?:in|near) [a-z -]{2,35}?)?)(?: for me)?"
+        + _HISTORY_SUFFIX, q, re.I)
     if launch or (targeted and not re.search(r"\b(?:not|never|except|without|or|and|don't)\b", q, re.I)):
         return {"mode": "applications", "target": targeted[1] if targeted else ""}
+    reply = _role_reply(q)
+    if reply:
+        return reply
     follow = _last_jobs_turn(messages) and job_hunt.last()
     if follow and DO_ALL_RE.search(q) and not re.search(r"\b\d{1,3}\b", q):
         return {"mode": "do_all"}
@@ -207,13 +261,13 @@ def _card(result: Dict[str, Any]) -> Dict[str, Any]:
 async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str, Any], execute_tool,
                  spoken: bool = False) -> AsyncGenerator[Dict[str, Any], None]:
     mode = decision["mode"]
-    original_request = query
+    original_request = decision.get("request") or query
     if mode == "applications":
         import asyncio
         from app.services import job_context
         target = decision.get("target") or await asyncio.to_thread(job_context.target, query)
         if not target:
-            yield {"type": "content", "content": "What kind of job should I apply for? For example, say “Apply for remote Python developer jobs.”"}
+            yield {"type": "content", "content": _ROLE_QUESTION}
             yield {"type": "done"}
             return
         query = "Find " + target

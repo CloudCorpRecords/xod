@@ -103,6 +103,10 @@ async def run():
         capabilities._chat_model = AsyncMock(return_value={"model":"scripted", "server":"test", "tools":True})
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Form)
+    pipeline = "--pipeline" in sys.argv
+    if pipeline:
+        from job_loopback import serve_https, open_browser
+        pin = serve_https(server, tmp.name)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{server.server_port}/"
     with socket.socket() as sock:
@@ -110,6 +114,9 @@ async def run():
         port = sock.getsockname()[1]
     sb = bs.BrowserSandboxService(port=port, data_dir=tmp.name + "/chrome")
     bs.browser_sandbox_service = sb
+    if pipeline:
+        url = url.replace("http:", "https:")
+        await open_browser(sb, pin)
     bs.load_user_profile = lambda: {}
     sentinel.permissionless_mode = lambda: False
 
@@ -169,7 +176,37 @@ async def run():
                 return await asyncio.wait_for(wait(), 220)
             tq.notify = tq._phone = lambda *a, **kw: None
             rows = [dict(company="Sample", title="Developer", url=url + "?role=" + role) for role in ("A", "B")]
-            tasks = await jobs.apply(rows, request="Prepare job applications using my earlier chats")
+            request = "Prepare job applications using my earlier chats"
+            if pipeline:
+                from app.services import job_hunt
+                from unittest.mock import patch
+                async def board(text, *_):
+                    assert text.lower() == "find remote python developer jobs", text
+                    listings = [dict(row, title="Python Developer", remote=True, location="US", id=str(i))
+                                for i, row in enumerate(rows)]
+                    listings.insert(1, dict(listings[0], remote=False, url=url + "?wrong=1"))
+                    return dict(jobs=listings, spec=job_hunt.understand(text), companies=1, boards_checked=1)
+                if "--clarify" not in sys.argv:
+                    storage.add_message(second, "user", "I'm looking for remote Python developer jobs.")
+                transport = httpx.ASGITransport(app=main.app)
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    async def chat(text, sid=None):
+                        response = await client.post("/api/chat", json={"session_id":sid,
+                            "messages":[{"role":"user","content":text}]})
+                        response.raise_for_status()
+                        return [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+                    with patch.object(job_hunt, "hunt", board):
+                        events = await chat(request)
+                        if "--clarify" in sys.argv:
+                            assert not queue.list() and "What kind of job" in str(events)
+                            sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+                            events = await chat("Remote Python developer", sid)
+                    tasks = next((e["tasks"] for e in events if e["type"] == "jobs_applied"), [])
+                    assert len(tasks) == len(queue.list()) == 2, str(events)[-650:]
+                    assert [t["url"] for t in tasks] == [r["url"] for r in rows]
+                    print("PASS chat to filtered queue")
+            else:
+                tasks = await jobs.apply(rows, request=request)
             ids = [item["task_id"] for item in tasks]
             worker = asyncio.create_task(queue._loop())
             for key in ids:
@@ -180,7 +217,12 @@ async def run():
             if "--lost" in sys.argv:
                 await sb.manage_tabs("close", target_id=queue.get(ids[0])["tab_id"])
             for key, answer in zip(ids, ("First answer", "Second answer")):
-                assert queue.answer(key, f'Use "{answer}"')["success"]
+                if pipeline:
+                    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                        response = await client.post(f"/api/tasks/{key}/answer", json={"text":f'Use "{answer}"'})
+                        assert response.json()["success"], response.text
+                else:
+                    assert queue.answer(key, f'Use "{answer}"')["success"]
                 assert not queue.answer(key, 'Use "duplicate"')["success"]
                 assert answer not in str(queue.get(key))
                 job = await wait_for_pause(key)
@@ -194,6 +236,18 @@ async def run():
                 assert sb.active_tab_id == job["tab_id"]
                 values = [e.get("value") for e in (await sb.observe())["elements"] if e["tag"] == "input"]
                 assert values == ["Riley Park", "riley@example.test", "Portland", "7", answer], values
+            if pipeline:
+                async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
+                    response = await client.post(f"/api/tasks/{ids[0]}/show")
+                    assert response.json()["success"] and sb.active_tab_id == queue.get(ids[0])["tab_id"]
+                    assert sb.current_url == rows[0]["url"], sb.current_url
+                    async with sb._mission_lock:
+                        response = await client.post(f"/api/tasks/{ids[1]}/show")
+                        assert response.json()["success"] is False and sb.current_url == rows[0]["url"]
+                    await sb.manage_tabs("close", target_id=queue.get(ids[1])["tab_id"])
+                    response = await client.post(f"/api/tasks/{ids[1]}/show")
+                    assert not response.json()["success"] and sb.current_url == rows[0]["url"]
+                    print("PASS review opens the requested draft, leaves active tab alone when busy or missing")
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
             assert len(decisions) == 2 and not posts

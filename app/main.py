@@ -771,7 +771,25 @@ async def show_task_page(task_id: str):
     t = task_queue.get(task_id)
     if not t or not t.get("tab_id"):
         return {"success": False, "error": "This task has no open page."}
-    return await sb.manage_tabs("switch", target_id=t["tab_id"])
+    draft_url = (t.get("mission_json") or {}).get("draft_url")
+    if not draft_url:
+        return await sb.manage_tabs("switch", target_id=t["tab_id"])
+    busy = {"success": False, "error": "The browser is working on another task. Try again when it pauses."}
+    missing = {"success": False, "error": "The original draft page is no longer available."}
+    if sb._mission_lock is None:
+        return missing
+    if sb._mission_lock.locked():
+        return busy
+    async with sb._mission_lock:
+        if sb.claimed_tab_id and sb.claimed_tab_id != t["tab_id"]:
+            return busy
+        pages = (await sb.manage_tabs("list")).get("tabs", [])
+        if not any(p["id"] == t["tab_id"] and p.get("url") == draft_url for p in pages):
+            return missing
+        result = await sb.manage_tabs("switch", target_id=t["tab_id"])
+        if not result.get("success") or sb.current_url != draft_url or sb.active_tab_id != t["tab_id"]:
+            return missing
+        return result
 
 
 # --------------------------------------------------------------

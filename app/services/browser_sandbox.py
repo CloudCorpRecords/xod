@@ -6047,6 +6047,7 @@ class BrowserSandboxService:
                         if not followup:
                             followup = (f"Please review “{questions[0][0]}” on the draft." if questions
                                         else "Please review the draft.")
+                        mission_record["draft_url"] = self.current_url
                         if not mission_record.get("application_question"):
                             mission_record["draft_review"] = True
                         return await finish("needs_input", f"I checked {labels} on the application. "

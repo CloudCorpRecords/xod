@@ -388,7 +388,11 @@
   };
 
   window.showTaskPage = async (id) => {
-    await api(`/api/tasks/${id}/show`, { method: "POST" });
+    const result = await api(`/api/tasks/${id}/show`, { method: "POST" });
+    if (!result?.success) {
+      alert(result?.error || "Couldn’t open the original task page.");
+      return;
+    }
     closeTasksPanel();
     if (typeof openAutonomousCockpitModal === "function") openAutonomousCockpitModal();
   };

@@ -16,6 +16,8 @@ Keep the draft open and unchanged while XOD waits for your reply. XOD checks the
 
 Try “Prepare job applications using my earlier chats” after telling XOD something like “I'm looking for remote Python developer jobs.” The search can queue up to three matches. Preparing drafts requires a name and email, which can come from your earlier chats. This request skips résumé uploads and submission. Ordinary application requests still use the separate résumé and approval workflow.
 
+You can also say “Prepare applications for remote Python developer jobs using my earlier chats.” If XOD asks for a role, reply directly in the same chat within 30 minutes, for example “Remote Python developer” or “Remote Python developer jobs”. This carries the original draft request and chat-history preference forward. Include “jobs” for uncommon titles.
+
 Answer questions in the corresponding task. For free text use `Use "your answer"`. Each pending question is tied to that task and its original tab. An answer is held in memory for the worker, outside the task history. The question expires after ten minutes. Closing the tab or restarting XOD interrupts this handoff. Use **Open draft** to review a prepared form. A draft can still have unsupported or incomplete fields.
 
 ## Reproduce in a temporary profile
@@ -35,5 +37,7 @@ python tests/smoke/run_bound_submit.py
 The first two runs use a scripted model and a synthetic loopback application. The first checks six fields across three chat turns. The second replaces a field with a visually identical copy and expects the write to stop. The third checks a remembered work arrangement and a corrected schedule choice across eight fields. The fourth changes the hidden value of an option while preserving its wording. The fifth replaces a question and exercises numeric correction. The sixth changes an already filled email during the page update. The last script tests separate confirmation handling on a local fixture.
 
 To exercise the queue, run `python tests/smoke/run_job_launch.py` for the job search with a simulated board. Run `python tests/smoke/run_job_context.py --queue` for two actual Chrome tabs and the regular worker loop against local forms. Add `--lost` to close one tab while it waits.
+
+For an integrated run, use `python tests/smoke/run_job_context.py --queue --pipeline --clarify`. This requires the Python cryptography package. The test replaces the job listing service with synthetic results. It sends messages through the chat API, exercises task scheduling and Chrome on two local HTTPS forms, answers each through the task API, and checks that draft review handles unavailable tabs. The browser fixture pins an ephemeral loopback certificate in its temporary Chrome profile. Omit `--clarify` to test a remembered job target.
 
 For live inference, add `--fireworks` to the first command with Fireworks configured (uses API credits), or pass `--underkeel PATH_TO_CPU_BINARY` with a local model available. The form and applicant records remain synthetic.
