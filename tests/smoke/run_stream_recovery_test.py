@@ -1,0 +1,114 @@
+"""Drop a real provider stream after a worker reads its file. --fireworks bills inference."""
+import asyncio
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+logging.disable(logging.CRITICAL)
+local = "--underkeel" in sys.argv
+if local == ("--fireworks" in sys.argv):
+    raise SystemExit("Choose --fireworks or --underkeel PATH")
+if not local and "--child" not in sys.argv:
+    from app.config import settings
+    assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
+    raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, "--fireworks", "--child"],
+                     input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=360).returncode)
+
+tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+root = Path(tmp.name)
+os.environ.update(XOD_DATA_DIR=tmp.name, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
+                  PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+if local:
+    binary = Path(sys.argv[sys.argv.index("--underkeel")+1]).resolve(strict=True)
+    if "cpu" not in binary.name.lower():
+        raise SystemExit("Use the CPU-only binary")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+    os.environ.update(UNDERKEEL_CPU="1", XOD_UNDERKEEL_PATH=str(binary), XOD_UNDERKEEL_URL=base)
+
+from app.config import settings
+from app.services import llm, storage, setup_wizard, team, run_mode
+from app.services.system_control import system_control_service
+from app.services.underkeel_engine import underkeel_engine as engine
+
+storage.init_db()
+settings.fixed_inference = True
+provider = "underkeel" if local else "fireworks"
+if local:
+    assert setup_wizard.choose(provider, "llama3.2:1b", base + "/v1", how="you")["success"]
+else:
+    settings.llm_provider = provider
+    settings.llm_model, settings.fireworks_api_key = json.loads(sys.stdin.read())
+    settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
+run_mode.desktop_state(True)
+team.save(enabled=True, same_model_workers=True, max_parallel=2)
+
+
+async def exercise():
+    targets = {n+".txt":str(100000 + secrets.randbelow(900000)) for n in ("north", "south")}
+    for name, value in targets.items():
+        (root / name).write_text("Shipment number " + value)
+    reads, requests = [], []
+    lines = llm._lines
+
+    async def interrupt(response, info):
+        assert info["provider"] == provider
+        payload = json.loads(response.request.content)
+        prompt = str(payload["messages"])
+        name, = [n for n in targets if n in prompt]
+        assert name in reads and targets[name] in prompt
+        requests.append((name, payload))
+        drop = len(requests) == 1
+        print(provider, name, "inject EOF" if drop else "normal", flush=True)
+        async for line in lines(response, info):
+            if drop and line.startswith("data:"):
+                return
+            yield line
+
+    async def execute(name, args):
+        filename = args.get("filepath")
+        assert name == "computer_read_file" and filename in targets
+        reads.append(filename)
+        return system_control_service.read_file(str(root / filename))
+
+    jobs = [dict(task=f"Read {name}. What is the shipment number? Reply with just the number.") for name in targets]
+    results = []
+    with patch.object(llm, "_lines", interrupt):
+        async for event in team.delegate_many(jobs, execute):
+            if event["type"] == "_results":
+                results = event["results"]
+    assert len(results) == 2
+    for result, (name, value) in zip(results, targets.items()):
+        print(name, result["success"], result["summary"][:100], flush=True)
+        assert result["success"] and result["summary"].strip() == value
+        assert any(x["tool"] == "computer_read_file" and x["ok"] and x["args"]["filepath"] == name
+                   for x in result["evidence"])
+    assert sorted(reads) == sorted(targets)
+    assert len(requests) == 3 and requests.count(requests[0]) == 2
+    print("PASS two verified answers, one interrupted inference, two reads, no repeated tools")
+
+
+async def main():
+    try:
+        if local:
+            await engine.ensure_running("llama3.2:1b")
+            assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
+        await asyncio.wait_for(exercise(), 480)
+        if local:
+            assert engine.restarts == 0
+    finally:
+        if local and engine.ours_running():
+            await engine.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

@@ -156,7 +156,7 @@ def main():
     payload2 = {"max_completion_tokens": 100}
     llm._quiet_thinking(payload2, {"provider": "openai", "model": "gpt-5-nano"}, False)
     check("quiet thinking grows the completion key, never adds max_tokens",
-          payload2 == {"max_completion_tokens": 100 + llm.CLOUD_THINK_HEADROOM}, str(payload2))
+          payload2 == {"max_completion_tokens": 100 + llm.CLOUD_THINK_HEADROOM, "reasoning_effort": "low"}, str(payload2))
 
     # -- temperature (H5): the sibling refusal --------------------------------
     check("gpt-5 family takes no temperature up front",

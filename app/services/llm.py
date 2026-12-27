@@ -23,6 +23,33 @@ RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 MAX_ATTEMPTS = 3
 
 
+def _valid_tool_batch(calls):
+    """Do not release any sibling call if one is incomplete or ambiguous."""
+    def unique_object(pairs):
+        data = dict(pairs)
+        if len(data) != len(pairs):
+            raise ValueError("duplicate argument key")
+        return data
+
+    def invalid_number(value):
+        raise ValueError("non-finite argument")
+
+    seen = set()
+    try:
+        for call in calls:
+            ident = call["id"]
+            fn = call["function"]
+            if not isinstance(ident, str) or ident in seen or not fn["name"].strip():
+                return False
+            seen.add(ident)
+            args = json.loads(fn["arguments"], object_pairs_hook=unique_object, parse_constant=invalid_number)
+            if not isinstance(args, dict):
+                return False
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return False
+    return True
+
+
 def _account_error(body: str) -> Optional[str]:
     try:
         error = json.loads(body).get("error")
@@ -2128,6 +2155,8 @@ class LLMService:
                     # Wait after releasing the connection and inference slot.
                     await asyncio.sleep(backoff)
                     backoff = None
+                # A retry must never append new deltas to an abandoned response.
+                _usage = _finish_reason = None
                 try:
                     async with _open_stream(client, url, payload, headers, info) as response:
                         if response.status_code != 200:
@@ -2151,8 +2180,8 @@ class LLMService:
                         async for line in _lines(response, info):
                             if not line:
                                 continue
-                            if line.startswith("data: "):
-                                data_str = line[6:].strip()
+                            if line.startswith("data:"):
+                                data_str = line[5:].strip()
                                 if data_str == "[DONE]":
                                     break
                                 try:
@@ -2166,10 +2195,14 @@ class LLMService:
                                         return
                                     if chunk.get("usage"):
                                         _usage = chunk["usage"]
-                                    choice = chunk.get("choices", [{}])[0]
+                                    if not chunk.get("choices"):
+                                        continue  # usage-only frame
+                                    choice = chunk["choices"][0]
+                                    if _finish_reason and (choice.get("delta") or choice.get("finish_reason") not in (None, _finish_reason)):
+                                        raise ValueError("data after final choice")
                                     if choice.get("finish_reason"):
                                         _finish_reason = choice["finish_reason"]
-                                    delta = choice.get("delta", {})
+                                    delta = choice.get("delta") or {}
 
                                     # Reasoning / thought tokens
                                     if delta.get("reasoning") and not delta.get("reasoning_content"):
@@ -2234,11 +2267,11 @@ class LLMService:
                                         break
                                     if choice.get("finish_reason") == "length":
                                         logger.warning(f"LLM stream hit max_tokens={max_tokens}; output was cut off.")
-                                except Exception:
-                                    continue
+                                except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+                                    raise httpx.RemoteProtocolError("invalid model stream frame") from exc
                         else:
-                            if info["provider"] in ENDS_WITH_DONE:   # no [DONE]: the server went away mid-answer
-                                raise httpx.RemoteProtocolError("the stream ended without [DONE]")
+                            if info["provider"] in ENDS_WITH_DONE or not _finish_reason:
+                                raise httpx.RemoteProtocolError("missing stream terminator")
                         if loop_tripped:
                             return
                         if think_buf and not in_think_tag:
@@ -2271,7 +2304,7 @@ class LLMService:
                                 yield ch
                     return
                 except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-                    if attempt < MAX_ATTEMPTS:
+                    if attempt < MAX_ATTEMPTS and not (streamed or reasoned):
                         if await _recover_underkeel(info, engine_start, attempted=restarted, partial=bool(streamed or reasoned)):
                             restarted = True
                             continue
@@ -2283,8 +2316,8 @@ class LLMService:
                     return
                 except EngineStuck as e:
                     err = await _after_stall(info, e, engine_start, restarted, said=bool(streamed or reasoned))
-                    if err:
-                        yield {"type": "error", "content": err}
+                    if err or attempt == MAX_ATTEMPTS:
+                        yield {"type": "error", "content": err or "The model stalled on the final attempt."}
                         return
                     from app.services.local_engine import local_engine
                     restarted, engine_start = True, local_engine.started_at
@@ -2299,13 +2332,16 @@ class LLMService:
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {LLM_TIMEOUT.read:.0f}s)."}
                     return
                 except (httpx.RemoteProtocolError, httpx.ReadError):
-                    if attempt < MAX_ATTEMPTS and await _recover_underkeel(
-                            info, engine_start, attempted=restarted, partial=bool(streamed or reasoned)):
-                        restarted = True
+                    # No tool is dispatched until the whole decision is ready.
+                    # Retry inference only, on the same endpoint, before visible output.
+                    if attempt < MAX_ATTEMPTS and not (streamed or reasoned):
+                        if await _recover_underkeel(info, engine_start, attempted=restarted, partial=False):
+                            restarted = True
+                        else:
+                            backoff = 1.5 * attempt
                         continue
-                    # The model server went away in the middle of the answer (crashed, ran out of memory, was quit).
-                    yield {"type": "error", "content": f"{PROVIDER_NAMES.get(info['provider'], info['provider'])} stopped in the middle of the "
-                           "answer (it may have crashed or run out of memory). Try again; if it keeps happening, pick a smaller model."}
+                    yield {"type": "error", "content": "The model stream was interrupted or malformed. "
+                           "This response is incomplete."}
                     return
 
     @run_obs.observed_model("deliberate")
@@ -2375,6 +2411,10 @@ class LLMService:
                     # Wait after releasing the connection and inference slot.
                     await asyncio.sleep(backoff)
                     backoff = None
+                # A retry must never append new deltas to an abandoned response.
+                _usage = _finish_reason = None
+                tool_calls_map.clear()
+                full_content = full_reasoning = ""
                 try:
                     async with _open_stream(client, url, payload, headers, info) as response:
                         if response.status_code != 200:
@@ -2395,9 +2435,10 @@ class LLMService:
                             if not line:
                                 continue
                             if line.startswith("event: error"):
-                                continue
-                            if line.startswith("data: "):
-                                data_str = line[6:].strip()
+                                yield {"type": "error", "content": "The provider reported a stream error. No tools ran for this response."}
+                                return
+                            if line.startswith("data:"):
+                                data_str = line[5:].strip()
                                 if data_str == "[DONE]":
                                     break
                                 try:
@@ -2415,7 +2456,12 @@ class LLMService:
                                     choices = chunk.get("choices", [])
                                     if not choices:
                                         continue
-                                    delta = choices[0].get("delta", {})
+                                    choice = choices[0]
+                                    if _finish_reason and (choice.get("delta") or choice.get("finish_reason") not in (None, _finish_reason)):
+                                        raise ValueError("data after final choice")
+                                    if choice.get("finish_reason"):
+                                        _finish_reason = choice["finish_reason"]
+                                    delta = choice.get("delta") or {}
 
                                     # Live reasoning stream
                                     if delta.get("reasoning") and not delta.get("reasoning_content"):
@@ -2436,6 +2482,8 @@ class LLMService:
                                     if delta.get("tool_calls"):
                                         for tc in delta["tool_calls"]:
                                             idx = tc.get("index", 0)
+                                            if type(idx) is not int or idx < 0:
+                                                raise ValueError("invalid tool index")
                                             if idx not in tool_calls_map:
                                                 tool_calls_map[idx] = {
                                                     "id": tc.get("id", ""),
@@ -2443,6 +2491,8 @@ class LLMService:
                                                     "arguments": ""
                                                 }
                                             if tc.get("id"):
+                                                if tool_calls_map[idx]["id"] not in ("", None, tc["id"]):
+                                                    raise ValueError("conflicting tool ids")
                                                 tool_calls_map[idx]["id"] = tc["id"]
                                             fn = tc.get("function", {})
                                             if fn.get("name"):
@@ -2450,17 +2500,19 @@ class LLMService:
                                             if fn.get("arguments"):
                                                 tool_calls_map[idx]["arguments"] += fn["arguments"]
 
-                                except Exception:
-                                    continue
+                                except (ValueError, TypeError, KeyError, AttributeError, IndexError) as exc:
+                                    raise httpx.RemoteProtocolError("invalid model stream frame") from exc
                         else:
-                            if info["provider"] in ENDS_WITH_DONE:   # no [DONE]: the server went away mid-answer
-                                raise httpx.RemoteProtocolError("the stream ended without [DONE]")
+                            if info["provider"] in ENDS_WITH_DONE or not _finish_reason:
+                                raise httpx.RemoteProtocolError("missing stream terminator")
+                        if not tool_calls_map and not full_content.strip() and _finish_reason in (None, "stop", "end_turn"):
+                            raise httpx.RemoteProtocolError("empty model decision")
 
                     break
                 except (httpx.ConnectError, httpx.ConnectTimeout) as e:
-                    if attempt < MAX_ATTEMPTS:
+                    if attempt < MAX_ATTEMPTS and not (full_content or full_reasoning):
                         if await _recover_underkeel(info, engine_start, attempted=restarted,
-                                                    partial=bool(full_content or full_reasoning or tool_calls_map)):
+                                                    partial=bool(full_content or full_reasoning)):
                             restarted = True
                             continue
                         logger.warning(f"LLM {type(e).__name__}, retrying ({attempt}/{MAX_ATTEMPTS})")
@@ -2471,8 +2523,8 @@ class LLMService:
                     return
                 except EngineStuck as e:
                     err = await _after_stall(info, e, engine_start, restarted, said=bool(full_content or full_reasoning))
-                    if err:
-                        yield {"type": "error", "content": err}
+                    if err or attempt == MAX_ATTEMPTS:
+                        yield {"type": "error", "content": err or "The model stalled on the final attempt."}
                         return
                     from app.services.local_engine import local_engine
                     restarted, engine_start = True, local_engine.started_at
@@ -2487,15 +2539,21 @@ class LLMService:
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {LLM_TIMEOUT.read:.0f}s)."}
                     return
                 except (httpx.RemoteProtocolError, httpx.ReadError):
-                    if attempt < MAX_ATTEMPTS and await _recover_underkeel(
-                            info, engine_start, attempted=restarted, partial=bool(full_content or full_reasoning or tool_calls_map)):
-                        restarted = True
+                    # No tool is dispatched until the whole decision is ready.
+                    # Retry inference only, on the same endpoint, before visible output.
+                    if attempt < MAX_ATTEMPTS and not (full_content or full_reasoning):
+                        if await _recover_underkeel(info, engine_start, attempted=restarted, partial=False):
+                            restarted = True
+                        else:
+                            backoff = 1.5 * attempt
                         continue
-                    # The model server went away in the middle of the answer (crashed, ran out of memory, was quit).
-                    yield {"type": "error", "content": f"{PROVIDER_NAMES.get(info['provider'], info['provider'])} stopped in the middle of the "
-                           "answer (it may have crashed or run out of memory). Try again; if it keeps happening, pick a smaller model."}
+                    yield {"type": "error", "content": "The model stream was interrupted or malformed. "
+                           "This response is incomplete."}
                     return
 
+        if _finish_reason and _finish_reason not in ("stop", "tool_calls", "function_call", "end_turn"):
+            yield {"type": "error", "content": "The model stopped before completing its decision. No tools ran for this response."}
+            return
         formatted_tool_calls = []
         for idx in sorted(tool_calls_map.keys()):
             item = tool_calls_map[idx]
@@ -2510,7 +2568,7 @@ class LLMService:
                 })
 
         # Fallback: Parse raw tool calls in full_content if model outputted tags directly
-        if not formatted_tool_calls and ("<|tool_call" in full_content or "<tool_call" in full_content or "call:" in full_content):
+        if not tool_calls_map and ("<|tool_call" in full_content or "<tool_call" in full_content or "call:" in full_content):
             raw_calls, cleaned_content = self._extract_raw_tool_calls(full_content)
             for i, rc in enumerate(raw_calls):
                 formatted_tool_calls.append({
@@ -2522,6 +2580,13 @@ class LLMService:
                     }
                 })
             full_content = cleaned_content
+
+        if (sorted(tool_calls_map) != list(range(len(tool_calls_map)))
+                or any(not item["name"] for item in tool_calls_map.values())
+                or (_finish_reason in ("tool_calls", "function_call") and not formatted_tool_calls)
+                or not _valid_tool_batch(formatted_tool_calls)):
+            yield {"type": "error", "content": "The model returned an incomplete tool request. No tools ran for this response."}
+            return
 
         from app.services import llm_routing
         llm_routing.record(info["provider"], info["model"], _usage,
