@@ -41,6 +41,8 @@ def _rank(query, workspace, catalog):
             continue
         desc = catalog[name].split("Args:")[0].strip()
         score = 3 * len(words(name) & terms) + len(words(desc[:200]) & terms)
+        if name == "web_search" and re.search(r"\b(?:online|look up|search the web|on the web)\b", query, re.I):
+            score += 6
         if workspace and name.startswith("fs_"):
             score += 3
         offered[name] = (score, desc, fn.get("parameters") or {})
@@ -106,6 +108,37 @@ def fit(messages, query, workspace, output, context=""):
     if not offered:
         raise ValueError("No applicable tools fit the planner budget.")
     return prompt, output, offered
+
+
+def lookup_proposal(messages, query, offered):
+    """For explicit standalone web questions, verify a read-only search before general planning."""
+    from app.agent.tools import _CHANGE_RE
+    from app.services.user_memory import SECRET_RE
+    if ("web_search" not in offered or len(messages) != 2 or len(query) > 240
+            or messages[-1]["content"] != "USER OBJECTIVE: " + query
+            or not re.match(r"^(?:please )?(?:look up|search (?:online|the web) for|find online)\b", query, re.I)
+            or not re.search(r"\b(?:online|the web)\b", query, re.I)
+            or _CHANGE_RE.search(query) or SECRET_RE.search(query)
+            or re.search(r"[^a-zA-Z0-9 ,.'?!-]|\b(?:my|our|private|local|file|email|inbox|account|"
+                         r"password|without|not|never|except|only|avoid|then|instead|ignore|before|after|"
+                         r"don't|login|sign|phone|address|message|post|apply|buy|book|schedule|cancel)\b|\d{5}", query, re.I)):
+        return
+    # Propose terms from this turn only. Preserve order, named subjects and
+    # modifiers. The model may reject the proposal but cannot add arguments.
+    text = re.sub(r"^(?:please )?(?:look up|search (?:online|the web) for|find online)\s+", "", query, flags=re.I)
+    terms = re.findall(r"[a-z0-9]+(?:[-'][a-z0-9]+)*", text, re.I)
+    skip = set("online how what which is are does do the a an many for each".split())
+    phrase = " ".join(word for word in terms if word.lower() not in skip)
+    if not 3 <= len(phrase) <= 160 or len(phrase.split()) < 2:
+        return
+    plan = parse(json.dumps({"steps":[{"tool":"web_search", "args":{"query":phrase}}]}), offered)
+    if not plan:
+        return
+    check = [dict(role="user", content=(
+        f"Request: {query}\nProposed web search: {phrase}\n"
+        "Is this a suitable public search for the request? Answer YES or NO only."))]
+    if cost(check) <= cost(messages):
+        return check, plan
 
 
 def read_proposal(messages, query, offered, local):

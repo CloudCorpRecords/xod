@@ -37,6 +37,15 @@ def excerpt(text, query, size):
     return (text[:head] + "".join("\n… " + row[2] for row in chosen))[:size]
 
 
+def ranked_pages(board, query):
+    pages = getattr(board, "web_pages", {})
+    keys = terms(query)
+    def score(url):
+        # A named source matters more than incidental mentions in the body.
+        return 2 * len(keys & terms(url)) + len(keys & terms(pages[url][:16000]))
+    return sorted(pages, key=score, reverse=True)
+
+
 def observations(board, query):
     """Read only the text of known read tools. Never serialize arbitrary tool arguments."""
     failures, sources = [], []
@@ -59,6 +68,7 @@ def observations(board, query):
             continue
         if isinstance(text, str) and text.strip():
             sources.append((str(label), text))
+    sources.extend((url, board.web_pages[url]) for url in ranked_pages(board, query))
     return failures, sources
 
 
@@ -81,9 +91,21 @@ def followup(system, board, query, candidates, reference, output):
     if room < 120:
         raise ValueError("The follow-up request exceeds the model context window.")
     recent = []
+    pages = getattr(board, "web_pages", {})
+    if pages:
+        # Reserve at most half the follow-up budget for page evidence.
+        urls = ranked_pages(board, query)[:4]
+        share = room // (2 * len(urls))
+        for url in urls:
+            space = share - len(url.encode()) - 6
+            if space >= 40:
+                passage = excerpt(pages[url], query, space)
+                recent.append(url + " " + passage.encode()[:space].decode(errors="ignore"))
     for row in reversed(board.tool_audit_trail[-4:]):
         result = row.get("result")
         if isinstance(result, dict):
+            if row["tool"] == "web_scrape" and str(result.get("url")) in pages:
+                continue
             result = {k: result[k] for k in ("success","exit_code","error","message","stderr","stdout",
                       "file_path","filepath","total_matches","count","url","title","content","text") if k in result}
         recent.append(row["tool"] + " " + excerpt(str(result), query, min(450, room // 8)))
@@ -122,6 +144,22 @@ def fit(messages, board, query, instruction, reference="", output=None):
     available = (limit - pc.cost(pack(body))) * 3 - 6
     if available < 96:
         raise ValueError("The request, constraints and failed checks exceed the answer context window.")
+    # Large searches can add dozens of incidental hits. Keep dedicated
+    # reads and reserve space for the most relevant pages with complete URLs.
+    web_count = len(getattr(board, "web_pages", {}))
+    if web_count:
+        direct = sources[:-web_count]
+        kept = direct.copy()
+        for label, text in sources[-web_count:]:
+            per = min(800, max(0, available - 60) * 2 // (3 * (len(kept) + 1)))
+            if per >= max(len(key.encode()) + 180 for key, _ in [*kept, (label, text)]):
+                kept.append((label, text))
+        if len(kept) < len(sources):
+            if not direct and not kept:
+                raise ValueError("No page excerpt fits with its source URL.")
+            body += f"\n{len(sources) - len(kept)} page excerpts omitted for space."
+            available = (limit - pc.cost(pack(body))) * 3 - 6
+            sources = kept
     # Reserve a share for each read and leave room for the other tool summaries.
     if sources:
         per = min(800, available * 2 // (3 * len(sources)))

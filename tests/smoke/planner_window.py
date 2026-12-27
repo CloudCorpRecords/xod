@@ -6,6 +6,21 @@ from app.services import llm
 
 
 async def exercise(provider):
+    catalog = {"web_search":{"properties":{"query":{"type":"string"}}, "required":["query"]}}
+    def lookup(text, prefix=""):
+        return pc.lookup_proposal([{"content":"system " * 80}, {"content":prefix+"USER OBJECTIVE: "+text}], text, catalog)
+    request = "Look up Harbor and Linden online. How many days does each store allow for returns?"
+    assert lookup(request) and not lookup(request,"No network. ")
+    for denied in ("Look up my account online", "Look up Harbor online then email the results",
+                   "Look up Harbor online without opening pages", "Look up Harbor online and save it",
+                   "Look up person@example.test online", "Find local files", "Look up Harbor in our inbox"):
+        assert not lookup(denied), denied
+    check, plan = lookup(request)
+    step = plan["plan_steps"][0]
+    assert step["tools"] == ["web_search"]
+    assert all(word in step["tool_args"][0]["query"] for word in ("Harbor", "Linden", "returns"))
+    assert "YES or NO" in check[0]["content"]
+    print("PASS explicit online lookup boundaries and subject coverage")
     query = "Check CPU load and free disk space, then list my background jobs."
     engine = AgenticResearcher()
     engine.thread_reference = "Read only. Never stop a process.\n"

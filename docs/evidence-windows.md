@@ -6,6 +6,14 @@ When an answer would overflow, XOD keeps the current task, system instructions, 
 
 Excerpts can miss indirect references, paraphrases or contradictory statements. They are unsuitable as proof of exhaustive review. The follow-up loop can request an additional tool from its candidate list. It checks required arguments and stops for a pending approval.
 
+## Following search results
+
+When a search provider returns page content, XOD prefers passages from that content over the preview for the same URL. A successful later page read replaces the stored passage. Search snippets alone can be out of date. For compressed answers XOD ranks pages by words shared with the request and the URL. Dedicated file and browser reads keep their space. When the remaining pages cannot all fit, the model sees a count of omitted page excerpts. Ranking can miss a relevant page.
+
+For explicit standalone online lookups with a small local model, the compact planner can ask the model to verify a proposed search phrase drawn from the user’s question. The regular planner handles unsupported phrases, workspace tasks and requests with conversation context. The tool still goes through normal execution checks.
+
+To exercise model planning, web tool execution and synthesis with synthetic store policies, run `python tests/smoke/run_job_context.py --context --web-plan --fireworks` or replace `--fireworks` with `--underkeel PATH_TO_CPU_BINARY`. This calls the selected model and substitutes the search providers. It does not contact the stores.
+
 ## Resuming a fleet
 
 A matching assignment is only the first check. XOD reads workspace searches, directories, browser state, memory, running jobs and other changing sources again when a coordinator resumes. For a supported single-file read, it can reuse the analysis after checking the content digest. A failed refresh is reported as a failure.

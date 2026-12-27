@@ -3736,6 +3736,10 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
             parsed = None
             proposal = planner_context.read_proposal(delib_messages, query, offered,
                                                      planner_context.limits()[-1]) if offered else None
+            if (not proposal and offered and planner_context.limits()[-1] and not active_workspace_path
+                    and not has_image and not has_document and not delib_history
+                    and not getattr(self, "_memory_context", "")):
+                proposal = planner_context.lookup_proposal(delib_messages, query, offered)
             if proposal:
                 verdict = await llm_service.chat_completion(
                     messages=proposal[0], temperature=0, max_tokens=6, think=False, task="planner_verify")

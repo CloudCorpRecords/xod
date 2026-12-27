@@ -64,3 +64,54 @@ async def exercise(provider):
                 answer += event.get("content","")
         print("Answer",provider,answer[:150])
         assert 0 <= answer.find("7294") < answer.find("4862")
+    await compare_pages(provider)
+
+
+async def compare_pages(provider):
+    query = "How many days do Harbor and Linden allow for returns? Give both store names and deadlines."
+    board = EvidenceBoard(query)
+    noise = "Store hours and directions.\n" * 140
+    harbor = "https://harbor.example/returns"
+    linden = "https://linden.example/returns"
+    hits = [dict(title="Other store", url=f"https://directory.example/{i}", snippet=noise[:300])
+            for i in range(14)]
+    hits.extend([dict(url=harbor, title="Harbor terms", snippet="Harbor returns within 90 days.",
+                      content=noise + "Harbor allows returns within 28 days.\n" + noise),
+                 dict(url=linden, title="Linden terms", snippet="Linden returns within 60 days.")])
+    board.update_from_tool("web_search", {"query":query}, {"results":hits, "pages_read":1})
+    board.update_from_tool("web_scrape", {"url":linden}, dict(url=linden, title="Linden terms",
+                           content=noise + "Linden allows returns within 14 days.\n" + noise))
+    assert all(any(s["url"] == url and days in s["snippet"] for s in board.sources)
+               for url, days in ((harbor, "28 days"), (linden, "14 days"))), "page reads lost behind search snippets"
+    messages = [dict(role="system", content="Answer briefly using verified page text."),
+                dict(role="user", content=noise + query)]
+    with patch.object(pc, "limits", return_value=(1024,192,192,provider!="fireworks")):
+        fitted, reserve = sc.fit(messages, board, query, query)
+        follow, budget, _ = sc.followup("Decide whether additional research is needed.", board, query, [], "", 192)
+        for prompt, tokens in ((fitted, reserve), (follow, budget)):
+            body = prompt[-1]["content"]
+            assert all(value in body for value in (harbor, linden, "28 days", "14 days")), body[:450]
+            assert "90 days" not in body and "60 days" not in body
+            assert pc.cost(prompt) + tokens + 192 <= 1024
+    if provider:
+        reply = await llm_service.chat_completion(messages=fitted, max_tokens=reserve, temperature=0, think=False)
+        assert reply["_provider"] == provider
+        result = reply["content"].lower()
+        print("Return terms", provider, result[:140])
+        assert all(word in result for word in ("harbor", "linden", "28", "14"))
+        assert "90" not in result and "60" not in result
+    print("PASS page text supersedes snippets across follow-up and final answer")
+    board.update_from_tool("web_search", {}, {"results":[dict(url=linden, snippet="Wrong: 99 days")]})
+    board.update_from_tool("web_scrape", {}, {"url":harbor, "content":"Harbor allows returns within 21 days."})
+    board.update_from_tool("web_search", {}, {"results":[dict(url=f"https://other.example/{i}",
+                           content="Store hours and special offers.") for i in range(28)]})
+    with patch.object(pc, "limits", return_value=(1024,192,192,True)):
+        compact, reserve = sc.fit(messages, board, query, query)
+        follow, budget, _ = sc.followup("Check the evidence", board, query, [], "", 192)
+        for prompt, tokens in ((compact, reserve), (follow, budget)):
+            body = prompt[-1]["content"]
+            assert all(x in body for x in (harbor, linden, "21 days", "14 days")), body
+            assert not any(x in body for x in ("99 days", "28 days")), body
+            assert pc.cost(prompt) + tokens + 192 <= 1024
+        assert "page excerpts omitted" in compact[-1]["content"]
+    print("PASS repeated reads, source ranking and explicit omissions under pressure")

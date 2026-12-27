@@ -22,6 +22,7 @@ class EvidenceBoard:
         self.competitors: List[str] = []
         self.contradictions: List[str] = []
         self.sources: List[Dict[str, str]] = []
+        self.web_pages: Dict[str, str] = {}
         self.unresolved_questions: List[str] = []
         self.community_sentiment: Optional[str] = None
         self.github_telemetry: Optional[Dict[str, Any]] = None
@@ -262,7 +263,13 @@ class EvidenceBoard:
             for item in result.get("top_ranked_intelligence", []):
                 self._add_source(item)
 
-        if "results" in result:
+        if name in ("web_search", "you_search", "tavily_search", "web_scrape"):
+            rows = [result] if name == "web_scrape" else result.get("results") or []
+            if not self._failed_page(result):
+                for item in rows:
+                    if isinstance(item, dict) and not self._failed_page(item):
+                        self._add_page(item)
+        elif "results" in result:
             for item in result.get("results", []):
                 self._add_source(item)
 
@@ -435,6 +442,25 @@ class EvidenceBoard:
                  for row in rows[:8] if isinstance(row, dict)]
         return f"Found {result.get('total_matches', len(rows))} matches. " + ", ".join(filter(None, names))[:450]
 
+    @staticmethod
+    def _failed_page(item):
+        return (item.get("error") or item.get("needs_approval") or item.get("success") is False
+                or item.get("ok") is False)
+
+    def _add_page(self, item):
+        url, text = item.get("url"), item.get("content")
+        if not isinstance(url, str) or not url:
+            return
+        self._add_source(item)
+        if not isinstance(text, str) or not text.strip():
+            return
+        # Use the latest page body even if an earlier search already listed
+        # this URL. Preserve the original source order for citation indexes.
+        self.web_pages[url] = text
+        source = next(s for s in self.sources if s["url"] == url)
+        source["title"] = item.get("title") or source["title"]
+        source["snippet"] = excerpt(text, self.objective, 350)
+
     def _add_source(self, item: Dict[str, Any]):
         if not isinstance(item, dict):
             return
@@ -445,7 +471,7 @@ class EvidenceBoard:
             self.sources.append({
                 "title": item.get("title", ""),
                 "url": url,
-                "snippet": item.get("snippet", "")[:350]
+                "snippet": str(item.get("snippet") or "")[:350]
             })
 
     def get_stats(self) -> Dict[str, int]:
@@ -670,7 +696,9 @@ class EvidenceBoard:
         # too, so the writer never works from a partial picture.
         families = ("browser_", "computer_", "fs_", "media_", "creator_")
         others = [t for t in getattr(self, "tool_audit_trail", []) if not str(t.get("tool", "")).startswith(families)
-                  and isinstance(t.get("result"), dict) and not (t["result"].get("results") or t["result"].get("answer"))]
+                  and isinstance(t.get("result"), dict) and not (t["result"].get("results") or t["result"].get("answer"))
+                  and not (t.get("tool") == "web_scrape" and not self._failed_page(t["result"])
+                           and str(t["result"].get("url")) in self.web_pages)]
         if others:
             lines.append("* Other tool results:")
             for t in others[-6:]:
@@ -723,7 +751,7 @@ class EvidenceBoard:
         if self.sources:
             lines.append(f"* Verified Web Sources ({len(self.sources)}):")
             # Enough of each source for the answer to actually use (5 x 120 chars dropped most facts).
-            for s in self.sources[:10]:
+            for s in sorted(self.sources, key=lambda item: item.get("url") not in self.web_pages)[:10]:
                 lines.append(f"  - [{s.get('title')}]({s.get('url')}): {s.get('snippet', '')[:400]}")
 
         return "\n".join(lines)
