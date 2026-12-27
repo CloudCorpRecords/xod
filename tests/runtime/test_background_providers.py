@@ -232,6 +232,22 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             await read("http://localhost", force=True)
             self.assertEqual(get.await_count, 2)
 
+    async def test_delayed_poll_uses_answer_received_while_queued(self):
+        root = "http://localhost"
+        read = self.service._underkeel_status_json
+        async with runtime_limits.slot("underkeel-status", 1):
+            queued = asyncio.create_task(read(root))
+            await asyncio.sleep(0)
+            self.assertFalse(queued.done())
+            old = {"engine":"underkeel", "loaded_model":"prior"}
+            self.service._uk_status_cache = (root, 0, old)
+        with patch.object(httpx.AsyncClient, "get", AsyncMock(return_value=httpx.Response(
+                200, json={"engine":"underkeel", "loaded_model":"current"}))) as get:
+            self.assertEqual(await queued, old)
+            get.assert_not_awaited()
+            self.assertEqual((await read(root))["loaded_model"], "current")
+            get.assert_awaited_once()
+
     async def test_paused_load_and_adopted_catalog(self):
         with patch("app.services.underkeel_engine.binary_path", return_value=None), \
              patch("app.services.llm.llm_service.get_underkeel_status", AsyncMock(return_value={

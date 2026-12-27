@@ -1128,8 +1128,14 @@ class LLMService:
         return url.replace("/v1", "").rstrip("/")
 
     async def _underkeel_status_json(self, root_url: str, force: bool = False):
-        # Pollers arriving before the first answer should share its cached result.
+        # A poll already waiting for a fresh answer can use it even if draining
+        # the queue takes longer than the normal cache TTL. Later arrivals and
+        # explicit load verification must still check freshness as usual.
+        previous = getattr(self, "_uk_status_cache", None)
         async with slot("underkeel-status", 1):
+            current = getattr(self, "_uk_status_cache", None)
+            if not force and current and current is not previous and current[0] == root_url:
+                return current[2]
             return await self._read_underkeel_status(root_url, force)
 
     async def _read_underkeel_status(self, root_url: str, force: bool):
