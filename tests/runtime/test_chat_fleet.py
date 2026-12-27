@@ -46,6 +46,8 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(confirmed["done"])
             self.assertIn("ext=009", confirmed["proof"])
             prompt = checks.call_args.kwargs["messages"][0]["content"]
+            self.assertIn("id=14", prompt)
+            self.assertIn("value of ext?", prompt)
             self.assertEqual(prompt.count("009"), 1)
             self.assertNotIn("237", prompt)
 

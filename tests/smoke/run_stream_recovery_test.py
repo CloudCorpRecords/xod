@@ -1,5 +1,6 @@
 """Drop a real provider stream after a worker reads its file. --fireworks bills inference.
 Add --join to inject a 503 during verification of a three-source chat lookup.
+Use --value 840,902,009 with --join to repeat specific synthetic identifiers.
 """
 import asyncio
 import json
@@ -101,14 +102,14 @@ async def exercise():
     print("PASS two verified answers, one interrupted inference, two reads, no repeated tools")
 
 
-async def cross_file():
+async def cross_file(expected=None):
     from app import main as server
     from app.agent import researcher, tools, worker
     import httpx
-    workspace = root / "lookup"
-    workspace.mkdir()
-    expected = sys.argv[sys.argv.index("--value")+1] if "--value" in sys.argv else str(501 + secrets.randbelow(490))
+    if expected is None:
+        expected = str(501 + secrets.randbelow(490))
     assert expected.isascii() and expected.isdigit() and 1 <= len(expected) <= 8
+    workspace = Path(tempfile.mkdtemp(dir=root))
     values = {"tickets.csv": "id,team\n14,Blue\n15,Red",
               "leads.csv": "team,lead\nRed,Bob\nBlue,Ana",
               "contact.csv": "lead,ext\nBob,237\nAna," + expected}
@@ -157,7 +158,12 @@ async def main():
         if local:
             await engine.ensure_running("llama3.2:1b")
             assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
-        await asyncio.wait_for(cross_file() if "--join" in sys.argv else exercise(), 480)
+        if "--join" in sys.argv:
+            values = sys.argv[sys.argv.index("--value")+1].split(",") if "--value" in sys.argv else [None]
+            for value in values:
+                await asyncio.wait_for(cross_file(value), 480)
+        else:
+            await asyncio.wait_for(exercise(), 480)
         if local:
             assert engine.restarts == 0
     finally:
