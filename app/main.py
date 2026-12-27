@@ -2856,7 +2856,19 @@ async def chat_endpoint(request: ChatRequest):
 
         try:
             from app.services import longform_context
-            chat_messages = await longform_context.prepare_chat(session_id, request.messages)
+            # Match against the actual thread before a checkpoint or the four-turn
+            # router window can remove the only relevant line.
+            from app.agent import thread_answer
+            excerpt = None
+            if (not request.attached_document and not request.active_workspace_path and not request.voice
+                    and isinstance(last_msg, str) and request.persona in (None, "", "ultimate_researcher")):
+                excerpt = thread_answer.select(request.messages)
+            if excerpt:
+                researcher.thread_excerpt = excerpt
+                chat_messages = request.messages[-1:]
+            else:
+                researcher.thread_reference = longform_context.window_reference(request.messages)
+                chat_messages = await longform_context.prepare_chat(session_id, request.messages)
             async with aclosing(researcher.run_research_stream(
                 messages=chat_messages,
                 active_workspace_path=request.active_workspace_path,

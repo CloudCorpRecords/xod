@@ -229,6 +229,15 @@ class AgenticResearcher:
         # year and a document kind, which reads exactly like a name-plus-year file hunt.
         person_query = user_query
 
+        excerpt = getattr(self, "thread_excerpt", None)
+        if excerpt:
+            self.thread_excerpt = None
+            from app.agent import thread_answer
+            yield {"type": "status", "content": "Checking the earlier conversation…"}
+            yield {"type": "content", "content": await thread_answer.answer(user_query, excerpt)}
+            yield {"type": "done"}
+            return
+
         # A chat model that can't see: the picture becomes words before anything else (routing, planning, the answer),
         # from a small vision model (services/vision.py). Planned blind, "who is this invoice from?" went to the browser.
         if attached_image_urls:
@@ -1991,8 +2000,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             return
         # A head start: a question that stands on its own gets searched (and its best pages opened) right away, while
         # the router decides whether it needs the web at all. Thrown away if it doesn't.
-        prefetch = self._maybe_prefetch(full, has_history and not stands_alone)
+        reference = getattr(self, "thread_reference", "")
+        prefetch = None if reference else self._maybe_prefetch(full, has_history and not stands_alone)
         router_msgs = self.router_messages(query, messages[:-1], spoken=getattr(self, "spoken", False))
+        if reference:
+            router_msgs[-1]["content"] = reference + router_msgs[-1]["content"]
         if getattr(self, "_understood", ""):
             router_msgs[-1]["content"] += f"\n\n(What they mean, in full: {self._understood})"
         if getattr(self, "_memory_context", ""):
@@ -3679,7 +3691,7 @@ Keep reasoning brief (1-2 sentences). Emit ONLY a JSON object:
         delib_messages = [
             {"role": "system", "content": deliberator_system_prompt},
             *delib_history,
-            {"role": "user", "content": f"USER OBJECTIVE: {query}"}
+            {"role": "user", "content": getattr(self, "thread_reference", "") + f"USER OBJECTIVE: {query}"}
         ]
 
         raw_accumulated = ""

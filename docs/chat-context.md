@@ -8,6 +8,12 @@ For cloud threads over 30 turns XOD can prepare a summary in the background. Unt
 
 The compactor favors short user constraints and recent turns. It cannot guarantee every instruction survives. A summary or an excerpt is context and cannot establish permission to take an action. Browser approvals and task questions still require their separate verification.
 
+## Questions about this thread
+
+For a specific past-tense question like “What color was selected for Halcyon247?”, XOD can use a single matching line from the current conversation. It asks the selected model for a short answer and checks that the returned words occur in that line. This checks the text only. It cannot prove that the source itself is correct. Conflicts or requests to act go through ordinary routing.
+
+The general router and planner receive a bounded reference to earlier user constraints and related excerpts when their recent-message windows would otherwise drop them. This reference grants no permission to act.
+
 ## Reproduction
 
 Run these from the repository root with the app's Python environment.
@@ -16,8 +22,11 @@ Run these from the repository root with the app's Python environment.
 python tests/smoke/run_longform_context_test.py
 python tests/task_inbox/run_memory_provenance_test.py
 python tests/smoke/run_job_context.py --context
+python tests/smoke/run_job_context.py --context --chat-recall
 ```
 
-The last command uses the provider test harness with a synthetic 72-message thread and a 480-token estimated history allowance. It checks the first response while summary generation is held, the next turn with a saved summary, a revision while the summarizer is unavailable, and deletion. The provider-swap check uses simulated endpoint metadata. Add `--fireworks` for a live cloud summary with configured credits.
+The chat-recall command exercises the HTTP chat endpoint, including conflicting matches and captured router and planner inputs. Add a live provider flag to verify the short answer with a real model.
+
+The plain context command uses the provider test harness with a synthetic 72-message thread and a 480-token estimated history allowance. It checks the first response while summary generation is held, the next turn with a saved summary, a revision while the summarizer is unavailable, and deletion. The provider-swap check uses simulated endpoint metadata. Add `--fireworks` for a live cloud summary with configured credits.
 
 For the latency and retrieval check, run `python tests/smoke/run_job_context.py --context --latency --underkeel PATH_TO_CPU_BINARY` with the local test model installed. Use `--fireworks` in place of the local binary option to compare against a cloud model. This separate test warms the server, times a four-token request before and after fitting history, and asks the model to answer a question from a distant turn. The four-token latency and the time to answer from the full compacted history are different measurements.
