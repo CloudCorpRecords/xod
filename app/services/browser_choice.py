@@ -54,10 +54,49 @@ def best_tabs(target, tabs, excluded=()):
     return top, [t for n, t in ranked if n == top and n]
 
 
+def clicked_tab(pages, before, origin, link):
+    """Correlate a popup by opener, or exact link for noopener anchors."""
+    if not origin or origin not in before:
+        return None
+    candidates = [t for t in pages if t.get("type") == "page" and t.get("id")
+                  and t["id"] not in before and t.get("openerId") in (None, "", origin)]
+    if link and not link.endswith("..."):
+        exact = [t for t in candidates if score((link, False), t.get("url")) == 2]
+        if exact:
+            return exact[0] if len(exact) == 1 else None
+    children = [t for t in candidates if t.get("openerId") == origin]
+    return children[0] if len(children) == 1 else None
+
+
+def mailbox_target(goal):
+    """Distinguish the inbox to search from the sender and links being sought."""
+    clean = re.sub(r"[\w.+-]+@[\w.-]+", " ", goal, flags=re.I)
+    if re.search(r"\b(?:gmail|outlook) (?:documentation|docs|api|tutorial|alternatives|reviews|pricing)\b", clean, re.I):
+        return ""
+    action = re.search(r"\b(?:search|check|open|find|look (?:in|through|for)|go through|scan|read)\b", clean, re.I)
+    if not action:
+        return ""
+    box = re.search(r"\b(?:gmail|outlook|my (?:e-?mails?|inbox|mailbox|mail))\b"
+                    r"(?!\s+(?:address|signature|password|settings|client)\b)", clean, re.I)
+    if not box or re.search(r"https?://|\b[\w-]+\.(?:com|org|net|io|app|co)\b", clean[:box.start()], re.I):
+        return ""
+    if re.match(r"\s+(?:at|on|using|in)\s+https?://", clean[box.end():], re.I):
+        return ""
+    if box[0].lower() in ("gmail", "outlook"):
+        if re.match(r"\.(?:com|org|net|live|office)\b", clean[box.end():], re.I):
+            return ""
+        return box[0].lower()
+    return "mailbox"
+
+
 def goal_site(goal):
+    mailbox = mailbox_target(goal)
+    if mailbox:
+        return "" if mailbox == "mailbox" else mailbox
     link = re.search(r"https?://[^\s<>]+", goal, re.I)
     if link:
         return link.group().rstrip(").,;!?'\"]")
+    goal = re.sub(r"[\w.+-]+@[\w.-]+", " ", goal)
     domain = re.search(r"\b(?:[\w-]+\.)+(?:com|io|ai|co|org|net|dev|app|so)\b(?:/[^\s<>]*)?", goal, re.I)
     if domain:
         return domain.group().rstrip(").,;!?'\"]")
@@ -77,7 +116,7 @@ def needs_session(goal, target):
     if policy.get("allowed_browser") == "user_chrome" or policy.get("never_login"):
         return True
     return bool(re.search(
-        r"\b(inbox|signed[- ]in|logged[- ]in|account|dashboard|profile|post (?:to|on)|send|gmail|"
+        r"\b(inbox|signed[- ]in|logged[- ]in|account|dashboard|profile|post (?:to|on)|send|gmail|outlook|"
         r"my (?:[\w.-]+ ){0,2}(?:mail|messages?|orders?|calendar|drive|docs|projects?|repos?|issues?|"
         r"notifications?|github|linkedin|instagram|outlook|slack|notion|subscriptions?|bookmarks?))\b",
         goal, re.I))

@@ -63,6 +63,52 @@ async def checks():
     assert bc.needs_session("Open Facebook", "facebook")
     assert not bc.needs_session("Look up public docs for my report", "github")
     from app.services.browser_sandbox import _guess_start_url
+    from app.agent.researcher import AgenticResearcher
+    router = AgenticResearcher()
+    for goal in ("Search my Gmail for a survey from hello@research.example.com",
+                 "Find the invitation from invite@research.example.com in Gmail",
+                 "Go through Gmail and open the invite from survey.example.org"):
+        assert bc.goal_site(goal) == "gmail" and _guess_start_url(goal) == bc.destination("gmail")[0]
+        assert router._mission_request(goal, {})["allow_submit"] is False
+    generic = "Go through my email and look for the surveys sent by feedback@example.com"
+    with mock.patch.object(sys, "platform", "win32"):
+        assert router._mission_request(generic, {})["named_surface"] == "your email inbox"
+    with mock.patch.object(sys, "platform", "darwin"):
+        assert router._mission_request(generic, {}) is None
+    assert not bc.mailbox_target("Find my email address in notes.txt")
+    assert bc.goal_site("Open my email at https://mail.example.org/") == "https://mail.example.org/"
+    assert not _guess_start_url(generic)
+    assert bc.goal_site("Open https://example.com/help about Gmail") == "https://example.com/help"
+    assert bc.goal_site("Find a survey from pat@company.example.com") == ""
+    assert bc.goal_site("Check Outlook for a survey") == "outlook"
+    assert bc.needs_session("Check Outlook for a survey", "outlook")
+    link = "https://forms.example.org/invite?id=22"
+    good = page(link, "new")
+    other = dict(page("https://other.test", "noise"), openerId="unrelated")
+    for pages in ([other, good], [good, other]):
+        assert bc.clicked_tab(pages, ["src"], "src", link) == good
+    assert not bc.clicked_tab([other], ["src"], "src", "")
+    assert not bc.clicked_tab([good, page(link, "second")], ["src"], "src", link)
+    assert not bc.clicked_tab([good], [], "src", link)
+    assert not bc.clicked_tab([dict(good, openerId="unrelated")], ["src"], "src", link)
+    assert not bc.mailbox_target("Find the Gmail API documentation")
+    assert bc.goal_site("Open https://example.com/user/pat@example.com") == "https://example.com/user/pat@example.com"
+    race = BrowserSandboxService()
+    race.active_tab_id = "src"
+    source = page("https://example.org", "src")
+    race.manage_tabs = mock.AsyncMock(return_value={"tabs": [source, good]})
+    await race._tabs_block()
+    race.manage_tabs.side_effect = [{"tabs": [other, good, source]}, {"success": True, "target_id": "src"}]
+    switched = await race._mission_tab_action("switch_tab", 1)
+    race.manage_tabs.assert_called_with("switch", target_id="src")
+    race.manage_tabs.side_effect = None
+    race.manage_tabs.return_value = {"tabs": [other, source], "active_tab_id": "src", "success": True}
+    assert (await race._mission_step_landing("switch_tab", {"tab": 1}, None, switched, "", 2))[0]
+    assert not (await race._mission_step_landing("close_tab", {"tab": 1}, None, switched, "", 3))[0]
+    race.manage_tabs.return_value = {"tabs": [source, dict(good, url="https://changed.example.org")]}
+    for number in (0, -1, 2, 3, 1.2, None):
+        assert not (await race._mission_tab_action("close_tab", number))["success"]
+    print("PASS mailbox routing, sender isolation, popup correlation and competing tabs")
     assert _guess_start_url("read docs.example.com/x?q=A") == "https://docs.example.com/x?q=A"
     assert browser_ops.named_surface("Use my default browser to open GitHub") == "your default browser"
     assert browser_ops.named_surface("Open Edge and check my inbox") == "Microsoft Edge"

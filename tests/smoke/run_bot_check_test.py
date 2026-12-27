@@ -93,6 +93,16 @@ class Page:
         async def ok(*a, **k):
             return {"success": True}
 
+        async def claim(*a, **k):
+            sb.claimed_tab_id = sb.active_tab_id = "fixture"
+            return {"success": True, "claimed_tab_id": "fixture"}
+
+        async def tabs(*a, **k):
+            return {"success": True, "tabs": [{"type": "page", "id": "fixture", "url": sb.current_url}]}
+
+        async def field(*a, **k):
+            return 'Name now = "Sam"' if me.typed else ''
+
         async def question(*a, **k):
             return "Name"
 
@@ -100,7 +110,8 @@ class Page:
                          "extract_clean_markdown": markdown, "interact_by_index": interact, "_wait_for_human_check": waited,
                          "_wait_for_page_ready": nothing, "_tabs_block": blank, "_page_tab_ids": empty,
                          "_page_text_snapshot": text, "_learn_site_tips": nothing, "take_screenshot": ok, "unstuck": ok,
-                         "evaluate_js": ok, "_field_question": question, "_field_state": nothing, "_invalid_form_fields": empty}.items():
+                         "claim_tab": claim, "manage_tabs": tabs, "scroll": ok,
+                         "evaluate_js": ok, "_field_question": question, "_field_state": field, "_invalid_form_fields": empty}.items():
             setattr(sb, name, fn)
         sb.current_url, sb.current_title, sb.latest_screenshot_uri = "about:blank", "", None
 

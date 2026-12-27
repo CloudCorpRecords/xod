@@ -96,9 +96,13 @@ def selected_names(q):
 
 for q in ("open Facebook on my S25 Ultra and comment on my own post",
           "use my cellphone to open Facebook",
-          "post to Facebook for me",
+          "post to Facebook for me on my phone",
           "open the calculator app on my phone"):
     check(f"chat offers phone: {q[:52]}", "phone" in selected_names(q), str(selected_names(q)))
+# The planner reserves phone for explicit phone requests. A social site alone
+# should offer the browser tools without assuming a paired device.
+neutral = selected_names("post to Facebook for me")
+check("unspecified Facebook post keeps browser routing", "browser_find_tab" in neutral and "phone" not in neutral, str(neutral))
 check("chat does not offer phone for small talk", "phone" not in selected_names("what is the capital of France"),
       str(selected_names("what is the capital of France")))
 

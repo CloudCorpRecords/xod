@@ -2786,6 +2786,16 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if _named:
             return {"named_surface": _named, "goal": query}
 
+        from app.services.browser_choice import mailbox_target
+        mailbox = mailbox_target(query)
+        if mailbox and not self._QUESTION_RE.match(query):
+            if mailbox == "mailbox":
+                import sys
+                if sys.platform == "darwin":
+                    return None  # Keep the native Mail connector available.
+                return {"named_surface": "your email inbox", "goal": query}
+            return {"goal": query, "start_url": None, "allow_submit": False, "max_steps": 25, "resuming": False}
+
         planned = [
             (t, (s.get("tool_args") or [{}])[i] if i < len(s.get("tool_args") or []) else {})
             for s in deliberation.get("plan_steps", []) for i, t in enumerate(s.get("tools", []))

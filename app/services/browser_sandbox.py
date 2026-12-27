@@ -711,8 +711,12 @@ _KNOWN_SITES = {
 
 
 def _guess_start_url(goal: str) -> str:
-    from app.services.browser_choice import goal_site, destination
+    from app.services.browser_choice import goal_site, destination, mailbox_target
     site = goal_site(goal)
+    if site in ("gmail", "outlook"):
+        return destination(site)[0]
+    if mailbox_target(goal) == "mailbox":
+        return ""
     if site and ("." in site or "://" in site):
         return destination(site)[0]
     low = goal.lower()
@@ -2887,7 +2891,7 @@ class BrowserSandboxService:
                 if act_str == "type" and press_enter:
                     try:
                         await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "rawKeyDown", "windowsVirtualKeyCode": 13, "unmodifiedText": "\r", "text": "\r", "key": "Enter", "code": "Enter"
+                            "type": "keyDown", "windowsVirtualKeyCode": 13, "unmodifiedText": "\r", "text": "\r", "key": "Enter", "code": "Enter"
                         })
                         await self._send_cdp(ws, "Input.dispatchKeyEvent", {
                             "type": "keyUp", "windowsVirtualKeyCode": 13, "key": "Enter", "code": "Enter"
@@ -4678,6 +4682,7 @@ class BrowserSandboxService:
                         "title": t.get("title"),
                         "url": t.get("url"),
                         "type": t.get("type"),
+                        "openerId": t.get("openerId"),
                         "selected": t.get("id") == self.active_tab_id or (not self.active_tab_id and t.get("webSocketDebuggerUrl") is not None)
                     }
                     for t in tabs if t.get("type") in ("page", "iframe") and t.get("id") not in self.reader_tabs
@@ -5390,8 +5395,9 @@ class BrowserSandboxService:
         # in the sandbox browser) stops the mission here with a precise
         # report, before anything is navigated or typed.
         from app.services import surface_policy as _sp
-        identity_checked_hosts: set = set()
         _policy_target = self.current_url if resume_here else (start_url or _guess_start_url(goal))
+        if not resume_here and not _policy_target:
+            return await finish("needs_input", "Which signed-in mailbox should I use? I haven't searched the public web.")
         if _policy_target:
             _blocked = _sp.check_browser_allowed(_policy_target, self.browser_mode)
             if _blocked:
@@ -5550,6 +5556,17 @@ class BrowserSandboxService:
             element_text_map = _compact_element_map(elements)
             md_res = await self.extract_clean_markdown(max_length=40000)
             page_md = _strip_link_targets(md_res.get("markdown", "") or "")
+            # A redirected or newly opened tab can have a different session.
+            # Check before sending page content to the planner, as well as before acting.
+            blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
+            if blocked:
+                return await finish("blocked", blocked)
+            expected = _sp.expected_account_for(self.current_url, profile, goal)
+            if expected:
+                mismatch = _sp.identity_mismatch(await self._page_text_snapshot(), expected)
+                if mismatch:
+                    record("ask_user", True, mismatch, status="waiting")
+                    return await finish("needs_input", mismatch)
             page_key = (self.current_url, len(page_md))
             if page_key != last_page_key:
                 page_offset, last_page_key = 0, page_key
@@ -5905,7 +5922,11 @@ class BrowserSandboxService:
             # --- A block page: never press or fill anything on it --------------------------
             if walled and action in ("click", "choose", "type", "select", "check", "uncheck", "press_key", "hover", "log_in"):
                 queued.clear()
-                record(action, False, "Not done: that's the site's bot-check page.", plan.get("index"), status="failed")
+                # The browser never received this action. Counting a refused
+                # click as an attempted mutation prevents a verified read from
+                # another source from completing.
+                record("blocked_action", False, f"Skipped {action} on the site's bot-check page.",
+                       plan.get("index"), status="failed")
                 history.append("NOTE: not done, that is the bot-check page. Navigate to another site or finish.")
                 continue
 
@@ -5928,24 +5949,24 @@ class BrowserSandboxService:
 
             # --- Do the action ----------------------------------------------------------
             tabs_before = await self._page_tab_ids()
+            origin_tab = self.active_tab_id
             url_before = self.current_url
             text_before = await self._page_text_snapshot()
             _harvest(text_before)
 
             # --- AGE-116: expected-account verification before acting -------
-            # Once per host per mission, before the first action that does
-            # something (type/click/submit-class), read back who this page
+            # Sessions can change in another tab or within one host.
+            # Before each interaction, read back who this page
             # says is signed in and compare with the expected account for
             # the surface. A stated DIFFERENT account, or a login wall on a
             # never-login surface, stops the mission with a precise report.
             # Nothing is ever typed to "fix" a wrong account.
-            if action in ("type", "select", "choose", "click", "check", "uncheck", "log_in", "create_password", "upload"):
+            if action in ("type", "select", "choose", "click", "check", "uncheck", "log_in", "create_password", "upload", "press_key"):
                 try:
                     _host = _sp._host_of(self.current_url)
                 except Exception:
                     _host = ""
-                if _host and _host not in identity_checked_hosts:
-                    identity_checked_hosts.add(_host)
+                if _host:
                     _expected_here = _sp.expected_account_for(self.current_url, profile, goal)
                     _mismatch = _sp.identity_mismatch(text_before, _expected_here)
                     if _mismatch:
@@ -6053,12 +6074,24 @@ class BrowserSandboxService:
             except Exception as e:
                 step_res = {"success": False, "error": str(e)}
 
-            # Links that open a new tab: follow it, like a person would.
-            if action in ("click", "choose") and step_res.get("success"):
-                new_tabs = [t for t in await self._page_tab_ids() if t not in tabs_before]
-                if new_tabs:
-                    await self.manage_tabs("switch", target_id=new_tabs[-1])
+            # Other people and workers can open tabs during this click.
+            if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:
+                from app.services.browser_choice import clicked_tab
+                href = (element or {}).get("href")
+                link = urllib.parse.urljoin(url_before, href) if href else ""
+                listed = await self.manage_tabs("list")
+                popup = clicked_tab(listed.get("tabs", []), tabs_before, origin_tab, link)
+                if popup and self.active_tab_id == origin_tab:
+                    blocked = _sp.check_browser_allowed(popup["url"], self.browser_mode)
+                    if blocked:
+                        return await finish("blocked", blocked)
+                    switched = await self.manage_tabs("switch", target_id=popup["id"])
+                    if not switched.get("success") or self.active_tab_id != popup["id"]:
+                        return await finish("needs_input", "The linked tab disappeared. I stopped before repeating the click.")
                     await self._wait_for_page_ready()
+                    blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
+                    if blocked:
+                        return await finish("blocked", blocked)
                     history.append(f"NOTE: that click opened a new tab; now on it ({self.current_title}).")
 
             # --- Verified step execution (AGE-100): a step counts only when it landed ----
@@ -6303,6 +6336,7 @@ class BrowserSandboxService:
             return []
 
     async def _tabs_block(self) -> str:
+        self._shown_tabs = []
         try:
             res = await self.manage_tabs("list")
             tabs = [t for t in res.get("tabs", []) if t.get("type") == "page"]
@@ -6310,6 +6344,7 @@ class BrowserSandboxService:
             return ""
         if len(tabs) <= 1:
             return ""
+        self._shown_tabs = [(t.get("id"), t.get("url")) for t in tabs]
         lines = [f"  [{i}] {'(current) ' if t.get('id') == self.active_tab_id else ''}{(t.get('title') or '')[:60]} - {(t.get('url') or '')[:80]}"
                  for i, t in enumerate(tabs, 1)]
         return "OPEN TABS:\n" + "\n".join(lines) + "\n"
@@ -6317,10 +6352,13 @@ class BrowserSandboxService:
     async def _mission_tab_action(self, action: str, tab_num: Any) -> Dict[str, Any]:
         res = await self.manage_tabs("list")
         tabs = [t for t in res.get("tabs", []) if t.get("type") == "page"]
-        try:
-            target = tabs[int(tab_num) - 1]
-        except (TypeError, ValueError, IndexError):
+        shown = getattr(self, "_shown_tabs", [])
+        if not re.fullmatch(r"[1-9]\d{0,5}", str(tab_num)) or int(tab_num) > len(shown):
             return {"success": False, "error": f"no tab number {tab_num}"}
+        tab_id, url = shown[int(tab_num) - 1]
+        target = next((t for t in tabs if tab_id and t.get("id") == tab_id and t.get("url") == url), None)
+        if not target:
+            return {"success": False, "error": "That tab changed or disappeared. Inspect the current tabs again."}
         if action == "switch_tab":
             return await self.manage_tabs("switch", target_id=target["id"])
         if len(tabs) == 1:
@@ -6378,6 +6416,10 @@ class BrowserSandboxService:
             if action == "switch_tab":
                 tabs_res = await self.manage_tabs("list")
                 tabs = [t for t in tabs_res.get("tabs", []) if t.get("type") == "page"]
+                if step_res.get("target_id"):
+                    target = step_res["target_id"]
+                    ok = tabs_res.get("active_tab_id") == target and any(t.get("id") == target for t in tabs)
+                    return ok, "target tab is active" if ok else "target tab is not active", "read-back"
                 pos = next((i + 1 for i, t in enumerate(tabs) if t.get("id") == tabs_res.get("active_tab_id")), None)
                 try:
                     want_pos = int(plan.get("tab"))
@@ -6388,6 +6430,10 @@ class BrowserSandboxService:
                 return True, "target tab is active", "read-back"
             if action == "close_tab":
                 tabs_res = await self.manage_tabs("list")
+                if step_res.get("target_id"):
+                    ok = bool(tabs_res.get("success") and tabs_res.get("tabs")) and not any(
+                        t.get("id") == step_res["target_id"] for t in tabs_res["tabs"])
+                    return ok, "target tab closed" if ok else "could not confirm target closed", "read-back"
                 count = len([t for t in tabs_res.get("tabs", []) if t.get("type") == "page"])
                 if count != tab_count_before - 1:
                     return False, f"tab count is {count}, want {tab_count_before - 1}", "read-back"
