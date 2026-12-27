@@ -139,8 +139,16 @@ async def export_guard(sb, checkpoint):
                     await completed_fields(sb, checkpoint["goal"], mission["steps"], checkpoint=fresh)
             except Exception:
                 fresh = {}
-            yield (fresh == checkpoint and sb.claimed_tab_id == tab and sb.claim_owner == claim
-                   and not sb.pending_submit and not sb._mission_steers)
+            # Conflict recovery retains only metadata. Obtain values from the
+            # still-open form after proving it matches the original fingerprint.
+            fields = fresh.pop("fields", None)
+            original = {k: v for k, v in checkpoint.items() if k != "fields"}
+            if (fields and fresh == original and fields == checkpoint.get("fields", fields)
+                    and sb.claimed_tab_id == tab and sb.claim_owner == claim
+                    and not sb.pending_submit and not sb._mission_steers):
+                yield fields
+            else:
+                yield False
         finally:
             if sb.claim_owner == claim:
                 sb.release_tab_claim()

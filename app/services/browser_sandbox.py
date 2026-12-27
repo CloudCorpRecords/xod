@@ -1026,6 +1026,7 @@ class BrowserSandboxService:
         self.latest_screenshot_uri: Optional[str] = None
         self.action_history: List[Dict[str, Any]] = []
         self.latest_mission: Optional[Dict[str, Any]] = None
+        self.pending_draft_export = None
         self.indexed_elements: List[Dict[str, Any]] = []
         self.active_workspace_path: Optional[str] = None
         self.active_tab_id: Optional[str] = None
@@ -5329,6 +5330,7 @@ class BrowserSandboxService:
         mission_record["draft_recovery"] = bool(draft_turn)
         mission_record["log"] = history
         self.latest_mission = mission_record
+        self.pending_draft_export = None
         profile = load_user_profile()
         # AGE-115: page text this mission has actually read, kept so the
         # form-answer gate can ground values the mission itself harvested

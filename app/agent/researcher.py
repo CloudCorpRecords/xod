@@ -2745,6 +2745,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
 
         from app.services import browser_draft
         from app.agent import browser_export
+        pending_export = getattr(sandbox, "pending_draft_export", None)
+        if (pending_export and pending_export["chat"] == browser_draft.owner()
+                and browser_export.conflict_destination(query) is not None):
+            return {"goal": query, "draft_turn": "export-only", "start_url": "current",
+                    "allow_submit": False, "max_steps": 0, "resuming": True}
         resume_export = browser_export.resume_destination(query)
         if browser_draft.COMMAND.fullmatch(query) or resume_export is not None:
             saved = browser_draft.load() or {}
@@ -2877,6 +2882,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         export = browser_export.split(goal)
         export_fields = {}
         target = None
+        if draft_turn == "export-only":
+            pending = getattr(sandbox, "pending_draft_export", None)
+            if not pending or not resuming or allow_submit or not user_request or user_request.strip() != goal:
+                yield {"type": "content", "content": "I couldn't confirm the original draft. No file was created."}
+            else:
+                async for event in browser_export.retry_conflict(sandbox, pending, user_request, workspace, execute_tool):
+                    yield event
+            yield {"type": "done"}
+            return
         resume_name = browser_export.resume_destination(user_request or "")
         if mail_choice:
             from app.services import browser_draft, mail_results
@@ -3094,6 +3108,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                             if event.get("draft_changed"):
                                 result = {**result, "final_answer": "I stopped before saving. Please check the open draft."}
                             follow_report = event["content"]
+                            if event.get("conflict") and browser_export.remember_conflict(sandbox, export_fields, target):
+                                follow_report += (' Leave the draft open and name a new file in this chat, '
+                                                  'for example “Save it as another.csv”.')
                         else:
                             yield event
             elif not workspace and not os.path.isabs(self._FOLLOW_ON_RE.search(request)[1]):

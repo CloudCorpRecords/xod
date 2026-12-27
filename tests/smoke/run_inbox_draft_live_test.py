@@ -305,10 +305,11 @@ async def run():
             folder = Path(tmp.name) / "project"
             folder.mkdir()
             output = folder / ("answers.csv" if "--csv" in sys.argv else "answers.json")
-            conflict = "--conflict" in sys.argv
+            retry_export = "--retry-export" in sys.argv
+            conflict = retry_export or "--conflict" in sys.argv
             edit = "--changed" in sys.argv
             locked = "--locked-output" in sys.argv
-            if conflict:
+            if conflict and not retry_export:
                 output.write_text("keep me")
             calls = []
             navigate = sb.navigate
@@ -337,13 +338,16 @@ async def run():
                     output.write_text("changed")
                 return await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
 
-            if "--before-write" in sys.argv:
+            if retry_export or "--before-write" in sys.argv:
                 from app.agent import browser_export
                 deliver = browser_export.deliver
 
                 async def change_before_write(*args, **kwargs):
+                    if retry_export and args[0].name == "answers.csv":
+                        assert not output.exists()
+                        output.write_text("keep me")
                     async for event in deliver(*args, **kwargs):
-                        if event["type"] == "tool_call" and event["name"] == "computer_write_file":
+                        if "--before-write" in sys.argv and event["type"] == "tool_call" and event["name"] == "computer_write_file":
                             await sb.evaluate_js("document.querySelector('#ref').value='MANUAL'")
                         yield event
                 browser_export.deliver = change_before_write
@@ -427,6 +431,38 @@ async def run():
                 else:
                     data = json.loads(output.read_text(encoding="utf8"))
                 assert data == {"Reference code":CODE,"Net total":TOTAL}
+            if retry_export:
+                assert "Save it as another.csv" in answer and sb.pending_draft_export
+                assert "fields" not in sb.pending_draft_export["checkpoint"]
+                original, output = output, folder / "fresh.csv"
+                sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+                hits = list(Inbox.hits)
+                await sb.evaluate_js("window.changes=0; document.addEventListener('input',()=>window.changes++)")
+                if "--retry-edited" in sys.argv:
+                    await sb.evaluate_js("document.querySelector('#ref').value='MANUAL'")
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                    retry = await client.post("/api/chat", json={"session_id":sid,
+                        "messages":[{"role":"user","content":"Save it as fresh.csv"}],
+                        "active_workspace_path":str(folder)})
+                retry.raise_for_status()
+                follow_events = [json.loads(s[6:]) for s in retry.text.splitlines() if s.startswith("data: ")]
+                reply = "".join(e["content"] for e in follow_events if e["type"] == "content")
+                print("Retry", reply[:240], flush=True)
+                assert hits == Inbox.hits and original.read_text() == "keep me"
+                assert (await sb.evaluate_js("window.changes"))["result"] == 0
+                assert not sb.claimed_tab_id and not sb._mission_lock.locked()
+                if "--retry-edited" in sys.argv:
+                    assert not output.exists() and not calls and "same open draft" in reply
+                    print("PASS blocked changed draft on export retry")
+                else:
+                    assert sb.pending_draft_export is None
+                    assert calls == ["computer_write_file", "computer_read_file"] and "Saved and reopened fresh.csv" in reply
+                    import csv
+                    with output.open(encoding="utf8") as handle:
+                        data, = list(csv.DictReader(handle))
+                    assert data == {"Reference code": CODE, "Net total": TOTAL}
+                    print("PASS same-chat fresh destination, original preserved, no navigation or typing")
+                return
             if "--bad-plan" in sys.argv:
                 assert repair == ["invalid", "menu"]
                 print("PASS one malformed action followed by a grounded menu")

@@ -64,6 +64,43 @@ class Export(unittest.IsolatedAsyncioTestCase):
             activity.origin.set("chat:another")
             self.assertFalse(export.confirmed_resume(query, goal["id"], GOAL))
 
+    async def test_conflict_retry_binds_the_original_chat_folder_and_turn(self):
+        from app.services import activity
+        sid = storage.create_session()["id"]
+        self.addCleanup(activity.origin.reset, activity.origin.set("chat:" + sid))
+        turn = storage.add_message(sid, "user", GOAL)["id"]
+        self.addCleanup(activity.chat_turn.reset, activity.chat_turn.set(turn))
+        sb = SimpleNamespace(latest_mission=dict(mission_id="task", chat_owner=sid))
+        checkpoint = dict(mission="task", fields={"Reference":"Z2345"})
+        self.assertTrue(export.remember_conflict(sb, checkpoint, ROOT / "original.csv"))
+        pending = sb.pending_draft_export
+        self.assertNotIn("Z2345", str(pending))
+        execute = AsyncMock()
+        async def attempt(request, folder=ROOT):
+            events = [e async for e in export.retry_conflict(sb, pending, request, str(folder), execute)]
+            self.assertEqual([e["type"] for e in events], ["content"])
+        query = "Finish my draft and save it as fresh.csv"
+        with patch.object(browser_draft, "export_guard") as guard:
+            await attempt(query)
+            def ask(text):
+                activity.chat_turn.set(storage.add_message(sid, "user", text)["id"])
+            for name in ("original.csv", "../out.csv", "test.csv and submit"):
+                invalid = query.replace("fresh.csv", name)
+                ask(invalid)
+                await attempt(invalid)
+            ask("Save it as fresh.csv")
+            await attempt("Save it as fresh.csv")
+            ask(query)
+            await attempt(query, ROOT.parent)
+            await attempt(query.replace("fresh", "other"))
+            activity.origin.set("chat:unrelated")
+            await attempt(query)
+            activity.origin.set("chat:" + sid)
+            pending["created"] -= browser_draft.TTL + 1
+            await attempt(query)
+            guard.assert_not_called()
+        execute.assert_not_awaited()
+
     def test_csv(self):
         for value in ("=1", " +2", "@foo", "-cmd"):
             self.assertIsNone(export.serialize({"Field": value}, "x.csv"))

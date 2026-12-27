@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 
 from app.services import run_observability as obs
 
@@ -34,6 +35,13 @@ def resume_destination(text):
     if match and COMMAND.fullmatch(text[:match.start()].rstrip(" ,")):
         return match[1].strip().removesuffix(".")
     return None
+
+
+def conflict_destination(text):
+    """Only a completed draft can use a file-only follow-up."""
+    match = re.fullmatch(r"(?:(?:please|can you|could you) )?(?:save|export) "
+                         r"(?:it|(?:my|the|that) (?:browser )?draft) (?:as|to) (.+)", text.strip(), re.I | re.S)
+    return match[1].strip().removesuffix(".") if match else resume_destination(text)
 
 
 def confirmed_resume(text, turn, goal):
@@ -104,6 +112,74 @@ def serialize(fields, name):
     return buf.getvalue()
 
 
+def remember_conflict(sb, checkpoint, target):
+    from app.services import activity, browser_draft
+    chat = browser_draft.owner()
+    mission = sb.latest_mission or {}
+    if (not chat or not activity.chat_turn.get() or not checkpoint.get("fields")
+            or mission.get("mission_id") != checkpoint["mission"] or mission.get("chat_owner") != chat):
+        return False
+    sb.pending_draft_export = dict(chat=chat, turn=activity.chat_turn.get(), created=time.monotonic(),
+        directory=target.parent, original=target.name,
+        checkpoint={key: value for key, value in checkpoint.items() if key != "fields"})
+    return True
+
+
+async def retry_conflict(sb, pending, request, workspace, execute):
+    """Save a verified open draft under a fresh name, without replaying the mission."""
+    from app.services import activity, browser_draft, storage
+    target = destination(workspace, conflict_destination(request) or "")
+    current = activity.chat_turn.get()
+    def authorized():
+        from contextlib import closing
+        try:
+            # A pronoun must refer to this conflict, not a newer conversation.
+            if re.search(r"\b(?:save|export) it ", request, re.I):
+                with closing(storage.get_db_connection()) as db:
+                    turns = db.execute("SELECT id FROM messages WHERE session_id=? AND role='user' "
+                                       "ORDER BY created_at DESC, rowid DESC LIMIT 2", (pending["chat"],)).fetchall()
+                if [row[0] for row in turns] != [current, pending["turn"]]:
+                    return False
+            message = storage.get_message(current) if current else None
+            return (sb.pending_draft_export is pending and message and activity.chat_turn.get() == current
+                    and current != pending["turn"] and message["role"] == "user"
+                    and message["session_id"] == pending["chat"] == browser_draft.owner()
+                    and message["content"].strip() == request.strip()
+                    and 0 <= time.monotonic() - pending["created"] <= browser_draft.TTL)
+        except Exception:
+            return False
+
+    if not authorized():
+        yield {"type":"content", "content":"I couldn't verify the draft request in this chat. No file was created."}
+        return
+    if (not target or target.parent != pending["directory"] or os.path.lexists(target)
+            or target.name.casefold() == pending["original"].casefold()):
+        yield {"type":"content", "content":"Choose a new CSV or JSON filename in the original folder."}
+        return
+    checkpoint = pending["checkpoint"]
+    async with browser_draft.export_guard(sb, checkpoint) as fields:
+        valid = fields and sb.pending_draft_export is pending
+    if not valid:
+        yield {"type":"content", "content":"I couldn't confirm the same open draft. No file was created."}
+        return
+
+    async def scoped(name, args):
+        if name == "computer_write_file":
+            async with browser_draft.export_guard(sb, checkpoint) as fresh:
+                if (not fresh or fresh != fields or not authorized()
+                        or destination(workspace, target.name) != target):
+                    return {"success":False, "draft_changed":True}
+                sb.pending_draft_export = None
+                return await execute(name, args, active_workspace_path=str(target.parent))
+        return await execute(name, args, active_workspace_path=str(target.parent))
+
+    async for event in deliver(target, fields, scoped):
+        if event["type"] in ("file_verified", "file_failed"):
+            yield {"type":"content", "content":event["content"]}
+        else:
+            yield event
+
+
 async def deliver(target, fields, execute):
     """Only the final file_verified event is proof of the requested artifact."""
     body = serialize(fields, target.name)
@@ -119,7 +195,7 @@ async def deliver(target, fields, execute):
         except (OSError, RuntimeError):
             stable = False
         if not stable or (op == "write" and os.path.lexists(target)):
-            yield {"type": "file_failed", "content": f"{target.name} already exists or its path changed. I stopped the file step."}
+            yield {"type": "file_failed", "conflict": stable and op == "write", "content": f"{target.name} already exists or its path changed. I stopped the file step."}
             return
         name = f"computer_{op}_file"
         cid = f"draft_{op}" + (f"_{retries}" if retries else "")
