@@ -95,6 +95,34 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
                          "Find ID and SKU for order 42 in jobs.csv"):
             self.assertIsNone(record_lookup.plan(question), question)
 
+    def test_independent_comparison_requires_explicit_sources(self):
+        from app.agent import record_lookup
+        prefix = "Do the tracking numbers for order #0042 match across "
+        jobs = record_lookup.comparison(prefix + "a.csv, b.json, and c.tsv?")
+        self.assertEqual([j[0] for j in jobs], ["a.csv", "b.json", "c.tsv"])
+        self.assertIn("tracking number where order=0042", jobs[1][1])
+        for names in ("a.csv", "a.csv and A.CSV", "a.csv or b.tsv", "a.csv and ../b.tsv",
+                      "a.csv and b.tsv and send it", "a.csv, b.tsv, c.json, d.csv, e.csv, f.csv, g.csv"):
+            self.assertIsNone(record_lookup.comparison(prefix + names), names)
+
+    async def test_incomplete_comparison_never_discloses_partial_answers(self):
+        from app.agent import record_lookup
+        from unittest.mock import AsyncMock
+        jobs = record_lookup.comparison("Do the IDs for order #0042 match in a.csv and b.tsv?")
+        folder = Path(self.tmp.name).resolve()
+        first = dict(success=True, filepath=str(folder / "a.csv"), content="order,id\n0042,PRIVATE")
+        last = dict(success=True, filepath=str(folder / "b.tsv"), content="order\tid\n0042\tSECRET")
+        for change in ({"refused": True}, {"needs_approval": True}, {"is_truncated": True},
+                       {"embedded_instructions": True}, {"filepath": first["filepath"]},
+                       {"content": "order\tid\n42\tSECRET"}, {"content": "order\tid\n0042\tA\n0042\tB"}):
+            read = AsyncMock(side_effect=[first, dict(last, **change)])
+            events = [e async for e in record_lookup.compare(jobs, str(folder), read)]
+            self.assertNotIn("PRIVATE", str(events))
+            self.assertNotIn("SECRET", str(events))
+            self.assertIn("b.tsv", events[-2]["content"])
+            self.assertNotIn("values differ", str(events))
+            self.assertEqual(read.await_count, 2)
+
     async def test_chat_record_scope_and_denials(self):
         from app.agent import record_lookup
         from app.services.llm import llm_service

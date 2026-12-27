@@ -63,10 +63,11 @@ async def test():
         capabilities._chat_model = AsyncMock(return_value={"model":"scripted","server":"test","tools":True})
         settings.fixed_inference = True
         settings.llm_base_url = "http://127.0.0.1:1/v1"
+    compare = "--compare" in sys.argv
     if "--desktop" in sys.argv:
         from desktop_inbox import DesktopInbox
         client = DesktopInbox(main.app, folder)
-        client.restore = "Which region"
+        client.restore = "All values match." if compare else "Which region"
         client.reload_at = 2
     else:
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1")
@@ -74,7 +75,9 @@ async def test():
     stale = "--stale" in sys.argv
     try:
         async with client:
-            for step, (question, expected) in enumerate([
+            question = "Do the tracking numbers for invoice ID INV-0042 match across shipments.csv, warehouse.json and carrier.tsv?"
+            checks = [(question, result) for result in ("The values differ.", "All values match.", "Multiple records match")]
+            for step, (question, expected) in enumerate(checks if compare else [
                 ("What's the tracking number for invoice ID INV-0042 in shipments.csv?", old),
                 ("Can you check the tracking number for invoice ID INV-0042 in shipments.csv?", "Multiple records"),
                 ("the west one", "table changed" if stale else new),
@@ -87,6 +90,13 @@ async def test():
                     text = text.replace(",west,", ",West,")
                 if stale and step == 2:
                     text = text.replace(new, "ZX00000000")
+                if compare:
+                    text = "invoice_id,tracking_number,note\nINV-42,WRONG,PRIVATE\nINV-0042," + new + ",PRIVATE"
+                    (folder / "warehouse.json").write_text(json.dumps([
+                        {"invoice_id": "INV-0042", "tracking_number": old if not step else new},
+                        {"invoice_id": "INV-42", "tracking_number": "WRONG"}]), encoding="utf8")
+                    extra = "\nINV-0042,DUPLICATE,PRIVATE" if step == 2 else ""
+                    (folder / "carrier.tsv").write_text((text + extra).replace(",", "\t"), encoding="utf8")
                 table.write_text(text,encoding="utf8")
                 client.expected = [expected]
                 start = asyncio.get_running_loop().time()
@@ -99,16 +109,23 @@ async def test():
                 answer = "".join(e["content"] for e in events if e["type"]=="content")
                 print("Turn",step+1,round(asyncio.get_running_loop().time()-start,2),"seconds",answer[:130])
                 assert expected in answer and (step == 0 or old not in answer)
-                if step == 1:
+                if compare:
+                    if step == 2:
+                        assert "carrier.tsv" in answer and new not in response.text and old not in response.text
+                    else:
+                        lines = [line for line in answer.splitlines() if line.startswith("- ")]
+                        assert lines == [f"- shipments.csv: **{new}**", f"- warehouse.json: **{old if not step else new}**",
+                                         f"- carrier.tsv: **{new}**"], lines
+                elif step == 1:
                     assert "Which region" in answer
                     assert "lookup_clarification" not in response.text
                 assert not any(word in response.text for word in ("PRIVATE","WRONG","DUPLICATE","OTHER"))
-                assert len([e for e in events if e.get("name")=="computer_read_file" and e["type"]=="tool_call"]) == 1
+                assert len([e for e in events if e.get("name")=="computer_read_file" and e["type"]=="tool_call"]) == (3 if compare else 1)
                 if stale and step == 2:
                     assert "ZX00000000" not in response.text and new not in response.text
                 guard.assert_not_awaited()
             print("PASS no model completion needed")
-            print("PASS stale reply withheld" if stale else "PASS matched exact ID, withheld duplicate, re-read with region, no unrelated data",
+            print("PASS independent comparison, refreshed sources, withheld ambiguous results" if compare else "PASS stale reply withheld" if stale else "PASS matched exact ID, withheld duplicate, re-read with region, no unrelated data",
                   settings.llm_model if LOCAL or CLOUD else "scripted")
     finally:
         if "--desktop" in sys.argv:
