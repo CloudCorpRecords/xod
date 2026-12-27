@@ -10,7 +10,7 @@ For a standard single-choice dropdown, reply with the visible option, such as �
 
 XOD checks the same form again after each answer. If “Nights” reveals “How many nights per week?”, reply with a number. XOD checks the field’s range and step before entering it. A rejected number leaves the field blank for correction. XOD waits at least half a second for dependent fields to appear and stops if the form keeps changing for over 2.4 seconds. It can miss later updates.
 
-Keep the draft open and unchanged while XOD waits for your reply. XOD checks the original browser tab, document, field, and form before writing. Another browser mission or an app restart ends the handoff. If the page replaces a control or changes the form, review it directly. The follow-up only handles ordinary labeled text inputs, numbers, text areas, and blank native single-choice dropdowns. Review custom menus, grouped choices, file uploads, and other unsupported controls yourself. This path never clicks Submit. Websites can still autosave entries.
+Keep the draft open and unchanged while XOD waits for your reply. XOD checks the original browser tab, document, field, and form before writing. For direct chat replies, another browser mission or an app restart ends the handoff. If the page replaces a control or changes the form, review it directly. The follow-up only handles ordinary labeled text inputs, numbers, text areas, and blank native single-choice dropdowns. Review custom menus, grouped choices, file uploads, and other unsupported controls yourself. This path never clicks Submit. Websites can still autosave entries.
 
 ## Prepare several drafts in Tasks
 
@@ -18,7 +18,9 @@ Try “Prepare job applications using my earlier chats” after telling XOD some
 
 You can also say “Prepare applications for remote Python developer jobs using my earlier chats.” If XOD asks for a role, reply directly in the same chat within 30 minutes, for example “Remote Python developer” or “Remote Python developer jobs”. This carries the original draft request and chat-history preference forward. Include “jobs” for uncommon titles.
 
-Answer questions in the corresponding task. For free text use `Use "your answer"`. Each pending question is tied to that task and its original tab. An answer is held in memory for the worker, outside the task history. The question expires after ten minutes. Closing the tab or restarting XOD interrupts this handoff. Use **Open draft** to review a prepared form. A draft can still have unsupported or incomplete fields.
+Answer questions in the corresponding task. For free text use `Use "your answer"`. Each pending question is tied to that task and its original tab. A queued question stays valid for up to 24 hours while its original page and form stay unchanged. XOD records the task, tab, label, field index, expiry, a random identifier and a fingerprint in its local database. Spent checkpoints are removed before writing. Expired entries are cleared when a new question is saved.
+
+An answer stays in the worker’s memory and expires after ten minutes. A fresh worker can recover the question if it can reach the same Chrome session. If it lost the answer before filling the field, it asks again. If the tab was closed, the page changed, or an earlier worker may have started the write, inspect the draft manually. XOD does not replay the answer or restart the application. Use **Open draft** to review a prepared form. A draft can still have unsupported or incomplete fields.
 
 ## Reproduce in a temporary profile
 
@@ -39,5 +41,7 @@ The first two runs use a scripted model and a synthetic loopback application. Th
 To exercise the queue, run `python tests/smoke/run_job_launch.py` for the job search with a simulated board. Run `python tests/smoke/run_job_context.py --queue` for two actual Chrome tabs and the regular worker loop against local forms. Add `--lost` to close one tab while it waits.
 
 For an integrated run, use `python tests/smoke/run_job_context.py --queue --pipeline --clarify`. This requires the Python cryptography package. The test replaces the job listing service with synthetic results. It sends messages through the chat API, exercises task scheduling and Chrome on two local HTTPS forms, answers each through the task API, and checks that draft review handles unavailable tabs. The browser fixture pins an ephemeral loopback certificate in its temporary Chrome profile. Omit `--clarify` to test a remembered job target.
+
+Add `--restart --fresh-worker` to the integrated run to interrupt the queue after it receives an answer, then start a separate Python process on the same temporary database and Chrome instance. The test checks that the pending question survives, the interrupted reply stays unused and each draft receives the new answer. Use `--queue --restart --changed` or `--queue --restart --lost` without the pipeline to test manual edits or a closed tab.
 
 For live inference, add `--fireworks` to the first command with Fireworks configured (uses API credits), or pass `--underkeel PATH_TO_CPU_BINARY` with a local model available. The form and applicant records remain synthetic.

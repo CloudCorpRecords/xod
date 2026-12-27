@@ -1,5 +1,7 @@
 """Bind a draft answer to one server-recorded chat question and one live control."""
 import asyncio
+import hashlib
+import json
 from contextlib import closing
 import re
 import secrets
@@ -7,8 +9,51 @@ import time
 
 from app.services import activity, browser_approval, job_context, storage, surface_policy
 
-# Task rows carry only the opaque id. A restart cannot replay a field write.
-_tasks = {}
+# Task rows carry only an opaque id. A field answer never survives a restart.
+_answers = {}
+_QUESTION_TTL = 24 * 3600
+_ANSWER_TTL = 600
+
+
+def _proof(token, target):
+    # Bind the live snapshot, URL, tab, loader, backend node and option list
+    # without storing the URL, form values or options in the checkpoint.
+    encoded = json.dumps([token, target], sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _save_question(owner, label, target):
+    token = secrets.token_hex(16)
+    now = time.time()
+    with closing(storage.get_db_connection()) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS draft_questions (
+            token TEXT PRIMARY KEY, owner TEXT UNIQUE, tab TEXT, label TEXT,
+            field_index INTEGER, proof TEXT, expires REAL)""")
+        db.execute("DELETE FROM draft_questions WHERE owner=? OR expires<=?", (owner, now))
+        db.execute("INSERT INTO draft_questions VALUES(?,?,?,?,?,?,?)",
+                   (token, owner, target["tab"], label, target["index"], _proof(token, target), now + _QUESTION_TTL))
+    for key, (_, _, deadline) in list(_answers.items()):
+        if deadline <= time.monotonic():
+            _answers.pop(key, None)
+    return token
+
+
+def _question(task, token):
+    if not token:
+        return
+    with closing(storage.get_db_connection()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='draft_questions'").fetchone():
+            return
+        now = time.time()
+        return db.execute("SELECT * FROM draft_questions WHERE token=? AND owner=? AND tab=? "
+                          "AND expires>? AND expires<=?", (token, "task:" + task["id"],
+                          task.get("tab_id"), now, now + _QUESTION_TTL)).fetchone()
+
+
+def _spend(token, owner):
+    with closing(storage.get_db_connection()) as db, db:
+        return db.execute("DELETE FROM draft_questions WHERE token=? AND owner=? AND expires>?",
+                          (token, owner, time.time())).rowcount == 1
 
 _PREFERENCES = {"preferred schedule": "preferred_schedule", "preferred work schedule": "preferred_schedule",
                 "preferred employment type": "preferred_employment_type",
@@ -51,13 +96,7 @@ async def stage(sb, mission, questions, previous=None):
             more = await stage(sb, mission, ok["questions"], target) or "Please review the draft."
             return f'I selected “{matching[0]}” for “{label}” from {source}. {more}'
     if task:
-        now = time.monotonic()
-        for key, item in list(_tasks.items()):
-            if item["expires"] <= now or item["owner"] == owner:
-                _tasks.pop(key)
-        token = secrets.token_hex(16)
-        _tasks[token] = dict(owner=owner, label=label, target=target, expires=now + 600)
-        mission["application_question"] = token
+        mission["application_question"] = _save_question(owner, label, target)
     else:
         sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600)
     return _prompt(label, target)
@@ -116,40 +155,65 @@ def is_form_answer(query):
 
 def queue_answer(task, text):
     token = (task.get("mission_json") or {}).get("application_question")
-    item = _tasks.get(token)
-    if (not item or item["owner"] != "task:" + task["id"] or "answer" in item
-            or item["expires"] <= time.monotonic() or task.get("tab_id") != item["target"]["tab"]):
+    item = _question(task, token)
+    if not item:
         return False
-    item["answer"] = text
-    return True
+    # A different process may claim the queued task. A fresh receipt ties this
+    # answer to one queue transition, even if that worker asks again.
+    receipt = secrets.token_hex(16)
+    ttl = min(_ANSWER_TTL, max(0, item["expires"] - time.time()))
+    _answers[receipt] = (token, text, time.monotonic() + ttl)
+    try:
+        asyncio.get_running_loop().call_later(ttl, forget_answer, receipt)
+    except RuntimeError:
+        pass  # synchronous callers also check the deadline on consumption
+    return receipt
+
+
+def forget_answer(receipt):
+    _answers.pop(receipt, None)
 
 
 async def resume_task(sb, task):
-    """Called under the browser mission lock. Never navigate, submit or restart."""
+    """Rebind a waiting question only on the same live document. Never replay a write."""
     mission = task["mission_json"]
     token = mission.pop("application_question", None)
-    item = _tasks.get(token)
-    if not item or item["owner"] != activity.origin.get() or item["owner"] != "task:" + task["id"]:
+    item = _question(task, token)
+    if not item or item["owner"] != activity.origin.get():
         return
-    del _tasks[token]
-    target, label = item["target"], item["label"]
-    if (item["expires"] <= time.monotonic() or task.get("tab_id") != target["tab"]
-            or sb.pending_submit or sb.claimed_tab_id or not item.get("answer")
-            or surface_policy.check_browser_allowed(target["url"], sb.browser_mode)):
+    answer = _answers.pop((task.get("next_action") or {}).get("receipt"), None)
+    if sb.pending_submit or sb.claimed_tab_id or sb._mission_steers:
         return
-    value = _answer(item.pop("answer"), label, target.get("choices"))
-    if value:
-        await sb.manage_tabs("switch", target_id=target["tab"])
-        result = await asyncio.wait_for(browser_approval._check(
-            sb, target["index"], target, field={"label": label, "value": value}), 6)
-        if not result:
-            return
-        if not result.get("invalidNumber"):
-            more = await stage(sb, mission, result["questions"], target)
-            return f'I filled “{label}”. ' + (more or "Please review this draft. Nothing was submitted.")
-    _tasks[token] = item
-    mission["application_question"] = token
-    return "I couldn't use that answer. " + _prompt(label, target)
+    if await asyncio.to_thread(sb._probe_devtools, 2.5) != "ready":
+        return
+    await sb.manage_tabs("switch", target_id=item["tab"])
+    if (sb.active_tab_id != item["tab"]
+            or surface_policy.check_browser_allowed(sb.current_url, sb.browser_mode)):
+        return
+    label = item["label"]
+    target = await asyncio.wait_for(browser_approval._check(
+        sb, item["field_index"], field={"label": label}), 5)
+    if not target or _proof(token, target) != item["proof"] or time.time() >= item["expires"]:
+        return
+    if not answer or answer[0] != token or time.monotonic() >= answer[2]:
+        mission["application_question"] = token
+        return "I lost your unsaved answer before entering it. " + _prompt(label, target)
+    value = _answer(answer[1], label, target.get("choices"))
+    if not value:
+        mission["application_question"] = token
+        return "I couldn't use that answer. " + _prompt(label, target)
+    if (sb.pending_submit or sb.claimed_tab_id or sb._mission_steers
+            or not _spend(token, item["owner"])):
+        return
+    result = await asyncio.wait_for(browser_approval._check(
+        sb, target["index"], target, field={"label": label, "value": value}), 6)
+    if not result:
+        return
+    if result.get("invalidNumber"):
+        mission["application_question"] = _save_question(item["owner"], label, target)
+        return "I couldn't use that answer. " + _prompt(label, target)
+    more = await stage(sb, mission, result["questions"], target)
+    return f'I filled “{label}”. ' + (more or "Please review this draft. Nothing was submitted.")
 
 
 async def consume(query):

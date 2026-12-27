@@ -105,7 +105,10 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--read-repair" in sys.argv:
+            if "--draft-interruption" in sys.argv:
+                from draft_interruption import exercise as interrupt
+                await interrupt()
+            elif "--read-repair" in sys.argv:
                 from read_repair_window import exercise as repair
                 await repair("underkeel" if LOCAL else "fireworks" if CLOUD else None)
             elif "--recovery" in sys.argv:
@@ -241,6 +244,51 @@ async def run():
                 print("Task", job["status"], job.get("result", "")[:240])
                 assert job["status"] == "waiting" and job["mission_json"].get("application_question"), job.get("result")
             assert queue.get(ids[0])["tab_id"] != queue.get(ids[1])["tab_id"]
+            if "--restart" in sys.argv:
+                from app.services import application_reply
+                import importlib
+                from contextlib import closing
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
+                first, second_task = (queue.get(k) for k in ids)
+                token = first["mission_json"]["application_question"]
+                assert not application_reply.queue_answer(dict(second_task, mission_json=first["mission_json"]), "wrong task")
+                assert not application_reply.queue_answer(dict(first, tab_id=second_task["tab_id"]), "wrong tab")
+                assert queue.answer(ids[0], 'Use "lost answer"')["success"]
+                with closing(storage.get_db_connection()) as db:
+                    rows_saved = [dict(row) for row in db.execute("SELECT * FROM draft_questions")]
+                    assert len(rows_saved)==2 and all(word not in str(rows_saved) for word in
+                        ("lost answer","Riley","riley@example.test","Portland","https://"))
+                from types import SimpleNamespace
+                import time
+                from unittest.mock import patch
+                for hours, valid in ((8, True),(25, False)):
+                    later = SimpleNamespace(time=lambda: time.time() + hours * 3600)
+                    with patch.object(application_reply, "time", later):
+                        assert bool(application_reply._question(first, token)) == valid
+                receipt = queue.get(ids[0])["next_action"]["receipt"]
+                assert application_reply._answers[receipt][0] == token
+                if "--fresh-worker" not in sys.argv:
+                    importlib.reload(application_reply)
+                    assert not application_reply._answers
+                if "--fresh-worker" in sys.argv:
+                    command = [sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("resume_draft_worker.py")),
+                               str(port), ids[0]]
+                    await asyncio.to_thread(subprocess.run, command, check=True, timeout=90)
+                    print("PASS fresh process recovered original tab and question")
+                    await sb.manage_tabs("switch", target_id=first["tab_id"])
+                worker = asyncio.create_task(queue._loop())
+                restored = await wait_for_pause(ids[0])
+                assert restored["waiting_kind"]=="question" and "lost your unsaved answer" in restored["result"], restored["result"]
+                assert sb.active_tab_id == first["tab_id"] and len(decisions)==2 and not posts
+                print("PASS restarted queue requested lost answer again, no replay or new applications")
+            if "--changed" in sys.argv:
+                await sb.manage_tabs("switch", target_id=queue.get(ids[0])["tab_id"])
+                await sb.evaluate_js("""(() => {
+                    const field = document.querySelector('[name=email]');
+                    field.value = 'edited@example.test';
+                    return true;
+                })()""")
             if "--lost" in sys.argv:
                 await sb.manage_tabs("close", target_id=queue.get(ids[0])["tab_id"])
             for key, answer in zip(ids, ("First answer", "Second answer")):
@@ -254,12 +302,25 @@ async def run():
                 assert answer not in str(queue.get(key))
                 job = await wait_for_pause(key)
                 print("Follow-up", job["status"], job.get("result"))
+                if "--changed" in sys.argv and key == ids[0]:
+                    assert job["status"]=="failed" and "did not restart" in job["result"]
+                    values = [e.get("value") for e in (await sb.observe())["elements"] if e["tag"]=="input"]
+                    assert values[1]=="edited@example.test" and not values[-1] and not posts
+                    print("PASS original form changed, no answer written or submitted")
+                    continue
                 if "--lost" in sys.argv and key == ids[0]:
                     assert job["status"] == "failed" and "did not restart" in job["result"]
                     assert len(decisions) == 2
                     print("PASS lost task tab stopped without rerunning or using the next draft")
                     continue
                 assert job.get("waiting_kind") == "review"
+                if "--restart" in sys.argv:
+                    snapshot = first if key == ids[0] else second_task
+                    assert not application_reply.queue_answer(snapshot, "stale answer")
+                    if "--fresh-worker" in sys.argv and key == ids[0]:
+                        assert list(application_reply._answers) == [receipt]
+                        application_reply.forget_answer(receipt)
+                    assert not application_reply._answers
                 assert sb.active_tab_id == job["tab_id"]
                 values = [e.get("value") for e in (await sb.observe())["elements"] if e["tag"] == "input"]
                 assert values == ["Riley Park", "riley@example.test", "Portland", "7", answer], values

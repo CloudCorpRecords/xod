@@ -1839,11 +1839,13 @@ class TaskQueue:
             return {"success": False, "error": "Write an answer first."}
         if (t.get("mission_json") or {}).get("application_question"):
             from app.services import application_reply
-            if t["status"] != "waiting" or not application_reply.queue_answer(t, text):
+            receipt = application_reply.queue_answer(t, text) if t["status"] == "waiting" else None
+            if not receipt:
                 return {"success": False, "error": "This draft question is no longer active. Check the original tab."}
             if not self._update(task_id, _expected=t, note="Received your application answer",
-                                status="queued", next_action={"type": "application_answer"},
+                                status="queued", next_action={"type": "application_answer", "receipt": receipt},
                                 waiting_kind=None, waiting_detail=None, now="Checking the draft"):
+                application_reply.forget_answer(receipt)
                 return {"success": False, "error": "The task changed. Check the draft."}
             self._kick()
             return {"success": True}
@@ -2742,7 +2744,9 @@ class TaskQueue:
             try:
                 from app.services import resources
                 lease = await resources.wait_for("browser", f"task:{task_id}", max_wait=120, ttl=120)
-                if lease["granted"] and sb._mission_lock is not None:
+                if lease["granted"]:
+                    if sb._mission_lock is None:
+                        sb._mission_lock = asyncio.Lock()
                     async with sb._mission_lock:
                         if task_id not in self._cancel_requested:
                             report = await application_reply.resume_task(sb, task)
