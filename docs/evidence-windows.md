@@ -72,3 +72,15 @@ python tests/smoke/run_job_context.py --context --mission-plan --underkeel PATH_
 ~~~
 
 Omit --execute to inspect a plan only. The local test uses llama3.2:1b and requires UNDERKEEL_MODELS. The cloud test uses the configured Fireworks account.
+
+## Introductions from earlier chats
+
+Try “Use my other chats to draft a short introduction for a Python developer role.” XOD checks recent user messages locally when recall and learning are enabled. It uses the existing 90-day lookback, deletion cutoff and limit of 1,500 short messages. The matcher looks for a first-person work statement with wording relevant to the requested role. It does not infer synonyms or reconstruct a résumé from arbitrary prose.
+
+A single match supplies a quote and XOD adds a fixed closing. An ambiguous or missing match prompts for one sentence. In regular chat, answer the question in the next turn in that same conversation. A queued mission retains its question until answered. Each queued step rechecks the source or uses the explicit answer bound to its task. Removing an earlier chat does not erase text already copied into completed tasks or replies.
+
+The test below exercises the queue and the normal chat API with disposable records. The route works without inference, even if a cloud model is configured. It tests drafting only. It does not open an employer site or submit an application.
+
+~~~text
+python tests/smoke/run_job_context.py --context --mission-plan --prior-job --execute
+~~~

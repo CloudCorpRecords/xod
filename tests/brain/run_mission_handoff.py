@@ -111,6 +111,73 @@ async def check():
     assert not introduction_source(role + "Example: " + fact)
     assert not introduction_source("Summarize my notes. " + fact)
     print("PASS source quote, multiple statements, examples, unrelated goals")
+    from app.services import job_context as J, storage, user_memory
+    storage.init_db()
+    goal = "Use our previous conversations to write a short intro for a logistics role."
+    assert J.recall_introduction(goal)
+    assert not J.recall_introduction("Don't use our previous conversations to write an intro for a logistics role.")
+    assert not J.recall_introduction(goal + " Then submit the application.")
+    assert not J.recall_introduction("Draft a short intro for a logistics role.")
+    assert not J.recall_introduction("How can I use my previous chats to write an intro for a logistics role?")
+    assert not J.recall_introduction("Write an intro for a logistics role. I had lunch with my previous chats open.")
+    first = storage.create_session("Relevant")["id"]
+    second = storage.create_session("Distractions")["id"]
+    fact = "I coordinated logistics for Central Hospital."
+    storage.add_message(first, "user", fact)
+    storage.add_message(second, "assistant", "I managed logistics at City Hall.")
+    storage.add_message(second, "user", "I managed clinics at City Hall.")
+    storage.add_message(second, "user", "I managed logistics at City Hall. Email the report.")
+    assert J.experience_quote(goal) == fact
+    user_memory.settings({"recall": False})
+    assert J.experience_quote(goal) is None
+    user_memory.settings({"recall": True, "learn": False})
+    assert J.experience_quote(goal) is None
+    user_memory.settings({"learn": True})
+    storage.add_message(second, "user", "I coordinated logistics for City Hall.")
+    assert J.experience_quote(goal) is None
+    async def drive_once(mid):
+        local_queue = T.TaskQueue()
+        driver = M.MissionRunner(queue=local_queue, poll_sec=.01)
+        poll = driver._poll_task
+
+        async def execute(mission_id, sub):
+            task = local_queue.get(sub["task_id"])
+            assert task["mode"] == "mission_chat"
+            if task["status"] == "queued":
+                await local_queue._run(task["id"])
+            return await poll(mission_id, sub)
+
+        with patch.object(local_queue, "_kick"), patch.object(driver, "_poll_task", execute):
+            await asyncio.wait_for(driver.drive(mid), timeout=15)
+        return M.get_mission(mid)
+
+    with patch.object(T, "notify"), patch.object(T, "_phone"), patch.object(queue, "_kick"), \
+            patch.object(llm.llm_service, "chat_completion", return_value={
+                "content": json.dumps({"steps": ["Find work experience", "Draft an introduction"]})}) as model:
+        mid = M.create_mission(goal)["id"]
+        paused = await drive_once(mid)
+        assert paused["state"] == "paused", paused.get("failure_reason")
+        tid = paused["subtasks"][0]["task_id"]
+        assert queue.get(tid)["waiting_detail"]["experience_question"]
+        M._save_subtask(paused["subtasks"][0]["id"], paused_at=1)
+        assert (await drive_once(mid))["state"] == "paused"
+        assert not queue.answer(tid, "Choose for me")["success"]
+        assert queue.answer(tid, fact)["success"]
+        assert not queue.answer(tid, "I worked at City Hall.")["success"]
+        done = await drive_once(mid)
+        assert done["state"] == "done", done.get("failure_reason")
+        assert done["subtasks"][-1]["claimed"].startswith(fact)
+        model.assert_not_awaited()
+        print("PASS conflicting sources, persistent question, exact answer and resumed draft")
+    storage.delete_session(second)
+    assert J.experience_quote(goal) == fact
+    correction = storage.create_session("Correction")["id"]
+    storage.add_message(correction, "user", "I never managed logistics.")
+    assert J.experience_quote(goal) is None
+    storage.delete_session(correction)
+    storage.delete_session(first)
+    assert J.experience_quote(goal) is None
+    print("PASS prior chats, user attribution, opt-out, conflicting history and deletion")
     for ref in ("²", "9" * 5000, "0", "2"):
         assert M.validate_plan({"subtasks": [step("notes"), step("review", ref)]})[0] is None
     print("PASS planning races, transitive aliases, stored dependency delivery, malformed references")

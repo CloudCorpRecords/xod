@@ -1837,6 +1837,19 @@ class TaskQueue:
         text = (text or "").strip()
         if not text:
             return {"success": False, "error": "Write an answer first."}
+        if t.get("mode") == "mission_chat" and (t.get("waiting_detail") or {}).get("experience_question"):
+            from app.services.job_context import confirmed_experience
+            quote = confirmed_experience(text)
+            if not quote:
+                return {"success": False, "error": "Use one short sentence beginning with I, without private keys or passwords."}
+            if t["status"] != "waiting" or not self._update(
+                    task_id, _expected=t, note="Received your work statement", status="queued",
+                    mission_json={"experience_task": task_id, "quote": quote},
+                    next_action={"type": "start"}, waiting_kind=None, waiting_detail=None,
+                    now="Preparing the introduction"):
+                return {"success": False, "error": "This question is no longer active."}
+            self._kick()
+            return {"success": True}
         if (t.get("mission_json") or {}).get("application_question"):
             from app.services import application_reply
             receipt = application_reply.queue_answer(t, text) if t["status"] == "waiting" else None
@@ -2733,7 +2746,7 @@ class TaskQueue:
             # A text-only mission never enters the agent or browser loop.
             from app.services import llm, missions
             try:
-                answer = missions.sourced_chat_result(task_id)
+                answer = missions.sourced_chat_result(task_id, self)
                 if answer is None:
                     prompt = task["request"]
                     budget = missions._plan_budget(prompt)
@@ -2745,6 +2758,16 @@ class TaskQueue:
                     answer = (reply.get("content") or "").strip()
                     if not answer or reply.get("tool_calls") or reply.get("_finish_reason") in ("length", "max_tokens"):
                         raise ValueError("The model did not return a complete text answer.")
+            except missions.ExperienceNeeded as exc:
+                current = self.get(task_id)
+                if current and current["status"] == "working" and self._update(
+                        task_id, _expected=current, note="Waiting for your work statement",
+                        status="waiting", waiting_kind="question", next_action=None,
+                        waiting_detail={"message": str(exc), "experience_question": True},
+                        result=str(exc), now="Needs your answer"):
+                    notify(current["title"], "Has a question for you.")
+                    _phone(self.get(task_id), "question")
+                return
             except Exception as exc:
                 status, answer = "failed", str(exc)
             else:

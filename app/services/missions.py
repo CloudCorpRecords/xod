@@ -2225,6 +2225,16 @@ async def _default_ask(prompt: str) -> str:
 async def decompose(goal: str, ask: Callable[[str], Any]) -> Dict[str, Any]:
     """Retry once with validation feedback. Never execute a salvaged prefix."""
     from app.services.llm import parse_llm_json
+    from app.services.job_context import recall_introduction
+    if ask is _default_ask and recall_introduction(goal):
+        plan, issues = validate_plan(_chat_steps({"steps": [
+            "Find a matching work statement in prior chats.",
+            "Use the confirmed quote and a neutral closing for the introduction.",
+        ]}))
+        if not plan:
+            raise PlanRejected(issues)
+        plan.update(chat_only=True, recall_experience=True)
+        return plan
     chat_only = ask is _default_ask and re.search(
         r"\b(?:chat[- ]only|(?:only|just) in (?:this )?chat|in (?:this )?chat only|"
         r"keep (?:it|everything|(?:both|all) steps) in (?:this )?chat)\b", goal, re.I)
@@ -2273,7 +2283,11 @@ async def decompose(goal: str, ask: Callable[[str], Any]) -> Dict[str, Any]:
     raise PlanRejected(problems)
 
 
-def sourced_chat_result(task_id: str) -> Optional[str]:
+class ExperienceNeeded(ValueError):
+    """Only the applicant can resolve this missing or conflicting source."""
+
+
+def sourced_chat_result(task_id: str, queue=None) -> Optional[str]:
     """Pass a quoted fact through the queue without paraphrasing employment history."""
     c = _conn()
     try:
@@ -2285,6 +2299,23 @@ def sourced_chat_result(task_id: str) -> Optional[str]:
     mission = get_mission(row["mission_id"])
     plan = (mission or {}).get("plan") or {}
     source = plan.get("intro_source")
+    if plan.get("recall_experience"):
+        from app.services.job_context import EXPERIENCE_QUESTION, experience_quote, introduction
+        current = queue.get(task_id) if queue else None
+        confirmed = (current or {}).get("mission_json") or {}
+        if confirmed.get("experience_task") == task_id and confirmed.get("quote"):
+            source = confirmed["quote"]
+            if row["idx"] == len(plan["subtasks"]) - 1:
+                return introduction(source)
+            return source
+        if row["idx"] and queue:
+            previous = mission["subtasks"][row["idx"] - 1]
+            record = (queue.get(previous["task_id"]) or {}).get("mission_json") or {}
+            if record.get("experience_task") == previous["task_id"]:
+                source = record.get("quote")
+        source = source or experience_quote(mission["goal"])
+        if not source or (row["idx"] and mission["subtasks"][row["idx"] - 1]["claimed"] != source):
+            raise ExperienceNeeded(EXPERIENCE_QUESTION)
     if not source or not plan.get("chat_only"):
         return None
     idx = row["idx"]
@@ -2293,7 +2324,8 @@ def sourced_chat_result(task_id: str) -> Optional[str]:
         if prior["status"] != "done" or prior["claimed"] != source:
             raise ValueError("The prior step no longer matches the supplied work history.")
     if idx == len(plan["subtasks"]) - 1:
-        return source + " I’d like to bring that experience to this role."
+        from app.services.job_context import introduction
+        return introduction(source)
     return source
 
 
@@ -4064,6 +4096,9 @@ class MissionRunner:
         survives an app restart must keep its clock and its spent
         resume across the restart."""
         fresh = next((s for s in list_subtasks(mission_id) if s["id"] == sub["id"]), sub)
+        if ((task.get("waiting_detail") or {}).get("experience_question")
+                and task.get("mode") == "mission_chat"):
+            return "wait"  # Never infer work history or time out a personal answer.
         if task.get("waiting_kind") == "approval":
             # A person's approval gate is never timed out and never
             # auto-answered. Clear the wedge clock while approval is

@@ -229,6 +229,12 @@ class AgenticResearcher:
         # year and a document kind, which reads exactly like a name-plus-year file hunt.
         person_query = user_query
 
+        if getattr(self, "job_intro_reply", None):
+            reply, self.job_intro_reply = self.job_intro_reply, None
+            yield {"type": "content", "content": reply}
+            yield {"type": "done"}
+            return
+
         comparison = getattr(self, "comparison_reply", None)
         if comparison:
             self.comparison_reply = None

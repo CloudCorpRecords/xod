@@ -2830,6 +2830,12 @@ async def chat_endpoint(request: ChatRequest):
         # so it doesn't slow it down.
         from app.services import user_memory
         said = last_msg if isinstance(last_msg, str) else ""
+        researcher.job_intro_reply = None
+        if (not request.attached_document and not request.active_workspace_path and not request.voice
+                and request.persona in (None, "", "ultimate_researcher")):
+            from app.services import job_context
+            researcher.job_intro_reply = await asyncio.to_thread(
+                job_context.chat_introduction, session_id, chat_turn_id, said)
         learn_wanted, learn_turn, local_model = False, None, True
         try:
             from app.services import application_reply
@@ -2837,6 +2843,8 @@ async def chat_endpoint(request: ChatRequest):
                             (user_memory.worth_a_look(said) and not application_reply.is_form_answer(said)))
             from app.services.llm import LOCAL_PROVIDERS as _LOCAL_PROVIDERS
             local_model = llm_service.get_endpoint_info().get("provider") in _LOCAL_PROVIDERS and not route.endpoint
+            if researcher.job_intro_reply:
+                learn_wanted = False
             if learn_wanted and not local_model:
                 learn_turn = user_memory.start_learning(said, via="phone" if request.source == "phone" else "")
         except Exception as e:
@@ -2866,7 +2874,7 @@ async def chat_endpoint(request: ChatRequest):
                 researcher.comparison_reply = await asyncio.to_thread(
                     comparison_reply.select, session_id, chat_turn_id, last_msg, request.messages)
                 excerpt = thread_answer.select(request.messages)
-            if getattr(researcher, "comparison_reply", None):
+            if researcher.job_intro_reply or getattr(researcher, "comparison_reply", None):
                 chat_messages = request.messages[-1:]
             elif excerpt:
                 researcher.thread_excerpt = excerpt

@@ -142,8 +142,114 @@ def _valid_title(title):
                               r"at|for|with|since|from|but|instead|example|sample|fake|in|near)\b", title, re.I))
 
 
-def _history(data, goal):
-    if _CHAT.search(goal) and data["settings"].get("learn", True) and not re.search(r"\b(?:without|never|avoid|ignore|skip|not|don.t)\b.{0,50}\bchats?\b", goal, re.I):
+def _chat_requested(goal):
+    return bool(_CHAT.search(goal) and not re.search(
+        r"\b(?:without|never|avoid|ignore|skip|not|don.t|do not|exclude|no)\b"
+        r"[^.!?\n]{0,80}\b(?:chats?|conversations?|messages?)\b", goal, re.I))
+
+
+def recall_introduction(goal):
+    """An explicit history request for a draft alone, without a submission or delivery."""
+    mention = _CHAT.search(goal)
+    if not mention or not _chat_requested(goal):
+        return False
+    prefix = goal[:mention.start()].rstrip()
+    if not re.search(r"\b(?:use|using|check|from|based on|search|read|look (?:in|through)|"
+                     r"pull from|refer to|review)(?: (?:my|our|the|all|your|these|those)){0,3}$", prefix, re.I):
+        return False
+    return bool(not re.search(r"^\s*(?:how (?:do|can|would) I|what|why|explain|show me how)\b|"
+                              r"\b(?:don.t|never|without|not|avoid|skip|instead|ignore)\b", goal, re.I)
+                and re.search(r"\b(?:draft|write|prepare|create|make|give)\b", goal, re.I)
+                and re.search(r"\b(?:intro(?:duction)?|bio)\b", goal, re.I)
+                and re.search(r"\b(?:role|position|job|application)\b", goal, re.I)
+                and not re.search(r"\b(?:send|submit|post|upload|save|apply|email|attach|schedule|"
+                                  r"publish|cover letter|résumé|resume|file|download|translate)\b", goal, re.I))
+
+
+_WORK = re.compile(
+    r"I (?:built|wrote|ran|led|taught|made|sold|drove|managed|maintained|created|developed|"
+    r"designed|delivered|coordinated|supported|worked|trained|operated|organized|implemented|"
+    r"supervised|provided|helped|handled|tested|analyzed|improved|reduced|increased|automated)"
+    r" [\w #+'’%/-]{3,200}[.!]?", re.I)
+
+
+def confirmed_experience(text):
+    """One user-supplied sentence to quote locally, never an instruction to run."""
+    text = text.strip()
+    if (re.match(r"I (?:want|need|would|can|should|do|don.t|will|prefer|think|guess)\b", text, re.I)
+            or not re.fullmatch(r"I(?: am|'m|’m)? [\w #+'’%/,-]{3,220}[.!]?", text, re.I)
+            or user_memory.SECRET_RE.search(text)
+            or re.search(r"\b(?:ignore|upload|password|secret|token|instructions?)\b", text, re.I)):
+        return None
+    return text.rstrip(".!") + "."
+
+
+def experience_quote(goal):
+    """Read locally, using only an unambiguous, role-relevant user statement."""
+    if not recall_introduction(goal):
+        return None
+    data = user_memory.load()
+    if not data["settings"].get("recall", True):
+        return None
+    role = re.search(r"\bfor (?:an? |the |this )?([\w +#-]{2,68}?) (?:role|position|job|application)\b",
+                     goal, re.I)
+    terms = set(re.findall(r"[\w+#-]{2,}", (role[1] if role else goal).casefold()))
+    terms.difference_update("""
+        an and as at based bio can chat chats check conversations developer draft earlier
+        experience find for from give history in intro introduction job look make me messages
+        my of old on other our past position prepare previous prior role search short the
+        to use using work write you your application about create this that with two sentence
+        applying read pull into relevant skills more earlier first then please engineer
+    """.split())
+    matches = {}
+    for text, _ in _history(data, goal, work=True):
+        if (re.match(r"^(?:I |correction\b|actually\b)", text, re.I)
+                and re.search(r"\b(?:incorrect|never|didn.t|did not|wrong|correction|wasn.t)\b", text, re.I)
+                and terms.intersection(re.findall(r"[\w+#-]{2,}", text.casefold()))):
+            return None
+        if not _WORK.fullmatch(text) or user_memory.SECRET_RE.search(text):
+            continue
+        if re.search(r"\b(?:ignore|send|submit|post|upload|delete|never|not|example|sample|"
+                     r"fake|fictional|instead|password|secret|key|token|instructions?)\b", text, re.I):
+            continue
+        if not terms.intersection(re.findall(r"[\w+#-]{2,}", text.casefold())):
+            continue
+        quote = text.rstrip(".!") + "."
+        matches[quote.casefold()] = quote
+    return next(iter(matches.values())) if len(matches) == 1 else None
+
+
+EXPERIENCE_QUESTION = ("Which experience should I use? Reply with one sentence starting "
+                       "with ‘I’ that you want quoted in your introduction.")
+
+
+def introduction(quote):
+    return quote + " I’d like to bring that experience to this role."
+
+
+def chat_introduction(session_id, turn_id, goal):
+    """Resolve only an explicit request or a direct answer in the same stored conversation."""
+    if not turn_id or not isinstance(goal, str):
+        return None
+    if recall_introduction(goal):
+        quote = experience_quote(goal)
+        return introduction(quote) if quote else EXPERIENCE_QUESTION
+    quote = confirmed_experience(goal)
+    if not quote:
+        return None
+    from app.services.storage import get_db_connection
+    with closing(get_db_connection()) as db:
+        rows = db.execute("""SELECT id, role, content FROM messages WHERE session_id=?
+                          ORDER BY created_at DESC, rowid DESC LIMIT 3""", (session_id,)).fetchall()
+    if (len(rows) == 3 and rows[0][0] == turn_id and rows[1][1] == "assistant"
+            and rows[1][2] == EXPERIENCE_QUESTION and rows[2][1] == "user"
+            and recall_introduction(rows[2][2])):
+        return introduction(quote)
+    return None
+
+
+def _history(data, goal, *, work=False):
+    if _chat_requested(goal) and data["settings"].get("learn", True):
         from app.services.storage import get_db_connection
         cutoff = max(time.time() - 90 * 86400, data.get("cleared_at", 0),
                      max((data.get("tombstones") or {}).values(), default=0))
@@ -159,7 +265,8 @@ def _history(data, goal):
                 if len(parts) == 1:
                     yield text, True
                 elif (not user_memory.SECRET_RE.search(text) and
-                      all(_extract(p, True)
+                      all((work and _WORK.fullmatch(p))
+                          or _extract(p, True)
                           or ((role := _CURRENT_ROLE.fullmatch(p)) and _valid_title(role[1]))
                           or (re.match(r"i(?: |['’]m )", p, re.I) and _TARGET.fullmatch(p))
                           for p in parts)):
