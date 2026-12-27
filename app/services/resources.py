@@ -126,7 +126,8 @@ def acquire(name: str, holder: str, ttl: float = DEFAULT_TTL_SEC) -> Dict[str, A
         _sweep(c, name, now)
         mine = c.execute("SELECT * FROM resource_claims WHERE resource = ? AND holder_id = ? AND state IN ('granted','queued') "
                          "ORDER BY requested_at LIMIT 1", (name, holder)).fetchone()
-        if mine is None:
+        created = mine is None
+        if created:
             cid = f"claim-{uuid.uuid4().hex[:8]}"
             c.execute("INSERT INTO resource_claims (id, resource, holder_id, state, requested_at, ttl) VALUES (?,?,?,?,?,?)",
                       (cid, name, holder, "queued", now, ttl))
@@ -140,7 +141,7 @@ def acquire(name: str, holder: str, ttl: float = DEFAULT_TTL_SEC) -> Dict[str, A
         c.execute("ROLLBACK")
         c.close()
         raise
-    out = {"claim_id": mine["id"], "resource": name, "holder": holder, "granted": mine["state"] == "granted",
+    out = {"created": created, "claim_id": mine["id"], "resource": name, "holder": holder, "granted": mine["state"] == "granted",
            "state": mine["state"], "reason": mine["reason"]}
     c.close()
     return out

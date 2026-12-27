@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import aclosing
 import sys
 import os
 if sys.platform == "darwin":
@@ -2716,13 +2717,22 @@ async def maintenance_fix(req: MaintenanceFixRequest):
     return await self_maintenance.run_manual_fix(req.task_id)
 
 
+class _ChatResponse(StreamingResponse):
+    async def stream_response(self, send):
+        # A client can disappear while sending a chunk, with the generator
+        # suspended at yield. Close it here in the same task and context.
+        async with aclosing(self.body_iterator):
+            await super().stream_response(send)
+
+
 async def _counted(gen):
     """Counts replies in flight, so self-edits wait for quiet before the dev server reloads."""
     from app.services import self_edit
     self_edit.active_streams += 1
     try:
-        async for chunk in gen:
-            yield chunk
+        async with aclosing(gen):
+            async for chunk in gen:
+                yield chunk
     finally:
         self_edit.active_streams -= 1
 
@@ -2834,38 +2844,39 @@ async def chat_endpoint(request: ChatRequest):
                 chat_messages = await longform_context.fit_budget(session_id, chat_messages)
             except Exception as e:
                 logger.debug(f"longform fit: {e}")
-            async for event in researcher.run_research_stream(
+            async with aclosing(researcher.run_research_stream(
                 messages=chat_messages,
                 active_workspace_path=request.active_workspace_path,
                 attached_document=request.attached_document,
                 spoken=bool(request.voice),
-            ):
-                event_type = event.get("type")
-                if event_type == "content":
-                    assistant_content += event.get("content", "")
-                elif event_type == "reasoning":
-                    assistant_reasoning += event.get("content", "")
-                elif event_type in (
-                    "tool_call", "tool_result", "scorecard",
-                    "swarm_plan", "subagent_status", "subagent_tool_call",
-                    "subagent_tool_result", "swarm_complete", "build_done", "jobs"
-                ):
-                    tool_events.append(event)
-                if event_type == "build_done" and (event.get("check") or {}).get("ok"):
-                    try:
-                        grown = soul.event("built", event.get("title") or "")
-                        if grown.get("evolved"):
-                            yield f"data: {json.dumps({'type': 'soul', 'state': {k: grown[k] for k in ('stage', 'stage_name', 'bond', 'feeling', 'mood')}, 'evolved': grown['evolved']})}\n\n"
-                    except Exception:
-                        pass
-                if event_type == "build_done" and (event.get("project") or {}).get("slug"):
-                    try:
-                        from app.services.project_storage import project_storage_service as project_storage
-                        project_storage.assign_session_to_project(session_id, event["project"]["slug"])
-                    except Exception as e:
-                        logger.warning(f"couldn't file the chat under the new project: {e}")
+            )) as events:
+                async for event in events:
+                    event_type = event.get("type")
+                    if event_type == "content":
+                        assistant_content += event.get("content", "")
+                    elif event_type == "reasoning":
+                        assistant_reasoning += event.get("content", "")
+                    elif event_type in (
+                        "tool_call", "tool_result", "scorecard",
+                        "swarm_plan", "subagent_status", "subagent_tool_call",
+                        "subagent_tool_result", "swarm_complete", "build_done", "jobs"
+                    ):
+                        tool_events.append(event)
+                    if event_type == "build_done" and (event.get("check") or {}).get("ok"):
+                        try:
+                            grown = soul.event("built", event.get("title") or "")
+                            if grown.get("evolved"):
+                                yield f"data: {json.dumps({'type': 'soul', 'state': {k: grown[k] for k in ('stage', 'stage_name', 'bond', 'feeling', 'mood')}, 'evolved': grown['evolved']})}\n\n"
+                        except Exception:
+                            pass
+                    if event_type == "build_done" and (event.get("project") or {}).get("slug"):
+                        try:
+                            from app.services.project_storage import project_storage_service as project_storage
+                            project_storage.assign_session_to_project(session_id, event["project"]["slug"])
+                        except Exception as e:
+                            logger.warning(f"couldn't file the chat under the new project: {e}")
 
-                yield f"data: {json.dumps(event)}\n\n"
+                    yield f"data: {json.dumps(event)}\n\n"
 
             # A finished answer leaves a little stardust (js/joy.js: give it back to Xod as a treat).
             if assistant_content.strip():
@@ -2962,7 +2973,7 @@ async def chat_endpoint(request: ChatRequest):
                 except Exception:
                     pass
 
-    return StreamingResponse(
+    return _ChatResponse(
         _counted(event_generator()),
         media_type="text/event-stream",
         headers={

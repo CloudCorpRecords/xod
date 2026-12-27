@@ -163,24 +163,43 @@ async def run():
             activity.origin.set("chat:" + sid)
             turn = storage.add_message(sid, "user", goal)["id"]
             activity.chat_turn.set(turn)
+            from app.services import resources
+            storage.set_setting("prefer_live_chrome", "0")
+            bs.browser_sandbox_service = sb
             save = browser_draft.capture
+            saved = asyncio.Event()
 
             async def interrupt(*args):
                 item = await save(*args)
-                print("Receipt saved", bool(item), flush=True)
                 if item:
-                    raise asyncio.CancelledError()
+                    saved.set()
+                    await asyncio.Event().wait()  # Only the stream owner can stop this task.
                 return item
 
+            async def consume():
+                async for _ in AgenticResearcher()._stream_browser_mission(
+                        goal, base + "/", False, 12, False):
+                    pass
+
             browser_draft.capture = interrupt
+            reader = asyncio.create_task(consume())
+            ready = asyncio.create_task(saved.wait())
             try:
-                initial = await asyncio.wait_for(sb.run_browser_mission(goal, start_url=base + "/", max_steps=12),
-                                                 1500 if LOCAL else 300)
-                raise AssertionError(("Did not interrupt", initial.get("status"), initial["steps"][-1].get("landing")))
-            except asyncio.CancelledError:
-                assert sb.claimed_tab_id is None and browser_draft.load()
+                done, _ = await asyncio.wait([reader, ready], timeout=1500 if LOCAL else 300,
+                                             return_when=asyncio.FIRST_COMPLETED)
+                if reader in done:
+                    reader.result()
+                assert ready in done, sb.latest_mission
             finally:
+                reader.cancel()
+                ready.cancel()
+                await asyncio.gather(reader, ready, return_exceptions=True)
                 browser_draft.capture = save
+            assert reader.cancelled() and not sb.mission_busy
+            assert sb.latest_mission["status"] == "cancelled"
+            assert sb.claimed_tab_id is None and browser_draft.load()
+            assert not resources.status("browser")[0]["holders"]
+            print("Stream stopped, browser released, draft preserved", flush=True)
             original_tab = sb.active_tab_id
             assert (await sb.evaluate_js("document.getElementById('ref').value"))["result"] == CODE
             assert (await sb.evaluate_js("document.getElementById('total').value"))["result"] == ""

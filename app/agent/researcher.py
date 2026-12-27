@@ -1,6 +1,7 @@
 import os
 import json
 import asyncio
+from contextlib import aclosing
 import re
 import time
 import logging
@@ -312,8 +313,9 @@ class AgenticResearcher:
                 async for ev in self._stream_named_surface(early_mission["goal"], early_mission["named_surface"]):
                     yield ev
                 return
-            async for ev in self._stream_browser_mission(**early_mission, messages=messages):
-                yield ev
+            async with aclosing(self._stream_browser_mission(**early_mission, messages=messages)) as stream:
+                async for ev in stream:
+                    yield ev
             return
 
         # "Remember that my dog is called Biscuit": what Xod knows about you picks the fact up on its own (user_memory,
@@ -676,8 +678,9 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
                 async for ev in self._stream_named_surface(mission["goal"], mission["named_surface"]):
                     yield ev
                 return
-            async for ev in self._stream_browser_mission(**mission, messages=messages):
-                yield ev
+            async with aclosing(self._stream_browser_mission(**mission, messages=messages)) as stream:
+                async for ev in stream:
+                    yield ev
             return
 
         # If LLM decides direct conversational answer is sufficient (greetings, explanations, chitchat)
@@ -2877,85 +2880,101 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         _origin = str(_activity.origin.get() or "chat")
         _chat = _origin.startswith("chat")
         _claim = _resources.acquire("browser", _origin, ttl=45 if _chat else 120)
-        if not _claim["granted"]:
-            yield {"type": "status", "content": f"⏳ Waiting for the browser ({_claim.get('reason') or 'another task is using it'})…"}
-            # AGE-111: chat used to wait only 30s — a working holder keeps
-            # the browser for minutes (heartbeated mission), so any
-            # back-to-back browser request was refused with "didn't start,
-            # ask again" even though the queue would have served it in turn
-            # (measured in the 2026-12-14 Ember CU battery: brw-02 refused
-            # while brw-01's session still held the claim). Wait long
-            # enough for one full mission ahead in the queue; the status
-            # line above already told the user it is waiting.
-            _claim = await _resources.wait_for("browser", _origin, max_wait=240 if _chat else 600, ttl=45 if _chat else 120)
-        if not _claim["granted"]:
-            yield {"type": "tool_result", "name": "browser_run_mission", "summary": "browser busy",
-                   "data": {"status": "deferred", "reason": _claim.get("reason")}, "id": "mission_1"}
-            yield {"type": "content", "content": "The browser is busy with other work "
-                   f"({_claim.get('reason') or 'held by another task'}), so I didn't start. Nothing was done; ask again in a moment."}
-            return
-
-        # Changing the active browser or tab is itself a browser operation.
-        if not resuming and (start_url or "").lower() not in ("current", "__current__"):
-            if sandbox.claimed_tab_id:
-                _resources.release(_claim["claim_id"])
-                yield {"type": "content", "content": "The browser is pinned to another run. I left its tab alone."}
-                return
-            if use_session:
-                yield {"type": "status", "content": "Checking for a matching browser tab…"}
-                selection = await sandbox.find_or_open_site_tab(target_hint)
-                if not selection.get("success"):
-                    _resources.release(_claim["claim_id"])
-                    if selection.get("next_tool") == "desktop_task":
-                        desktop_goal = goal + (f" Start at {start_url}." if start_url else "")
-                        async for ev in self._stream_named_surface(desktop_goal, "your browser"):
-                            yield ev
-                    else:
-                        yield {"type": "content", "content": selection.get("error") or "Could not select the intended tab."}
-                    return
-                start_url = "current"
-                yield {"type": "status", "content": ("Reused your matching Chrome tab." if selection["reused_existing_tab"]
-                                                       else "Opened a separate Chrome tab.") + " Checking the page."}
-            elif sandbox.browser_mode == "user_chrome":
-                sandbox.detach_user_chrome()
-
-        if not resuming or allow_submit:
-            sandbox.pending_submit = None
-        task = asyncio.create_task(sandbox.run_browser_mission(
-            goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
-            **({"draft_turn": draft_turn} if draft_turn else {})
-        ))
-        mission_id = None
-        seen = 0
-        shown_now = ""
-        _beat = time.time()
-        while not task.done():
-            await asyncio.sleep(0.5)
-            if time.time() - _beat > 10:
-                _beat = time.time()
-                _resources.heartbeat(_claim["claim_id"])
-            rec = sandbox.latest_mission or {}
-            if mission_id is None and rec.get("goal") == goal:
-                mission_id = rec.get("mission_id")
-            if mission_id and rec.get("mission_id") == mission_id:
-                # What it's doing right now (a long careful step otherwise looks like nothing is happening).
-                now = rec.get("now") or ""
-                if now and now != shown_now:
-                    yield {"type": "status", "content": now[:200]}
-                shown_now = now
-                steps = rec.get("steps", [])
-                for st in steps[seen:]:
-                    icon = {"success": "✓", "failed": "✗", "waiting": "⏸"}.get(st.get("status"), "•")
-                    line = f"{icon} Step {st['step_num']}: {st.get('reasoning') or st.get('action')}"
-                    yield {"type": "status", "content": line[:220]}
-                    yield {"type": "reasoning", "content": line + "\n"}
-                seen = len(steps)
-
+        # A chat may already hold a sticky grant for other browser work.
+        owned = _claim["claim_id"] if _claim.get("created") else None
+        task = None
         try:
-            result = task.result()
-        except Exception as e:
-            logger.error(f"Browser mission crashed: {e}")
-            result = {"status": "failed", "final_answer": f"The browser ran into an error: {e}. Nothing was submitted.", "steps": []}
+            if not _claim["granted"]:
+                yield {"type": "status", "content": f"⏳ Waiting for the browser ({_claim.get('reason') or 'another task is using it'})…"}
+                # AGE-111: chat used to wait only 30s — a working holder keeps
+                # the browser for minutes (heartbeated mission), so any
+                # back-to-back browser request was refused with "didn't start,
+                # ask again" even though the queue would have served it in turn
+                # (measured in the 2026-12-14 Ember CU battery: brw-02 refused
+                # while brw-01's session still held the claim). Wait long
+                # enough for one full mission ahead in the queue; the status
+                # line above already told the user it is waiting.
+                _claim = await _resources.wait_for("browser", _origin, max_wait=240 if _chat else 600, ttl=45 if _chat else 120)
+            if not _claim["granted"]:
+                yield {"type": "tool_result", "name": "browser_run_mission", "summary": "browser busy",
+                       "data": {"status": "deferred", "reason": _claim.get("reason")}, "id": "mission_1"}
+                yield {"type": "content", "content": "The browser is busy with other work "
+                       f"({_claim.get('reason') or 'held by another task'}), so I didn't start. Nothing was done; ask again in a moment."}
+                return
+
+            # Changing the active browser or tab is itself a browser operation.
+            if not resuming and (start_url or "").lower() not in ("current", "__current__"):
+                if sandbox.claimed_tab_id:
+                    _resources.release(_claim["claim_id"])
+                    yield {"type": "content", "content": "The browser is pinned to another run. I left its tab alone."}
+                    return
+                if use_session:
+                    yield {"type": "status", "content": "Checking for a matching browser tab…"}
+                    selection = await sandbox.find_or_open_site_tab(target_hint)
+                    if not selection.get("success"):
+                        _resources.release(_claim["claim_id"])
+                        if selection.get("next_tool") == "desktop_task":
+                            desktop_goal = goal + (f" Start at {start_url}." if start_url else "")
+                            async for ev in self._stream_named_surface(desktop_goal, "your browser"):
+                                yield ev
+                        else:
+                            yield {"type": "content", "content": selection.get("error") or "Could not select the intended tab."}
+                        return
+                    start_url = "current"
+                    yield {"type": "status", "content": ("Reused your matching Chrome tab." if selection["reused_existing_tab"]
+                                                           else "Opened a separate Chrome tab.") + " Checking the page."}
+                elif sandbox.browser_mode == "user_chrome":
+                    sandbox.detach_user_chrome()
+
+            if not resuming or allow_submit:
+                sandbox.pending_submit = None
+            task = asyncio.create_task(sandbox.run_browser_mission(
+                goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
+                **({"draft_turn": draft_turn} if draft_turn else {})
+            ))
+            mission_id = None
+            seen = 0
+            shown_now = ""
+            _beat = time.time()
+            while not task.done():
+                await asyncio.sleep(0.5)
+                if time.time() - _beat > 10:
+                    _beat = time.time()
+                    _resources.heartbeat(_claim["claim_id"])
+                rec = sandbox.latest_mission or {}
+                if mission_id is None and rec.get("goal") == goal:
+                    mission_id = rec.get("mission_id")
+                if mission_id and rec.get("mission_id") == mission_id:
+                    # What it's doing right now (a long careful step otherwise looks like nothing is happening).
+                    now = rec.get("now") or ""
+                    if now and now != shown_now:
+                        yield {"type": "status", "content": now[:200]}
+                    shown_now = now
+                    steps = rec.get("steps", [])
+                    for st in steps[seen:]:
+                        icon = {"success": "✓", "failed": "✗", "waiting": "⏸"}.get(st.get("status"), "•")
+                        line = f"{icon} Step {st['step_num']}: {st.get('reasoning') or st.get('action')}"
+                        yield {"type": "status", "content": line[:220]}
+                        yield {"type": "reasoning", "content": line + "\n"}
+                    seen = len(steps)
+
+            try:
+                result = task.result()
+            except Exception as e:
+                logger.error(f"Browser mission crashed: {e}")
+                result = {"status": "failed", "final_answer": f"The browser ran into an error: {e}. Check the page before retrying any action.", "steps": []}
+        except BaseException:
+            # SSE disconnects can arrive during an await or at a suspended yield.
+            # Drain the child before handing the browser to the next chat.
+            from anyio import CancelScope
+            with CancelScope(shield=True):
+                if task is not None:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                if owned:
+                    _resources.release(owned, state="abandoned")
+            raise
 
         # If the blank Playwright sandbox hit a login wall and the user prefers signed-in Chrome,
         # hand off to real Google Chrome instead of asking the user for passwords.

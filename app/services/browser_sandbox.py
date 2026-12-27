@@ -5213,8 +5213,15 @@ class BrowserSandboxService:
         if self._mission_lock is None:
             self._mission_lock = asyncio.Lock()
         async with self._mission_lock:
+            previous = self.latest_mission
             try:
                 return await self._run_browser_mission_unlocked(goal, start_url, max_steps, allow_submit, **({"draft_turn": draft_turn} if draft_turn else {}))
+            except asyncio.CancelledError:
+                record = self.latest_mission
+                if record and record is not previous and record.get("status") == "running":
+                    record.update(status="cancelled", now="", final_answer=(
+                        "Browser task stopped. Check the page for actions already in progress."))
+                raise
             finally:
                 # finish() releases the mission's tab claim (AGE-100) on every
                 # normal exit; this covers an exception escaping the loop.
