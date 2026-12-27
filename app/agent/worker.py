@@ -829,6 +829,18 @@ def _final_text(answer: str, verdict: Optional[Dict[str, Any]], goal: str, left:
     return text + "\n\n" + MARK + json.dumps(note) + " -->"
 
 
+def _parallel_request(text: str) -> bool:
+    """Recognize direct requests for delegation without matching discussion or prohibitions."""
+    if re.search(r"\b(?:not|never|avoid|without|instead of|don['’]t|no|stop|explain|example|hypothetically)\b"
+                 r"|^\s*(?:how|why|when|where|what|should|would I|can I)\b", text, re.I):
+        return False
+    return bool(re.search(
+        r"\b(?:use|have|assign|ask|launch|spawn|deploy|start|send)\s+"
+        r"(?:(?:a|the|your)\s+)?(?:(?:two|three|four|five|six|multiple|several|[2-6]|parallel|a few)\s+)?"
+        r"(?:workers|sub-?agents|agents|fleet|team)\b"
+        r"|\b(?:delegate|split)\b.{0,64}\b(?:workers|agents|team|in parallel)\b", text, re.I))
+
+
 @run_obs.observed_run
 @long_execution.managed
 async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str, Any], execute_tool,
@@ -907,6 +919,20 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         tools = [t for t in tools if t["function"]["name"] in {
             "computer_read_file", "computer_list_directory", "computer_find_files", "locate_files"}]
         team_note = "\nThis is a read-only local file check. Only use the supplied file tools."
+    parallel = kind == "computer" and _parallel_request(query)
+    file_team = (parallel and re.search(r"\bread[- ]only\b", query, re.I)
+                 and re.search(r"\.(?:txt|md|csv|json|log|tsv|rst)\b", query, re.I)
+                 and not re.search(r"https?://|\b(?:web|online|browser)\b", query, re.I))
+    if file_team:
+        reads = {"computer_read_file", "computer_list_directory", "computer_find_files", "locate_files"}
+        named = set(re.findall(r"(?<![\w./\\-])([\w-][\w.-]*\.(?:txt|md|csv|json|log|tsv|rst))\b", query, re.I))
+        tools = [d for d in tools if d["function"]["name"] in reads | {"team_delegate"}]
+        original_execute = execute_tool
+
+        async def execute_tool(name, args):
+            if name not in reads:
+                return {"success": False, "error": "This assignment is limited to local file reads."}
+            return await original_execute(name, args)
     allowed = {t["function"]["name"] for t in tools}
     from app import platform_info
     now = time.strftime("%A %B %d, %Y, %I:%M %p")
@@ -959,6 +985,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     draft = ""
     held: Optional[Dict[str, Any]] = None
     subs = 0
+    summarize_reads = False
     from app.services import usage as usage_log
     usage_log.purpose.set("worker")          # the Usage tab: these calls are the worker's
     yield {"type": "status", "content": "Working on it…"}
@@ -979,7 +1006,24 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         for e in log:
             e["new"] = False
         calls, content = [], ""
-        async for ev in llm_service.deliberate_stream(messages=call_msgs, tools=tools, tool_choice="auto", temperature=0.1,
+        offered = tools
+        if summarize_reads:
+            summarize_reads = False
+            offered = None
+            call_msgs = call_msgs + [{"role": "user", "content": (
+                "(Note from Xod) The workers returned successful reads for all named files. "
+                "Use the tool evidence to answer directly, matching each result to its file. "
+                "If evidence is missing, identify the gap. Do not claim independent checks you did not run.")}]
+        if (step == 0 and not log and not decision.get("resume") and "team_delegate" in allowed
+                and parallel):
+            offered = [d for d in tools if d["function"]["name"] == "team_delegate"]
+            call_msgs = call_msgs + [{"role": "user", "content": (
+                "(Note from Xod) Start with the requested team. Call team_delegate once per independent piece "
+                "in this reply. Include the original filenames, constraints and question in each assignment. "
+                "Give independent reads separate workers. Do not duplicate work or relax approval requirements."
+                + (" Begin each task with 'Read <filename>.' Use the filename exactly as supplied. "
+                   "Use the standard tier and no outside agents." if file_team else ""))}]
+        async for ev in llm_service.deliberate_stream(messages=call_msgs, tools=offered, tool_choice="auto", temperature=0.1,
                                                     max_tokens=run.cfg["output_tokens"] if run else 1500):
             if ev.get("type") == "deliberation_complete":
                 calls, content = ev.get("tool_calls") or [], ev.get("content") or ""
@@ -1073,6 +1117,18 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                     a = json.loads(tc["function"].get("arguments") or "{}")
                 except ValueError:
                     a = {}
+                if file_team and isinstance(a, dict):
+                    a.pop("agent", None)
+                    assigned = str(a.get("task") or "")
+                    first = re.match(r"^Read ([\w.-]+)\.\s", assigned, re.I)
+                    if first and first[1] in named and len(named) >= 2 and not decision.get("resume"):
+                        # Preserve the original question. Never hand a sibling's filename to this lookup.
+                        question = query
+                        for other in sorted(named - {first[1]}, key=len, reverse=True):
+                            question = re.sub(r"(?<![\w./\\-])" + re.escape(other) + r"\b",
+                                              "[another worker's file]", question)
+                        a["task"] = (f"Read {first[1]}. Answer only the part about this file. "
+                                     f"Original request: {question}")
                 jobs.append(a if isinstance(a, dict) else {})
             yield {"type": "status", "content": f"Handing {len(jobs)} piece{'s' if len(jobs) != 1 else ''} to the team…"}
             results = []
@@ -1083,6 +1139,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                     else:
                         yield ev
             subs += len(jobs)
+            if file_team and named and results and all(r.get("success") for r in results):
+                read_paths = {e["args"].get("filepath") for r in results for e in _delegated_tool_log(r)
+                              if e["name"] == "computer_read_file" and not e["failed"]}
+                summarize_reads = named <= read_paths
             for (i, tc), a, r in zip(handoffs, jobs, results):
                 cid = tc.get("id") or f"work_{step}_{i}"
                 answered_ids.add(cid)

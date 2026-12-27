@@ -19,6 +19,34 @@ from app.services import team, runtime_limits, run_mode
 
 
 class Runtime(unittest.IsolatedAsyncioTestCase):
+    def test_parallel_requests_are_explicit(self):
+        from app.agent.worker import _parallel_request
+        for text in ("Have two workers check these files", "Please deploy a fleet", "Use your team"):
+            self.assertTrue(_parallel_request(text))
+        for text in ("Don't use workers", "How do I use workers?", "Read this by yourself", "No agents"):
+            self.assertFalse(_parallel_request(text))
+
+    async def test_named_sources_keep_separate_readbacks(self):
+        from app.services.llm import llm_service
+        files = {"north.txt": "first", "south.txt": "second"}
+        async def read(name, args):
+            self.assertEqual(name, "computer_read_file")
+            path = args["filepath"]
+            return {"success": True, "filepath": path, "content": files[path]}
+        async def answer(**kwargs):
+            self.assertIsNone(kwargs["tools"])
+            text = kwargs["messages"][-1]["content"]
+            yield {"type": "deliberation_complete", "content": json.loads(text.splitlines()[-1])}
+        route = {"model": "fixture", "provider": "underkeel", "where": "this computer"}
+        with patch.object(team, "tiers", AsyncMock(return_value={"standard": route})), \
+             patch.object(team, "endpoint", return_value=None), \
+             patch.object(llm_service, "deliberate_stream", answer):
+            jobs = [{"task": f"Read {name}. Report the value."} for name in files]
+            events = [e async for e in team.delegate_many(jobs, read)]
+            self.assertEqual([r["summary"] for r in events[-1]["results"]], list(files.values()))
+        for conditional in ("Read note.txt. Only after approval.", "Read note.txt. Get line 3.", "Read ../note.txt."):
+            self.assertIsNone(team._direct_read(conditional))
+
     def test_only_complete_single_sources_finish_lookup(self):
         data = {"success": True, "filepath": "north.txt", "content": "record"}
         self.assertEqual(team._complete_source("Read north.txt", data), "record")
