@@ -158,6 +158,10 @@ class Export:
         if name == "computer_read_file":
             res = self.reads.pop(path, res)
         if not isinstance(res, dict) or not res.get("success") or res.get("error"):
+            if name == "computer_read_file" and self.written and path == self.output:
+                self.error = (f"I saved {path} but couldn't reopen it for verification. "
+                              'When it is available, ask "Verify my last export" in this chat.')
+                return
             self.error = f"Could not {('write' if name == 'computer_write_file' else 'read')} {path}. " + (
                 str(res.get("error", ""))[:240] if isinstance(res, dict) else "")
             return
@@ -210,6 +214,38 @@ class Export:
             self.error = "Model review was unavailable. No output written."
             return
         self.error = "The model could not confirm the proposed record. No output written."
+
+@dataclass
+class ReadRetries:
+    """Retry only transient failures of harness-planned, read-only file calls."""
+    pending: dict = field(default_factory=dict)
+    attempts: dict = field(default_factory=dict)
+
+    def defer(self, name, args, result):
+        if name != "computer_read_file" or set(args) != {"filepath"}:
+            return False
+        path = args["filepath"]
+        if not isinstance(path, str) or not path:
+            return False
+        if (not isinstance(result, dict)
+                or result.get("success") is not False or result.get("transient_read") is not True
+                or result.get("needs_approval") or result.get("refused")
+                or result.get("embedded_instructions")):
+            self.attempts.pop(path, None)
+            return False
+        count = self.attempts.get(path, 0)
+        if count >= 2:
+            return False
+        self.attempts[path] = count + 1
+        self.pending[path] = count + 1
+        return True
+
+    def take(self, step):
+        batch, self.pending = self.pending, {}
+        return [{"type": "function", "id": f"retry_read_{step}_{i}", "function": {
+            "name": "computer_read_file", "arguments": json.dumps({"filepath": path})}}
+            for i, path in enumerate(batch)]
+
 
 @dataclass
 class PendingReads:

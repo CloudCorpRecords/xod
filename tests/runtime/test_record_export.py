@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import AsyncMock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from app.agent.record_export import plan
+from app.agent.record_export import ReadRetries, plan
 from app.agent.tabular_evidence import linked_table
 
 GOAL = ("Read stock.csv and bins.tsv in the selected workspace. "
@@ -14,6 +14,36 @@ GOAL = ("Read stock.csv and bins.tsv in the selected workspace. "
         "Verify the file then return the SKU.")
 SOURCES = {"stock.csv": "SKU,status,region,slot\n001,available,north,A\n002,held,north,B\n003,available,south,C",
            "bins.tsv": "slot\taisle\tbin\nA\t05\t091\nC\t08\t882\nB\t11\t900\nD\t09\t799"}
+
+
+class ReadRetryTest(unittest.TestCase):
+    busy = {"success": False, "transient_read": True}
+
+    def test_never_repeat_writes_refusals_or_partial_reads(self):
+        retries = ReadRetries()
+        path = {"filepath": "x.csv"}
+        self.assertFalse(retries.defer("computer_write_file", path, self.busy))
+        self.assertFalse(retries.defer("computer_read_file", dict(path, start_line=3), self.busy))
+        for change in ({"refused": True}, {"needs_approval": True}, {"embedded_instructions": True},
+                       {"success": True}, {"transient_read": False}, {"transient_read": 1}):
+            self.assertFalse(retries.defer("computer_read_file", path, {**self.busy, **change}))
+        self.assertFalse(retries.pending)
+
+    def test_retry_budget_is_per_file_and_resets_after_success(self):
+        retries = ReadRetries()
+        a, b = {"filepath": "a.csv"}, {"filepath": "b.csv"}
+        read = "computer_read_file"
+        for args in (a, b):
+            self.assertTrue(retries.defer(read, args, self.busy))
+        calls = retries.take(2)
+        self.assertEqual([json.loads(c["function"]["arguments"]) for c in calls], [a, b])
+        self.assertFalse(retries.pending)
+        self.assertTrue(retries.defer(read, a, self.busy))
+        self.assertFalse(retries.defer(read, b, {"success": True}))
+        self.assertEqual(len(retries.take(3)), 1)
+        self.assertFalse(retries.defer(read, a, self.busy))
+        self.assertTrue(retries.defer(read, b, self.busy))
+        self.assertEqual(retries.pending, {"b.csv": 1})
 
 
 class ExportTest(unittest.IsolatedAsyncioTestCase):

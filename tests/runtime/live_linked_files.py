@@ -84,8 +84,11 @@ async def exercise(args, directory):
     seen = []
     changed = args.case == "changed"
     unstable = args.case == "unstable"
-    refresh = unstable or args.case == "refresh"
-    handoff = refresh or args.case in ("handoff", "changed", "dispatch")
+    raced = args.case == "race"
+    refresh = unstable or raced or args.case == "refresh"
+    busy = args.case == "busy"
+    stalled = args.case == "stalled"
+    handoff = stalled or busy or refresh or args.case in ("handoff", "changed", "dispatch")
     locked = args.case == "locked"
     lock_errors = []
     output = directory / ("dispatch.json" if dispatch else "handoff.json")
@@ -108,7 +111,12 @@ async def exercise(args, directory):
             return {"success": False, "error": "Only fixture reads and requested output allowed"}
         seen[-1] = leaf
         lock = None
-        if locked and leaf == "owners.csv" and seen.count(leaf) == 1:
+        # First read, prewrite recheck and two consecutive readback failures.
+        temporary = {"owners.csv": (1,), "pager.csv": (2,), output.name: (2, 3)}
+        if ((locked and leaf == "owners.csv" and seen.count(leaf) == 1)
+                or (raced and leaf == "pager.csv" and seen.count(leaf) == 2)
+                or (stalled and leaf == output.name and seen.count(leaf) in (2, 3, 4))
+                or (busy and name == "computer_read_file" and seen.count(leaf) in temporary.get(leaf, ()))):
             import win32file
             lock = win32file.CreateFile(str(directory / leaf), win32file.GENERIC_READ, 0,
                                         None, win32file.OPEN_EXISTING, 0, None)
@@ -119,9 +127,13 @@ async def exercise(args, directory):
         finally:
             if lock is not None:
                 lock.Close()
+                if raced:
+                    updated = files[leaf].replace("," + expected[2], ",0999")
+                    (directory / leaf).write_text(updated, encoding="utf8")
+                    expected[2] = "0999"
         if result.get("success"):
             actions.append((name, leaf))
-            if refresh and leaf == "pager.csv" and seen.count(leaf) == 1:
+            if refresh and not raced and leaf == "pager.csv" and seen.count(leaf) == 1:
                 updated = files[leaf].replace("," + expected[2], ",0999")
                 (directory / leaf).write_text(updated, encoding="utf8")
                 expected[2] = "0999"
@@ -198,8 +210,37 @@ async def exercise(args, directory):
                 reported=expected[0] in answer,
                 one_write=len(writes) == 1,
             )
+        if stalled:
+            del passed["verified"], passed["reported"]
+            passed["reopen_blocked"] = not passed.pop("reopened") and lock_errors == [True]*3
+            passed["incomplete"] = bool(checks and not checks[-1]["done"])
+            passed["recovery_hint"] = "I saved handoff.json" in answer and "Verify my last export" in answer
+            before = len(seen)
+            with patch.object(researcher, "execute_tool", scoped), patch.object(tools, "execute_tool", scoped):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
+                                             base_url="http://127.0.0.1:8000") as client:
+                    follow = await client.post("/api/chat", json={"session_id": sid, "active_workspace_path": str(directory),
+                        "messages": [{"role": "user", "content": "Verify my last export"}]})
+            follow.raise_for_status()
+            passed["verified_later"] = "matches the original write" in follow.text
+            passed["read_only"] = (seen[before:] == [output.name] and actions[-1] == ("computer_read_file", output.name)
+                                   and actions.count(("computer_write_file", output.name)) == 1)
+        if busy:
+            failed = [e for e in events if e["type"] == "tool_result" and e.get("name") == "computer_read_file"
+                      and e.get("data", {}).get("transient_read") is True]
+            passed.update(real_locks=lock_errors == [True]*4,
+                          visible_failures=len(failed) == 4 and len({e["id"] for e in failed}) == 4,
+                          selective_retry=Counter(seen) == Counter({"incidents.csv": 2, "owners.csv": 3,
+                                                                    "pager.csv": 3, output.name: 4}),
+                          successful_reads=Counter(actions) == Counter(
+                              [("computer_read_file", f) for f in files]*2
+                              + [("computer_write_file", output.name), ("computer_read_file", output.name)]))
         if refresh:
-            passed["fresh_inputs"] = all(seen.count(p) == 3 for p in files)
+            passed["fresh_inputs"] = all(actions.count(("computer_read_file", p)) == 3 for p in files)
+            if raced:
+                passed["changed_during_lock"] = lock_errors == [True] and seen.count("pager.csv") == 4
+            else:
+                passed["no_extra_reads"] = all(seen.count(p) == 3 for p in files)
             if unstable:
                 for key in ("verified", "sources_before_write", "correct_file", "reopened", "reported", "one_write"):
                     del passed[key]
@@ -234,11 +275,11 @@ def main():
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch", "refresh", "unstable", "natural"), default="lookup")
+    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch", "refresh", "unstable", "natural", "busy", "stalled", "race"), default="lookup")
     args = parser.parse_args()
     if args.solo and args.case != "natural":
         parser.error("--solo requires --case natural")
-    if args.case == "locked" and sys.platform != "win32":
+    if args.case in ("locked", "busy", "stalled", "race") and sys.platform != "win32":
         parser.error("The locked case requires Windows file sharing semantics")
     logging.disable(logging.CRITICAL)
     if args.provider == "fireworks" and os.environ.get("XOD_EVAL_CHILD") != "1":

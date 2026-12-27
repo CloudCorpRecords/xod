@@ -353,7 +353,13 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
         self.assertIn('"waiting": true', answer)
 
     async def test_model_write_is_reopened_before_model_can_claim_completion(self):
-        workspace = profile / "generic-transfer"
+        await self._edited_output(False)
+
+    async def test_model_write_locked_then_edited_does_not_replay(self):
+        await self._edited_output(True)
+
+    async def _edited_output(self, busy):
+        workspace = profile / ("locked-transfer" if busy else "generic-transfer")
         workspace.mkdir(exist_ok=True)
         (workspace / "note.txt").write_text("blue")
         run_mode.desktop_state(True)
@@ -365,8 +371,11 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
 
         async def scoped(name, arguments, active_workspace_path=None):
             seen.append((name, arguments["filepath"]))
+            if busy and name == "computer_read_file" and arguments["filepath"] == "summary.md" and len(seen) == 3:
+                (workspace / "summary.md").write_text("human edit")
+                return {"success": False, "transient_read": True, "error": "sharing violation"}
             result = await tools.execute_tool(name, arguments, active_workspace_path=active_workspace_path)
-            if name == "computer_write_file" and result.get("success"):
+            if not busy and name == "computer_write_file" and result.get("success"):
                 (workspace / "summary.md").write_text("human edit")
             return result
 
@@ -394,8 +403,8 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
         self.assertIn("changed after writing", answer)
         self.assertNotIn("Success!", answer)
         self.assertEqual(len(prompts), 1)
-        self.assertEqual(seen, [("computer_read_file", "note.txt"), ("computer_write_file", "summary.md"),
-                                ("computer_read_file", "summary.md")])
+        self.assertEqual(seen, [("computer_read_file", "note.txt"), ("computer_write_file", "summary.md")]
+                         + [("computer_read_file", "summary.md")] * (2 if busy else 1))
         self.assertEqual((workspace / "summary.md").read_text(), "human edit")
 
     async def test_create_only_refuses_existing_workspace_file(self):

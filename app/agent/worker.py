@@ -1291,10 +1291,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
 
     from app.services.verification_backup import WorkerRecovery, RecoveryDisabled
     recovery = WorkerRecovery()
-    export = readbacks = None
+    export = readbacks = retries = None
     if (kind == "computer" and not log and not decision.get("resume") and not decision.get("extra")
             and not parallel and _folder_transfer(query) and {"computer_read_file", "computer_write_file"} <= allowed):
-        from app.agent.record_export import PendingReads, plan
+        from app.agent.record_export import PendingReads, ReadRetries, plan
+        retries = ReadRetries()
         export = plan(query)
         if export:
             execute_tool = export.bind(execute_tool, decision.get("workspace"))
@@ -1331,9 +1332,18 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             yield {"type": "tool_result", "name": "xod_self_check", "id": "readback_check", "data": verdict,
                    "summary": left}
             break
-        if readbacks and readbacks.pending:
+        planned_file_batch = bool(export or (readbacks and readbacks.pending))
+        if retries and retries.pending and not (export and export.error):
+            attempt = max(retries.pending.values())
+            names = ", ".join(retries.pending)
+            yield {"type": "status", "content": f"Temporary read failure. Retrying {names} ({attempt}/2)…"}
+            await asyncio.sleep(0.25 * attempt)
+            if run:
+                run.check()
+            calls = retries.take(step)
+        elif readbacks and readbacks.pending:
             calls = readbacks.calls(step)
-        if export:
+        elif export:
             if export.sources and not export.body and not export.error:
                 await export.prepare(query, llm_service.chat_completion)
                 if run:
@@ -1650,9 +1660,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                     res = {"success": False, "error": f"{name} failed: {e}"}
                 yield {"type": "tool_result", "name": name, "id": cid, "summary": _summary(name, res), "data": res}
                 decisive_hits.append((name, res))
-            if export and not (isinstance(res, dict) and res.get("needs_approval")):
+            deferred = planned_file_batch and retries.defer(name, args, res)
+            if export and not deferred and not (isinstance(res, dict) and res.get("needs_approval")):
                 export.observe(name, args["filepath"], res)
-            if readbacks and not (isinstance(res, dict) and res.get("needs_approval")):
+            if readbacks and not deferred and not (isinstance(res, dict) and res.get("needs_approval")):
                 readbacks.observe(name, args, res)
             out = _out(res)
             page = _is_page(res)
