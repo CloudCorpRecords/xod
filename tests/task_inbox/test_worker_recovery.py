@@ -185,6 +185,26 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
                     await W._answer_file(task, path, data)
             chat.assert_not_awaited()
 
+    def test_quoted_sources_are_complete_and_unambiguous(self):
+        for path in (r"C:\Sales data (Q1)\invoices.csv", "/Sales data (Q1)/invoices.csv"):
+            for quote in ("'", '"'):
+                task = f"Read {quote}{path}{quote} and report the invoice ID."
+                self.assertTrue(W._local_read(task))
+                self.assertEqual(W._single_source(task), path)
+                for bad in (task + " and /other.txt", task + " and tail it",
+                            task.replace(quote + " and", " and"),
+                            task.replace("invoices", "../invoices"),
+                            task.replace("invoices", "invoices.txt" + quote + "more")):
+                    self.assertIsNone(W._single_source(bad), bad)
+
+    def test_full_requested_source_only(self):
+        for request in ('Read "/work/q1.csv notes.csv".', "Read '/work/q1.csv notes.csv'."):
+            self.assertFalse(W._requested_source(request, "/work/q1.csv"))
+            self.assertTrue(W._requested_source(request, "/work/q1.csv notes.csv"))
+        self.assertTrue(W._requested_source("Read /work/q1.csv.", "/work/q1.csv"))
+        self.assertFalse(W._requested_source("Read /work/q1.csv.bak", "/work/q1.csv"))
+        self.assertFalse(W._requested_source('Read "/work/q1.csv', "/work/q1.csv"))
+
     def test_exact_identifier_sources(self):
         from app.services.file_fields import requested_identifier
         for ext, source in [("json", '{"old_id":"ab13","order_id":"Ab-0013"}'),

@@ -157,20 +157,43 @@ def _local_read(task: str) -> bool:
         return False
     return bool(re.search(r"\bcomputer_read_file\b", task, re.I) or (
         re.search(r"\b(?:read|review|inspect|summarize|count|extract)\b", task, re.I)
-        and re.search(r"(?:[A-Za-z]:[\\/]|(?:^|\s)[~/]/?\w+/)\S+", task)))
+        and re.search(r"(?:[A-Za-z]:[\\/]|(?:^|[\s\"'])(?:~/|/))\S+", task)))
 
 
 def _single_source(task: str) -> Optional[str]:
     """Only narrow explicit reads. Leave multi-source and range jobs to the tool loop."""
-    paths = re.findall(r"""(?:^|[\s"'(])((?:[A-Za-z]:[\\/]|/)[^\s"'<>|()]+)""", task)
-    if len(paths) != 1 or re.search(r"\b(?:folder|directory|other files?|line range|tail|related files?)\b", task, re.I):
+    starts = list(re.finditer(r"""(?:^|[\s"'(])(?P<root>[A-Za-z]:[\\/]|/)""", task))
+    if len(starts) != 1:
         return None
-    path = paths[0].rstrip(".,;:")
+    pos = starts[0].start("root")
+    quote = task[pos - 1] if pos else ""
+    if quote in ('"', "'"):
+        end = task.find(quote, pos)
+        if end < 0 or (task[end+1:] and not re.match(r"[\s.,;:)]", task[end+1:])):
+            return None
+        path = task[pos:end]
+        if re.search(r"""[\x00-\x1f<>|"\[\]]""", path):
+            return None
+    else:
+        path = re.split(r"""[\s"'<>|()]""", task[pos:], maxsplit=1)[0].rstrip(".,;:")
+        end = pos + len(path)
+    if re.search(r"\b(?:folder|directory|other files?|line range|tail|related files?)\b",
+                 task[:pos] + " " + task[end:], re.I):
+        return None
     if not re.search(r"\.(?:txt|md|csv|json|log|tsv|rst)$", path, re.I):
         return None
     if path.startswith("//") or re.search(r"(?:^|[\\/])\.\.(?:[\\/]|$)", path):
         return None
     return path
+
+
+def _requested_source(request: str, path: str) -> bool:
+    """An explicitly quoted filename must match all the way to its closing quote."""
+    name = re.escape(path)
+    quoted = r"""(?:^|[\s(])(["'])""" + name + r"""\1"""
+    bare = r"(?:^|[\s(])" + name
+    pattern = quoted if re.search(r"[\s()]", path) else "(?:" + quoted + "|" + bare + ")"
+    return bool(re.search(pattern + r"(?=[\s),;:]|[.](?:\s|$)|$)", request))
 
 
 async def _answer_file(brief: str, path: str, data: Dict[str, Any]) -> str:
@@ -215,7 +238,7 @@ async def _default_agent(brief: str, worker_id: str):
         if path:
             parent = get((get(worker_id) or {}).get("parent_id")) or {}
             original = task_queue.get(parent["parent_id"]) if parent.get("role") == "coordinator" else None
-            if original and re.search(r"""(?:^|[\s"'(])""" + re.escape(path) + r"""(?=[\s"'),;:]|[.](?:\s|$)|$)""", original["request"]):
+            if original and _requested_source(original["request"], path):
                 args = {"filepath": path}
                 from app.agent.record_export import transient_read
                 for attempt in range(3):

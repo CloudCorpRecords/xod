@@ -50,7 +50,8 @@ async def test():
 
     from app.services import workers as W, task_queue as TQ
     from unittest.mock import patch
-    folder = Path(tmp.name).resolve() / "fixtures"
+    quoted = "--quoted" in sys.argv
+    folder = Path(tmp.name).resolve() / ("Release notes (QA)" if quoted else "fixtures")
     folder.mkdir()
     codes = ["R"+str(1000 + i*2000 + secrets.randbelow(2000)) for i in range(3)]
     hybrid = "--hybrid" in sys.argv
@@ -85,6 +86,9 @@ async def test():
     jobs = [{"task": f"Read {path} and return the exact release code{condition}."} for path in paths]
     if hybrid:
         jobs[1]["task"] = f"Read {paths[1]} and identify the release code approved for deployment. Return only that code."
+    if quoted:
+        for spec, path in zip(jobs, paths):
+            spec["task"] = spec["task"].replace(str(path), f'"{path}"')
     request = " ".join(spec["task"] for spec in jobs)
     order = [2, 0, 1] if "--reorder" in sys.argv else [0, 1, 2]
     job = "List all three release codes in order, " + ", ".join(paths[i].stem for i in order) + "."
