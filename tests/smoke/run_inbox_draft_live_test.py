@@ -110,6 +110,11 @@ class Inbox(BaseHTTPRequestHandler):
             if "--optional-total" in sys.argv:
                 body = body.replace('required id="total"', 'id="total"')
             body += '<button>Submit survey</button></form>'
+            if "--focus-edit" in sys.argv:
+                body += """<script>document.querySelector('#total').onfocus=function(){this.value='123'}</script>"""
+            if "--focus-account" in sys.argv:
+                body += """<script>document.querySelector('#total').onfocus=function(){
+                    document.querySelector("p").innerText="Signed in as other@example.test"}</script>"""
         elif u.path == "/message":
             body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
         elif ROWS and u.path == "/":
@@ -558,7 +563,18 @@ async def run():
                     assert sb.current_url == base + "/draft"
                     print("PASS one delayed survey opened, unrelated tab left alone")
             if check_batch:
-                assert batch_calls == [True], batch_calls
+                if "--separate" in sys.argv:
+                    assert batch_calls == [False, False], batch_calls
+                else:
+                    assert batch_calls == [True], batch_calls
+                if "--focus-edit" in sys.argv or "--focus-account" in sys.argv:
+                    values = (await sb.evaluate_js("[document.querySelector('#ref').value,document.querySelector('#total').value]"))["result"]
+                    print("Focus race", outcome, values)
+                    assert values == [CODE, "123" if "--focus-edit" in sys.argv else ""]
+                    assert outcome == "needs_input" and not calls and not output.exists()
+                    assert not any(p.startswith("/sent") for p in Inbox.hits)
+                    print("PASS stopped on focus change before typing, submitting or exporting")
+                    return
                 if "--edit-batch" in sys.argv or "--reject-batch" in sys.argv:
                     assert outcome == "needs_input" and not calls and not output.exists()
                     assert not any(p.startswith("/sent") for p in Inbox.hits)

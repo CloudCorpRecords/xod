@@ -33,6 +33,16 @@ class Draft(unittest.IsolatedAsyncioTestCase):
         self.steps = [dict(url=self.sb.current_url, action="type", target=1, verified="read-back",
                            status="success", landing='field read back: "Reference" now = "Z2345"')]
 
+    async def test_dispatch_requires_current_dom_observation(self):
+        receipt = await draft.snapshot(self.sb, GOAL, self.steps)
+        self.assertTrue(receipt)
+        self.assertFalse(await draft.validate(self.sb, GOAL, receipt, guard={}))
+        for url, text in ((self.sb.current_url + "x", TEXT), (self.sb.current_url, TEXT + "x")):
+            self.assertFalse(await draft.validate(self.sb, GOAL, receipt, guard={"state":[url, text, []]}))
+        guard = {"state":[self.sb.current_url, TEXT, []], "tab":"target"}
+        self.assertTrue(await draft.validate(self.sb, GOAL, receipt, guard=guard))
+        self.assertNotIn("state", receipt)
+
     async def test_batch_revalidates_every_entry(self):
         self.elements[0]["value"] = ""
         opts = [dict(action="type", index=1, text="Z2345"), dict(action="type", index=2, text="13.75")]

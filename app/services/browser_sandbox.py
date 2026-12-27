@@ -2590,6 +2590,12 @@ class BrowserSandboxService:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
 
+            draft_guard = kwargs.get("draft_guard")
+            scan_result = "results"
+            if draft_guard is not None:
+                from app.services.browser_draft import DOM_STATE
+                draft_guard.clear()
+                scan_result = "[results, (" + DOM_STATE + ")()]"
             scan_script = f"""
             (() => {{
                 const filter = {json.dumps(filt)}.toLowerCase();
@@ -2700,7 +2706,7 @@ class BrowserSandboxService:
                     idx++;
                 }}
 
-                return results;
+                return {scan_result};
             }})()
             """
 
@@ -2711,6 +2717,9 @@ class BrowserSandboxService:
                     "returnByValue": True
                 })
                 elements = res.get("result", {}).get("value") or []
+                if draft_guard is not None and len(elements) == 2:
+                    elements, state = elements
+                    draft_guard.update(state=state, tab=self.active_tab_id)
                 self.indexed_elements = elements
 
                 # Build token-dense text map for LLM consumption
@@ -2749,6 +2758,7 @@ class BrowserSandboxService:
         selector: Optional[str] = None,
         text_target: Optional[str] = None,
         mail_state: Optional[Dict[str, Any]] = None,
+        draft_guard: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Executes deterministic action directly by element numeric index (Set-of-Marks grounding),
@@ -2761,6 +2771,14 @@ class BrowserSandboxService:
 
             idx_str = str(index).strip() if (index is not None and str(index).strip().isdigit()) else ""
             act_str = (action or "click").lower()
+            focus = "el.focus(); if (clear) el.value = '';"
+            if draft_guard is not None:
+                from app.services.browser_draft import guard_script
+                if (not draft_guard.get("state") or not idx_str or act_str != "type" or press_enter
+                        or not self.claimed_tab_id or self.claimed_tab_id != self.active_tab_id
+                        or draft_guard.get("tab") != self.active_tab_id):
+                    return {"success": False, "error": "Draft target changed."}
+                focus = guard_script(draft_guard)
 
             script = f"""
             (() => {{
@@ -2843,8 +2861,7 @@ class BrowserSandboxService:
                         }}
                     }}
                 }} else if (act === 'type') {{
-                    el.focus();
-                    if (clear) el.value = '';
+                    {focus}
 
                     const isInput = el instanceof HTMLInputElement;
                     const isTextarea = el instanceof HTMLTextAreaElement;
@@ -5760,6 +5777,7 @@ class BrowserSandboxService:
             site = credential_vault.site_key(self.current_url)
             if site and site not in sites_seen:
                 sites_seen.append(site)
+            observed_guard = None
             if mail_phase == "results":
                 mail_state = await mail_results.settled(self, before_search, mail_request)
                 if not mail_state:
@@ -5770,7 +5788,10 @@ class BrowserSandboxService:
                 self.indexed_elements = [{k: v for k, v in el.items() if k not in ("href", "message_id")}
                                          for el in elements]
             else:
-                obs_res = await self.observe(max_results=70)
+                if not allow_submit and re.search(r"\bdraft\b", goal, re.I):
+                    observed_guard = {}
+                obs_res = await self.observe(max_results=70, **(
+                    {"draft_guard": observed_guard} if observed_guard is not None else {}))
                 elements = obs_res.get("elements") or []
             element_text_map = _compact_element_map(elements)
             md_res = await self.extract_clean_markdown(max_length=40000)
@@ -6333,12 +6354,19 @@ class BrowserSandboxService:
                                 f"nothing. Sign in on the already-signed-in browser surface, or tell me another route.")
                         record("ask_user", True, _msg, index, status="waiting")
                         return await finish("needs_input", _msg)
+            draft_guard = {} if batch or draft_turn or recovery.endpoint else None
+            if (draft_guard is None and observed_guard is not None and action == "type"
+                    and element and element.get("tag") == "input" and not _looks_like_search_box(element)
+                    and element.get("type") in (None, "", "text", "number") and not _is_password_field(element)):
+                draft_guard = observed_guard
+                if not draft_guard.get("state") or draft_guard["state"][:2] != [url_before, text_before]:
+                    return await finish("needs_input", batch_stop)
             if draft_turn or recovery.endpoint:
-                verified = await browser_draft.validate(self, mission_record["goal"], receipt)
+                verified = await browser_draft.validate(self, mission_record["goal"], receipt, guard=draft_guard)
                 if (not verified or index not in verified[2] or (recovery.endpoint and
                         (self._mission_steers or self.pending_submit or verification_backup.worker_endpoint(draft=True) != recovery.endpoint))):
                     return await finish("needs_input", draft_stop)
-            if batch and (plan != batch.pending[0] or not await batch.valid(self, goal)
+            if batch and (plan != batch.pending[0] or not await batch.valid(self, goal, guard=draft_guard)
                           or self.pending_submit or self._mission_steers or mission_record["steers"]):
                 return await finish("needs_input", batch_stop)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
@@ -6377,6 +6405,7 @@ class BrowserSandboxService:
                         step_res = await self.interact_by_index(
                             index=index, action="type", text=str(plan.get("text", "")),
                             press_enter=press_enter,
+                            **({"draft_guard": draft_guard} if draft_guard is not None else {}),
                         )
                 elif action == "select":
                     step_res = await self.interact_by_index(index=index, action="select", text=str(plan.get("text", "")))
@@ -6503,6 +6532,10 @@ class BrowserSandboxService:
             landed, landing_detail, landing_kind = await self._mission_step_landing(
                 action, plan, index, step_res, url_before, len(tabs_before))
             recovered_step = False
+            # Re-resolving a failed draft entry would discard the original DOM checks.
+            if draft_guard is not None and (not step_res.get("success") or not landed):
+                record(action, False, batch_stop, index)
+                return await finish("needs_input", batch_stop)
             if not mail_step and not landed and action in _MISSION_RECOVERABLE:
                 step_res2 = await self._mission_step_recover(action, plan, index, element, step_res)
                 if step_res2 is not None:

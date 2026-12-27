@@ -97,6 +97,42 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=Fals
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest(), completed, empty
 
 
+# Same synchronous DOM check at observation, before focus, and after focus.
+# This transient state stays out of the mission history and model messages.
+DOM_STATE = r"""() => {
+    const inputs = Array.from(document.querySelectorAll('input:not([type=hidden])'));
+    if (inputs.length > 16 || inputs.some(e => e.type === 'password')) return null;
+    return [location.href, document.body.innerText.slice(0, 20000), inputs.map(e => [
+        e.getAttribute('data-xod-idx'), e.id, e.name, e.type, e.value, e.disabled, e.readOnly,
+        e.getAttribute('aria-disabled'), e.getAttribute('aria-label'), e.getAttribute('aria-labelledby'),
+        e.placeholder, e.title, Array.from(e.labels || [], l => l.innerText),
+        e.form && [e.form.id, e.form.name, e.form.action, e.form.method]
+    ])];
+}"""
+
+
+def guard_script(guard):
+    # No selector or index fallback on a page which has lost its original target.
+    return r"""
+        const expected = """ + json.dumps(guard["state"]) + r""";
+        const snapshot = """ + DOM_STATE + r""";
+        const safe = () => {
+            const hits = document.querySelectorAll('[data-xod-idx="' + targetIdx + '"]');
+            if (hits.length !== 1 || hits[0] !== el || !(el instanceof HTMLInputElement)
+                || !['text','number'].includes(el.type) || el.value !== '' || el.matches(':disabled')
+                || el.readOnly || el.getAttribute('aria-disabled') === 'true'
+                || JSON.stringify(snapshot()) !== JSON.stringify(expected)) return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 3 && r.height > 3 && document.elementFromPoint(
+                r.left + r.width / 2, r.top + r.height / 2) === el;
+        };
+        const changed = {found:false, error:'Draft changed before entry.'};
+        if (!safe()) return changed;
+        el.focus();
+        if (document.activeElement !== el || !safe()) return changed;
+    """
+
+
 class DraftBatch:
     """One explicit model decision, executed one verified field at a time."""
 
@@ -122,8 +158,8 @@ class DraftBatch:
         done = self.pending.pop(0)
         self.written[done["index"]] = done["text"]
 
-    async def valid(self, sb, goal):
-        fresh = await sb.observe(max_results=70)
+    async def valid(self, sb, goal, *, guard=None):
+        fresh = await sb.observe(max_results=70, draft_guard=guard)
         elements = fresh.get("elements") or []
         normalized = []
         for el in elements:
@@ -133,7 +169,10 @@ class DraftBatch:
                     return False
                 el = dict(el, value="")
             normalized.append(el)
-        snap = fingerprint(sb, goal, normalized, await sb._page_text_snapshot(), [], blank=True)
+        text = await sb._page_text_snapshot()
+        if guard is not None and (not guard.get("state") or guard["state"][:2] != [sb.current_url, text]):
+            return False
+        snap = fingerprint(sb, goal, normalized, text, [], blank=True)
         return bool(snap and snap[0] == self.digest and 0 <= time.monotonic() - self.started <= 300)
 
 
@@ -237,12 +276,12 @@ async def capture(sb, goal, steps, turn):
         return None
 
 
-async def validate(sb, goal, receipt, filled=None, *, complete=False):
+async def validate(sb, goal, receipt, filled=None, *, complete=False, guard=None):
     try:
         if (not receipt or receipt["tab"] != sb.active_tab_id or receipt["mode"] != sb.browser_mode
                 or not 0 <= time.time() - receipt["ts"] <= TTL):
             return None
-        fresh = await sb.observe(max_results=70)
+        fresh = await sb.observe(max_results=70, draft_guard=guard)
         elements = fresh.get("elements") or []
         if filled:
             idx, value = filled
@@ -252,7 +291,10 @@ async def validate(sb, goal, receipt, filled=None, *, complete=False):
                 return None
             # Compare all other fields, labels and account against the pre-write snapshot.
             elements = [dict(e, value="") if e.get("index") == idx else e for e in elements]
-        snap = fingerprint(sb, goal, elements, await sb._page_text_snapshot(), receipt["targets"], complete=complete)
+        text = await sb._page_text_snapshot()
+        if guard is not None and (not guard.get("state") or guard["state"][:2] != [sb.current_url, text]):
+            return None
+        snap = fingerprint(sb, goal, elements, text, receipt["targets"], complete=complete)
         if snap and snap[0] == receipt["digest"]:
             return snap
     except Exception:
