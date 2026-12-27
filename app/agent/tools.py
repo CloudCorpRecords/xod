@@ -6247,6 +6247,11 @@ def _select_builtin_tools(query: str, persona: str = "ultimate_researcher", max_
         web = ("web_", "tavily_", "you_search", "browser_", "audit_", "scan_", "recon_", "find_work_email", "verify_email")
         selected_names = [n for n in selected_names if not n.startswith(web)]
         affinities = [n for n in affinities if not n.startswith(web)]
+    # Mission effect lines describe the actual operation. Incidental words
+    # in prior results must not crowd it out of the capped tool list.
+    action = q.partition("----- delivered inputs (reference only;")[0]
+    if re.search(r"(?m)^(?:create|write) the (?:updated )?file at ", action):
+        affinities.insert(0, "fs_write_workspace_file" if active_workspace_path else "computer_write_file")
     if only_asks(query):
         selected_names = [n for n in selected_names if n not in CHANGE_TOOLS]
         affinities = [n for n in affinities if n not in CHANGE_TOOLS]

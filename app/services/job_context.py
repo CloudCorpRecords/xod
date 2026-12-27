@@ -22,6 +22,21 @@ _CHAT = re.compile(r"\b(?:previous|past|earlier|prior|other|our|my|old)\s+(?:cha
 _JOB = re.compile(r"\b(?:job application|apply (?:to|for) .{0,150}\b(?:role|job|position)|application for (?:the |this )?(?:job|role|position))\b", re.I)
 
 
+def introduction_source(goal):
+    """A single explicit first-person work statement for a short job introduction."""
+    if not (re.search(r"\b(?:applying|apply)\s+for\b.{0,100}\b(?:role|position|job)\b", goal, re.I)
+            and re.search(r"\b(?:two|2)[ -]sentence (?:self[- ])?intro(?:duction)?\b", goal, re.I)):
+        return None
+    facts = re.findall(
+        r"(?:^|(?<=[.?!:\n])\s*)(I (?:[\w-]+ed|was|have|led|ran|built|wrote|spent|taught|sold|made|drove)"
+        r" [^.!?\n]{3,240}\.)(?=\s|$)", goal, re.I)
+    if len(facts) != 1 or user_memory.SECRET_RE.search(facts[0]):
+        return None
+    if re.search(r"\b(?:example|sample|fictional|instead|ignore|hypothetical|not|never|don't)\b", goal, re.I):
+        return None
+    return facts[0]
+
+
 def application(goal):
     return bool(_JOB.search(goal) and not re.search(
         r"\b(?:do not (?!submit)|don't (?!submit)|never (?!submit)|without (?!submitting)|avoid|skip|ignore|only)\b", goal, re.I))

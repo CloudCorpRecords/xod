@@ -2729,6 +2729,30 @@ class TaskQueue:
         if not self._update(task_id, _expected=task, status="working", **claim,
                             now="Starting…" if action["type"] == "start" else task.get("now")):
             return
+        if task.get("mode") == "mission_chat":
+            # A text-only mission never enters the agent or browser loop.
+            from app.services import llm, missions
+            try:
+                answer = missions.sourced_chat_result(task_id)
+                if answer is None:
+                    prompt = task["request"]
+                    budget = missions._plan_budget(prompt)
+                    if budget < 128:
+                        raise ValueError("The step and its inputs exceed the available context.")
+                    reply = await llm.llm_service.chat_completion(
+                        messages=[{"role": "user", "content": prompt}],
+                        temperature=0.2, max_tokens=budget, think=False, task="mission_chat")
+                    answer = (reply.get("content") or "").strip()
+                    if not answer or reply.get("tool_calls") or reply.get("_finish_reason") in ("length", "max_tokens"):
+                        raise ValueError("The model did not return a complete text answer.")
+            except Exception as exc:
+                status, answer = "failed", str(exc)
+            else:
+                status = "done"
+            current = self.get(task_id)
+            if current and current["status"] == "working":
+                self._finish(task_id, status, answer, note="Chat-only mission step", _expected=current)
+            return
         if action["type"] == "approval_in_flight":
             self._finish(task_id, "failed",
                          "An approved action was interrupted. It may have succeeded. "
@@ -3028,9 +3052,10 @@ class TaskQueue:
         # detail and a stale next_action outlived the task's end).
         fields.setdefault("waiting_detail", None)
         fields.setdefault("next_action", None)
-        self._update(task_id, note=note, status=status, result=report, finished_at=time.time(),
-                     waiting_kind=None, pending_json=None,
-                     now="Done" if status == "done" else "Stopped", **fields)
+        if not self._update(task_id, note=note, status=status, result=report, finished_at=time.time(),
+                            waiting_kind=None, pending_json=None,
+                            now="Done" if status == "done" else "Stopped", **fields):
+            return
         from app.services import agent_log
         agent_log.clear_waiting_for_origin(f"task:{task_id}", decision=f"expired ({status})")
         t = self.get(task_id)

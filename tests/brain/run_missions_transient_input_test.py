@@ -52,7 +52,6 @@ import json
 import os
 import sys
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -174,8 +173,8 @@ async def case_transient_source_arrives():
     # feed-b.txt deliberately absent, exactly as planted.
     assert not (ws / "feed-b.txt").exists()
 
-    def plant_b():
-        time.sleep(1.0)
+    async def plant_b():
+        await asyncio.sleep(.25)
         (ws / "feed-b.txt").write_text(FEED_B, encoding="utf-8")
 
     def step1(rec):
@@ -197,10 +196,17 @@ async def case_transient_source_arrives():
     q = FakeQueue([step1, step2])
     runner = _make_runner(q, _probe_plan(ws), window=10.0)
     m = M.create_mission(_probe_goal(ws))
-    planter = threading.Thread(target=plant_b, daemon=True)
-    planter.start()
+    # Start the delay only after the missing input has actually been
+    # observed. Cold imports during planning can exceed a second on Windows.
+    retry = runner._retry_transient_file_inputs
+
+    async def retry_with_arrival(mid, sub, request, delivery, input_problem):
+        if input_problem and sub["idx"] == 0:
+            asyncio.create_task(plant_b())
+        return await retry(mid, sub, request, delivery, input_problem)
+
+    runner._retry_transient_file_inputs = retry_with_arrival
     await runner.drive(m["id"])
-    planter.join(timeout=5)
     m = M.get_mission(m["id"])
     subs = m["subtasks"]
     check("the mission completes done once the transient source appears",

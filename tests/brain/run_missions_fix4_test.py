@@ -411,7 +411,9 @@ async def case_t1a_end_to_end():
           "def test_" in body and "assert" in body and "subprocess" in body,
           body[:200])
     if testfile.is_file():
-        proc = subprocess.run(["python3", "-m", "pytest", "--collect-only", "-q", str(testfile)],
+        pytest_cmd = ([sys.executable, str(ROOT / "pytest.py")] if os.name == "nt"
+                      else ["python3", "-m", "pytest"])
+        proc = subprocess.run([*pytest_cmd, "--collect-only", "-q", str(testfile)],
                               cwd=str(d), capture_output=True, text=True, timeout=120)
         check("T1A: python3 -m pytest --collect-only succeeds on the produced tests",
               proc.returncode == 0 and "test_" in proc.stdout,

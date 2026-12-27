@@ -255,9 +255,20 @@ async def case_run_effects():
 
 
 async def case_dup_plan_mission():
-    a = sub("Build the CLI", "Build wordfreq", [{"kind": "create", "path": "/tmp/w/wordfreq.py", "content": None}])
-    b = sub("Write the tests", "Write tests", [{"kind": "create", "path": "/tmp/w/test_wordfreq.py", "content": None}])
+    a = sub("Build the CLI", "Build wordfreq", [{"kind": "create", "path": str(TMP / "wordfreq.py"), "content": None}])
+    b = sub("Write the tests", "Write tests", [{"kind": "create", "path": str(TMP / "test_wordfreq.py"), "content": None}])
     runner, q = make_runner([DONE, DONE], [plan_json([a, b, dict(a), dict(b)])])
+    # Produce the declared effects when the fake worker actually runs.
+    get = q.get
+
+    def complete(tid):
+        step = (a, b)[int(tid.removeprefix("task-fake")) - 1]
+        source = ("def count(words): return len(words.split())\n" if step is a else
+                  "from wordfreq import count\n\ndef test_count():\n    assert count('one two') == 2\n")
+        Path(step["expected_effects"][0]["path"]).write_text(source, encoding="utf8")
+        return get(tid)
+
+    q.get = complete
     m = M.create_mission("duplicated plan")
     await runner.drive(m["id"])
     m = M.get_mission(m["id"])

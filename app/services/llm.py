@@ -88,7 +88,7 @@ def _retry_delay(response: httpx.Response, attempt: int) -> Optional[float]:
 JSON_MIN_TOKENS = 1500
 
 
-def parse_llm_json(text: str) -> Dict[str, Any]:
+def parse_llm_json(text: str, *, salvage: bool = True) -> Dict[str, Any]:
     """
     Best-effort extraction of a JSON object from model output.
     Handles ```json fences, prose before/after the object, trailing commas,
@@ -125,6 +125,9 @@ def parse_llm_json(text: str) -> Dict[str, Any]:
                     return json.loads(candidate)
                 except json.JSONDecodeError:
                     break
+
+    if not salvage:
+        return {}
 
     # 2. Truncated output: walk back to the last cleanly finished value and
     #    close whatever brackets are still open.

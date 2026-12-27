@@ -55,3 +55,20 @@ python tests/smoke/run_job_context.py --context --fleet-refresh
 ```
 
 The first test uses synthetic records and a simulated 1,024-token budget. Add `--fireworks` to send the synthetic final prompt to Fireworks using the configured credential, or `--underkeel PATH_TO_ENGINE` to use a local model with `UNDERKEEL_MODELS` and `XOD_TEST_MODEL` set. The second test scripts planner, tool and model responses inside the research loop to check approval handling and rejection of a disallowed tool. The third test interrupts scripted workers after a real workspace search, changes a receipt, then checks that the resumed coordinator uses the new reference. The same provider flags enable live synthesis.
+
+## Mission planning and chat-only execution
+
+The planner estimates each request against the routed provider's context, output allowance and safety margin. With limited space it shortens the planning instructions and keeps the goal intact. A goal that still cannot fit fails before inference. An incomplete plan gets one retry. The runner rejects partial JSON even when it contains a usable first step.
+
+For a request such as “Find relevant experience in these notes, then draft an introduction. Keep both steps in chat.” the planner can return a short ordered list of instructions. XOD links each step to the previous result, persists it in SQLite and runs this mode through text completions without browser or file tools. This mode depends on explicit chat-only wording. It does not retrieve arbitrary chats. The application context tests separately exercise user-approved recall.
+
+Run the following against a disposable data directory created by each test. The live tests use fictional experience included directly in the goal and simulate a 2,048-token planning window. The provider still uses its actual server context. The execution test drives the real queue worker directly, with notifications and background wake-ups disabled. Both live providers embellished the original notes during unconstrained generation. For a short two-sentence job introduction with a single recognized first-person statement, XOD now checks the model plan for an introduction workflow and normalizes it into a quote and a draft. The queue checks that the quote still matches, then appends a fixed neutral closing. The test compares the entire draft to the expected text. This checks live planning and deterministic drafting. Other requests still need review for unsupported claims.
+
+~~~text
+python tests/brain/run_mission_handoff.py
+python tests/brain/run_mission_dispatch_restart.py
+python tests/smoke/run_job_context.py --context --mission-plan --fireworks --execute
+python tests/smoke/run_job_context.py --context --mission-plan --underkeel PATH_TO_CPU_ENGINE --execute
+~~~
+
+Omit --execute to inspect a plan only. The local test uses llama3.2:1b and requires UNDERKEEL_MODELS. The cloud test uses the configured Fireworks account.

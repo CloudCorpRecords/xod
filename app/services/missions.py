@@ -1752,7 +1752,7 @@ def _subtask_row(r: sqlite3.Row) -> Dict[str, Any]:
     return d
 
 
-def _save_mission(mission_id: str, **fields: Any) -> None:
+def _save_mission(mission_id: str, *, _if_planning: bool = False, **fields: Any) -> None:
     # Observability (services/event_log.py): a plan landing or a state change is an
     # event; the prior state is read first when this save carries either.
     old_state: Optional[str] = None
@@ -1769,9 +1769,13 @@ def _save_mission(mission_id: str, **fields: Any) -> None:
     fields["updated_at"] = time.time()
     cols = ", ".join(f"{k} = ?" for k in fields)
     c = _conn()
-    c.execute(f"UPDATE missions SET {cols} WHERE id = ?", (*fields.values(), mission_id))
+    guard = " AND plan_json IS NULL AND state = 'planning'" if _if_planning else ""
+    changed = c.execute(f"UPDATE missions SET {cols} WHERE id = ?{guard}",
+                        (*fields.values(), mission_id)).rowcount
     c.commit()
     c.close()
+    if not changed:
+        return
     if watch:
         from app.services import event_log
         if isinstance(plan, dict):
@@ -2036,7 +2040,7 @@ def validate_plan(raw: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
                     continue
                 ref = ref.strip()
                 if source == "prior_step":
-                    if not ref.isdigit() or not (1 <= int(ref) <= i):
+                    if not re.fullmatch(r"[0-9]{1,12}", ref) or not (1 <= int(ref) <= i):
                         problems.append(f"{iwhere}: ref must be the number of an earlier step")
                         continue
                     clean_inputs.append({"source": "prior_step", "ref": ref})
@@ -2125,14 +2129,25 @@ def validate_plan(raw: Any) -> Tuple[Optional[Dict[str, Any]], List[str]]:
     # steps exactly: same title, instruction and effects. Collapse exact
     # repeats to their first occurrence; steps that differ in any field
     # are real steps and stay.
-    seen: set = set()
+    seen: Dict[str, int] = {}
+    positions: Dict[int, int] = {}
     deduped: List[Dict[str, Any]] = []
-    for s in out:
+    for original, s in enumerate(out, 1):
+        # References name rows in the model's original plan. Resolve aliases
+        # before comparing downstream steps, including chains of repeats.
+        inputs = []
+        for item in s["inputs"]:
+            if item["source"] == "prior_step":
+                item["ref"] = str(positions[int(item["ref"])])
+                if item in inputs:
+                    continue
+            inputs.append(item)
+        s["inputs"] = inputs
         key = json.dumps(s, sort_keys=True)
-        if key in seen:
-            continue
-        seen.add(key)
-        deduped.append(s)
+        if key not in seen:
+            deduped.append(s)
+            seen[key] = len(deduped)
+        positions[original] = seen[key]
     return {"subtasks": deduped}, []
 
 
@@ -2149,31 +2164,137 @@ def _path_parts(path: str) -> List[str]:
     return [p for p in path.replace("\\", "/").split("/") if p not in ("", ".")]
 
 
+_SHORT_PLAN = """Plan this goal as 2-8 ordered, checkable steps. Return only complete JSON:
+{{"subtasks":[{{"title":"...","instruction":"...","expected_effects":[],"inputs":[]}}]}}
+The goal is always provided. For dependencies use inputs [{{"source":"prior_step","ref":"1"}}] (earlier step number as string) or [{{"source":"file","ref":"/absolute/path"}}].
+Declare every file change in expected_effects as {{"kind":"create","path":"/absolute/path","content":null}} (create/modify/delete, exact content only if specified). For tests use {{"kind":"run","command":"one plain command","cwd":"/absolute/path","expect_exit":0}}. Otherwise use [].
+Optional tools must be exact tool names. For parallel read-only work use delegate with 2+ disjoint self-contained briefs {{"task":"...","outcome":"...","facts":[],"constraints":[]}}. Put writes in a later step.
+Do not invent facts or add actions beyond the goal.
+Goal:
+{goal}"""
+
+
+_CHAT_PLAN = """Split the user's request into short ordered instructions for a chat assistant.
+Return only JSON of this form: {{"steps":["first instruction","next instruction"]}}
+Use 2 to 5 steps. Each uses the previous answer. No tools, files or external actions.
+Request: {goal}"""
+
+
+def _chat_steps(raw):
+    if not isinstance(raw, dict) or set(raw) != {"steps"}:
+        return {}
+    steps = raw["steps"]
+    if not isinstance(steps, list) or not 2 <= len(steps) <= 5:
+        return {}
+    if any(not isinstance(s, str) or not s.strip() or len(s) > 500 for s in steps):
+        return {}
+    return {"subtasks": [
+        {"title": text.strip()[:70],
+         "instruction": ("Respond in chat only. No tools or external actions. Use only supplied facts. "
+                         "Return just this step's requested result, without alternatives or commentary. "
+                         + text.strip()),
+         "expected_effects": [], "tools": [],
+         "inputs": [{"source": "prior_step", "ref": str(i)}] if i else []}
+        for i, text in enumerate(steps)
+    ]}
+
+
+def _plan_budget(prompt: str) -> int:
+    from app.agent import planner_context
+    from app.services.llm import JSON_MIN_TOKENS
+    window, margin, cap, _ = planner_context.limits()
+    budget = min(cap, max(JSON_MIN_TOKENS, 1400))
+    if window:
+        budget = min(budget, window - margin - planner_context.cost([{"content": prompt}]))
+    return budget
+
+
 async def _default_ask(prompt: str) -> str:
-    """One plain question to the configured model; returns its text."""
-    from app.services.llm import llm_service, JSON_MIN_TOKENS
+    from app.services.llm import llm_service
+    budget = _plan_budget(prompt)
+    if budget < 128:
+        raise PlanRejected(["Insufficient context for a complete plan. Shorten the goal or increase the token budget."])
     reply = await llm_service.chat_completion(
         messages=[{"role": "user", "content": prompt}],
-        temperature=0.2, max_tokens=max(JSON_MIN_TOKENS, 1400), think=False, task="mission_plan")
+        temperature=0.2, max_tokens=budget, think=False, task="mission_plan")
+    if reply.get("_finish_reason") in ("length", "max_tokens"):
+        return ""
     return reply.get("content", "") or ""
 
 
 async def decompose(goal: str, ask: Callable[[str], Any]) -> Dict[str, Any]:
-    """Asks the model for a plan; an invalid plan is re-asked once with the
-    problems named, then rejected. Never falls back to an invented plan."""
+    """Retry once with validation feedback. Never execute a salvaged prefix."""
     from app.services.llm import parse_llm_json
-    prompt = PLAN_PROMPT.format(goal=goal)
+    chat_only = ask is _default_ask and re.search(
+        r"\b(?:chat[- ]only|(?:only|just) in (?:this )?chat|in (?:this )?chat only|"
+        r"keep (?:it|everything|(?:both|all) steps) in (?:this )?chat)\b", goal, re.I)
     problems: List[str] = []
     for _attempt in (1, 2):
-        raw = parse_llm_json(await ask(prompt))
+        feedback = ""
+        if problems:
+            feedback = ("\n\nYour previous answer was rejected for these reasons:\n- "
+                        + "\n- ".join(problems)[:600]
+                        + "\nAnswer again with JSON only, fixing every one of them.")
+        prompt = PLAN_PROMPT.format(goal=goal) + feedback
+        if chat_only:
+            prompt = _CHAT_PLAN.format(goal=goal) + feedback
+        elif ask is _default_ask and _plan_budget(prompt) < _plan_budget(""):
+            prompt = _SHORT_PLAN.format(goal=goal) + feedback
+        reply = await ask(prompt)
+        raw = parse_llm_json(reply, salvage=False)
+        if chat_only:
+            raw = _chat_steps(raw)
+            if not raw:
+                problems = ["Use a complete JSON object with steps as a list of 2 to 5 short strings."]
+                continue
+        if not raw:
+            problems = ["Return a shorter, complete JSON object with a subtasks array."]
+            continue
         plan, problems = validate_plan(raw)
         if plan is not None:
+            if chat_only:
+                from app.services.job_context import introduction_source
+                plan["chat_only"] = True
+                source = introduction_source(goal)
+                # Use a quoted work fact only for a single introduction workflow.
+                # Leave unrelated tasks and richer goals on the ordinary path.
+                if source and all(re.search(
+                        r"\b(?:experience|introduction|intro|notes|summary|summarize|draft)\b",
+                        step["title"] + " " + step["instruction"], re.I) for step in plan["subtasks"]):
+                    # Fold redundant paraphrase/presentation steps into the draft.
+                    plan, problems = validate_plan(_chat_steps({"steps": [
+                        "Quote the supplied work history verbatim.",
+                        "Use the quote and a neutral closing for the two-sentence introduction.",
+                    ]}))
+                    if plan is None:
+                        raise PlanRejected(problems)
+                    plan.update(chat_only=True, intro_source=source)
             return plan
-        prompt = (PLAN_PROMPT.format(goal=goal)
-                  + "\n\nYour previous answer was rejected for these reasons:\n- "
-                  + "\n- ".join(problems)
-                  + "\nAnswer again with JSON only, fixing every one of them.")
     raise PlanRejected(problems)
+
+
+def sourced_chat_result(task_id: str) -> Optional[str]:
+    """Pass a quoted fact through the queue without paraphrasing employment history."""
+    c = _conn()
+    try:
+        row = c.execute("SELECT mission_id, idx FROM mission_subtasks WHERE task_id = ?", (task_id,)).fetchone()
+    finally:
+        c.close()
+    if not row:
+        return None
+    mission = get_mission(row["mission_id"])
+    plan = (mission or {}).get("plan") or {}
+    source = plan.get("intro_source")
+    if not source or not plan.get("chat_only"):
+        return None
+    idx = row["idx"]
+    if idx:
+        prior = mission["subtasks"][idx - 1]
+        if prior["status"] != "done" or prior["claimed"] != source:
+            raise ValueError("The prior step no longer matches the supplied work history.")
+    if idx == len(plan["subtasks"]) - 1:
+        return source + " I’d like to bring that experience to this role."
+    return source
 
 
 async def preview_plan(goal: str) -> Dict[str, Any]:
@@ -3249,12 +3370,10 @@ class MissionRunner:
 
     # ------------------------------------------------------------ planning
     async def _plan(self, mission: Dict[str, Any]) -> bool:
-        """Fills in the plan and subtask rows. False means the mission failed."""
-        if mission.get("plan"):
-            return True
+        """Fills in the plan and subtask rows. False means this driver must stop."""
         fresh = get_mission(mission["id"])
-        if fresh and fresh.get("plan"):
-            return True   # another driver planned it while this one was starting
+        if not fresh or fresh["state"] != "planning" or fresh.get("plan"):
+            return bool(fresh and fresh["state"] == "running" and fresh.get("plan"))
         try:
             # Planning calls are this mission's own spend: stamp the activity
             # origin so the usage ledger records them under the mission's tag
@@ -3266,12 +3385,12 @@ class MissionRunner:
             finally:
                 activity.origin.reset(_origin)
         except PlanRejected as e:
-            _save_mission(mission["id"], state="failed", finished_at=time.time(),
+            _save_mission(mission["id"], _if_planning=True, state="failed", finished_at=time.time(),
                           failure_reason="The plan could not be made valid: " + "; ".join(e.problems))
             return False
         except Exception as e:
             logger.exception(f"Mission {mission['id']}: planning failed")
-            _save_mission(mission["id"], state="failed", finished_at=time.time(),
+            _save_mission(mission["id"], _if_planning=True, state="failed", finished_at=time.time(),
                           failure_reason=f"The planning step itself failed: {e}")
             return False
         now = time.time()
@@ -3285,12 +3404,12 @@ class MissionRunner:
         # paraphrased copies (re-run 3: six subtask rows, idx 0,0,1,1,2,2,
         # for a three step plan stored once in plan_json).
         cur = c.execute("UPDATE missions SET plan_json = ?, state = 'running', started_at = ?, updated_at = ? "
-                        "WHERE id = ? AND plan_json IS NULL",
+                        "WHERE id = ? AND plan_json IS NULL AND state = 'planning'",
                         (json.dumps(plan), now, now, mission["id"]))
         if cur.rowcount == 0:
             c.commit()
             c.close()
-            return True   # another driver won the claim; its plan and rows stand
+            return False  # Lost the claim. Leave dispatch to the winning driver.
         for i, s in enumerate(plan["subtasks"]):
             c.execute("INSERT INTO mission_subtasks (id, mission_id, idx, title, instruction, "
                       "expected_effects, contract, status) VALUES (?,?,?,?,?,?,?,?)",
@@ -3593,6 +3712,9 @@ class MissionRunner:
             task = queue.create(request, **options)
             _save_subtask(sub["id"], task_id=task["id"], **fields)
             return task
+
+        if ((get_mission(mission_id) or {}).get("plan") or {}).get("chat_only"):
+            options["mode"] = "mission_chat"
 
         def link(c, task_id):
             # The INSERT already owns the write lock. Match the previous task
