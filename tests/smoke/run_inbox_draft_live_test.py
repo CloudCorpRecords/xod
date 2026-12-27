@@ -208,6 +208,7 @@ async def run():
 
     follow = "--follow" in sys.argv
     repair = []
+    selections = []
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
@@ -217,6 +218,8 @@ async def run():
                 memory_calls.append(True)
             if "DECOY" in str(messages):
                 leaked.append(True)
+        if AMBIGUOUS and kwargs.get("task") == "browser_step" and sb.current_url.endswith("/message"):
+            selections.append("The user selected inbox result 2." in str(messages))
         if "other@example.test" in str(messages):
             leaked.append(True)
         if LIVE and (not STOP or kwargs.get("_draft_recovery") or kwargs.get("_draft_guard")):
@@ -624,6 +627,9 @@ async def run():
         print([(s.get("action"), s.get("status"), s.get("verified")) for s in rec["steps"]])
         assert sb.current_url == base + "/draft" and "/message" in Inbox.hits
         assert sum(p.startswith("/?q=") for p in Inbox.hits) == 1
+        if AMBIGUOUS:
+            assert selections and all(selections), selections
+            print("PASS verified user choice present on every message-page model call")
         if ROWS:
             assert Inbox.hits.count("/draft") == Inbox.hits.count("/message") == 1, Inbox.hits
             print("PASS delayed inbox, one message, one draft, no toolbar actions")

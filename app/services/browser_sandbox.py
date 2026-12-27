@@ -5573,6 +5573,7 @@ class BrowserSandboxService:
         mail_request = mail_results.intent(goal) if not allow_submit and not draft_turn else None
         mail_phase = "results" if mail_choice else "search" if mail_request else ""
         before_search = None
+        selection_note = ""
         changed = "I couldn't verify the same mailbox and results. Please repeat the search. I didn't open a message."
         if mail_choice and (not mail_request or not resume_here or not browser_draft.owner()
                             or prev.get("chat_owner") != browser_draft.owner()
@@ -5810,7 +5811,7 @@ class BrowserSandboxService:
             # Things that stay the same from step to step come first, so the model server can reuse its work on
             # them (prompt caching); the page, which changes every step, comes last.
             user_prompt = (
-                f"GOAL: {goal}\n\n"
+                f"GOAL: {goal}\n{selection_note}\n"
                 f"USER PROFILE (the only personal details you may type into forms):\n{_format_profile(profile)}\n\n"
                 f"WHAT YOU HAVE DONE SO FAR:\n{chr(10).join(history[-16:]) or '(nothing yet)'}\n\n"
                 f"PLAN: {json.dumps(mission_record['plan']) if mission_record['plan'] else '(none yet: write one)'}\n"
@@ -5897,7 +5898,7 @@ class BrowserSandboxService:
                                                     for option in choices[1]):
                     choices = None
                 if choices:
-                    messages = [{"role": "user", "content": choices[0]}]
+                    messages = [{"role": "user", "content": selection_note + choices[0]}]
             if recovery.endpoint and (not choices or plan):
                 return await finish("needs_input", "I could not verify a safe next entry for this draft. Nothing was submitted.")
             if draft_turn and not choices:
@@ -6413,6 +6414,11 @@ class BrowserSandboxService:
             if mail_step:
                 if not ok:
                     return await finish("needs_input", "The mailbox action failed. Please check the inbox before continuing.")
+                if mail_step == "results" and mail_choice:
+                    # Record only the validated ordinal, never page text or a
+                    # destination from the user's reply, as trusted context.
+                    selection_note = (f"The user selected inbox result {mail_choice['number']}. "
+                                      "Xod verified and opened that message. No submission was authorized.\n")
                 mail_phase = "results" if mail_step == "search" else ""
             if mission_record["steps"]:
                 _audited = mission_record["steps"][-1]
