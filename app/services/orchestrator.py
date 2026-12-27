@@ -1352,6 +1352,10 @@ async def run_stepwise(q: Any, task_id: str) -> None:
     q._update(task_id, status="working", now="Starting…" if not task.get("plan_json") else "Picking up where it stood")
     q._touch_progress(task_id)
     try:
+        if (task.get("next_action") or {}).get("type") == "approval_in_flight":
+            q._finish(task_id, "failed", "An approved action was interrupted. Check the destination before retrying.",
+                      note="Interrupted approval needs review")
+            return
         await _search_memory_first(q, task_id, task["request"])
         items, version, instr = load_plan(task_id)
         if not items:
@@ -1380,6 +1384,19 @@ async def run_stepwise(q: Any, task_id: str) -> None:
         # its global mission state touched) only by a task that actually uses it (services/resources.py).
         resume_msg = await _take_resume(q, task_id, task)
         while True:
+            # Only the live invocation that consumed the approval has its
+            # one-shot resume message. Recovery cannot replay this step.
+            if resume_msg is None:
+                saved, _, saved_instr = load_plan(task_id)
+                uncertain = next((i for i in saved if i.get("approval_in_flight")
+                                  and i["status"] == "in_progress"), None)
+                if uncertain:
+                    msg = ("An approved step was interrupted. It may have succeeded. "
+                           "Check the destination before retrying. I did not repeat the action.")
+                    uncertain.update(status="blocked", waiting=False, blocker=msg)
+                    save_plan(task_id, saved, saved_instr)
+                    q._finish(task_id, "failed", msg, note="Interrupted approval needs review")
+                    return
             stop = await _apply_inbox(q, task_id, task)
             if stop:
                 return
@@ -1548,7 +1565,7 @@ async def run_stepwise(q: Any, task_id: str) -> None:
                 re.search(r"missing api key for|no api key (?:configured|set|saved) for", p, re.I)
                 for p in problems
             )
-            if problems and step["attempts"] < 2 and not fatal_key_err:
+            if problems and step["attempts"] < 2 and not fatal_key_err and not step.get("approval_in_flight"):
                 step["note"] = "first attempt did not check out: " + "; ".join(problems)
                 step.setdefault("log", []).append({"at": time.time(), "text": step["note"][:300]})
                 step["retry_pending"] = True
@@ -1612,6 +1629,7 @@ async def run_stepwise(q: Any, task_id: str) -> None:
                 _pause_blocked_on_person(q, task_id, items, step, k, problems)
                 return
             step["status"] = "completed"
+            step.pop("approval_in_flight", None)
             save_plan(task_id, items, instr)
             q._progress(task_id, f"✓ Step {k}/{n_live} done")
             remaining_pending = [i for i in items if i["status"] == "pending"]
@@ -1856,13 +1874,17 @@ async def _take_resume(q: Any, task_id: str, task: Dict[str, Any]) -> Optional[s
         pass
     step["status"] = "in_progress"
     step["waiting"] = False
+    if action["type"] == "approve":
+        step["approval_in_flight"] = True
+    else:
+        step.pop("approval_in_flight", None)
     step["blocker"] = None
     step["attempts"] = max(0, int(step.get("attempts") or 1) - 1)   # the person's turn is not a failed attempt
     save_plan(task_id, items, instr)
     # The wait is over: the task row must not keep carrying it (a stale
     # waiting_detail outlived the wait on the shipped tree, because no
     # resume or finish path cleared it).
-    q._update(task_id, next_action=None, waiting_kind=None, waiting_detail=None)
+    q._update(task_id, next_action=None, pending_json=None, waiting_kind=None, waiting_detail=None)
     if action["type"] == "approve":
         return "go ahead"
     return f"{action.get('text', '')}\n(continue)"
@@ -1908,6 +1930,7 @@ def reopen(task_id: str) -> None:
             if i.get("started_at"):
                 i["prior_started_at"] = i["started_at"]   # its actions so far are carried into the re-run
             i["started_at"] = None
+            i.pop("approval_in_flight", None)
             i["note"] = "re-opened by your retry"
     save_plan(task_id, items, instr, bump=True, why="retry")
 

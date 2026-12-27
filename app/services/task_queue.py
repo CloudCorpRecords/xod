@@ -1583,7 +1583,8 @@ class TaskQueue:
         progress stamp fall back to their creation time, never updated_at."""
         return task.get("last_progress_at") or task.get("created_at") or task.get("updated_at") or 0.0
 
-    def _update(self, task_id: str, note: Optional[str] = None, **fields: Any) -> None:
+    def _update(self, task_id: str, note: Optional[str] = None, *,
+                _expected: Optional[Dict[str, Any]] = None, **fields: Any) -> bool:
         fields["updated_at"] = time.time()
         # Observability (services/event_log.py): a status, waiting or stall change is an
         # event, so the row's prior state is read before the write when this update
@@ -1614,9 +1615,15 @@ class TaskQueue:
             hist.append({"at": time.time(), "text": note[:300]})
             fields["history"] = json.dumps(hist[-40:])
         cols = ", ".join(f"{k} = ?" for k in fields)
-        c.execute(f"UPDATE tasks SET {cols} WHERE id = ?", (*fields.values(), task_id))
+        where, params = "id = ?", [task_id]
+        if _expected is not None:
+            where += " AND status = ? AND updated_at = ?"
+            params.extend([_expected["status"], _expected["updated_at"]])
+        changed = c.execute(f"UPDATE tasks SET {cols} WHERE {where}", (*fields.values(), *params))
         c.commit()
         c.close()
+        if not changed.rowcount:
+            return False
         if old is not None:
             from app.services import event_log
             if "status" in fields and fields["status"] != old["status"]:
@@ -1650,6 +1657,8 @@ class TaskQueue:
                     liveness.work_finished(task_id)
             except Exception:
                 pass
+
+        return True
 
     def list(self, limit: int = 60) -> List[Dict[str, Any]]:
         c = _conn()
@@ -1802,8 +1811,10 @@ class TaskQueue:
         t = self.get(task_id)
         if not t or t["status"] != "waiting" or t.get("waiting_kind") != "approval":
             return {"success": False, "error": "This task isn't waiting for an approval."}
-        self._update(task_id, note="You approved it", status="queued", next_action={"type": "approve"},
-                     waiting_kind=None, waiting_detail=None, now="Approved; continuing")
+        if not self._update(task_id, _expected=t, note="You approved it", status="queued",
+                            next_action={"type": "approve"}, waiting_kind=None, waiting_detail=None,
+                            now="Approved; continuing"):
+            return {"success": False, "error": "The task changed. Please check its current status."}
         from app.services import agent_log
         agent_log.approval_decided(f"task-{task_id}-{t.get('steps') or 0}", "allowed")
         agent_log.clear_waiting_for_origin(f"task:{task_id}", decision="allowed")
@@ -2089,6 +2100,8 @@ class TaskQueue:
                             if now - ts < STALL_RECOVER_WINDOW_SEC]
                 self._stall_recoveries[task_id] = attempts + [now]
                 fields.update(finished_at=None, last_progress_at=now)
+                if (current.get("next_action") or {}).get("type") in ("approve", "approval_in_flight"):
+                    fields["next_action"] = {"type": "approval_in_flight"}
             self._update(task_id, note=note, **fields)
         from app.services import agent_log
         agent_log.clear_waiting_for_origin(f"task:{task_id}", decision=f"stopped ({status})")
@@ -2296,9 +2309,13 @@ class TaskQueue:
     def start(self) -> None:
         """Called at app startup. Interrupted tasks go back in the queue."""
         c = _conn()
+        # Older releases left the original approval on a running task. Treat
+        # those interrupted actions as uncertain too. Queued approvals that
+        # have never started remain usable.
         c.execute("UPDATE tasks SET status = 'queued', now = 'Xod restarted; picking this back up', "
+                  "next_action = CASE WHEN next_action = ? THEN ? ELSE next_action END, "
                   "stalled = 0, stalled_reason = NULL, last_progress_at = ? WHERE status = 'working'",
-                  (time.time(),))
+                  (json.dumps({"type": "approve"}), json.dumps({"type": "approval_in_flight"}), time.time()))
         c.commit()
         c.close()
         self._wake = asyncio.Event()
@@ -2665,13 +2682,28 @@ class TaskQueue:
         from app.services.browser_sandbox import browser_sandbox_service as sb
 
         task = self.get(task_id)
+        if not task or task["status"] != "queued":
+            return
         if task.get("mode") == "stepwise":
             from app.services import orchestrator
             await orchestrator.run_stepwise(self, task_id)
             return
         action = task.get("next_action") or {"type": "start"}
+        # Spend an approval atomically with claiming its task. Only this
+        # process retains the click details, never a second queue worker.
+        claim = {}
+        if action["type"] == "approve":
+            claim = {"next_action": {"type": "approval_in_flight"}, "pending_json": None}
+        if not self._update(task_id, _expected=task, status="working", **claim,
+                            now="Starting…" if action["type"] == "start" else task.get("now")):
+            return
+        if action["type"] == "approval_in_flight":
+            self._finish(task_id, "failed",
+                         "An approved action was interrupted. It may have succeeded. "
+                         "Check the destination before retrying. I did not repeat the action.",
+                         note="Interrupted approval needs review")
+            return
         self._running_id = task_id
-        self._update(task_id, status="working", now="Starting…" if action["type"] == "start" else task.get("now"))
         self._touch_progress(task_id)  # the progress clock starts when the run does
 
         resuming = action["type"] in ("approve", "continue")
@@ -2700,8 +2732,16 @@ class TaskQueue:
             logger.warning(f"Task {task_id}: browser tab unavailable ({e}); continuing without one")
             self._update(task_id, note="Browser unavailable; carrying on without it")
             page_ok = False
-        if resuming and not page_ok:
-            # The paused page is gone (browser restarted). Start over; any submit still asks again.
+        pending = task.get("pending_json") or {}
+        page_approval = "goal" in pending or "url" in pending
+        if action["type"] == "approve" and (not pending or (page_approval and not page_ok)):
+            self._running_id = None
+            self._finish(task_id, "failed", "The original approval or page is missing. "
+                         "Check the destination and start a fresh request if needed.",
+                         note="Could not restore the approved action")
+            return
+        if action["type"] == "continue" and not page_ok:
+            # An ordinary continuation can start over on a new page.
             self._update(task_id, note="The paused page was lost, so I started this task over")
             action, resuming = {"type": "start"}, False
 
@@ -2709,8 +2749,10 @@ class TaskQueue:
         if resuming and task.get("mission_json"):
             sb.latest_mission = task["mission_json"]
         sb.pending_submit = None
-        if action["type"] == "approve" and task.get("pending_json"):
-            sb.pending_submit = {**task["pending_json"], "created_at": time.time()}
+        restored = None
+        if action["type"] == "approve" and page_approval:
+            restored = {**pending, "created_at": time.time()}
+            sb.pending_submit = restored
 
         framing = self._task_framing()
         if action["type"] == "start":
@@ -2730,6 +2772,9 @@ class TaskQueue:
             self._finish(task_id, "failed", f"Something went wrong: {e}", note="Crashed")
             self._running_id = None
             return
+        finally:
+            if restored is not None and sb.pending_submit is restored:
+                sb.pending_submit = None
 
         # A task is only done when its file effects are true on disk (see
         # _verify_file_effects). No-mission tasks get one honest retry with the
@@ -2784,7 +2829,7 @@ class TaskQueue:
                 re.search(r"missing api key for|no api key (?:configured|set|saved) for", p, re.I)
                 for p in problems
             )
-            if problems and not fatal_key_err:
+            if problems and not fatal_key_err and action["type"] != "approve":
                 self._update(task_id, note="The first attempt did not check out; running it again",
                              now="Checking the result before finishing")
                 retry_msg = (f"{task['request']}\n\n(You already attempted this once and reported finishing, "
