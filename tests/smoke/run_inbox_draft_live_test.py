@@ -1,5 +1,8 @@
 """Loopback Chrome inbox. --fireworks bills configured inference. --underkeel PATH
 uses a CPU executable. Add --expenses for a second field with a calculated total.
+For --recover --fresh --resume-file, add --resume-fireworks after --underkeel PATH
+or --resume-underkeel PATH after --fireworks to switch providers on recovery.
+Both cross-provider tests use billable cloud inference on synthetic data.
 """
 import asyncio
 import json
@@ -26,19 +29,28 @@ EXPORT = "--export" in sys.argv
 EXPENSES = RECOVER or EXPORT or "--expenses" in sys.argv
 FARE = 531 if REPLAY else 100 + secrets.randbelow(800)
 TOTAL = f"{FARE + 4}.75"
-if LOCAL:
-    if "--fireworks" in sys.argv:
+TO_LOCAL = "--resume-underkeel" in sys.argv
+TO_CLOUD = "--resume-fireworks" in sys.argv
+if TO_LOCAL or TO_CLOUD:
+    if not (LIVE and RECOVER and "--fresh" in sys.argv and "--resume-file" in sys.argv
+            and not EXPORT and TO_CLOUD == LOCAL and TO_LOCAL != LOCAL):
+        raise ValueError("Select opposite starting and recovery providers in a fresh draft export test")
+if LOCAL or TO_LOCAL:
+    if LOCAL and "--fireworks" in sys.argv:
         raise ValueError("Select one provider")
-    binary = Path(sys.argv[sys.argv.index("--underkeel") + 1]).resolve(strict=True)
+    flag = "--underkeel" if LOCAL else "--resume-underkeel"
+    binary = Path(sys.argv[sys.argv.index(flag) + 1]).resolve(strict=True)
+    if "cpu" not in binary.name.lower():
+        raise ValueError("Use a CPU-only executable")
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         endpoint = f"http://127.0.0.1:{sock.getsockname()[1]}"
     os.environ.update(UNDERKEEL_CPU="1", XOD_UNDERKEEL_PATH=str(binary), XOD_UNDERKEEL_URL=endpoint)
-if LIVE and not LOCAL and "--child" not in sys.argv:
+if LIVE and (not LOCAL or TO_CLOUD) and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
     raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, *sys.argv[1:], "--child"],
-        input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=360).returncode)
+        input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=1800 if LOCAL else 720).returncode)
 
 tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ.update(XOD_DATA_DIR=tmp.name, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
@@ -132,6 +144,8 @@ async def run():
                     print("Injected UNKNOWN for the first check")
                     return {"content":"UNKNOWN"}
             result = await original(messages=messages, **kwargs)
+            if TO_LOCAL:
+                assert result["_provider"] == "fireworks"
             if LOCAL:
                 assert result["_provider"] == "underkeel"
                 print("Local fixture reply", str(result.get("content"))[:150], flush=True)
@@ -401,7 +415,13 @@ async def run():
                 payload = {"sid": sid, "port": port, "decoy": sb.active_tab_id,
                            "provider": "underkeel" if LOCAL else "fireworks" if LIVE else "offline",
                            "model": settings.llm_model, "resume_file": resume_file, "original_file": original_file}
-                if not LIVE:
+                if TO_CLOUD:
+                    payload["provider"] = "fireworks"
+                    payload["model"], payload["key"] = json.loads(sys.stdin.read())
+                elif TO_LOCAL:
+                    payload.update(provider="underkeel", model=os.getenv("XOD_TEST_MODEL", "llama3.2:1b"),
+                                   check_cpu=True)
+                elif not LIVE:
                     payload["total"] = TOTAL
                 elif not LOCAL:
                     payload["key"] = settings.fireworks_api_key
@@ -409,6 +429,8 @@ async def run():
                 result = await asyncio.to_thread(subprocess.run, [sys.executable, "-X", "utf8", str(child)],
                                                  input=json.dumps(payload), text=True, timeout=480)
                 assert result.returncode == 0
+                if TO_LOCAL or TO_CLOUD:
+                    print("PASS provider switch", "underkeel" if LOCAL else "fireworks", "to", payload["provider"])
                 if resume_file:
                     import csv
                     project = Path(tmp.name) / "project"

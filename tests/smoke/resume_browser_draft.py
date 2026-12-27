@@ -91,6 +91,10 @@ async def main():
     rec = sb.latest_mission or {}
     print("Recovery process:", used, rec.get("status"), answer[:210], flush=True)
     assert rec.get("status") == "completed" and rec.get("draft_recovery") and "browser_draft_check" in used
+    if payload.get("check_cpu"):
+        from app.services.underkeel_engine import underkeel_engine
+        assert underkeel_engine.ours_running() and (await underkeel_engine.probe())["execution_path"] == "cpu"
+        assert underkeel_engine.restarts == 0
     assert sb.claimed_tab_id is None and sb.active_tab_id != payload["decoy"]
     assert answer and any(m["role"] == "assistant" and m["content"].strip() == answer.strip()
                           for m in storage.get_session_messages(payload["sid"]))
@@ -100,6 +104,15 @@ async def main():
                for step in rec["steps"]])))
 
 
+async def run():
+    from app.services.underkeel_engine import underkeel_engine
+    try:
+        await main()
+    finally:
+        if underkeel_engine.ours_running():
+            await underkeel_engine.stop()
+
+
 if __name__ == "__main__":
     logging.disable(logging.CRITICAL)
-    asyncio.run(main())
+    asyncio.run(run())
