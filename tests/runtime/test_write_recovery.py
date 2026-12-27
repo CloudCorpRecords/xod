@@ -29,6 +29,10 @@ async def child(stage, provider):
     root = Path(os.environ["XOD_DATA_DIR"]).resolve()
     assert root.name.startswith("xod-recovery-") and Path.cwd() == root
     workspace = root / "project"
+    compare = os.environ.get("XOD_TEST_COMPARE") == "1"
+    target = "gaps.csv" if compare else "pick.json"
+    query = ("Compare amount totals by SKU across stock.csv and bins.tsv. Save differences to gaps.csv."
+             if compare else GOAL)
     from app import main
     from app.agent import researcher, tools
     from app.services import storage, activity, run_mode, setup_wizard
@@ -67,13 +71,19 @@ async def child(stage, provider):
     async def scoped(name, args, active_workspace_path=None):
         path = args.get("filepath")
         calls.append((name, path))
-        allowed = ("stock.csv", "bins.tsv", "pick.json") if stage == "write" else ("pick.json",)
+        allowed = ("stock.csv", "bins.tsv", target) if stage == "write" else (target,)
         assert path in allowed and active_workspace_path == str(workspace)
         assert name == "computer_read_file" or (
-            stage == "write" and name == "computer_write_file" and path == "pick.json" and args["create_only"])
+            stage == "write" and name == "computer_write_file" and path == target and args["create_only"])
         result = await tools.execute_tool(name, args, active_workspace_path=active_workspace_path)
         if name == "computer_write_file":
-            assert result["verified_on_disk"] and json.loads((workspace / path).read_text()) == EXPECTED
+            assert result["verified_on_disk"]
+            written = (workspace / path).read_text()
+            if compare:
+                assert written.startswith("id,stock.csv,bins.tsv,difference,status\n001,3.00,2.75,0.25,changed\n")
+                assert len(written.splitlines()) == 252
+            else:
+                assert json.loads(written) == EXPECTED
             assert models == ["work_check"]
             (root / "session").write_text(activity.origin.get().split(":", 1)[1])
             os._exit(73)  # Skip every finalizer and the chat response, in this test child only.
@@ -96,15 +106,15 @@ async def child(stage, provider):
                 assert not any(e["type"] == "error" for e in events), events[-2:]
                 return "".join(e["content"] for e in events if e["type"] == "content")
             if stage == "write":
-                raise AssertionError((await ask(GOAL), calls, models))
+                raise AssertionError((await ask(query), calls, models))
             session = (root / "session").read_text()
-            out = workspace / "pick.json"
+            out = workspace / target
             original = out.read_bytes()
             previous = out.stat().st_mtime_ns
             response = await ask("continue", session)
-            assert "001" in response and "matches the original write" in response, (response, calls, models)
+            assert ("251 discrepancies" if compare else "001") in response and "matches the original write" in response, (response, calls, models)
             assert out.stat().st_mtime_ns == previous and out.read_bytes() == original
-            assert calls == [("computer_read_file", "pick.json")], calls
+            assert calls == [("computer_read_file", target)], calls
             assert storage.get_session_messages(session)[-1]["content"].strip() == response.strip()
             assert "couldn't establish" in await ask("Verify my last write")
             assert "original file" in await ask("Verify my last write", session, root)
@@ -124,7 +134,7 @@ async def child(stage, provider):
                                   read_calls=len(calls), writes=1, recovery_model_calls=len(models))), flush=True)
 
 
-def exercise(provider="offline", binary=None):
+def exercise(provider="offline", binary=None, compare=False):
     credentials = ""
     if provider == "fireworks":
         from app.config import settings
@@ -137,6 +147,11 @@ def exercise(provider="offline", binary=None):
         (folder / "bins.tsv").write_text("slot\taisle\tbin\nA\t05\t091\nC\t08\t882\nB\t11\t900\nD\t09\t799")
         env = dict(os.environ, XOD_DATA_DIR=tmp, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
                    PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+        env["XOD_TEST_COMPARE"] = "1" if compare else "0"
+        if compare:
+            (folder / "stock.csv").write_text("SKU,amount\n001,1.50\n001,1.50\n002,5\n" +
+                                               "".join(f"X{i},2.25\n" for i in range(250)))
+            (folder / "bins.tsv").write_text("amount\tSKU\n5\t002\n2.75\t001")
         if provider == "underkeel":
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
@@ -171,6 +186,9 @@ def exercise(provider="offline", binary=None):
 
 
 class Recovery(unittest.TestCase):
+    def test_comparison_crash(self):
+        exercise(compare=True)
+
     def test_process_crash(self):
         exercise()
 

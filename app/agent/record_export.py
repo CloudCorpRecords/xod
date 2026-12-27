@@ -32,6 +32,10 @@ _NEGATIVE = re.compile(r"\b(?:not|never|skip|except|unless|if|avoid|without|neit
 
 
 def plan(query):
+    from app.agent import reconciliation
+    comparison = reconciliation.plan(query)
+    if comparison:
+        return comparison
     if len(query) > 1200 or _NEGATIVE.search(query):
         return None
     match = _PATTERN.fullmatch(query.strip()) or _INLINE.fullmatch(query.strip())
@@ -85,6 +89,20 @@ class Export:
             return None
         return conditions, record
 
+    def summary(self, body):
+        record = json.loads(body)
+        if set(record) != set(self.fields) or not all(
+                isinstance(v, str) and re.fullmatch(r"[\w -]{1,80}", v) for v in record.values()):
+            raise ValueError
+        return record[self.report]
+
+    def bind(self, execute, workspace):
+        return execute
+
+    def read_calls(self, step):
+        return [{"type": "function", "id": f"export_{step}_{path}", "function": {
+            "name": "computer_read_file", "arguments": json.dumps({"filepath": path})}} for path in self.inputs]
+
     def calls(self, step):
         def call(name, path, **extra):
             return {"type": "function", "id": f"export_{step}_{path}", "function": {
@@ -92,7 +110,7 @@ class Export:
         if self.error or self.verified:
             return []
         if not self.sources:
-            return [call("computer_read_file", name) for name in self.inputs]
+            return self.read_calls(step)
         if self.written:
             return [call("computer_read_file", self.output)]
         if not self.body or set(self.sources) != set(self.inputs):

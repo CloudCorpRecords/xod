@@ -175,6 +175,9 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
         return None
     if _INSTALL_RE.search(match_q) or _DEV_RE.search(match_q):
         return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
+    from app.agent import reconciliation
+    if reconciliation.plan(q):
+        return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
     from app.agent.tabular_evidence import lookup_question
     lookup = lookup_question(q)
     if lookup:
@@ -1073,6 +1076,9 @@ def _parallel_request(text: str) -> bool:
 
 def _folder_transfer(query):
     """Recognize named local data transformations without shell or network work."""
+    from app.agent import reconciliation
+    if reconciliation.plan(query):
+        return True
     if not re.search(r"\b(?:this|the selected|the current) (?:folder|project|workspace)\b", query, re.I):
         return False
     if re.search(r"[/\\]|\b(?:web|online|browser|search|find|download|upload|mail|email|send|post|"
@@ -1290,6 +1296,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             and not parallel and _folder_transfer(query) and {"computer_read_file", "computer_write_file"} <= allowed):
         from app.agent.record_export import PendingReads, plan
         export = plan(query)
+        if export:
+            execute_tool = export.bind(execute_tool, decision.get("workspace"))
         if not export and re.search(r"\b(?:reopen|read back|double-check|verify)\b", query, re.I):
             readbacks = PendingReads(query)
     step_limit = run.cfg["max_steps"] - run.state["steps"] if run else MAX_STEPS
@@ -1331,8 +1339,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 if run:
                     run.check()
             if export.error or export.verified:
-                proof = f"Read {len(export.sources)} inputs, wrote and reopened {export.output}. All fields matched."
-                answer = export.error or json.loads(export.body)[export.report]
+                proof = f"Read {len(export.sources)} inputs. Reopened {export.output} and verified the saved contents."
+                answer = export.error or export.summary(export.body)
                 verdict = {"done": export.verified, "proof": proof if export.verified else "",
                            "missing": export.error, "needs_person": False}
                 if export.verified:

@@ -75,10 +75,16 @@ async def recover(query, workspace, execute):
     name, cid = "computer_read_file", "recover_read"
     args = {"filepath": path.name, "verify_bytes": True}
     yield {"type": "tool_call", "name": name, "args": args, "id": cid}
+    # A long CSV normally returns a preview. A verified interrupted export
+    # needs the whole bounded file to recompute its summary after a restart.
+    from app.agent.tabular_evidence import joint_read
+    token = joint_read.set(path.name if export else None)
     try:
         result = await obs.execute_tool(name, args, cid, execute)
     except Exception:
         result = {}
+    finally:
+        joint_read.reset(token)
     result = result if isinstance(result, dict) else {}
     valid = (result.get("success") is True and not any(result.get(k) for k in
              ("error", "is_truncated", "sliced_range", "needs_approval", "refused"))
@@ -93,11 +99,7 @@ async def recover(query, workspace, execute):
         answer = f"I reopened {path.name} and verified it matches the original write. No second write was needed."
         if export:
             try:
-                record = json.loads(result["content"])
-                if set(record) != set(export.fields) or not all(
-                        isinstance(v, str) and re.fullmatch(r"[\w -]{1,80}", v) for v in record.values()):
-                    raise ValueError
-                answer = f"{record[export.report]}\n\n" + answer
+                answer = export.summary(result["content"]) + "\n\n" + answer
             except (TypeError, KeyError, ValueError, AttributeError):
                 ok = False
                 answer = "The file matches the write, but I couldn't confirm the requested fields."
