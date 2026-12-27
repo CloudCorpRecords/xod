@@ -23,6 +23,19 @@ class Bundle(unittest.TestCase):
         pin.start()
         self.addCleanup(pin.stop)
 
+    def test_upgrade_and_previous_package(self):
+        previous = self.path.with_name(uk.PREVIOUS_CPU)
+        previous.write_bytes(b"older")
+        with patch.object(uk, "PREVIOUS_CPU_SHA256", hashlib.sha256(b"older").hexdigest()):
+            self.assertEqual(uk._bundled_cpu(self.root), str(self.path))
+            self.path.write_bytes(b"older")
+            self.assertIsNone(uk._bundled_cpu(self.root))
+            self.path.unlink()
+            self.assertEqual(uk._bundled_cpu(self.root), str(previous))
+            self.assertEqual(uk.launch_options(str(previous))["env"]["UNDERKEEL_CPU"], "1")
+            previous.write_bytes(b"changed")
+            self.assertIsNone(uk._bundled_cpu(self.root))
+
     def test_integrity(self):
         self.assertEqual(uk._bundled_cpu(self.root), str(self.path))
         self.path.write_bytes(b"changed")

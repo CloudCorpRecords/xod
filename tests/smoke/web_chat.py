@@ -2,6 +2,8 @@
 import asyncio
 import json
 import re
+import sys
+import time
 from unittest.mock import patch
 import httpx
 from app.services import search_providers, web_reader, llm
@@ -51,8 +53,24 @@ async def exercise(app, provider):
         prompts.append(kw)
         print("Model input estimate", pc.cost(kw["messages"]), "output", kw["max_tokens"], flush=True)
         if provider:
+            timing = "--cpu-timing" in sys.argv
+            if timing:
+                assert provider == "underkeel"
+                kw["temperature"] = 0
+                started, first = time.monotonic(), None
             async for event in stream(**kw):
+                if timing and first is None and event.get("type") == "content" and event.get("content"):
+                    first = time.monotonic() - started
                 yield event
+            if timing:
+                import os
+                total = time.monotonic() - started
+                async with httpx.AsyncClient(trust_env=False) as status_client:
+                    status = (await status_client.get(os.environ["XOD_UNDERKEEL_URL"] + "/api/status")).json()
+                assert first and status["last_prefill_ms"] > 0 and status["prefix_hits"] == 0, str(list(status))
+                print("CPU_TIMING", json.dumps(dict(first_s=round(first,3), total_s=round(total,3),
+                      prefill_ms=status["last_prefill_ms"], execution=status.get("execution_path"),
+                      model=status["loaded_model"], quant=status["quant"])),flush=True)
         elif len(prompts) == 2:
             yield dict(type="content",content="Harbor 28 days [1]. Linden 14 days [2].")
         elif len(prompts) == 5:

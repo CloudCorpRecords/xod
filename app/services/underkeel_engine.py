@@ -165,14 +165,22 @@ def set_user_off(off: bool) -> None:
 
 # Optional Windows CPU distribution. The ordinary distribution has no engine
 # directory. Do not scan for arbitrary executables or infer trust from a filename.
-BUNDLED_CPU = "underkeel-0.4.3-290393d-windows-x64-cpu.exe"
-BUNDLED_CPU_SHA256 = "b6377fb0cba4c708fcd5851a2ba1a92bed7a6d3aa75ff005c5c596f880062fc2"
+BUNDLED_CPU = "underkeel-0.4.3-491dc8e-windows-x64-cpu.exe"
+PREVIOUS_CPU = "underkeel-0.4.3-290393d-windows-x64-cpu.exe"
+BUNDLED_CPU_SHA256 = "4a1a4ad6c851377abedd8f9243cf5966899c5c37d76788791b47734bd8bcf1b9"
+PREVIOUS_CPU_SHA256 = "b6377fb0cba4c708fcd5851a2ba1a92bed7a6d3aa75ff005c5c596f880062fc2"
 
 
 def _bundled_cpu(resources: Path) -> Optional[str]:
     folder = resources / "underkeel"
     binary = folder / BUNDLED_CPU
     try:
+        expected = BUNDLED_CPU_SHA256
+        # Keep the previous package usable during backend-only updates.
+        # Never silently downgrade on a broken link or a failed integrity check.
+        if not binary.exists() and not binary.is_symlink():
+            binary = folder / PREVIOUS_CPU
+            expected = PREVIOUS_CPU_SHA256
         if (not binary.is_file() or binary.is_symlink() or folder.is_symlink()
                 or binary.resolve().parent != resources.resolve() / "underkeel"):
             return None
@@ -180,7 +188,7 @@ def _bundled_cpu(resources: Path) -> Optional[str]:
             digest = hashlib.sha256()
             for chunk in iter(lambda: stream.read(131072), b""):
                 digest.update(chunk)
-        if digest.hexdigest() == BUNDLED_CPU_SHA256:
+        if digest.hexdigest() == expected:
             return str(binary)
         logger.warning("Ignoring bundled Underkeel CPU server: checksum mismatch")
     except (OSError, RuntimeError):
@@ -224,7 +232,7 @@ def launch_options(server_binary: Optional[str] = None) -> Dict[str, Any]:
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     folder = models_folder()
     overrides = {}
-    if server_binary and Path(server_binary).name == BUNDLED_CPU:
+    if server_binary and Path(server_binary).name in (BUNDLED_CPU, PREVIOUS_CPU):
         overrides["UNDERKEEL_CPU"] = "1"
     if folder:
         overrides["UNDERKEEL_MODELS"] = folder
