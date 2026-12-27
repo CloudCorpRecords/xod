@@ -360,9 +360,22 @@ class AgenticResearcher:
             return
 
         if not has_image and not has_document:
+            from app.agent import write_recovery
+            command = person_query.strip()
+            if write_recovery.VERIFY.fullmatch(command) or write_recovery.CONTINUE.fullmatch(command):
+                async def verify_tool(name, arguments):
+                    return await execute_tool(name, arguments, active_workspace_path=active_workspace_path)
+
+                handled = False
+                async for ev in write_recovery.recover(command, active_workspace_path, verify_tool):
+                    handled = True
+                    yield ev
+                if handled:
+                    return
             from app.agent import worker
             job = worker.route(user_query, messages)
             if job:
+                job = {**job, "workspace": active_workspace_path}
                 async def chat_tool(name, arguments):
                     return await execute_tool(name, arguments, active_workspace_path=active_workspace_path)
 

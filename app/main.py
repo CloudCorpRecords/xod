@@ -2751,15 +2751,17 @@ async def chat_endpoint(request: ChatRequest):
         session = get_session(session_id)
 
     # Save user message to persistent storage
+    chat_turn_id = None
     if request.messages and request.messages[-1].get("role") == "user":
         user_text = prompt_preview if isinstance(last_msg, str) else json.dumps(last_msg)
-        add_message(session_id=session_id, role="user", content=user_text)
+        chat_turn_id = add_message(session_id=session_id, role="user", content=user_text)["id"]
 
     researcher = AgenticResearcher(persona=request.persona or "ultimate_researcher")
 
     async def event_generator():
         from app.services import activity
         activity.origin.set(f"chat:{session_id}")   # tool calls in this reply are logged against this chat
+        activity.chat_turn.set(chat_turn_id)
         from app.services import llm_routing
         from app.services import inference_control
         response = None

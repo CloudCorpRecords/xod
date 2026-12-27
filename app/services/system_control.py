@@ -1439,7 +1439,8 @@ class SystemControlService:
         start_line: Optional[int] = None,
         end_line: Optional[int] = None,
         max_bytes: int = 60000,
-        tail: Optional[int] = None
+        tail: Optional[int] = None,
+        verify_bytes: bool = False
     ) -> Dict[str, Any]:
         """
         Reads text content from ANY file across the host filesystem.
@@ -1455,7 +1456,16 @@ class SystemControlService:
 
             size = p.stat().st_size
             try:
-                raw_text = p.read_text(encoding="utf-8", errors="replace")
+                if verify_bytes:
+                    import hashlib
+                    with p.open("rb") as handle:
+                        raw = handle.read(max_bytes + 1)
+                    if len(raw) > max_bytes:
+                        return {"success": False, "error": "File exceeds the recovery read limit."}
+                    digest = hashlib.sha256(raw).hexdigest()
+                    raw_text = raw.decode("utf-8", errors="replace")
+                else:
+                    raw_text = p.read_text(encoding="utf-8", errors="replace")
             except OSError as exc:
                 transient = exc.errno in (errno.EBUSY, errno.EAGAIN, errno.ETIMEDOUT)
                 if WIN and isinstance(exc, PermissionError):
@@ -1519,6 +1529,8 @@ class SystemControlService:
                 "content": content,
                 "numbered_preview": numbered_content
             }
+            if verify_bytes:
+                out["sha256"] = digest
             if is_truncated:     # the end of a long file is often what was asked about (a log's last lines)
                 out["last_lines"] = "\n".join(f"{total_lines - 20 + i + 1}: {l}" for i, l in enumerate(all_lines[-20:])) \
                     if total_lines >= 20 else "\n".join(all_lines)

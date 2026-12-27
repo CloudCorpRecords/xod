@@ -12,6 +12,7 @@ import json
 import time
 import uuid
 from urllib.parse import urlparse
+from pathlib import Path
 from app.agent.long_context import ContextFull, compact, estimate
 from app.services import run_checkpoint as store, run_observability as obs
 
@@ -80,8 +81,26 @@ def matches(cfg, info):
             (cfg["provider"], cfg["model"]) == (info.get("provider"), info.get("model")))
 
 
+def _workspace(decision):
+    path = decision.get("workspace")
+    if not path:
+        return None
+    root = Path(path).expanduser()
+    if not root.is_absolute() or not root.is_dir():
+        raise Pause("Select an available project workspace before starting or resuming")
+    return str(root.resolve())
+
+
+def _reason(exc):
+    if isinstance(exc, TimeoutError):
+        return "Run time allowance exhausted"
+    if isinstance(exc, OSError):
+        return "Checkpoint storage unavailable; no further actions dispatched"
+    return str(exc)
+
+
 class Run:
-    def __init__(self, cfg, owner, decision, saved=None):
+    def __init__(self, cfg, owner, decision, saved=None, *, run_id=None):
         self.cfg = cfg
         self.start = time.monotonic()
         self.elapsed = saved.get("elapsed_seconds", 0) if saved else 0
@@ -91,7 +110,7 @@ class Run:
             self.elapsed += min(cfg["max_seconds"], max(0, time.time() - saved["updated_at"]))
         self.halt_reason = None
         self.state = saved or {
-            "version": 1, "id": uuid.uuid4().hex, "owner": owner,
+            "version": 1, "id": run_id or uuid.uuid4().hex, "owner": owner, "workspace": _workspace(decision),
             "goal": decision["goal"], "kind": decision.get("kind", "computer"),
             "provider": cfg["provider"], "model": cfg["model"],
             "steps": 0, "requests": 0, "estimated_input_tokens": 0,
@@ -220,19 +239,24 @@ def managed(fn):
         try:
             if not cfg["enabled"] or not matches(cfg, endpoint()):
                 raise Pause("Configure and enable long execution for this exact cloud model in Agent > Team")
-            saved = None
-            if decision.get("checkpoint_id"):
-                saved = store.load(decision["checkpoint_id"])
-                if saved["owner"] != owner:
-                    raise Pause("Checkpoint belongs to a different conversation or task")
-                if (saved["provider"], saved["model"]) != (cfg["provider"], cfg["model"]):
-                    raise Pause("Checkpoint model does not match the configured profile")
-                if saved.get("pending") or saved.get("status") == "waiting_for_approval":
-                    raise Pause("Checkpoint contains uncommitted/uncertain effects or an approval hold. Review the original actions; automatic replay is refused.")
-                if saved.get("status") == "completed":
-                    raise Pause("This checkpoint already completed; start a new request instead")
-            run = Run(cfg, owner, decision, saved)
-            with store.lease(run.state["id"]):
+            # Own the checkpoint before inspecting it. A losing contender
+            # must never persist a stale snapshot over the active run.
+            run_id = decision.get("checkpoint_id") or uuid.uuid4().hex
+            with store.lease(run_id):
+                saved = None
+                if decision.get("checkpoint_id"):
+                    saved = store.load(decision["checkpoint_id"])
+                    if saved["owner"] != owner:
+                        raise Pause("Checkpoint belongs to a different conversation or task")
+                    if (saved["provider"], saved["model"]) != (cfg["provider"], cfg["model"]):
+                        raise Pause("Checkpoint model does not match the configured profile")
+                    if saved.get("pending") or saved.get("status") == "waiting_for_approval":
+                        raise Pause("Checkpoint contains uncommitted/uncertain effects or an approval hold. Review the original actions; automatic replay is refused.")
+                    if saved.get("status") == "completed":
+                        raise Pause("This checkpoint already completed; start a new request instead")
+                    if "workspace" in saved and saved["workspace"] != _workspace(decision):
+                        raise Pause("Checkpoint workspace changed. Select the original workspace before continuing")
+                run = Run(cfg, owner, decision, saved, run_id=run_id)
                 token = active.set(run)
                 try:
                     run.persist()
@@ -243,11 +267,14 @@ def managed(fn):
                                 yield event
                     if run.state["status"] == "running":
                         run.state["status"] = "ended_unverified"
-                except (asyncio.CancelledError, GeneratorExit):
-                    run.state["status"] = "interrupted"
+                except (Pause, ContextFull, TimeoutError, OSError, ValueError) as exc:
+                    if run.state["status"] != "waiting_for_approval":
+                        run.state["status"] = "paused"
+                    run.state["reason"] = _reason(exc)
                     raise
-                except Exception:
-                    run.state["status"] = "interrupted"
+                except (asyncio.CancelledError, GeneratorExit, Exception):
+                    if run.state["status"] != "waiting_for_approval":
+                        run.state["status"] = "interrupted"
                     raise
                 finally:
                     try:
@@ -255,16 +282,8 @@ def managed(fn):
                     finally:
                         active.reset(token)
         except (Pause, ContextFull, TimeoutError, OSError, ValueError) as exc:
-            reason = str(exc) if not isinstance(exc, (OSError, TimeoutError)) else (
-                "Run time allowance exhausted" if isinstance(exc, TimeoutError) else "Checkpoint storage unavailable; no further actions dispatched")
+            reason = _reason(exc)
             if run:
-                if run.state["status"] != "waiting_for_approval":
-                    run.state["status"] = "paused"
-                run.state["reason"] = reason
-                try:
-                    run.persist()
-                except OSError:
-                    pass
                 obs.emit("run.paused", checkpoint_id=run.state["id"], reason=type(exc).__name__)
             marker = {"goal": run.state["goal"] if run else decision["goal"],
                       "kind": decision.get("kind", "computer"), "left": reason}

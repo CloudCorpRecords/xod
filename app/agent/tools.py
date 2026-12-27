@@ -5484,7 +5484,9 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
                     return int(v) if v not in (None, "") else None
                 except (TypeError, ValueError):
                     return None
-            res = system_control_service.read_file(filepath=filepath, start_line=num(start), end_line=num(end), tail=num(tail))
+            options = {"verify_bytes": True} if arguments.get("verify_bytes") is True else {}
+            res = system_control_service.read_file(filepath=filepath, start_line=num(start), end_line=num(end),
+                                                   tail=num(tail), **options)
             if isinstance(res, dict) and res.get("success") and (res.get("lines_count") or 0) > 200 and start is None and end is None and not tail:
                 # A long file read whole: the model's copy is cut short, so it only ever saw the start ("the last line is
                 # 'ok'"). The end goes first, said plainly, where the cut can't reach it.
@@ -5496,7 +5498,8 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
                        "note": f"Long file ({res.get('lines_count')} lines). first_lines is the start, last_lines the end; "
                                "for another part pass start_line/end_line.",
                        "last_lines": end if isinstance(end, str) else "\n".join(map(str, end)),
-                       "first_lines": "\n".join(lines[:60]), "size_bytes": res.get("size_bytes")}
+                       "first_lines": "\n".join(lines[:60]), "size_bytes": res.get("size_bytes"),
+                       **({"sha256": res["sha256"]} if res.get("sha256") else {})}
             return res
 
         elif name == "computer_write_file":

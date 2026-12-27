@@ -39,6 +39,7 @@ MAX_COPY_BYTES = 1024 ** 3
 
 # Who asked: set by the chat / task runner around tool calls ("chat", "task:<id>", "routine:<id>").
 origin = contextvars.ContextVar("xod_activity_origin", default="chat")
+chat_turn = contextvars.ContextVar("xod_chat_turn", default=None)
 
 # Tools that only look at things: not worth a line in the log.
 QUIET = {"computer_read_file", "computer_list_directory", "computer_directory_tree", "computer_find_files",
@@ -184,7 +185,14 @@ def after(ctx: Optional[Dict[str, Any]], result: Any) -> None:
                 wp = (_resolve(raw, ctx.get("workspace")) if name == "fs_write_workspace_file"
                       else Path(os.path.expanduser(raw or "")))
                 content = args.get("content")
-                ops.append({"kind": "write_file", "path": str(wp), "tool": name,
+                receipt = {}
+                if (name == "computer_write_file" and chat_turn.get() and ctx.get("workspace")
+                        and result.get("verified_on_disk") and result.get("sha256") and result.get("filepath")
+                        and not result.get("needs_approval") and result.get("success") is True):
+                    receipt = {"turn": chat_turn.get(), "workspace": str(Path(ctx["workspace"]).resolve()),
+                               "verified_path": result["filepath"], "verified_sha256": result["sha256"],
+                               "exclusive": args.get("create_only") is True}
+                ops.append({"kind": "write_file", "path": str(wp), "tool": name, **receipt,
                             "sha256": (hashlib.sha256(content.encode("utf-8")).hexdigest()
                                        if isinstance(content, str) else None)})
             except Exception:

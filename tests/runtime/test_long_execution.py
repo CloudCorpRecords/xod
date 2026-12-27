@@ -219,6 +219,41 @@ class LongExecution(unittest.IsolatedAsyncioTestCase):
                     execution.save(changes)
             save.assert_not_called()
 
+    async def test_competing_resume_cannot_touch_active_checkpoint(self):
+        run = execution.Run(CFG, "chat:token-test", {"goal": "Prepare report"})
+        run.persist()
+        checkpoint = run.state["id"]
+        async def probe(*args):
+            self.fail("An active checkpoint must not be resumed")
+            yield {}
+        with store.lease(checkpoint), patch.object(execution, "load", return_value=CFG), \
+             patch.object(execution, "endpoint", return_value=INFO):
+            before = store.load(checkpoint)
+            events = [e async for e in execution.managed(probe)(
+                "continue", [], {"goal": "Prepare report", "checkpoint_id": checkpoint}, AsyncMock())]
+            self.assertIn("active owner", events[-2]["content"])
+            self.assertEqual(store.load(checkpoint), before)
+
+    async def test_resume_requires_original_workspace(self):
+        project = Path(self.folder.name)
+        other = project / "different"
+        other.mkdir()
+        run = execution.Run(CFG, "chat:token-test", {"goal": "Prepare report", "workspace": str(project)})
+        run.state["status"] = "paused"
+        run.persist()
+        async def probe(*args):
+            yield {"type": "content", "content": "resumed"}
+        with patch.object(execution, "load", return_value=CFG), patch.object(execution, "endpoint", return_value=INFO):
+            for folder in (str(other), None, str(project)):
+                events = [e async for e in execution.managed(probe)(
+                    "continue", [], {"goal": "Prepare report", "checkpoint_id": run.state["id"],
+                                      "workspace": folder}, AsyncMock())]
+                if folder == str(project):
+                    self.assertEqual(events[0]["content"], "resumed")
+                else:
+                    self.assertIn("workspace", events[0]["content"])
+                    self.assertEqual(store.load(run.state["id"])["status"], "paused")
+
     async def test_cross_chat_pending_and_completed_checkpoints_cannot_resume(self):
         run = execution.Run(CFG, "chat:token-test", {"goal": "Read source"})
         async def probe(*args):
