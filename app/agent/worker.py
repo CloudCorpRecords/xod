@@ -1339,7 +1339,9 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 if run:
                     run.check()
             if export.error or export.verified:
-                proof = f"Read {len(export.sources)} inputs. Reopened {export.output} and verified the saved contents."
+                proof = (("The inputs changed, so I rebuilt the draft. " if export.refreshed else "")
+                         + f"Rechecked {len(export.sources)} inputs before writing. "
+                         + f"Reopened {export.output} and verified the saved contents.")
                 answer = export.error or export.summary(export.body)
                 verdict = {"done": export.verified, "proof": proof if export.verified else "",
                            "missing": export.error, "needs_person": False}

@@ -1,11 +1,15 @@
 """No credentials or provider calls: check the expanded live evaluation input."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import unittest
 
+# Windows needs SystemRoot to load Winsock when asyncio imports _overlapped.
+# Keep credentials and all other user settings out of validation subprocesses.
+CLEAN_ENV = {"SystemRoot": os.environ["SystemRoot"]} if os.name == "nt" else {}
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / "tests/runtime/live_agent_eval.py"
 spec = importlib.util.spec_from_file_location("live_eval_inputs", HARNESS)
@@ -41,13 +45,13 @@ class LiveEvalInputs(unittest.TestCase):
                 proc = subprocess.run(
                     [sys.executable, str(HARNESS), "--live", "--case", "long",
                      "--output", "unused.json", *flags],
-                    cwd=ROOT, env={}, capture_output=True, text=True, timeout=15)
+                    cwd=ROOT, env=CLEAN_ENV, capture_output=True, text=True, timeout=15)
                 self.assertEqual(proc.returncode, 2)
                 self.assertNotIn("OPENAI_API_KEY is unavailable", proc.stderr)
 
     def test_live_consent_is_still_required(self):
         proc = subprocess.run([sys.executable, str(HARNESS), "--case", "long",
-                               "--output", "unused.json"], cwd=ROOT, env={},
+                               "--output", "unused.json"], cwd=ROOT, env=CLEAN_ENV,
                               capture_output=True, text=True, timeout=15)
         self.assertEqual(proc.returncode, 2)
         self.assertIn("--live is required", proc.stderr)

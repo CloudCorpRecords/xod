@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import re
 
-from app.agent.tabular_evidence import linked_table
+from app.agent.tabular_evidence import joint_read, linked_table
 
 _LIST = r"(?:\s*,\s*(?:and\s+)?|\s+and\s+)"
 _INPUT = r"[\w-][\w.-]*\.(?:csv|tsv)"
@@ -62,6 +62,11 @@ class Export:
     verified: bool = False
     error: str = ""
 
+    reads: dict = field(default_factory=dict)
+    confirmed: set = field(default_factory=set)
+    refreshed: bool = False
+    refresh_on_change = True
+
     def select(self):
         table = linked_table(self.sources, allow_unused_lookup_keys=True)
         if not table:
@@ -97,7 +102,37 @@ class Export:
         return record[self.report]
 
     def bind(self, execute, workspace):
-        return execute
+        if not workspace or not Path(workspace).is_absolute() or not Path(workspace).is_dir():
+            self.error = "Choose the folder containing the input files."
+            return execute
+        root = Path(workspace).resolve()
+
+        async def scoped(name, args):
+            path = args["filepath"]
+            if path not in [*self.inputs, self.output] or (root / path).resolve().parent != root or (root / path).is_symlink():
+                return {"success": False, "error": "Expected a file directly inside the selected folder."}
+            if name != "computer_read_file":
+                if name != "computer_write_file" or path != self.output or not args.get("create_only"):
+                    return {"success": False, "error": "Unexpected export operation."}
+                if self.error or not self.body or self.confirmed != set(self.inputs) or args.get("content") != self.body:
+                    return {"success": False, "error": "Unexpected export operation."}
+                return await execute(name, args)
+            token = joint_read.set(path)
+            try:
+                result = await execute(name, args)
+            finally:
+                joint_read.reset(token)
+            if not isinstance(result, dict) or not result.get("success") or result.get("needs_approval"):
+                return result
+            text = result.get("content")
+            if (not isinstance(text, str) or result.get("embedded_instructions") or result.get("error")
+                    or result.get("is_truncated") or result.get("sliced_range")
+                    or Path(result.get("filepath") or "") != root / path
+                    or hashlib.sha256(text.encode()).hexdigest() != result.get("sha256")):
+                return {"success": False, "error": "I couldn't verify the complete file."}
+            self.reads[path] = result
+            return {"success": True, "filepath": result["filepath"], "summary": f"Read and hashed {path} locally."}
+        return scoped
 
     def read_calls(self, step):
         return [{"type": "function", "id": f"export_{step}_{path}", "function": {
@@ -115,9 +150,13 @@ class Export:
             return [call("computer_read_file", self.output)]
         if not self.body or set(self.sources) != set(self.inputs):
             return []
+        if self.confirmed != set(self.inputs):
+            return self.read_calls(step)
         return [call("computer_write_file", self.output, content=self.body, create_only=True)]
 
     def observe(self, name, path, res):
+        if name == "computer_read_file":
+            res = self.reads.pop(path, res)
         if not isinstance(res, dict) or not res.get("success") or res.get("error"):
             self.error = f"Could not {('write' if name == 'computer_write_file' else 'read')} {path}. " + (
                 str(res.get("error", ""))[:240] if isinstance(res, dict) else "")
@@ -135,6 +174,18 @@ class Export:
             if not self.verified:
                 self.error = f"{path} changed after writing. I left the newer contents untouched."
         elif isinstance(res.get("content"), str):
+            if self.body:
+                if res["content"] != self.sources[path]:
+                    if self.refreshed or not self.refresh_on_change:
+                        self.error = f"{path} changed during review. No output written."
+                        return
+                    # Finish collecting this batch, then review the new joined row
+                    # and require another complete, stable read before writing.
+                    self.refreshed = True
+                    self.body = ""
+                    self.confirmed.clear()
+                else:
+                    self.confirmed.add(path)
             self.sources[path] = res["content"]
         else:
             self.error = f"Missing text from {path}."

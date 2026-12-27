@@ -30,9 +30,46 @@ class ExportTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(linked_table(task.sources))
         await task.prepare(GOAL, AsyncMock(return_value={"content": "YES"}))
         self.assertEqual(json.loads(task.body), {"SKU": "001", "aisle": "05", "bin": "091"})
-        args = json.loads(task.calls(1)[0]["function"]["arguments"])
+        self.assertEqual(task.calls(1), task.read_calls(1))
+        self.observe_inputs(task, SOURCES)
+        args = json.loads(task.calls(2)[0]["function"]["arguments"])
         self.assertTrue(args["create_only"])
         self.assertEqual(args["filepath"], "pick.json")
+
+    def observe_inputs(self, task, files):
+        for path, content in files.items():
+            task.observe("computer_read_file", path, dict(success=True, filepath=path, content=content))
+
+    async def test_refresh_requires_new_review_and_stable_inputs(self):
+        for changed in SOURCES:
+            task = plan(GOAL)
+            model = AsyncMock(return_value={"content": "YES"})
+            self.observe_inputs(task, SOURCES)
+            await task.prepare(GOAL, model)
+            new = dict(SOURCES)
+            new[changed] = new[changed].replace("091", "099").replace("001", "009")
+            self.observe_inputs(task, new)
+            self.assertFalse(task.body)
+            self.assertFalse(task.confirmed)
+            self.assertFalse(task.calls(2))
+            await task.prepare(GOAL, model)
+            self.assertEqual(model.await_count, 2)
+            self.assertIn("099" if changed == "bins.tsv" else "009", task.body)
+            self.assertEqual(task.calls(3), task.read_calls(3))
+            self.observe_inputs(task, SOURCES)
+            self.assertIn("changed", task.error)
+            self.assertFalse(task.calls(4))
+
+    async def test_refresh_with_ambiguous_row_cannot_write(self):
+        task = plan(GOAL)
+        model = AsyncMock(return_value={"content": "YES"})
+        self.observe_inputs(task, SOURCES)
+        await task.prepare(GOAL, model)
+        self.observe_inputs(task, {**SOURCES, "stock.csv": SOURCES["stock.csv"].replace("held", "available")})
+        await task.prepare(GOAL, model)
+        self.assertTrue(task.error)
+        self.assertFalse(task.calls(2))
+        model.assert_awaited_once()
 
     async def test_rejects_missing_duplicate_and_ambiguous_joins(self):
         for key, text in (("bins.tsv", SOURCES["bins.tsv"].replace("A\t05", "Z\t05")),

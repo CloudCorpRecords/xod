@@ -1,12 +1,10 @@
 """Bounded two-table reconciliation for explicitly requested total comparisons."""
 import csv
-import hashlib
 import io
 from pathlib import Path
 import re
 
 from app.agent.record_export import Export
-from app.agent.tabular_evidence import joint_read
 
 _FILE = r"[\w-][\w.-]*\.(?:csv|tsv)"
 _COLUMN = r"[a-z][\w-]{0,47}"
@@ -78,55 +76,7 @@ def _format(value):
 
 
 class Reconciliation(Export):
-    def bind(self, execute, workspace):
-        if not workspace or not Path(workspace).is_absolute() or not Path(workspace).is_dir():
-            self.error = "Choose the folder containing both input files."
-            return execute
-        root = Path(workspace).resolve()
-        self.confirmed = set()
-        self.reads = {}
-
-        async def scoped(name, args):
-            path = args["filepath"]
-            if path not in [*self.inputs, self.output] or (root / path).resolve().parent != root or (root / path).is_symlink():
-                return {"success": False, "error": "Expected a file directly inside the selected folder."}
-            if name != "computer_read_file":
-                if name != "computer_write_file" or path != self.output or not args.get("create_only"):
-                    return {"success": False, "error": "Unexpected reconciliation operation."}
-                return await execute(name, args)
-            token = joint_read.set(path)
-            try:
-                result = await execute(name, args)
-            finally:
-                joint_read.reset(token)
-            if not isinstance(result, dict) or not result.get("success") or result.get("needs_approval"):
-                return result
-            text = result.get("content")
-            if (not isinstance(text, str) or result.get("embedded_instructions") or result.get("error")
-                    or result.get("is_truncated") or result.get("sliced_range")
-                    or Path(result.get("filepath") or "") != root / path
-                    or hashlib.sha256(text.encode()).hexdigest() != result.get("sha256")):
-                return {"success": False, "error": "I couldn't verify the complete file."}
-            self.reads[path] = result
-            return {"success": True, "filepath": result["filepath"], "summary": f"Read and hashed {path} locally."}
-        return scoped
-
-    def observe(self, name, path, res):
-        if name == "computer_read_file":
-            res = self.reads.pop(path, res)
-            if path in self.sources:
-                if not isinstance(res, dict) or not res.get("success") or res.get("content") != self.sources[path]:
-                    self.error = f"I couldn't confirm {path} stayed unchanged. No report written."
-                else:
-                    self.confirmed.add(path)
-                return
-        super().observe(name, path, res)
-
-    def calls(self, step):
-        if self.body and not self.error and not self.written and self.confirmed != set(self.inputs):
-            # Recheck both sources after inference, before creating a report.
-            return self.read_calls(step)
-        return super().calls(step)
+    refresh_on_change = False
 
     def header(self):
         return ["id", self.inputs[0], self.inputs[1], "difference", "status"]

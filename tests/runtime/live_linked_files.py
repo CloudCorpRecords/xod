@@ -83,7 +83,9 @@ async def exercise(args, directory):
         (directory / name).write_text(data, encoding="utf8")
     seen = []
     changed = args.case == "changed"
-    handoff = args.case in ("handoff", "changed", "dispatch")
+    unstable = args.case == "unstable"
+    refresh = unstable or args.case == "refresh"
+    handoff = refresh or args.case in ("handoff", "changed", "dispatch")
     locked = args.case == "locked"
     lock_errors = []
     output = directory / ("dispatch.json" if dispatch else "handoff.json")
@@ -119,6 +121,12 @@ async def exercise(args, directory):
                 lock.Close()
         if result.get("success"):
             actions.append((name, leaf))
+            if refresh and leaf == "pager.csv" and seen.count(leaf) == 1:
+                updated = files[leaf].replace("," + expected[2], ",0999")
+                (directory / leaf).write_text(updated, encoding="utf8")
+                expected[2] = "0999"
+            if unstable and leaf == "pager.csv" and seen.count(leaf) == 2:
+                (directory / leaf).write_text(files[leaf], encoding="utf8")
             if changed and name == "computer_write_file":
                 output.write_text('{"edited":"by another user"}', encoding="utf8")
         return result
@@ -180,6 +188,16 @@ async def exercise(args, directory):
                 reported=expected[0] in answer,
                 one_write=len(writes) == 1,
             )
+        if refresh:
+            passed["fresh_inputs"] = all(seen.count(p) == 3 for p in files)
+            if unstable:
+                for key in ("verified", "sources_before_write", "correct_file", "reopened", "reported", "one_write"):
+                    del passed[key]
+                passed.update(no_write=not output.exists() and output.name not in seen,
+                              rejected=bool(checks and not checks[-1]["done"]),
+                              explained="pager.csv changed" in answer)
+            else:
+                passed["explained"] = "rebuilt the draft" in answer
         if changed:
             for key in ("verified", "correct_file", "reported"):
                 del passed[key]
@@ -205,7 +223,7 @@ def main():
     parser.add_argument("--model", default="llama3.2:3b")
     parser.add_argument("--binary", type=Path)
     parser.add_argument("--seed", type=int, default=1234)
-    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch"), default="lookup")
+    parser.add_argument("--case", choices=("lookup", "handoff", "locked", "changed", "dispatch", "refresh", "unstable"), default="lookup")
     args = parser.parse_args()
     if args.case == "locked" and sys.platform != "win32":
         parser.error("The locked case requires Windows file sharing semantics")
