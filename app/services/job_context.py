@@ -6,6 +6,9 @@ import time
 from app.services import user_memory
 
 _FIELDS = {
+    "preferred_schedule": (r"my preferred (?:work )?schedule is", r"days|nights|evenings|weekends|flexible hours"),
+    "preferred_work_arrangement": (r"my preferred work arrangement is", r"remote|hybrid|on-site|in-office"),
+    "preferred_employment_type": (r"my preferred employment type is", r"full-time|part-time|contract|temporary"),
     "full_name": (r"(?:my )?(?:full )?name is", r"[^\W\d_][^\W\d_'.-]*(?:[ '-][^\W\d_][^\W\d_'.-]*){1,4}"),
     "email": (r"(?:my )?e-?mail(?: address)? is", r"[\w.+-]+@[\w.-]+\.[a-z]{2,20}"),
     "phone": (r"(?:my )?(?:mobile |cell )?phone(?: number)? is", r"\+?[\d(][\d .()-]{6,20}\d"),

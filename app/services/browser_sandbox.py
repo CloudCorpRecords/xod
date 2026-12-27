@@ -2675,7 +2675,11 @@ class BrowserSandboxService:
                     // The visible <label> (or aria-labelledby) is what a person reads as the field's question.
                     let labelled = '';
                     try {{
-                        if (el.labels && el.labels.length) labelled = el.labels[0].innerText;
+                        if (tag === 'select' && el.labels?.length === 1 && el.labels[0].contains(el)) {{
+                            const copy = el.labels[0].cloneNode(true);
+                            copy.querySelectorAll('select').forEach(s => s.remove());
+                            labelled = copy.textContent;
+                        }} else if (el.labels && el.labels.length) labelled = el.labels[0].innerText;
                         else if (el.getAttribute('aria-labelledby')) labelled = el.getAttribute('aria-labelledby').split(/\\s+/)
                             .map(id => (document.getElementById(id) || {{}}).innerText || '').join(' ');
                     }} catch (e) {{}}

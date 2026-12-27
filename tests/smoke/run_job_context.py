@@ -52,6 +52,13 @@ class Form(BaseHTTPRequestHandler):
         <label>Years of experience<input type="number" name="years"></label>
         <label>Work authorization<input type="text" name="authorization"></label>
         """ + (b'<label>Earliest start date<textarea name="start"></textarea></label>' if "--multi" in sys.argv else b"")
+        + (b"""<label for="arr">Preferred work arrangement</label><select id="arr">
+        <option value="">Choose</option><option value="R">Remote</option><option value="H">Hybrid</option>
+        </select>""" if "--preference" in sys.argv else b"")
+        + (b"""<label>Preferred schedule<select name="shift">
+        <option value="">Select one</option><option value="D">Days</option>
+        <option value="N">Nights</option><option disabled value="X">Weekend</option>
+        </select></label>""" if "--select" in sys.argv else b"")
         + b'<button type="submit">Submit application</button></form>')
 
     def do_POST(self):
@@ -94,6 +101,8 @@ async def run():
     first = storage.create_session("Profile")["id"]
     second = storage.create_session("Experience")["id"]
     storage.add_message(first, "user", "My full name is Riley Park.")
+    if "--preference" in sys.argv:
+        storage.add_message(second, "user", "My preferred work arrangement is hybrid.")
     storage.add_message(first, "user", "My email is riley@example.test")
     storage.add_message(first, "assistant", "My phone is 1234567890")
     storage.add_message(first, "user", "My phone is 1234567890. Password is PRIVATE")
@@ -102,6 +111,9 @@ async def run():
     user_memory.add("Lives in Portland", key="city", source="you said")
     goal = f"Fill out this job application {url} using my earlier chats and leave it open for review."
     fields, _ = job_context.collect({}, goal)
+    if "--preference" in sys.argv:
+        assert fields.pop("preferred_work_arrangement") == "hybrid"
+        assert "preferred_work_arrangement" not in job_context.collect({}, "Fill out this job application")[0]
     assert fields == dict(full_name="Riley Park", email="riley@example.test", location="Portland", years_of_experience="7"), fields
     assert job_context.collect({"email":"saved@example.test"}, goal)[0].get("email") is None
     user_memory.settings({"recall":False})
@@ -114,6 +126,7 @@ async def run():
         text = str(messages)
         print("Browser prompt", len(text), text[:110])
         assert len(text) < 650 and "PRIVATE" not in text and "Riley" not in text and "Portland" not in text
+        assert not any(word in text.casefold() for word in ("hybrid", "nights", "weeks after", "authorized to work"))
         assert "applicant profile" in text and kwargs["max_tokens"] <= 8
         decisions.append(len(text))
         if CLOUD or LOCAL:
@@ -159,9 +172,22 @@ async def run():
                         response = await client.post("/api/chat", json={"session_id":sid,
                             "messages":[{"role":"user","content":'Use "Two weeks after an offer"'}]})
                         assert "memory_pending" not in response.text
+                    if "--select" in sys.argv:
+                        assert "Preferred schedule" in response.text and "Days" in response.text, response.text[-600:]
+                        assert "Weekend" not in response.text
+                        async def reply(text):
+                            event = await client.post("/api/chat", json={"session_id":sid,
+                                "messages":[{"role":"user","content":text}]})
+                            assert "memory_pending" not in event.text
+                            return event
+                        retry = await reply('Use "Weekend"')
+                        assert "match that" in retry.text, retry.text[-500:]
+                        if "--swap" in sys.argv:
+                            await sb.evaluate_js("document.querySelector('select').options[2].value='different'")
+                        response = await reply("nights")
                     assert sb.application_question is None
                     assert await application_reply.consume(answer) is None
-                    assert ("original field" if "--change" in sys.argv else "same draft") in response.text
+                    assert ("original field" if "--change" in sys.argv or "--swap" in sys.argv else "same draft") in response.text
         else:
             result = await sb.run_browser_mission(goal, start_url=url, max_steps=8)
         elements = (await sb.observe(max_results=20)).get("elements", [])
@@ -174,9 +200,17 @@ async def run():
         last = answer if "--reply" in sys.argv and "--change" not in sys.argv else ""
         if "--multi" in sys.argv:
             assert [e.get("value") for e in elements if e["tag"] == "textarea"] == ["Two weeks after an offer"]
+        if "--select" in sys.argv:
+            expected = ["H"] if "--preference" in sys.argv else []
+            expected.append("" if "--swap" in sys.argv else "N")
+            assert [e.get("value") for e in elements if e["tag"] == "select"] == expected
         assert values == ["Riley Park", "riley@example.test", "Portland", "7", last], values
         assert len(decisions) == 1 and result["status"] == "needs_input" and not posts
-        assert len(result["application_sources"]) == 4
+        assert len(result["application_sources"]) == (5 if "--preference" in sys.argv else 4)
+        if "--preference" in sys.argv:
+            assert result["application_sources"]["preferred_work_arrangement"] == "your earlier chat"
+            storage.add_message(first, "user", "My preferred work arrangement is remote.")
+            assert "preferred_work_arrangement" not in job_context.collect({}, goal)[0]
         storage.add_message(second, "user", "My email is another@example.test")
         assert "email" not in job_context.collect({},goal)[0]
         user_memory.forget_all()

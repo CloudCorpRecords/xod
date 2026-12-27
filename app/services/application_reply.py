@@ -4,7 +4,11 @@ from contextlib import closing
 import re
 import time
 
-from app.services import activity, browser_approval, storage, surface_policy
+from app.services import activity, browser_approval, job_context, storage, surface_policy
+
+_PREFERENCES = {"preferred schedule": "preferred_schedule", "preferred work schedule": "preferred_schedule",
+                "preferred employment type": "preferred_employment_type",
+                "preferred work arrangement": "preferred_work_arrangement"}
 
 
 async def stage(sb, mission, questions, previous=None):
@@ -21,14 +25,54 @@ async def stage(sb, mission, questions, previous=None):
         return
     if not target or (previous and any(target[k] != previous[k] for k in ("tab", "url", "loader"))):
         return
+    key = _PREFERENCES.get(label.strip(" *").casefold())
+    if target.get("choices") and key and key not in mission.get("application_sources", {}):
+        from app.services.browser_sandbox import load_user_profile
+        profile = load_user_profile()
+        extra, sources = await asyncio.to_thread(job_context.collect, profile, mission["goal"])
+        preference = (profile.get(key) or extra.get(key) or "")
+        matching = [c for c in target["choices"] if c.casefold() == str(preference).casefold()]
+        if len(matching) == 1 and not sb.pending_submit and not sb._mission_steers and not (
+                surface_policy.check_browser_allowed(target["url"], sb.browser_mode)):
+            try:
+                ok = await asyncio.wait_for(browser_approval._check(
+                    sb, index, target, field={"label": label, "value": matching[0]}), 6)
+            except Exception:
+                ok = False
+            if not ok:
+                return f'Please check “{label}” on the draft. I could not verify the selection.'
+            source = sources.get(key, "your profile")
+            mission.setdefault("application_sources", {})[key] = source
+            more = await stage(sb, mission, questions[1:], target) or "Please review the draft."
+            return f'I selected “{matching[0]}” for “{label}” from {source}. {more}'
     sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600, questions[1:])
+    return _prompt(label, target)
+
+
+def _prompt(label, target):
+    choices = target.get("choices")
+    if choices:
+        hint = "Reply with the exact option from the dropdown."
+        if len(choices) <= 8 and all(re.fullmatch(r"[\w .+&/'()-]{1,40}", c) for c in choices):
+            hint = "Options include " + ", ".join(f"“{c}”" for c in choices) + "."
+        return f"Which option should I select for “{label}”? {hint}"
     return f'What should I enter for “{label}”? You can reply with Use "your answer".'
 
 
-def _answer(text, label):
+def _answer(text, label, choices=None):
     if not text or len(text) > 500 or not text.isprintable():
         return
     explicit = re.fullmatch(r'(?:please )?(?:use|put|enter|type) ["“](.+?)["”][.!]?', text, re.I)
+    if choices:
+        candidate = explicit[1] if explicit else text
+        if not explicit and re.match(r"^(?:stop|cancel|submit|continue|go ahead|send|apply)\b", text, re.I):
+            return
+        matches = [c for c in choices if c.casefold() == candidate.casefold()]
+        if len(matches) == 1:
+            return matches[0]
+        if explicit or re.fullmatch(r"yes|no|yep|nope", text, re.I):
+            return ""
+        return
     if explicit:
         return explicit[1]
     if re.fullmatch(r"\d{1,5}", text) and re.search(r"\b(years|months|days|weeks|hours|how many)\b", label, re.I):
@@ -53,7 +97,7 @@ def is_form_answer(query):
     """Keep one-off answers out of automatic profile extraction."""
     from app.services.browser_sandbox import browser_sandbox_service as sb
     pending = getattr(sb, "application_question", None)
-    return bool(pending and pending[0] == activity.origin.get() and _answer(query.strip(), pending[3]))
+    return bool(pending and pending[0] == activity.origin.get() and _answer(query.strip(), pending[3], pending[4].get("choices")) is not None)
 
 
 async def consume(query):
@@ -63,8 +107,8 @@ async def consume(query):
         return
     owner, turn, mission, label, target, expires, remaining = pending
     text = query.strip()
-    value = _answer(text, label)
-    if not value:
+    value = _answer(text, label, target.get("choices"))
+    if value is None:
         return
     stop = "I couldn't verify the original field. Please check the draft before continuing."
     async with sb._mission_lock:
@@ -78,6 +122,9 @@ async def consume(query):
                     or time.monotonic() >= expires or sb.pending_submit or sb.claimed_tab_id
                     or surface_policy.check_browser_allowed(target["url"], sb.browser_mode)):
                 return stop
+            if not value:
+                sb.application_question = (owner, activity.chat_turn.get(), mission, label, target, expires, remaining)
+                return "I couldn't match that to one option. " + _prompt(label, target)
             ok = await asyncio.wait_for(browser_approval._check(
                 sb, target["index"], target, field={"label": label, "value": value}), 6)
             if not ok:

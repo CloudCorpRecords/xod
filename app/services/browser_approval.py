@@ -18,6 +18,11 @@ _CHECK = r"""
 async function(index, expected, field) {
   const button = this;
   const selector = '[data-xod-idx="' + index + '"]';
+  const dropdown = field && button.type === 'select-one';
+  const options = () => Array.from(button.options, o => [
+    o.index, o.label.trim(), o.value, o.matches(':disabled') || !!o.closest('[hidden]') ||
+    getComputedStyle(o).display === 'none' || getComputedStyle(o).visibility !== 'visible'
+  ]);
   const snapshot = () => {
     if (!button.isConnected || !button.matches(selector) ||
         document.querySelectorAll(selector).length !== 1 ||
@@ -26,8 +31,19 @@ async function(index, expected, field) {
         getComputedStyle(button).visibility !== 'visible') return null;
     const controls = Array.from(document.querySelectorAll('input,select,textarea,[contenteditable]'));
     if (field) {
-      const label = e => e.labels?.length === 1 ? e.labels[0].innerText.trim() : null;
-      if (!button.matches('input,textarea') || !['text','textarea'].includes(button.type) ||
+      const label = e => {
+        if (e.labels?.length !== 1) return null;
+        const source = e.labels[0];
+        if (source.contains(e) && e.matches('select')) {
+          const copy = source.cloneNode(true);
+          copy.querySelectorAll('select').forEach(s => s.remove());
+          return copy.textContent.trim().replace(/\s+/g,' ');
+        }
+        return source.innerText.trim().replace(/\s+/g,' ');
+      };
+      if (dropdown && (button.options.length > 300 || button.size > 1 ||
+          button.querySelector('optgroup') || button.multiple)) return null;
+      if (!button.matches('input,textarea,select') || !['text','textarea','select-one'].includes(button.type) ||
           button.readOnly || button.value || label(button) !== field.label ||
           controls.filter(e => label(e) === field.label).length !== 1 ||
           /password|one.time|credit.card|signature|ssn|social.security|secret|token|verification.code/i.test(
@@ -40,7 +56,7 @@ async function(index, expected, field) {
     const form = button.form || button.closest('form');
     const text = document.body.innerText;
     if (text.length > 250000) return null;
-    return JSON.stringify([location.href, document.title, text, values,
+    return JSON.stringify([location.href, document.title, text, values, dropdown ? options() : null,
       button.tagName, button.id, button.name, button.type, button.value, button.innerText,
       button.getAttribute('aria-label'), button.getAttribute('role'), button.href,
       button.placeholder, button.autocomplete, button.formAction, button.formMethod, button.formTarget,
@@ -51,15 +67,34 @@ async function(index, expected, field) {
   const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(before));
   const hash = Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2,'0')).join('');
   if (snapshot() !== before) return null;
-  if (!expected) return hash;
+  if (!expected) {
+    if (!dropdown) return hash;
+    const usable = options().filter(([,name,value,disabled]) => name && value && !disabled);
+    if (!usable.length || usable.some(([,name]) => name.length > 100) ||
+        new Set(usable.map(([,name]) => name.toLowerCase())).size !== usable.length ||
+        new Set(usable.map(([,name,value]) => value)).size !== usable.length) return null;
+    return {hash, choices: usable.map(([,name]) => name)};
+  }
   if (expected !== hash) return null;
   if (field) {
     if (!field.value || (button.maxLength >= 0 && field.value.length > button.maxLength)) return null;
-    button.value = field.value;
+    let selected, optionValue;
+    if (dropdown) {
+      const matches = options().filter(([,name,value,disabled]) => !disabled && value && name === field.value);
+      if (matches.length !== 1) return null;
+      selected = button.options[matches[0][0]];
+      optionValue = selected.value;
+      button.selectedIndex = selected.index;
+    } else {
+      button.value = field.value;
+    }
     button.dispatchEvent(new Event('input', {bubbles:true}));
     button.dispatchEvent(new Event('change', {bubbles:true}));
     await new Promise(resolve => setTimeout(resolve, 150));
-    return button.isConnected && button.value === field.value && button.validity.valid;
+    return button.isConnected && button.validity.valid && (dropdown ?
+      selected.isConnected && button.selectedOptions[0] === selected && selected.label.trim() === field.value &&
+      !selected.matches(':disabled') && selected.value === optionValue :
+      button.value === field.value);
   }
   button.click();
   return true;
@@ -96,6 +131,9 @@ async def _check(sb, index, expected=None, *, field=None):
             value = result["result"].get("value")
             if expected:
                 return value is True
+            if field and isinstance(value, dict):
+                identity["choices"] = value["choices"]
+                value = value["hash"]
             return dict(identity, hash=value) if isinstance(value, str) and len(value) == 64 else None
 
 
