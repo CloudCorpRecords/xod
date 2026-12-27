@@ -1,4 +1,4 @@
-"""Cancel two coordinators. Live modes use real file analysis and synthesis."""
+"""Cancel two coordinators. Live modes use model analysis and source-ordered assembly."""
 import asyncio
 import json
 import os
@@ -58,7 +58,8 @@ async def test():
         path.write_text("Release code: "+code, encoding="utf8")
     jobs = [{"task": f"Read {path} and return the exact release code."} for path in paths]
     request = " ".join(spec["task"] for spec in jobs)
-    job = "List all three release codes in order, alpha, beta, gamma."
+    order = [2, 0, 1] if "--reorder" in sys.argv else [0, 1, 2]
+    job = "List all three release codes in order, " + ", ".join(paths[i].stem for i in order) + "."
     counts = [0, 0, 0]
     calls = []
     execute = tools.execute_tool
@@ -77,6 +78,8 @@ async def test():
     async def complete(messages, **kwargs):
         assert kwargs["task"] == "coordinator"
         calls.append(messages[0]["role"])
+        if obsolete:
+            assert all(obsolete not in m["content"] for m in messages), "stale code in model input"
         if not LOCAL and not CLOUD:
             if messages[0]["role"] == "system":
                 code = next(c for c in codes if c in messages[1]["content"])
@@ -97,6 +100,8 @@ async def test():
         async for event in W._default_agent(brief, wid):
             yield event
 
+    changed = "--change" in sys.argv
+    obsolete = None
     previous, finished = None, []
     with patch.object(TQ.task_queue, "get", return_value={"request": request}), \
             patch.object(tools, "execute_tool", scoped), patch.object(W, "agent", gated), \
@@ -111,8 +116,8 @@ async def test():
             while True:
                 rows = W.list_workers(current)
                 done = [w for w in rows if w["state"] == "done"]
-                if done:
-                    finished.append(done[0]["id"])
+                if len(done) == phase + 1:
+                    finished = [next(w["id"] for w in done if str(p) in w["brief"]) for p in paths[:phase+1]]
                     break
                 assert not run.done(), run.result()
                 assert not any(w["state"] == "failed" for w in rows), [w["result"] for w in rows]
@@ -123,15 +128,26 @@ async def test():
             except asyncio.CancelledError:
                 pass
             assert W.get(current)["state"] == "interrupted"
+            if changed and phase == 1:
+                obsolete = codes[0]
+                codes[0] = "R" + str(8000 + secrets.randbelow(1000))
+                stat = paths[0].stat()
+                paths[0].write_text("Release code: "+codes[0], encoding="utf8")
+                os.utime(paths[0], ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                print("Replaced same-size alpha and restored timestamp", obsolete, codes[0])
             previous = current
             W._done_events.clear()
             print("Interrupted", phase+1, counts)
-    print("Reads", counts, "Model calls", calls, "Reused", len(final["reused"]))
-    assert counts == [1, 2, 1] and final["reused"] == finished
-    assert calls == ["system"] * 3 + ["user"]
+    print("Reads", counts, "Model calls", calls, "Reused analyses", len(final["reused_analyses"]))
+    assert final["reused_analyses"] == (finished[1:] if changed else finished), final
+    if obsolete:
+        assert obsolete not in final["synthesis"], "stale release code after resume"
+    assert counts == [3, 3, 1]
+    assert calls == ["system"] * (4 if changed else 3)  # assembly must preserve source order
     assert final["outcome"] == "done" and len({w["id"] for w in final["workers"]}) == 3, final
     reply = final["synthesis"]
-    print("Expected", codes, "Received", reply[:500])
+    codes = [codes[i] for i in order]
+    print("Expected", codes, "Received", [line for line in reply.splitlines() if "Confirmed:" in line])
     assert all(c in reply for c in codes)
     assert [reply.index(c) for c in codes] == sorted(reply.index(c) for c in codes)
     print("PASS two interruptions, one transient failure, three ordered codes", settings.llm_model if LOCAL or CLOUD else "scripted")

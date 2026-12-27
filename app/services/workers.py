@@ -40,6 +40,10 @@ WORKER_TIMEOUT_SEC = 900
 envelope: contextvars.ContextVar = contextvars.ContextVar("xod_worker_envelope", default=None)
 current_worker: contextvars.ContextVar = contextvars.ContextVar("xod_current_worker", default=None)
 
+# Scoped to the task created by spawn. A matching brief alone cannot prove that
+# the requested file is still readable or contains the same data.
+_file_candidate = contextvars.ContextVar("xod_file_candidate", default=None)
+
 # Read-only work: looking things up, reading, searching. Every name here only reads.
 READ_ONLY_TOOLS = {
     "web_search", "tavily_search", "you_search", "web_scrape", "audit_tech_stack", "audit_funding_and_org",
@@ -224,7 +228,17 @@ async def _default_agent(brief: str, worker_id: str):
                     return
                 if not data.get("is_truncated") and isinstance(data.get("content"), str) and len(data["content"]) <= 12000:
                     yield {"type": "status", "content": "Checking the file contents"}
-                    yield {"type": "content", "content": await _answer_file(brief, path, data)}
+                    digest = hashlib.sha256(data["content"].encode("utf-8")).hexdigest()
+                    candidate = _file_candidate.get()
+                    if (candidate and candidate["brief"] == brief and
+                            candidate["result"].get("file_digest") == digest):
+                        answer = candidate["result"]["report"]
+                        source = candidate["id"]
+                    else:
+                        answer = await _answer_file(brief, path, data)
+                        source = None
+                    yield {"type": "file_analysis", "digest": digest, "source": source}
+                    yield {"type": "content", "content": answer}
                     return
         decision = {"goal": brief, "kind": "computer", "local_file_worker": True}
         async for ev in worker.stream(brief, [{"role": "user", "content": brief}], decision, execute_tool):
@@ -508,6 +522,9 @@ async def _turn(wid: str, prompt: str, sink: Dict[str, List[Any]]) -> str:
             if t == "tool_call" and ev.get("id"):
                 call_args[ev["id"]] = ev.get("args")
                 continue
+            if t == "file_analysis":
+                sink["file_analyses"].append((ev["digest"], ev["source"]))
+                continue
             if t == "content":
                 piece = ev.get("content", "")
                 sink["content"].append(piece if isinstance(piece, str) else json.dumps(piece))
@@ -613,7 +630,7 @@ async def _run(wid: str, brief: str, env: str, needs: Optional[List[str]] = None
     activity.origin.set(f"worker:{wid}")
     envelope.set(env)
     current_worker.set(wid)
-    sink: Dict[str, List[Any]] = {"content": [], "evidence": [], "failures": []}
+    sink: Dict[str, List[Any]] = {"content": [], "evidence": [], "failures": [], "file_analyses": []}
     outcome = "done"
     holder = f"worker:{wid}"
     deadline = time.time() + WORKER_TIMEOUT_SEC
@@ -747,6 +764,9 @@ async def _run(wid: str, brief: str, env: str, needs: Optional[List[str]] = None
     result = {"outcome": outcome, "report": report, "evidence": sink["evidence"], "failures": sink["failures"]}
     outcome, why_failed, caveat = _evaluate_worker_result(_task_from_brief(brief), outcome, result, check_report=True)
     result["outcome"] = outcome
+    if (outcome == "done" and len(sink["file_analyses"]) == 1 and len(sink["evidence"]) == 1
+            and len(sink["content"]) == 1 and turns == 1):
+        result["file_digest"], result["analysis_from"] = sink["file_analyses"][0]
     if why_failed:
         result["why_failed"] = why_failed
     if caveat:
@@ -887,8 +907,44 @@ Write the combined answer. Rules:
   label it unverified and say why (its own words), never as a confirmed fact."""
 
 
+def _ordered_file_reports(job, results):
+    """For an explicit list of named files, keep each finding attached to its source."""
+    from pathlib import Path
+    match = re.fullmatch(
+        r"\s*(?:list|show|give me)\s+[^,;:\n]+?\s+in (?:this |the following )?order\s*[:,]\s*(.+?)\.?\s*",
+        job, re.I)
+    if not match or len(results) < 2:
+        return None
+    labels = [part.strip() for part in re.split(r",\s*(?:and\s+)?|\s+and\s+", match[1], flags=re.I)]
+    keys = [label.casefold() for label in labels]
+    if len(keys) != len(results) or len(set(keys)) != len(keys):
+        return None
+    reports = {}
+    for row in results:
+        path = _single_source(row["task"])
+        evidence = row.get("evidence") or []
+        if (row["outcome"] != "done" or row.get("caveat") or not path or len(evidence) != 1
+                or evidence[0].get("tool") != "computer_read_file"
+                or (evidence[0].get("args") or {}).get("filepath") != path
+                or not row["report"].startswith("**Confirmed:** ")
+                or f"\nSource: [{path}](" not in row["report"]):
+            return None
+        name = Path(path.replace("\\", "/"))
+        matches = {name.stem.casefold(), name.name.casefold()} & set(keys)
+        if len(matches) != 1:
+            return None
+        key = matches.pop()
+        if key in reports:
+            return None
+        reports[key] = row["report"]
+    return "\n\n".join(f"{i}. {label} — {reports[label.casefold()]}" for i, label in enumerate(labels, 1))
+
+
 async def _default_synth(job: str, results: List[Dict[str, Any]]) -> str:
     from app.services.llm import llm_service
+    ordered = _ordered_file_reports(job, results)
+    if ordered:
+        return ordered
     blocks = "\n\n".join(f"<worker id=\"{r['id']}\" task=\"{r['task'][:120]}\" outcome=\"{r['outcome']}\">\n"
                          f"{r['report'][:3000]}\n</worker>" for r in results)
     reply = await llm_service.chat_completion(messages=[{"role": "user", "content": SYNTH_PROMPT.format(job=job, results=blocks)}],
@@ -943,7 +999,7 @@ async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
     _emit("worker.spawned", {"id": cid, "parent_id": parent_id}, role="coordinator", task=job[:200], n=len(subtasks))
     # Resume after an interruption: a job a previous coordinator for this same step already
     # finished keeps its result; only the jobs that did not finish run again.
-    reuse: Dict[str, List[str]] = {}
+    reuse: Dict[str, List[Dict[str, Any]]] = {}
     previous = get(reuse_from) if reuse_from else None
     if previous and previous["role"] == "coordinator" and previous["parent_type"] == "task" and previous["parent_id"] == parent_id:
         for w in _resume_candidates(previous):
@@ -958,7 +1014,7 @@ async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
                     and w["envelope"] == "read_only" and isinstance(needs, list)
                     and result.get("outcome") == "done" and (result.get("report") or "").strip()
                     and w.get("job_key") == _job_key(w["brief"], needs)):
-                reuse.setdefault(w["job_key"], []).append(w["id"])
+                reuse.setdefault(w["job_key"], []).append(w)
     tok = current_worker.set(cid)
     reused = []
     try:
@@ -967,13 +1023,22 @@ async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
             brief = render_brief(s_["task"], s_.get("outcome") or "A clear, sourced answer.",
                                  s_.get("constraints") or [], s_.get("facts") or [], "read_only")
             key = _job_key(brief, s_.get("needs") or [])
-            if reuse.get(key):
-                wid = reuse[key].pop(0)
-                ids.append(wid)
-                reused.append(wid)
-                continue
-            wid = spawn(cid, s_["task"], s_.get("outcome", ""), s_.get("constraints"), s_.get("facts"),
-                        parent_type="coordinator", role="worker", needs=s_.get("needs"))
+            prior = reuse[key].pop(0) if reuse.get(key) else None
+            if prior:
+                evidence = prior["result"].get("evidence") or []
+                # Older and multi-source file reports have no verifiable snapshot.
+                # Run those jobs again. Only the explicit reader can reuse analysis.
+                if not _local_read(s_["task"]) and not any(
+                        isinstance(e, dict) and e.get("tool") == "computer_read_file" for e in evidence):
+                    ids.append(prior["id"])
+                    reused.append(prior["id"])
+                    continue
+            token = _file_candidate.set(prior)
+            try:
+                wid = spawn(cid, s_["task"], s_.get("outcome", ""), s_.get("constraints"), s_.get("facts"),
+                            parent_type="coordinator", role="worker", needs=s_.get("needs"))
+            finally:
+                _file_candidate.reset(token)
             _save(wid, job_key=key)
             ids.append(wid)
         # Persist only the references actually selected for this generation.
@@ -1044,6 +1109,8 @@ async def coordinate(parent_id: str, job: str, subtasks: List[Dict[str, Any]],
         failures.append({"worker": cid, "task": "synthesis", "outcome": "failed", "why": f"synthesis failed: {e}"})
     outcome = "done" if not failures else ("partial" if ok else "failed")
     result = {"coordinator": cid, "job": job, "outcome": outcome, "synthesis": synthesis, "reused": reused,
+              "reused_analyses": [r["analysis_from"] for wid in ids
+                                  if (r := (got.get(wid) or {}).get("result") or {}).get("analysis_from")],
               "workers": [{k: p[k] for k in ("id", "task", "outcome")} for p in per],
               "failures": failures, "evidence": [e for p in ok for e in p["evidence"]][:40],
               "caveats": [{"worker": p["id"], "task": p["task"], "caveat": p["caveat"]} for p in ok if p.get("caveat")]}

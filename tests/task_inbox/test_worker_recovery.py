@@ -85,6 +85,65 @@ class WorkerRecovery(unittest.IsolatedAsyncioTestCase):
                 reads = [f for f in worker["result"]["failures"] if f["tool"] == "computer_read_file"]
                 self.assertEqual(len(reads), attempts - int(success))
 
+    def test_explicit_file_order_requires_unambiguous_sources(self):
+        def item(path, code):
+            return {"task": f"Read {path}", "outcome": "done",
+                    "report": f"**Confirmed:** {code}\nSource: [{path}](file://{path})",
+                    "evidence": [{"tool": "computer_read_file", "args": {"filepath": path}}]}
+        rows = [item("/a/north.txt", "N44"), item("/b/south.txt", "S15")]
+        job = "List the ticket IDs in this order: South and North."
+        result = W._ordered_file_reports(job, rows)
+        self.assertLess(result.index("S15"), result.index("N44"))
+        self.assertIn("South — **Confirmed:** S15", result)
+        for invalid in ("Compare the ticket IDs", "List tickets in order: north, north",
+                        "List tickets in order: east, south"):
+            self.assertIsNone(W._ordered_file_reports(invalid, rows))
+        for change in ({"caveat": "unknown"}, {"outcome": "unverified"}, {"evidence": []},
+                       {"task": "Read /a/west.txt"}):
+            self.assertIsNone(W._ordered_file_reports(job, [dict(rows[0], **change), rows[1]]))
+
+    async def test_recheck_before_reusing_analysis(self):
+        from unittest.mock import AsyncMock
+        from app.agent import tools
+        W.agent = W._default_agent
+        task = "Read /fixture/input.txt and report the release code"
+        spec = {"task": task}
+        original = {"success": True, "content": "X" * 900 + " R1444"}
+        execute = AsyncMock(return_value=original)
+        answer = AsyncMock(return_value="Confirmed R1444.")
+        with patch.object(TQ.task_queue, "get", return_value={"request": task}), patch.object(
+                tools, "execute_tool", execute), patch.object(W, "_answer_file", answer):
+            first = await self.coordinated(spec)
+            wid = first["workers"][0]["id"]
+            cid = first["coordinator"]
+            same = await self.coordinated(spec, cid)
+            self.assertEqual(same["reused_analyses"], [wid])
+            self.assertEqual(answer.await_count, 1)
+            self.assertEqual(execute.await_count, 2)
+            for denial in ({"needs_approval": True}, {"refused": True}, {"file_missing": True}):
+                execute.return_value = dict(success=False, error="unavailable", **denial)
+                blocked = await self.coordinated(spec, cid)
+                self.assertEqual(blocked["outcome"], "failed")
+                self.assertNotIn("R1444", json.dumps(blocked))
+                self.assertFalse(blocked["reused_analyses"])
+            self.assertEqual(answer.await_count, 1)
+            self.assertEqual(execute.await_count, 5)
+            execute.return_value = {"success": True, "content": "X" * 900 + " R1445"}
+            answer.return_value = "Confirmed R1445."
+            changed = await self.coordinated(spec, cid)
+            self.assertEqual(changed["synthesis"], "Confirmed R1445.")
+            self.assertFalse(changed["reused_analyses"])
+            self.assertEqual(answer.await_count, 2)
+            old = W.get(wid)["result"]
+            del old["file_digest"]
+            W._save(wid, result_json=old)
+            execute.return_value = original
+            answer.return_value = "Confirmed R1444."
+            legacy = await self.coordinated(spec, cid)
+            self.assertEqual(legacy["outcome"], "done")
+            self.assertFalse(legacy["reused_analyses"])
+            self.assertEqual(answer.await_count, 3)
+
     async def test_inherited_ids_require_same_task(self):
         foreign = await self.coordinated({"task": "check beta"}, parent="other")
         first = await self.coordinated({"task": "check alpha"})
