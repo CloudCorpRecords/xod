@@ -2276,6 +2276,19 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         page_budget = 1800 if deep else 800          # every 100 characters is ~0.2 s before the first word
         n_read = 4 if deep else 3
 
+        async def find(q: str) -> Dict[str, Any]:
+            try:
+                from app.services import search_providers
+                api = await search_providers.search_for_chat(q, 8)
+                if api:
+                    return api
+            except Exception:
+                pass
+            try:
+                return await web_reader.search(q, 8)
+            except Exception as e:
+                return {"results": [], "error": str(e)}
+
         # 1. Search: the keyed API provider first when one is saved, Xod's own browser otherwise.
         ids = [f"fast_{i}" for i in range(len(queries))]
         found: List[Dict[str, Any]] = []
@@ -2294,18 +2307,6 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 for cid, q in zip(ids, queries):
                     yield {"type": "tool_call", "name": tool, "args": {"query": q}, "id": cid}
 
-            async def find(q: str) -> Dict[str, Any]:
-                try:
-                    from app.services import search_providers
-                    api = await search_providers.search_for_chat(q, 8)
-                    if api:
-                        return api
-                except Exception:
-                    pass
-                try:
-                    return await web_reader.search(q, 8)
-                except Exception as e:
-                    return {"results": [], "error": str(e)}
             found = list(await asyncio.gather(*(find(q) for q in queries)))
             picks = None
 
@@ -2384,6 +2385,42 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             evidence_board.update_from_tool(tool, {"query": q}, r)
             yield {"type": "tool_result", "name": tool, "summary": self._format_summary(r), "data": r, "id": cid}
 
+        # Only pursue terms already sent in a standalone public search.
+        # Never construct another query from a result, a page or prior chat.
+        from app.agent import search_coverage
+        targets = {}
+        if (len(queries) == 1 and queries[0].startswith(query) and not reference
+                and messages and messages[-1].get("content") == query):
+            targets = search_coverage.subjects(query)
+        gaps = search_coverage.missing(targets, query, merged)
+        unresolved = {}
+        for index, (subject, focus) in enumerate(gaps.items(), 1):
+            if any(search_coverage.covered(subject, query, h) for h in merged):
+                continue
+            cid = f"fast_gap_{index}"
+            yield {"type": "status", "content": f"Checking a separate source for {subject}…"}
+            yield {"type": "tool_call", "name": tool, "args": {"query": focus}, "id": cid}
+            result, hit = await search_coverage.recover(find, focus, subject, query, merged, page_budget)
+            evidence_board.update_from_tool(tool, {"query": focus}, result)
+            yield {"type": "tool_result", "name": tool, "summary": self._format_summary(result),
+                   "data": result, "id": cid}
+            if hit:
+                # Replace a preview without mutating a previously emitted event.
+                merged = [h for h in merged if h.get("url") != hit["url"]]
+                merged.insert(0, hit)
+        if targets:
+            # Rebuild the final source order after all reads settle, so a
+            # late second subject isn't crowded out by faster pages.
+            blocks.clear()
+            meta.clear()
+            included.clear()
+            merged = search_coverage.prioritized(targets, query, merged)
+            unresolved = search_coverage.missing(targets, query, merged)
+            if unresolved:
+                names = ", ".join(unresolved)
+                head = f"Unverified: {names}. Do not infer an answer for them.\n" + head
+                yield {"type": "status", "content": f"Could not verify {names} from the pages read."}
+
         # A provider may have already read a page that timed out on the
         # browser reread, or returned content outside the parallel read set.
         for h in merged:
@@ -2395,9 +2432,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 meta.append((str(h.get("title") or h["url"]).strip()[:90], h["url"]))
 
         page_count = len(meta)
+        if unresolved and not page_count and not _EXACT_OUTPUT_RE.search(query):
+            await warmer.settle()
+            yield {"type": "content", "content": "I couldn’t confirm the requested details for " +
+                   " or ".join(unresolved) + " from the pages I could access."}
+            yield {"type": "done"}
+            return
         # 3. The other results as short snippets, after the pages (so everything read so far stays a prefix).
         for h in merged:
-            if len(blocks) >= (7 if deep else 5):     # the model reads every word: more results is a slower answer
+            if gaps or len(blocks) >= (7 if deep else 5):     # the model reads every word: more results is a slower answer
                 break
             url = str(h.get("url") or "")
             if h.get("content") or not url.startswith("http") or h.get("title") == "Search Error":
@@ -2438,6 +2481,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             yield {"type":"error", "content":"The model returned no answer after two attempts. The search results are still available."}
             yield {"type":"done"}
             return
+        if unresolved and not _EXACT_OUTPUT_RE.search(query):
+            yield {"type": "content", "content": "\n\nI couldn’t confirm the requested details for " +
+                   ", ".join(unresolved) + " from the pages I read."}
         # Number for number, the results it actually cited (the model only sees the numbers).
         cited = []
         for grp in re.findall(r"\[(\d+(?:\s*[,;]\s*\d+)*)\]", written):

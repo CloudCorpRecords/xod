@@ -34,8 +34,38 @@ async def exercise(app, provider):
     noise = "Weekly newsletter and other promotions.\n" * 75
     calls, reads, prompts, warm = [], [], [], []
 
+    gap = "--gap" in sys.argv
+    if gap:
+        from app.agent import search_coverage as coverage
+        targets = coverage.subjects(question)
+        assert targets == {"Harbor":"Harbor return policies","Linden":"Linden return policies"}
+        for suffix in (" Search only once.", " Don’t send extra queries.", " No further searches.",
+                       " Use my private notes.", " Only on example.org.", " At most one search."):
+            assert not coverage.subjects(question + suffix), suffix
+        assert coverage.subjects("Compare free trials for North Star and Pine Cone.") == {
+            "North Star":"North Star free trials", "Pine Cone":"Pine Cone free trials"}
+        assert coverage.subjects("alpha vs beta: monthly prices") == {
+            "alpha":"alpha monthly prices", "beta":"beta monthly prices"}
+        generic = dict(title="Harbor vs Linden", content="Harbor accepts returns for 28 days.")
+        wrong = dict(title="Linden",content="Shipping takes 5 days. See store for return policies.")
+        page_hit = dict(title="Linden",content="Linden accepts returns for 14 days.")
+        assert coverage.missing(targets,question,[generic, wrong]) == {"Linden":"Linden return policies"}
+        assert coverage.prioritized(targets,question,[wrong,page_hit,generic]) == [generic,page_hit,wrong]
+        print("PASS mixed headlines, irrelevant quantities, source order and restricted requests")
+    fail_followup = False
+    all_missing = False
     async def search(q, *args):
         calls.append(q)
+        if gap:
+            if all_missing:
+                return dict(provider="browser", results=[dict(title="Unverified",url=linden,snippet="60 days")])
+            if "harbor" in q.lower():
+                return dict(provider="browser", results=[
+                    dict(title="Harbor", url=harbor, snippet="Outdated deadline 90 days"),
+                    dict(title="Linden", url=linden, snippet="Old preview says 60 days")])
+            if fail_followup:
+                return dict(provider="browser", results=[], error="Provider unavailable")
+            return dict(provider="browser", results=[dict(title="Linden", url=linden)])
         return dict(provider="browser", results=[
             dict(title="Harbor", url=harbor, snippet="Outdated deadline 90 days"),
             dict(title="Linden", url=linden, content=noise+"Linden allows returns within 14 days.\n"+noise),
@@ -43,6 +73,8 @@ async def exercise(app, provider):
 
     async def page(url, *args, **kwargs):
         reads.append(url)
+        if not all_missing and gap and url == linden and "harbor" not in calls[-1].lower():
+            return dict(ok=True, url=url, content=noise+"Linden allows returns within 14 days.\n"+noise)
         if url != harbor:
             return dict(ok=False)
         await asyncio.sleep(.02)
@@ -71,6 +103,8 @@ async def exercise(app, provider):
                 print("CPU_TIMING", json.dumps(dict(first_s=round(first,3), total_s=round(total,3),
                       prefill_ms=status["last_prefill_ms"], execution=status.get("execution_path"),
                       model=status["loaded_model"], quant=status["quant"])),flush=True)
+        elif fail_followup:
+            yield dict(type="content",content="Harbor allows 28 days [1].")
         elif len(prompts) == 2:
             yield dict(type="content",content="Harbor 28 days [1]. Linden 14 days [2].")
         elif len(prompts) == 5:
@@ -100,6 +134,43 @@ async def exercise(app, provider):
                 text = "".join(e.get("content","") for e in parts if e["type"]=="content")
                 assert harbor in text and linden in text and "offers.example" not in text, text
                 print("PASS missing citations use opened pages without unrelated previews")
+                if gap:
+                    successful = calls.copy(), reads.copy(), prompts.copy()
+                    fail_followup = True
+                    count = len(calls)
+                    response = await client.post("/api/chat", json={"messages":[dict(role="user",content=question)]})
+                    response.raise_for_status()
+                    failed = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+                    partial = "".join(e.get("content","") for e in failed if e["type"]=="content")
+                    assert len(calls) == count+2 and "confirm" in partial and "Linden" in partial, partial
+                    body = prompts[-1]["messages"][-1]["content"]
+                    assert "Unverified: Linden" in body and "60 days" not in body and "28 days" in body, body
+                    assert any(e["type"]=="tool_result" and e.get("id")=="fast_gap_1" and
+                               e["data"].get("error")=="Provider unavailable" for e in failed), [e["type"] for e in failed]
+                    print("PASS exhausted retry leaves missing source explicit and withholds stale preview")
+                    limited = question + " Search only once."
+                    count = len(calls)
+                    limited_response = await client.post("/api/chat",json={"messages":[dict(role="user",content=limited)]})
+                    limited_response.raise_for_status()
+                    assert len(calls) == count+1
+                    print("PASS single-search constraint")
+                    all_missing = True
+                    count, requests = len(calls), len(prompts)
+                    unavailable = await client.post("/api/chat", json={"messages":[dict(role="user",content=question)]})
+                    unavailable.raise_for_status()
+                    data = [json.loads(line[6:]) for line in unavailable.text.splitlines() if line.startswith("data: ")]
+                    result = "".join(e.get("content","") for e in data if e["type"]=="content")
+                    assert len(calls) == count+3 and len(prompts) == requests, (calls[count:],result)
+                    assert "confirm" in result and "60 days" not in result and "http" not in result
+                    print("PASS no accessible pages ends after one retry per subject without inventing a result")
+                    calls, reads, prompts = successful
+    if gap:
+        assert len(calls)==(2 if provider else 6), calls
+        assert all("linden" in q.lower() and "return" in q.lower() and "harbor" not in q.lower()
+                   and "60" not in q for q in calls[1::2]), calls
+        assert reads.count(harbor)==len(calls)//2 and reads.count(linden)==len(calls), reads
+        assert all("60 days" not in str(kw["messages"]) for kw in prompts)
+        print("PASS recovered missing comparison via focused search", calls[:2])
     assert calls and harbor in reads and linden in reads, (calls,reads,[e["type"] for e in events])
     assert not any(e["type"]=="error" for e in events), str(events[-3:])[:350]
     assert len(prompts)==(1 if provider else 5), len(prompts)
@@ -115,4 +186,4 @@ async def exercise(app, provider):
         assert re.search(rf"{name}\D{{0,65}}{days}\b",answer,re.I), answer[:180]
     if not provider:
         assert "[1] [Harbor](" + harbor in answer and "[2] [Linden](" + linden in answer
-    print("PASS chat API, provider content after failed reread, bounded prefill and answer")
+    print("PASS chat API, bounded prefill and answer")

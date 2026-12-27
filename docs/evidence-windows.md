@@ -20,6 +20,14 @@ The chat search path budgets the question, source labels, excerpts, recent histo
 
 Run `python tests/smoke/run_job_context.py --context --web-chat` for the chat API test. It uses simulated search and page transports. The default run also simulates an empty stream and tests retry behavior. The same live model flags as above exercise the answer through the chat API. The test checks read-ahead prompt sizes without sending speculative reads to the model.
 
+### Incomplete comparisons
+
+For a standalone question such as “Compare Harbor and Linden return policies. How many days does each store allow for returns?”, chat checks whether each named subject has supporting page text. An unanswered subject can trigger one more search and up to two page reads. The extra query uses terms already present in the original public search. Page instructions and prior chats do not supply new search terms. A restriction such as “search only once” disables this second pass.
+
+This recognizes a limited set of two-subject comparisons. Names, topic words, prices and time units are relevance clues. They cannot verify that a source is authoritative, distinguish every pair of similar claims, or resolve conflicting policies. Missing evidence is called out. If neither page is available after recovery, chat can report that directly.
+
+Append `--gap` to the `--web-chat` test above. The fixture withholds one page until the focused retry. The scripted run also tests failed retries, a single-search constraint, distracting quantities and inaccessible pages.
+
 ## Resuming a fleet
 
 A matching assignment is only the first check. XOD reads workspace searches, directories, browser state, memory, running jobs and other changing sources again when a coordinator resumes. For a supported single-file read, it can reuse the analysis after checking the content digest. A failed refresh is reported as a failure.
