@@ -115,6 +115,18 @@ def menu(fields):
     return (prompt, options) if options else None
 
 
+_CURRENT_ROLE = re.compile(
+    r"(?:my current (?:job )?title is|i (?:currently )?work as an?|i(?: am|['’]m) currently an?) "
+    r"([a-z][a-z0-9+# -]{1,54})[.!]?", re.I)
+
+
+def _valid_title(title):
+    return (re.fullmatch(r"[a-z][a-z0-9+# -]{1,54}", title, re.I)
+            and not user_memory.SECRET_RE.search(title)
+            and not re.search(r"\b(?:and|or|not|never|ignore|submit|apply|send|delete|upload|none|unknown|"
+                              r"at|for|with|since|from|but|instead|example|sample|fake|in|near)\b", title, re.I))
+
+
 def _history(data, goal):
     if _CHAT.search(goal) and data["settings"].get("learn", True) and not re.search(r"\b(?:without|never|avoid|ignore|skip|not|don.t)\b.{0,50}\bchats?\b", goal, re.I):
         from app.services.storage import get_db_connection
@@ -125,7 +137,22 @@ def _history(data, goal):
                 WHERE m.role='user' AND m.created_at>? AND length(m.content) BETWEEN 5 AND 240
                 ORDER BY m.created_at DESC LIMIT 1500""", (cutoff,))
             for row in rows:
-                yield row[0], True
+                # Keep grouped answers only if every sentence stands alone as
+                # a known first-person fact. Never discard a trailing correction.
+                text = row[0].strip()
+                parts = re.split(r"(?<=[.!])\s+|[\r\n]+", text)
+                if len(parts) == 1:
+                    yield text, True
+                elif (not user_memory.SECRET_RE.search(text) and
+                      all(_extract(p, True)
+                          or ((role := _CURRENT_ROLE.fullmatch(p)) and _valid_title(role[1]))
+                          or (re.match(r"i(?: |['’]m )", p, re.I) and _TARGET.fullmatch(p))
+                          for p in parts)):
+                    for part in parts:
+                        yield part, True
+
+
+FIT_SUFFIX = r" (?:that )?(?:fit|match|suit) my (?:experience|background|profile|skills)"
 
 
 _TARGET = re.compile(r"(?:i am |i['’]m |i |)(?:looking for|seeking|want|wants|targeting|applying for|interested in) "
@@ -137,8 +164,11 @@ def target(goal):
     data = user_memory.load()
     if not data["settings"].get("recall", True):
         return None
-    options = {}
+    options, titles = {}, {}
     def consider(text):
+        current = _CURRENT_ROLE.fullmatch(text.strip())
+        if current and _valid_title(current[1]):
+            titles[current[1].casefold()] = current[1]
         match = _TARGET.fullmatch(text.strip())
         if match and not user_memory.SECRET_RE.search(text) and not re.search(
                 r"\b(?:for my|not|avoid|or|and|instead|ignore|example|stop|without|never|except)\b", text, re.I):
@@ -147,6 +177,15 @@ def target(goal):
         if fact.get("source") in ("you said", "you said, from your phone", "you edited"):
             consider(fact.get("text") or "")
     for text, _ in _history(data, goal):
-        if re.match(r"i(?: |['’]m )", text, re.I):
+        if re.match(r"(?:i(?: |['’]m )|my )", text, re.I):
             consider(text)
-    return next(iter(options.values())) if len(options) == 1 else None
+    if options:
+        return next(iter(options.values())) if len(options) == 1 else None
+    if re.search(FIT_SUFFIX + r"\b", goal, re.I):
+        from app.services.job_profile import load_job_profile
+        title = str(load_job_profile().get("current_title") or "").strip()
+        if _valid_title(title):
+            titles[title.casefold()] = title
+        if len(titles) == 1:
+            return next(iter(titles.values())) + " jobs"
+    return None

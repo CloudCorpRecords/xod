@@ -78,7 +78,12 @@ NOT_SLUGS = {"jobs", "embed", "v1", "boards", "careers", "job_board", "search"}
 def understand(query: str) -> Dict[str, Any]:
     """Role, its other names, where, remote, seniority. Deterministic: acronyms first, then the words."""
     q = re.sub(r"\s+", " ", query or "").strip()
-    low = q.lower()
+    # A trailing place belongs to the search filter. A state abbreviation
+    # like DE must not turn "Python developer jobs in DE" into Data Engineer.
+    place = re.search(r"\b(?:jobs|roles|positions) (?:in|near) (?:the )?([a-z][a-z -]{1,34})[.!?]?$", q, re.I)
+    if place and place[1] != "OR" and re.search(r"\b(?:and|or|for|with|that|who|remote|my|tech|startups?)\b", place[1], re.I):
+        place = None
+    low = (q[:place.start(1)] if place else q).lower()
     role, aliases, acronym = "", [], ""
     for k, (full, al) in sorted(ACRONYMS.items(), key=lambda kv: -len(kv[0])):
         if re.search(rf"\b{re.escape(k)}s?\b", low):
@@ -97,7 +102,9 @@ def understand(query: str) -> Dict[str, Any]:
         role = role.title() if role else ""
     loc = ""
     m = re.search(r"\b(?:in|near|around|based in)\s+([A-Z][A-Za-z .,'-]{2,40}?)(?:$|[.?!,]| and | or | for | with | that | who | remote)", q)
-    if m and not re.match(r"(?i)(the|a|an|my|tech|ai|startups?)\b", m.group(1)):
+    if place:
+        loc = place[1].strip()
+    elif m and not re.match(r"(?i)(the|a|an|my|tech|ai|startups?)\b", m.group(1)):
         loc = m.group(1).strip(" ,.")
     seniority = next((s for s in SENIORITY if re.search(rf"\b{s}\b", low)), "")
     return {"role": role, "aliases": aliases, "acronym": acronym, "location": loc,

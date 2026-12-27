@@ -2,6 +2,10 @@
 
 Try “Fill out this job application [URL] using my earlier chats and leave it open for review.”
 
+For a search without a link, try “Draft applications for jobs that match my background using my earlier chats.” XOD looks for your stated job preference first. If you asked for a match and no preference is available, it can use a single current title from your job profile or a statement like “I work as a Python developer.” Conflicting roles prompt a question. This is a title-based search. Review each opening for qualifications and location eligibility.
+
+You can give several details in one message, for example “My full name is Riley Park. My email is riley@example.test.” Use a separate sentence for each fact. XOD skips grouped messages containing unrecognized sentences.
+
 With recall and learning enabled, explicitly requesting earlier chats lets XOD check up to 1,500 recent short user messages from the last 90 days. It looks for direct statements such as “My full name is Riley Park.” Conflicting facts stay unresolved. Check the actual form before submitting.
 
 When XOD asks for a missing text field, answer in the same chat within ten minutes. For example, reply `Use "Two weeks after an offer"` to a start date question. A direct statement like “I am authorized to work in the United States.” also works on a work authorization field. XOD copies the answer as written. This path skips automatic profile extraction for matched answers. The chat transcript still contains your answers.
@@ -53,7 +57,7 @@ The first two runs use a scripted model and a synthetic loopback application. Th
 
 To exercise the queue, run `python tests/smoke/run_job_launch.py` for the job search with a simulated board. Run `python tests/smoke/run_job_context.py --queue` for two actual Chrome tabs and the regular worker loop against local forms. Add `--lost` to close one tab while it waits.
 
-For an integrated run, use `python tests/smoke/run_job_context.py --queue --pipeline --clarify`. This requires the Python cryptography package. The test replaces the job listing service with synthetic results. It sends messages through the chat API, exercises task scheduling and Chrome on two local HTTPS forms, answers each through the task API, and checks that draft review handles unavailable tabs. The browser fixture pins an ephemeral loopback certificate in its temporary Chrome profile. Omit `--clarify` to test a remembered job target.
+For an integrated run, use `python tests/smoke/run_job_context.py --queue --pipeline --clarify`. This requires the Python cryptography package. The test replaces the job listing service with synthetic results. It sends messages through the chat API, exercises task scheduling and Chrome on two local HTTPS forms, answers each through the task API, and checks that draft review handles unavailable tabs. The browser fixture pins an ephemeral loopback certificate in its temporary Chrome profile. Omit `--clarify` to test a remembered job target. Use `--fit` in its place to start with a current role and name in the same prior message, without a stated job target.
 
 Add `--restart --fresh-worker` to the integrated run to interrupt the queue after it receives an answer, then start a separate Python process on the same temporary database and Chrome instance. The test checks that the pending question survives, the interrupted reply stays unused and each draft receives the new answer. Use `--queue --restart --changed` or `--queue --restart --lost` without the pipeline to test manual edits or a closed tab.
 

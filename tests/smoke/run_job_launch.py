@@ -103,5 +103,58 @@ async def run():
     assert not job_context.target(query)
     print("PASS conflicting career targets require clarification")
 
+    from app.services import job_profile
+    from app.agent.researcher import AgenticResearcher
+    fit = "Can you apply for jobs that fit my experience?"
+    job_profile.save_job_profile({"current_title": "Python Developer"})
+    assert jobs.route(fit, []) == {"mode": "applications", "target": ""}
+    assert job_context.target(fit) == "Python Developer jobs"
+    assert not job_context.target("Go do job applications")
+    assert not job_context.target(fit + " Using my earlier chats")
+    assert not jobs.route("Don't apply for jobs that fit my experience", [])
+    assert job_hunt.understand("Find Python developer jobs in austin")["location"] == "austin"
+    assert job_hunt.understand("Find Python developer jobs in DE")["role"] == "Python Developer"
+    assert job_hunt.understand("Find SWE jobs in the UK")["location"] == "UK"
+    print("PASS explicit experience match uses current title and respects conflicts")
+
+    user_memory.settings({"recall": False})
+    assert not job_context.target(fit)
+    user_memory.settings({"recall": True})
+    combined = "I'm looking for remote Python developer jobs in austin. My full name is Riley Park. My email is draft@example.test."
+    storage.delete_session(session)
+    session = storage.create_session("Combined preferences")["id"]
+    storage.add_message(session, "user", combined)
+    try:
+        prompt = "Draft applications for jobs that match my background using my earlier chats"
+        assert jobs.route(prompt, [])["target"] == ""
+        assert job_context.target(prompt) == "remote Python developer jobs in austin"
+        assert job_context.collect({}, prompt)[0] == {"full_name":"Riley Park", "email":"draft@example.test"}
+        async def city_board(text, *_):
+            assert text == "Find remote Python developer jobs in austin", text
+            result = await board("Find remote Python developer jobs")
+            result["spec"] = job_hunt.understand(text)
+            for row, city in zip(result["jobs"], ["Austin", "Austin", "Austin, TX", "Austin", "Dallas", "Austintown"]):
+                row["location"] = city
+            return result
+        with patch.object(job_hunt, "hunt", city_board), patch("app.services.browser_sandbox.load_user_profile", return_value={}):
+            events = [e async for e in AgenticResearcher().run_research_stream([{"role":"user","content":prompt}])]
+        drafts = next(e["tasks"] for e in events if e["type"] == "jobs_applied")
+        assert [d["url"] for d in drafts] == ["https://board.invalid/2"], drafts
+    finally:
+        storage.delete_session(session)
+    session = storage.create_session("Rejected details")["id"]
+    storage.add_message(session, "user", combined + " Do not use this example.")
+    assert not job_context.collect({}, prompt)[0]
+    print("PASS research stream uses grouped facts and queues only the matching city")
+    job_profile.save_job_profile({"current_title": ""})
+    storage.add_message(session, "user", "I work as a product designer. My full name is Riley Park.")
+    assert job_context.target(prompt) == "product designer jobs"
+    assert not job_context.target(fit)
+    storage.add_message(session, "assistant", "I work as a data analyst.")
+    assert job_context.target(prompt) == "product designer jobs"
+    storage.add_message(session, "user", "My current job title is Data Analyst.")
+    assert not job_context.target(prompt)
+    print("PASS current role recall needs opt-in and a single user-sourced title")
+
 
 asyncio.run(run())

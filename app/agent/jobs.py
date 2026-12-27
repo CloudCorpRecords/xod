@@ -53,10 +53,12 @@ _HISTORY_SUFFIX = (
 
 
 def _launch(q):
+    from app.services.job_context import FIT_SUFFIX
     return re.fullmatch(
         r"(?:(?:please|can you|could you|go|ahead and|start|just) )*"
         r"(?:(?:do|handle|prepare|draft|fill out|start) (?:my |some |the )?job applications|"
-        r"apply (?:to|for) (?:some )?jobs)(?: for me)?"
+        r"(?:apply (?:to|for)|(?:prepare|draft) (?:my |some )?applications for) (?:some )?"
+        r"(?:jobs|roles|positions)(?:" + FIT_SUFFIX + r")?)(?: for me)?"
         + _HISTORY_SUFFIX, q, re.I)
 
 
@@ -100,6 +102,8 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     q = (query or "").strip()
     if not q or len(q) > 600 or re.search(r"https?://", q):
         return None                   # "apply to … <url>" is a browser task, not a search
+    if re.search(r"\b(?:do not|don['’]t|never|stop|avoid|without|not) (?:ever )?(?:apply|applying|submit|submitting|do it|do them|go ahead)\b", q, re.I):
+        return None
     launch = _launch(q)
     targeted = re.fullmatch(
         r"(?:(?:please|can you|could you|go|ahead and|start|just) )*"
@@ -305,7 +309,8 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 link = row.get("apply_url") or row.get("url") or ""
                 if (not link.startswith("https://") or link in seen or row.get("practice") or score(row.get("title")) < .85
                         or (spec.get("remote") and not row.get("remote"))
-                        or (spec.get("location") and spec["location"].casefold() not in (row.get("location") or "").casefold())
+                        or (spec.get("location") and not re.search(
+                            rf"(?<!\w){re.escape(spec['location'])}(?!\w)", row.get("location") or "", re.I))
                         or (spec.get("seniority") and spec["seniority"] not in row["title"].lower())):
                     continue
                 seen.add(link)

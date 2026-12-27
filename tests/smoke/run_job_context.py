@@ -159,7 +159,10 @@ async def run():
     from app.services import user_memory, job_context
     first = storage.create_session("Profile")["id"]
     second = storage.create_session("Experience")["id"]
-    storage.add_message(first, "user", "My full name is Riley Park.")
+    if "--fit" in sys.argv:
+        storage.add_message(first, "user", "I work as a remote Python developer. My full name is Riley Park.")
+    else:
+        storage.add_message(first, "user", "My full name is Riley Park.")
     if "--preference" in sys.argv:
         storage.add_message(second, "user", "My preferred work arrangement is hybrid.")
     storage.add_message(first, "user", "My email is riley@example.test")
@@ -222,7 +225,9 @@ async def run():
                                 for i, row in enumerate(rows)]
                     listings.insert(1, dict(listings[0], remote=False, url=url + "?wrong=1"))
                     return dict(jobs=listings, spec=job_hunt.understand(text), companies=1, boards_checked=1)
-                if "--clarify" not in sys.argv:
+                if "--fit" in sys.argv:
+                    request = "Draft applications for jobs that match my background using my earlier chats"
+                elif "--clarify" not in sys.argv:
                     storage.add_message(second, "user", "I'm looking for remote Python developer jobs.")
                 transport = httpx.ASGITransport(app=main.app)
                 async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as client:
