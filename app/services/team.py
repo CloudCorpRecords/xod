@@ -284,6 +284,7 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
     approval = None
     nudged = swapped = retried_read = False
     source = None
+    complete_read = False
     from app.services.llm import llm_service
     from app.services.long_execution import active as active_long_run
     long_run = active_long_run.get()
@@ -390,8 +391,14 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
                 report = f"Stopped at a step that needs the person's OK: {res.get('message') or name}"
                 break
             if lookup and name == "computer_read_file" and not log[-1]["failed"]:
-                source = _complete_source(task, res)
+                assignment = task.partition("\nOriginal request: ")[0]
+                collect = direct and assignment == f"Read {direct}. Return the file for joint analysis."
+                source = _complete_source(assignment if collect else task, res)
                 if source is not None:
+                    if collect and len(log) == 1 and len(source) < 600 and log[-1]["out"] == source:
+                        # Preserve the source once. Only the parent sees the other files.
+                        complete_read = True
+                        report = f"Read {direct} in full."
                     break
         for tc in calls:
             tid = tc.get("id")
@@ -412,7 +419,7 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
     return {"success": ok, "agent": label, "brain": brain, "tier": tier, "summary": report[:3000], "steps": len(log),
             "needs_approval": approval is not None,
             "approval": approval,
-            "verification": "worker_report",
+            "verification": "complete_read" if complete_read else "worker_report",
             "evidence": [{"tool": e["name"], "ok": not e["failed"], "summary": e["out"][-600:],
                           "source": "local_tool_execution",
                           "args": {k: v for k, v in e["args"].items() if k in ("filepath", "file_path", "path")}}

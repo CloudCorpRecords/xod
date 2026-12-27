@@ -23,6 +23,56 @@ storage.init_db()
 
 
 class ChatFleet(unittest.IsolatedAsyncioTestCase):
+    async def test_uses_original_evidence_on_bad_answer_and_bad_check(self):
+        workspace = profile / "lookup"
+        workspace.mkdir(exist_ok=True)
+        values = {"tickets.csv": "id,team\n14,Blue\n15,Red",
+                  "leads.csv": "team,lead\nRed,Bob\nBlue,Ana",
+                  "contact.csv": "lead,ext\nBob,237\nAna,501"}
+        for name, value in values.items():
+            (workspace / name).write_text(value)
+        team.save(enabled=True, same_model_workers=True, max_parallel=2)
+        run_mode.desktop_state(True)
+        self.addCleanup(run_mode.desktop_state, False)
+        ready = dict(os="fixture", shell="fixture", home=str(profile), languages=[], online=False,
+                     free_gb=100, admin=False, notes=[], blockers=[])
+        ready["package managers"] = []
+        seen, prompts = [], []
+
+        async def scoped(name, arguments, active_workspace_path=None):
+            self.assertEqual(name, "computer_read_file")
+            self.assertIn(arguments["filepath"], values)
+            seen.append(arguments["filepath"])
+            return await tools.execute_tool(name, arguments, active_workspace_path=active_workspace_path)
+
+        async def model(messages, tools=None, **kwargs):
+            self.assertIsNone(tools)
+            prompts.append(messages[-1]["content"])
+            yield dict(type="deliberation_complete", content="237" if len(prompts) == 1 else "501")
+
+        checks = AsyncMock(side_effect=[
+            {"content": "invalid verifier response"},
+            {"content": '{"done":false,"missing":"Wrong team. Recheck ticket 14."}'},
+            {"content": '{"done":true,"proof":"14,Blue,Ana,501"}'},
+        ])
+        query = ("Have three workers read tickets.csv, leads.csv and contact.csv in parallel. "
+                 "Give only the extension for ticket 14. Read only.")
+        with patch.object(settings, "fixed_inference", True), patch.object(settings, "inference_paused", False), \
+             patch.object(researcher, "execute_tool", scoped), patch.object(worker, "readiness", AsyncMock(return_value=ready)), \
+             patch.object(llm_service, "deliberate_stream", model), patch.object(llm_service, "chat_completion", checks):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
+                                                                 "active_workspace_path": str(workspace)})
+        events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+        self.assertCountEqual(seen, list(values))
+        self.assertEqual(len(prompts), 2)
+        self.assertTrue(all("14,Blue,Ana,501" in p for p in prompts))
+        self.assertIn("Wrong team", prompts[1])
+        self.assertEqual([e["data"]["done"] for e in events if e.get("name") == "xod_self_check"
+                          and e["type"] == "tool_result"], [False, True])
+        answer = "".join(e["content"] for e in events if e["type"] == "content")
+        self.assertEqual(answer.split(worker.MARK)[0].strip(), "501")
+
     async def test_selected_workspace_and_saved_response(self):
         workspace = profile / "project"
         workspace.mkdir(exist_ok=True)

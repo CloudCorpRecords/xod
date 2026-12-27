@@ -274,7 +274,8 @@ _INCOMPLETE_CHECKPOINT_RE = re.compile(
 MAX_CONTINUATIONS = 2
 
 
-def remaining_brief_items(brief_or_goal: str, evidence: List[Dict[str, Any]], report: str = "") -> Tuple[List[str], List[str]]:
+def remaining_brief_items(brief_or_goal: str, evidence: List[Dict[str, Any]], report: str = "",
+                          *, direct_paths: bool = False) -> Tuple[List[str], List[str]]:
     """Return (unread_items, unwritten_deliverables) named in the brief/goal or discovered
     in directory listings that have not yet been read or written."""
     text = brief_or_goal or ""
@@ -289,7 +290,7 @@ def remaining_brief_items(brief_or_goal: str, evidence: List[Dict[str, Any]], re
             continue
         # Strip leading drive-less punctuation; keep basename for matching too
         base = os.path.basename(raw.replace("\\", "/"))
-        if not base or base in seen_targets or raw in seen_targets:
+        if not base or raw in seen_targets or (not direct_paths and base in seen_targets):
             continue
         before = text[max(0, m.start() - 70):m.start()]
         after = text[m.end():min(len(text), m.end() + 30)]
@@ -297,14 +298,18 @@ def remaining_brief_items(brief_or_goal: str, evidence: List[Dict[str, Any]], re
             re.match(r"\s+(?:is|are)\s+written\b", after, re.I)
         ) or (outcome_idx != -1 and m.start() > outcome_idx)
         seen_targets.add(raw)
-        seen_targets.add(base)
+        if not direct_paths:
+            seen_targets.add(base)
         if is_deliverable:
             deliverables.append(raw)
         else:
             source_items.append(raw)
 
     # Also pick up concrete filenames listed in directory-listing evidence if the brief asks to inspect/read files.
-    if _CONTENTS_DEMAND_RE.search(text) or re.search(r"\b(?:shard|files?|sources?|entries|directory|folder)\b", text, re.I):
+    inspect_listing = (re.search(r"\b(?:all|every|each)\b.{0,55}\b(?:files?|sources?|shards?|entries)\b", text, re.I)
+                       if direct_paths else _CONTENTS_DEMAND_RE.search(text) or
+                       re.search(r"\b(?:shard|files?|sources?|entries|directory|folder)\b", text, re.I))
+    if inspect_listing:
         for e in evidence or []:
             if e.get("tool") in _LIST_TOOLS and e.get("ok", True):
                 for m in _FILE_REF_RE.finditer(str(e.get("summary") or "")):
@@ -320,19 +325,28 @@ def remaining_brief_items(brief_or_goal: str, evidence: List[Dict[str, Any]], re
     for e in evidence or []:
         t = e.get("tool")
         blob = f"{e.get('summary') or ''} {e.get('args') or ''}".replace("\\", "/")
+        if direct_paths:
+            args = e.get("args") or {}
+            blob = str(args.get("filepath") or args.get("file_path") or args.get("path") or "").replace("\\", "/")
         if t in _CONTENT_READ_TOOLS and e.get("ok", True):
             read_blobs.append(blob)
         elif t in _WRITE_TOOLS and e.get("ok", True):
             write_blobs.append(blob)
+    def matches(path, blobs):
+        if direct_paths:
+            # File contents and a worker's report can name other files. Neither proves access.
+            return any(b == path or (not os.path.isabs(path) and b.endswith("/" + path)) for b in blobs)
+        return any(path in b or os.path.basename(path) in b for b in blobs)
+
     report_norm = (report or "").replace("\\", "/")
 
     unread_items: List[str] = []
     for item in source_items:
         norm = item.replace("\\", "/")
         base = os.path.basename(norm)
-        if any(norm in b or base in b for b in read_blobs):
+        if matches(norm, read_blobs):
             continue
-        if read_blobs and (norm in report_norm or base in report_norm) and not _INCOMPLETE_CHECKPOINT_RE.search(report or ""):
+        if not direct_paths and read_blobs and (norm in report_norm or base in report_norm) and not _INCOMPLETE_CHECKPOINT_RE.search(report or ""):
             continue
         unread_items.append(item)
 
@@ -340,9 +354,9 @@ def remaining_brief_items(brief_or_goal: str, evidence: List[Dict[str, Any]], re
     for deliv in deliverables:
         norm = deliv.replace("\\", "/")
         base = os.path.basename(norm)
-        if os.path.isabs(deliv) and os.path.exists(deliv):
+        if not direct_paths and os.path.isabs(deliv) and os.path.exists(deliv):
             continue
-        if any(norm in b or base in b for b in write_blobs):
+        if matches(norm, write_blobs):
             continue
         unwritten_deliverables.append(deliv)
 

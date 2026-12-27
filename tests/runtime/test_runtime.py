@@ -19,6 +19,108 @@ from app.services import team, runtime_limits, run_mode
 
 
 class Runtime(unittest.IsolatedAsyncioTestCase):
+    async def test_rejects_mixed_rows_before_model_check(self):
+        from app.agent import worker
+        goal = ("Have three workers read cases.csv, agents.csv and numbers.csv in parallel. "
+                "Which urgent case is open? Give only the case ID, agent and phone. Read only.")
+        log = []
+        for path, text in (("cases.csv", "case,type,state,desk\nA,urgent,open,1\nB,urgent,closed,2\nC,normal,open,3"),
+                           ("agents.csv", "desk,agent\n1,Bea\n2,Xi\n3,Kofi"),
+                           ("numbers.csv", "agent,phone\nKofi,001\nXi,002\nBea,003")):
+            log.extend([dict(name="team_delegate", failed=False, out="claim"),
+                        dict(name="computer_read_file", args={"filepath": path}, out=text, failed=False)])
+        checker = AsyncMock(return_value={"content": '{"done":true,"proof":"matches"}'})
+        with patch.object(worker.llm_service, "chat_completion", checker):
+            for answer in ("A, Bea, -", "A, Bea, 001", "B, Xi, 002", "A, Bea, 003. B, Xi, 002"):
+                self.assertFalse((await worker.done_check(goal, log, answer))["done"])
+            checker.assert_not_awaited()
+            self.assertTrue((await worker.done_check(goal, log, "A, Bea, 003"))["done"])
+            checker.assert_awaited_once()
+
+    async def test_busy_cpu_waits_for_one_request_and_cancels_cleanly(self):
+        from app.services import llm
+        info = {"provider": "underkeel", "base_url": "http://127.0.0.1:11435/v1"}
+        status = {"engine": "underkeel", "execution_path": "cpu", "busy": True}
+        self.assertGreater(llm._client_timeout(info).read, llm.LLM_TIMEOUT.read)
+        self.assertIs(llm._client_timeout({"provider": "fireworks"}), llm.LLM_TIMEOUT)
+        release = asyncio.Event()
+        async def probe(*args, **kwargs):
+            release.set()
+            return status
+        with patch.object(llm.llm_service, "_underkeel_status_json", AsyncMock(side_effect=probe)) as check:
+            self.assertTrue(await llm._wait_underkeel(release.wait(), info, 0.01, ceiling=1))
+            check.assert_awaited_once_with("http://127.0.0.1:11435", force=True)
+        with patch.object(llm.llm_service, "_underkeel_status_json", AsyncMock(return_value=status)):
+            job = asyncio.create_task(asyncio.sleep(5))
+            with self.assertRaises(llm.UnderkeelBusyTimeout):
+                await llm._wait_underkeel(job, info, .01, ceiling=.20)
+            self.assertTrue(job.cancelled())
+            job = asyncio.create_task(asyncio.sleep(5))
+            watch = asyncio.create_task(llm._wait_underkeel(job, info, 2))
+            await asyncio.sleep(0)
+            watch.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await watch
+            self.assertTrue(job.cancelled())
+
+    async def test_no_timeout_extension_for_idle_or_mismatched_engine(self):
+        from app.services import llm
+        info = {"provider": "underkeel", "base_url": "http://127.0.0.1:11435/v1"}
+        for state in (None, {"engine": "other", "busy": True, "execution_path": "cpu"},
+                      {"engine": "underkeel", "busy": False, "execution_path": "cpu"},
+                      {"engine": "underkeel", "busy": True, "execution_path": "keel"}):
+            with patch.object(llm.llm_service, "_underkeel_status_json", AsyncMock(return_value=state)):
+                with self.assertRaises(llm.httpx.ReadTimeout):
+                    await llm._wait_underkeel(asyncio.sleep(5), info, .01)
+
+    def test_lookup_rejects_ambiguous_and_incomplete_joins(self):
+        from app.agent.tabular_evidence import linked_table
+        first = {"left.csv": "key,amount\nA,4\nB,8"}
+        for other in ("key,person\nA,Joe\nA,Jane", "id,person\nA,Joe\nB,Jane",
+                      "key,person\nA,Joe", "key,person\nA,Joe\nB,Jane\nC,Ann",
+                      "key,person\nA,Joe\nB", "key,key\nA,A\nB,B", 'key,person\nA,"Joe\nB,Jane'):
+            with self.subTest(other=other):
+                self.assertIsNone(linked_table({**first, "right.csv": other}))
+        table = linked_table({**first, "people.tsv": "key\tperson\nB\tJane\nA\tJoe"})
+        self.assertEqual(table["csv"], "key,amount,person\nA,4,Joe\nB,8,Jane\n")
+        self.assertEqual(table["lookups"], [("people.tsv", "key")])
+
+    async def test_no_completion_from_last_tool_or_empty_proof(self):
+        from app.agent import worker
+        log = [dict(name="computer_read_file", args={"filepath": "a.txt"}, out="value", failed=False)]
+        for text in ("maybe", "{}", '{"done":true}', '{"done":true,"proof":" "}', '{"done":1,"proof":"ok"}'):
+            with self.subTest(reply=text), patch.object(worker.llm_service, "chat_completion",
+                                                       AsyncMock(return_value={"content": text})):
+                check = await worker.done_check("Review a.txt", log, "All done.")
+                self.assertFalse(check["done"])
+                self.assertTrue(check["checker_error"])
+
+    def test_completion_requires_distinct_actual_targets(self):
+        from app.agent import worker
+        goal = "Read east/items.csv and west/items.csv then write report.md"
+        claim = {"done": True, "proof": "I read both"}
+        log = [dict(name="computer_read_file", args={"filepath": "east/items.csv"},
+                    out="mentions west/items.csv and report.md", failed=False)]
+        def check():
+            return worker._completion_gate(goal, log, "Read west/items.csv", claim, "computer")
+        self.assertFalse(check()["done"])
+        self.assertIn("west/items.csv", check()["missing"])
+        self.assertIn("report.md", check()["missing"])
+        log.append(dict(name="computer_read_file", args={"filepath": "west/items.csv"}, out="beta", failed=False))
+        log.append(dict(name="computer_write_file", args={"filepath": "old-report.md"}, out="report.md", failed=False))
+        self.assertFalse(check()["done"])
+        log.append(dict(name="computer_write_file", args={"filepath": "report.md"}, failed=True))
+        self.assertFalse(check()["done"])
+        log[-1]["failed"] = False
+        self.assertTrue(check()["done"])
+        self.assertFalse(worker._completion_gate(goal, log, "Work remains incomplete", claim, "computer")["done"])
+
+    def test_requested_values_exclude_verifier_notes(self):
+        from app.agent import worker
+        verdict = {"done": True, "proof": "Rejected a different record"}
+        text = worker._final_text("A17", verdict, "Give only the ID", "", "")
+        self.assertEqual(text.split(worker.MARK)[0].strip(), "A17")
+
     async def test_file_check_uses_reads_and_rejects_invalid_verdict(self):
         from app.agent import worker
         from app.services.llm import llm_service

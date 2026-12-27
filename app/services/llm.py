@@ -1,5 +1,6 @@
 import re
 import time
+import os
 import asyncio
 import contextlib
 import contextvars
@@ -258,10 +259,58 @@ def _notice(text: str) -> None:
             pass
 
 
+class UnderkeelBusyTimeout(Exception):
+    """Do not enqueue a duplicate when a CPU request may still be running."""
+
+
+async def _wait_underkeel(aw, info, quiet, *, ceiling=900.0):
+    """Keep a single in-flight request alive only while the selected CPU backend is busy."""
+    pending = asyncio.ensure_future(aw)
+    deadline = time.monotonic() + max(quiet, ceiling)
+    delay = quiet
+    extended = False
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=delay)
+            if done:
+                return pending.result()
+            root = str(info.get("base_url") or "").rstrip("/")
+            state = None
+            if root.endswith("/v1") and time.monotonic() < deadline:
+                state = await llm_service._underkeel_status_json(root[:-3], force=True)
+            if pending.done():
+                return pending.result()
+            if (not state or state.get("engine") != "underkeel" or state.get("execution_path") != "cpu"
+                    or state.get("busy") is not True or time.monotonic() >= deadline):
+                if extended:
+                    raise UnderkeelBusyTimeout("Underkeel stopped responding during CPU inference. No duplicate request was sent.")
+                raise httpx.ReadTimeout("Underkeel did not respond before the local timeout.")
+            if not extended:
+                _notice("Underkeel is processing the request on CPU. Waiting for the same request…")
+                extended = True
+            delay = min(30.0, max(0.0, deadline - time.monotonic()))
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
+def _client_timeout(info):
+    if info["provider"] == "xod":
+        return XOD_TIMEOUT
+    if info["provider"] == "underkeel":
+        # The shorter application deadlines still apply. Allow the CPU watchdog
+        # to extend a busy request without httpx dropping its socket first.
+        return httpx.Timeout(connect=LLM_TIMEOUT.connect, read=910.0, write=LLM_TIMEOUT.write, pool=LLM_TIMEOUT.pool)
+    return LLM_TIMEOUT
+
+
 async def _watched(aw: Any, info: Dict[str, Any]) -> Any:
     """Awaits one wait of a request: the whole answer, a stream's first reply, or its next line. For the built-in
     engine, a quiet stretch of XOD_QUIET seconds raises EngineStuck unless the engine is visibly still at work
     (a long tool call, which it sends all at once, or another request it's serving first)."""
+    if info["provider"] == "underkeel":
+        return await _wait_underkeel(aw, info, LLM_TIMEOUT.read)
     if info["provider"] != "xod":
         return await aw
     from app.services.local_engine import local_engine
@@ -308,7 +357,13 @@ async def _lines(response: httpx.Response, info: Dict[str, Any]) -> AsyncGenerat
     seen = False
     while True:
         try:
-            if watched_local:
+            if (not seen and info["provider"] == "underkeel"
+                    and "XOD_LOCAL_STALL_FIRST_SEC" not in os.environ):
+                try:
+                    line = await _wait_underkeel(it.__anext__(), info, first_limit)
+                except httpx.ReadTimeout:
+                    raise StreamStalled(first_limit)
+            elif watched_local:
                 try:
                     line = await asyncio.wait_for(it.__anext__(),
                                                   timeout=between_limit if seen else first_limit)
@@ -1773,7 +1828,7 @@ class LLMService:
         started = time.time()
         is_specialist = info["provider"] == "specialist"
         timeout = (httpx.Timeout(connect=5.0, read=60.0, write=30.0, pool=5.0) if is_specialist
-                   else XOD_TIMEOUT if info["provider"] == "xod" else LLM_TIMEOUT)
+                   else _client_timeout(info))
         restarted = False
         async with httpx.AsyncClient(timeout=timeout) as client:
             for attempt in range(1, (1 if is_specialist else MAX_ATTEMPTS) + 1):
@@ -2066,7 +2121,7 @@ class LLMService:
         _apply_tools_effort(payload, info)
 
         restarted = False
-        async with httpx.AsyncClient(timeout=XOD_TIMEOUT if info["provider"] == "xod" else LLM_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_client_timeout(info)) as client:
             backoff = None
             for attempt in range(1, MAX_ATTEMPTS + 1):
                 if backoff is not None:
@@ -2234,6 +2289,9 @@ class LLMService:
                     from app.services.local_engine import local_engine
                     restarted, engine_start = True, local_engine.started_at
                     continue
+                except UnderkeelBusyTimeout as e:
+                    yield {"type": "error", "content": str(e)}
+                    return
                 except StreamStalled as e:
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {e.quiet:.0f}s)."}
                     return
@@ -2310,7 +2368,7 @@ class LLMService:
         full_content = ""
 
         restarted = False
-        async with httpx.AsyncClient(timeout=XOD_TIMEOUT if info["provider"] == "xod" else LLM_TIMEOUT) as client:
+        async with httpx.AsyncClient(timeout=_client_timeout(info)) as client:
             backoff = None
             for attempt in range(1, MAX_ATTEMPTS + 1):
                 if backoff is not None:
@@ -2419,6 +2477,9 @@ class LLMService:
                     from app.services.local_engine import local_engine
                     restarted, engine_start = True, local_engine.started_at
                     continue
+                except UnderkeelBusyTimeout as e:
+                    yield {"type": "error", "content": str(e)}
+                    return
                 except StreamStalled as e:
                     yield {"type": "error", "content": f"{info['provider']} stopped responding (no output for {e.quiet:.0f}s)."}
                     return

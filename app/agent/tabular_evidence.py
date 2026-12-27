@@ -1,0 +1,109 @@
+"""Compact small related source tables without asking a model to copy join keys."""
+import csv
+import io
+import re
+
+
+def linked_table(sources):
+    """Return a reversible, lossless lookup or None. Never silently drop unmatched records."""
+    if not 2 <= len(sources) <= 6:
+        return None
+    tables = []
+    for name, text in sources.items():
+        if not name.lower().endswith((".csv", ".tsv")) or not isinstance(text, str) or len(text) > 6000:
+            return None
+        try:
+            rows = list(csv.reader(io.StringIO(text.lstrip("\ufeff")), strict=True,
+                                   delimiter="\t" if name.lower().endswith(".tsv") else ","))
+        except csv.Error:
+            return None
+        if len(rows) < 2 or len(rows) > 201:
+            return None
+        fields = rows[0]
+        if (len(fields) < 2 or len(set(fields)) != len(fields)
+                or not all(re.fullmatch(r"[\w -]{1,48}", f) and f.strip() == f for f in fields)
+                or any(len(row) != len(fields) for row in rows[1:])):
+            return None
+        tables.append((name, fields, [dict(zip(fields, row)) for row in rows[1:]]))
+    # Preserve the caller's first table and its row order. Only append a
+    # table when it is a unique-key lookup and every source row participates.
+    _, fields, records = tables[0]
+    columns = list(fields)
+    pending = tables[1:]
+    links = []
+    while pending:
+        for i, (name, fields, rows) in enumerate(pending):
+            shared = set(columns).intersection(fields)
+            if len(shared) != 1:
+                continue
+            key = next(iter(shared))
+            index = {r[key]: r for r in rows}
+            if (len(index) != len(rows) or any(not k.strip() for k in index)
+                    or set(index) != {r[key] for r in records}):
+                continue
+            for record in records:
+                record.update(index[record[key]])
+            columns.extend(f for f in fields if f != key)
+            links.append((name, key))
+            pending.pop(i)
+            break
+        else:
+            return None
+    output = io.StringIO()
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(columns)
+    for record in records:
+        writer.writerow(record[c] for c in columns)
+    content = output.getvalue()
+    if len(content) > min(6000, sum(map(len, sources.values())) + 256):
+        return None
+    return {"base": tables[0][0], "lookups": links, "rows": len(records), "csv": content}
+
+
+def projection_gap(table, goal, answer):
+    """Veto inconsistent single-record lookups. Never certify the entire task here."""
+    clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
+    if not clause:
+        return ""
+    question = goal[:clause.start()].rsplit(".", 1)[-1]
+    # Use only literal, positive, conjunctive selections. Aggregation, negation,
+    # range matching and ambiguous field names belong to the general verifier.
+    if re.search(r"\b(?:not|except|without|or|exclude|more|less|least|most|highest|lowest|"
+                 r"greater|above|below|over|under|between|before|after|each|all|either|any)\b", question, re.I):
+        return ""
+    rows = list(csv.DictReader(io.StringIO(table["csv"])))
+    def words(value):
+        return re.findall(r"[^\W_]+", value.casefold())
+
+    fields = []
+    for part in re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", clause[1], flags=re.I):
+        requested = words(part)
+        choices = [k for k in rows[0] if words(k) == requested]
+        if not choices and requested[-1:] == ["id"]:
+            choices = [k for k in rows[0] if words(k) == requested[:-1]]
+        if len(choices) != 1:
+            return ""
+        fields.append(choices[0])
+    if len(set(fields)) != len(fields):
+        return ""
+    criteria = {}
+    for key in rows[0]:
+        if key in fields:
+            continue
+        values = {row[key] for row in rows if re.fullmatch(r"[\w-]{2,64}", row[key])}
+        hits = [v for v in values if re.search(r"(?<![\w-])" + re.escape(v) + r"(?![\w-])", question, re.I)]
+        if len(hits) > 1:
+            return ""
+        if hits:
+            criteria[key] = hits[0]
+    matches = [row for row in rows if all(row[k] == v for k, v in criteria.items())]
+    if not criteria or len(matches) != 1:
+        return ""
+    expected = [matches[0][key] for key in fields]
+    if not all(re.fullmatch(r"[\w -]{1,100}", val) and words(val) for val in expected):
+        return ""
+    if words(answer) != words(" ".join(expected)):
+        return ("The response does not match the single source row for " +
+                ", ".join(f"{k}={v}" for k, v in criteria.items()) +
+                ". Return only these columns in order: " + ", ".join(fields) + ".")
+    return ""
