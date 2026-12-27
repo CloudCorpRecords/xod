@@ -61,13 +61,27 @@ def linked_table(sources):
 
 
 def select_candidate(table, goal, answer):
-    """Keep a single matching line only when every line is an actual record.
+    """Keep a single matching line only when every data line is an actual record.
 
     Prose, conflicting instructions and ambiguous selections stay untouched.
     The normal verifier still checks the result against all sources.
     """
-    lines = answer.strip().splitlines()
-    if not 2 <= len(lines) <= table["rows"] or not projection_gap(table, goal, answer):
+    lines = [line.strip() for line in answer.splitlines() if line.strip()]
+    if not 2 <= len(lines) <= table["rows"] + 2:
+        return answer
+    fields = []
+    if not projection_gap(table, goal, answer, columns=fields) or len(fields) < 2:
+        return answer
+    # Some models render a CSV header and a neutral introductory caption,
+    # even when asked for values only. Keep warnings and uncertainty intact.
+    if re.fullmatch(r"(?:(?:based on (?:the |your )?(?:data|files|records),? )?"
+                    r"(?:here (?:are|is) (?:the |your )?)?(?:results?|matches|matching records)):", lines[0], re.I):
+        lines.pop(0)
+    header = [p.strip().casefold() for p in lines[0].split(",")]
+    if len(header) == len(fields) and all(
+            label in (key.casefold(), key.casefold() + " id") for key, label in zip(fields, header)):
+        lines.pop(0)
+    if not 1 <= len(lines) <= table["rows"]:
         return answer
     selected = [line for line in lines if not projection_gap(table, goal, line)]
     if len(selected) != 1:
@@ -75,12 +89,12 @@ def select_candidate(table, goal, answer):
     rows = list(csv.DictReader(io.StringIO(table["csv"])))
     for line in lines:
         parts = [part.strip() for part in line.split(",")]
-        if len(parts) < 2 or not all(parts) or not any(all(p in row.values() for p in parts) for row in rows):
+        if not all(parts) or not any(parts == [row[k] for k in fields] for row in rows):
             return answer
     return selected[0].strip()
 
 
-def projection_gap(table, goal, answer, *, receipts=None):
+def projection_gap(table, goal, answer, *, receipts=None, columns=None):
     """Veto inconsistent single-record lookups. Never certify the entire task here."""
     clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
     if not clause:
@@ -122,6 +136,8 @@ def projection_gap(table, goal, answer, *, receipts=None):
     expected = [matches[0][key] for key in fields]
     if not all(re.fullmatch(r"[\w -]{1,100}", val) and words(val) for val in expected):
         return ""
+    if columns is not None:
+        columns.extend(fields)
     if words(answer) != words(" ".join(expected)):
         return ("The response does not match the single source row for " +
                 ", ".join(f"{k}={v}" for k, v in criteria.items()) +

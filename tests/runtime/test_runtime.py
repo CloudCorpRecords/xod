@@ -27,6 +27,11 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
         table = {"rows": 2, "csv": "case,type,state,agent,phone\nA,urgent,open,Bea,003\nB,urgent,closed,Xi,002"}
         lines = "B,Xi,002\nA,Bea,003"
         self.assertEqual(select_candidate(table, goal, lines), "A,Bea,003")
+        headed = "Based on the data, here are the results:\n\nCase ID, Agent, Phone\n" + lines
+        self.assertEqual(select_candidate(table, goal, headed), "A,Bea,003")
+        for bad in (headed.replace("Case ID", "Wrong ID"), headed.replace("B,Xi", "Xi,B"),
+                    headed.replace("B,Xi", "B,Bea"), "Unverified results:\n" + lines):
+            self.assertEqual(select_candidate(table, goal, bad), bad)
         for ambiguous in (goal.replace("is open", "is not open"), goal.replace("is open", "is assigned")):
             self.assertEqual(select_candidate(table, ambiguous, lines), lines)
         prose = "Check these values\nA,Bea,003"
