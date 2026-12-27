@@ -26,11 +26,13 @@ REPLACED = "--changed-tab-url" in sys.argv
 LATE_TAB = "--late-duplicate-tab" in sys.argv
 DUPLICATE = LATE_TAB or "--duplicate-tab" in sys.argv
 SLOW = "--slow-tab" in sys.argv
-ROWS = "--rows" in sys.argv
+SENDER = "--sender" in sys.argv
+DIRECT = "--sender-direct" in sys.argv
+ROWS = SENDER or DIRECT or "--rows" in sys.argv
 LATE = "--late-change" in sys.argv
 SWAP = "--swap-account" in sys.argv
 STALE = LATE or SWAP or "--stale" in sys.argv
-AMBIGUOUS = STALE or "--ambiguous" in sys.argv
+AMBIGUOUS = SENDER or STALE or "--ambiguous" in sys.argv
 VAGUE = ROWS or AMBIGUOUS or "--vague" in sys.argv
 LOCAL = "--underkeel" in sys.argv
 OUTAGE = "--outage" in sys.argv
@@ -119,14 +121,23 @@ class Inbox(BaseHTTPRequestHandler):
             body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
         elif ROWS and u.path == "/":
             def row(name, subject):
+                metadata = ""
+                if SENDER or DIRECT:
+                    address = "riders@example.test" if name == "message" else "dispatch@example.test"
+                    metadata = f'<td><span data-sender-email="{address}">Transit</span></td>'
+                    if name == "other":
+                        metadata += '<td>Preview mentions riders@example.test</td>'
                 return (f'<tr role="row" data-message-id="{name}" onclick="location.href=\'/{name}\'">'
                         '<td><input type="checkbox" onclick="event.stopPropagation();location.href=\'/wrong\'"></td>'
                         '<td><button onclick="event.stopPropagation();location.href=\'/wrong\'">Delete</button></td>'
-                        f'<td><span data-subject>{subject}</span></td></tr>')
+                        f'{metadata}<td><span data-subject>{subject}</span></td></tr>')
             rows = row("old", "Expired night bus survey") + row("wrong", "Night train survey")
-            if AMBIGUOUS:
-                rows += row("other", "Night bus survey - drivers")
-            rows += row("message", "Night bus survey - passengers")
+            if SENDER or DIRECT:
+                rows += row("other", "Night bus survey") + row("message", "Night bus survey")
+            else:
+                if AMBIGUOUS:
+                    rows += row("other", "Night bus survey - drivers")
+                rows += row("message", "Night bus survey - passengers")
             body += ('<form><input name=q type=text aria-label="Search mail"></form>'
                      '<table><tbody id="list">' + row("old", "Night bus survey - stale") + '</tbody></table>'
                      '<script>document.querySelector("form").onsubmit = e => { e.preventDefault();'
@@ -264,6 +275,10 @@ async def run():
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
+        if AMBIGUOUS and kwargs.get("task") == "browser_step" and sb.current_url.endswith("/message"):
+            selections.append("The user selected inbox result 2." in str(messages))
+        if SENDER or DIRECT:
+            assert "dispatch@example.test" not in str(messages)
         if "--named" in sys.argv:
             assert "DECOY" not in str(messages) and "yesterday" not in str(messages)
             named_calls.append((urlsplit(sb.current_url).path, kwargs.get("task")))
@@ -287,8 +302,6 @@ async def run():
                 memory_calls.append(True)
             if "DECOY" in str(messages):
                 leaked.append(True)
-        if AMBIGUOUS and kwargs.get("task") == "browser_step" and sb.current_url.endswith("/message"):
-            selections.append("The user selected inbox result 2." in str(messages))
         if "other@example.test" in str(messages):
             leaked.append(True)
         if LIVE and (not STOP or kwargs.get("_draft_recovery") or kwargs.get("_draft_guard")):
@@ -339,6 +352,9 @@ async def run():
         if (RECOVER or EXPORT) and kwargs.get("task") == "browser_draft_check":
             if "--review-edit" in sys.argv:
                 await sb.evaluate_js("document.getElementById('ref').value = 'LATEEDIT'")
+            if messages[-1]["content"].endswith("Answer YES or NO only."):
+                assert CODE in messages[-1]["content"] and TOTAL in messages[-1]["content"]
+                return {"content": "YES"}
             return {"content": json.dumps({"done": True, "value": TOTAL})}
         if str(messages[-1]["content"]).endswith("Answer with one digit:"):
             assert "1. Fill" in messages[-1]["content"]
@@ -368,6 +384,9 @@ async def run():
             goal = ("I'm signed in as pat@example.test. Find that survey in my email. I can't remember the sender, "
                     "only something about the night bus. Open its link and fill in the reference code from the email. "
                     "Leave it as a draft. Don't submit.")
+        if DIRECT:
+            goal = ("I'm signed in as pat@example.test. Open the Night bus survey from riders@example.test in my inbox. "
+                    "Open its link and fill in the reference code from the email. Leave it as a draft. Don't submit.")
         if "--custom" in sys.argv:
             goal = goal.replace("Search mail for survey. Open today's Transit survey invitation",
                                 'Open the email titled "Kestrel A-23 handoff" in my inbox')
@@ -476,7 +495,11 @@ async def run():
                     first = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
                     prompt = "".join(e["content"] for e in first if e["type"] == "content")
                     print("Question", prompt[:500], Inbox.hits)
-                    assert "Which message" in prompt and "drivers" in prompt and "passengers" in prompt
+                    if SENDER:
+                        assert "Which message" in prompt and "dispatch@example.test" in prompt and "riders@example.test" in prompt
+                        assert "Preview" not in prompt
+                    else:
+                        assert "Which message" in prompt and "drivers" in prompt and "passengers" in prompt
                     assert not calls and not output.exists() and not set(Inbox.hits) & {"/message", "/other", "/draft"}
                     sid, = [e["session_id"] for e in first if e["type"] == "session_info"]
                     if LATE:
@@ -484,17 +507,22 @@ async def run():
                         interact = sb.interact_by_index
                         async def replace_target(*args, **kwargs):
                             if kwargs.get("mail_state"):
-                                await sb.evaluate_js("document.querySelector('[data-message-id=message]').dataset.messageId='changed'")
+                                if SENDER:
+                                    await sb.evaluate_js("document.querySelector('[data-message-id=message] [data-sender-email]').dataset.senderEmail='changed@example.test'")
+                                else:
+                                    await sb.evaluate_js("document.querySelector('[data-message-id=message]').dataset.messageId='changed'")
                             return await interact(*args, **kwargs)
                         sb.interact_by_index = replace_target
                     elif SWAP:
                         assert ROWS
                         await sb.evaluate_js("document.querySelector('header button').ariaLabel='Account: other@example.test'")
+                    elif SENDER and STALE:
+                        await sb.evaluate_js("document.querySelector('[data-message-id=message] [data-sender-email]').dataset.senderEmail='changed@example.test'")
                     elif STALE and ROWS:
                         await sb.evaluate_js("document.querySelector('[data-message-id=other]').dataset.messageId='changed'")
                     elif STALE:
                         await sb.evaluate_js("const a=document.querySelector('a[href^=\"/other\"]'); a.href=a.href.slice(0,-1)+'2'")
-                    choice = "Open result 2 and save as " + output.name
+                    choice = ("The one from riders@example.test" if SENDER else "Open result 2") + " and save as " + output.name
                     if foreground:
                         from app.services import web_reader
                         from unittest.mock import AsyncMock
@@ -934,6 +962,9 @@ async def run():
                                    ("/draft", "browser_draft_check")]
             assert Inbox.hits.count("/message") == Inbox.hits.count("/draft") == 1
             print("PASS named subject and date resolved locally, three model requests")
+        if SENDER or DIRECT:
+            assert Inbox.hits.count("/message") == 1 and "/other" not in Inbox.hits
+            print("PASS matched only the verified sender despite duplicate subjects and misleading preview")
         if ROWS:
             assert Inbox.hits.count("/draft") == (2 if DUPLICATE else 1) and Inbox.hits.count("/message") == 1, Inbox.hits
             print("PASS delayed inbox, one message, no toolbar actions")

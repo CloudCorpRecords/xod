@@ -20,7 +20,13 @@ _EXCLUDE = re.compile(r"\b(?:expired|cancelled|canceled|superseded|unsubscribe|d
 _BOX = r"(?:my |the )?(?:inbox|mail|email|gmail)"
 _TITLE = r"""(?:the )?(?P<date>today['’]s )?(?:(?:email|message) (?:titled|called|with (?:the )?subject) )?(?P<title>"[^"\n]{1,90}"|“[^”\n]{1,90}”|[\w-]+(?: [\w-]+){0,9}?)"""
 _END = r"(?=$|[.,?!](?: |$)| (?:and |then )(?:follow|fill|click|open its|use|read|tell|summarize)\b)"
+_ADDRESS = r"[\w.%+-]{1,64}@[\w.-]{1,120}\.[a-z]{2,24}"
+_SENDER_REPLY = re.compile(
+    rf"(?:(?:please )?(?:open |use |pick )?(?:the (?:one|message|email) )?from )?({_ADDRESS})"
+    r"(?: and save (?:it )?as ([\w.-]+\.(?:csv|json)))?[.!]?", re.I)
 _NAMED = [
+    re.compile(rf"\bopen {_TITLE} from (?P<sender>{_ADDRESS}) in {_BOX}{_END}", re.I),
+    re.compile(rf"\b(?:in {_BOX},? |(?:go to|check) {_BOX} and )open {_TITLE} from (?P<sender>{_ADDRESS}){_END}", re.I),
     re.compile(rf"\bsearch {_BOX} for (?P<kind>\w+)(?:\. |,? (?:then|and) )open {_TITLE}{_END}", re.I),
     re.compile(rf"\bopen {_TITLE} (?:in|from) {_BOX}{_END}", re.I),
     re.compile(rf"\b(?:in {_BOX},? |(?:go to|check) {_BOX} and )open {_TITLE}{_END}", re.I),
@@ -48,7 +54,9 @@ def _named(goal):
         query = match.groupdict().get("kind")
         if query and (not kind or query.casefold() != kind[1].casefold()):
             return None
-        return (query or title).casefold(), title.casefold(), bool(match["date"])
+        request = (query or title).casefold(), title.casefold(), bool(match["date"])
+        sender = match.groupdict().get("sender")
+        return (*request, sender.casefold()) if sender else request
 
 
 def intent(goal):
@@ -81,7 +89,8 @@ def search(elements, request):
 
 
 def candidates(url, elements, request):
-    kind, terms, today = request
+    kind, terms, today = request[:3]
+    required = request[3] if len(request) > 3 else None
     found = []
     for el in elements:
         label = " ".join((el.get("text") or el.get("label") or "").split())
@@ -101,7 +110,14 @@ def candidates(url, elements, request):
                 or el.get("is_disabled") or el.get("is_in_viewport") is False):
             continue
         if el.get("role") == "row" and el.get("message_id") and not el.get("href"):
-            found.append((el["index"], label, ("row", el["message_id"])))
+            sender = el.get("sender") or ""
+            sender = sender.casefold() if isinstance(sender, str) and re.fullmatch(_ADDRESS, sender, re.I) else ""
+            if required and required != sender:
+                continue
+            identity = ("row", el["message_id"])
+            found.append((el["index"], label, (*identity, sender) if sender else identity))
+            continue
+        if required:
             continue
         if el.get("tag") != "a" or not el.get("href"):
             continue
@@ -135,13 +151,32 @@ def checkpoint(sb, goal, found, text, profile=None, state=None):
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()
 
 
+def _senders(found):
+    return [target[2] if isinstance(target, tuple) and len(target) == 3 else ""
+            for _, _, target in found]
+
+
+def _sender_key(address):
+    return hashlib.sha256(address.casefold().encode()).hexdigest() if address else None
+
+
+def pending(found, digest):
+    # Bind the sender to the verified ordinal without keeping raw addresses.
+    return dict(time=time.time(), count=len(found), digest=digest,
+                sender_keys=[_sender_key(address) for address in _senders(found)])
+
+
 def question(found):
     if len(found) < 2 or len(found) > 9:
         return "I couldn't narrow the results to one message. Please include a sender, date or more of the title."
     titles = [re.sub(r"[^\w ,.'’&()-]", " ", label) for _, label, _ in found]
+    senders = _senders(found)
+    if all(senders):
+        titles = [f"{title} — {address}" for title, address in zip(titles, senders)]
     if len({" ".join(t.casefold().split()) for t in titles}) != len(titles):
         return "Several matching subjects look identical. Please give me a sender or date to distinguish them."
-    return ("Which message should I open? Reply with “Open result 2” for the second one.\n\n"
+    hint = " You can also reply with the sender’s address." if all(senders) and len(set(senders)) == len(senders) else ""
+    return ("Which message should I open? Reply with “Open result 2” for the second one." + hint + "\n\n"
             + "\n".join(f"{i}. {title}" for i, title in enumerate(titles, 1)))
 
 
@@ -153,6 +188,16 @@ def reply(query, last):
         return dict(popup=True, mission=last["mission_id"], destination=remaining[1])
     if last.get("mail_results") and re.fullmatch(r"(?:number |#)?[1-9][.!]?", query.strip(), re.I):
         query = "Open result " + re.search(r"[1-9]", query)[0]
+    if last.get("mail_results"):
+        sender = _SENDER_REPLY.fullmatch(query.strip())
+        if sender:
+            keys = last["mail_results"].get("sender_keys") or []
+            key = _sender_key(sender[1])
+            if keys.count(key) != 1 or not all(keys):
+                return {}
+            query = f"Open result {keys.index(key) + 1}" + (f" and save as {sender[2]}" if sender[2] else "")
+        elif re.match(r"(?:(?:open|use|pick) )?(?:the (?:one|message|email) )?from \S+@", query.strip(), re.I):
+            return {}
     match = _REPLY.fullmatch(query.strip())
     if not match:
         return {} if re.match(r"(?:please )?(?:open|use|pick) (?:mail )?result #?\d", query.strip(), re.I) else None
@@ -192,9 +237,21 @@ _SCAN = r"""(expected, index) => {
         } else if (el.hasAttribute('download') || el.hasAttribute('ping') || el.getAttribute('role') === 'button') continue;
         const text = (subject.innerText || subject.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
         if (!text || text.length > 160) continue;
+        // A subject or preview can mention any address. Use only a visible
+        // sender control on this very row, never arbitrary text or tooltips.
+        let sender = null;
+        if (!anchor) {
+            const selector = location.hostname === 'mail.google.com'
+                ? '.yW [email]' : '[data-sender-email]';
+            const controls = [...el.querySelectorAll(selector)].filter(c =>
+                c.closest(rowSelector) === el && !subject.contains(c) && !c.contains(subject) && visible(c));
+            const addresses = new Set(controls.map(c =>
+                (c.getAttribute(location.hostname === 'mail.google.com' ? 'email' : 'data-sender-email') || '').trim().toLowerCase()));
+            if (addresses.size === 1) sender = [...addresses][0];
+        }
         targets.push(subject);
         elements.push({index:targets.length, tag:el.localName, role:anchor?'link':'row',
-            text, href:anchor?el.href:null, message_id, is_in_viewport:true});
+            text, href:anchor?el.href:null, message_id, sender, is_in_viewport:true});
     }
     const accounts = new Set();
     // Only trust explicit account controls in the header, never an address in a subject.

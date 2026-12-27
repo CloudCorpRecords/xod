@@ -63,6 +63,40 @@ class Mail(unittest.TestCase):
         for goal in ("Search mail for survey", "I forgot my invoice", "Compare all invoices in mail", "Delete that survey in mail, I forgot why"):
             self.assertIsNone(mail.intent(goal))
 
+    def test_sender_selection_and_binding(self):
+        row = dict(index=1, tag="tr", role="row", text="Night bus survey", message_id="one",
+                   sender="dispatch@example.test")
+        other = dict(row, index=2, message_id="two", sender="riders@example.test")
+        rows = [row, other]
+        found = mail.candidates(URL, rows, mail.intent(GOAL))
+        self.assertIn("riders@example.test", mail.question(found))
+        info = mail.pending(found, "digest")
+        self.assertNotIn("example.test", str(info))
+        last = dict(status="needs_input", chat_owner="chat", mission_id="abc", mail_results=info)
+        for q in ("The one from RIDERS@example.test", "riders@example.test", "Open the message from riders@example.test."):
+            self.assertEqual(mail.reply(q, last)["number"], 2)
+        self.assertEqual(mail.reply("From riders@example.test and save as answers.csv", last)["destination"], "answers.csv")
+        for q in ("From unknown@example.test", "From riders@example.test and send it"):
+            self.assertEqual(mail.reply(q, last), {})
+        sb = SimpleNamespace(current_url=URL, active_tab_id="a", claimed_tab_id="a", browser_mode="sandbox")
+        def digest(items):
+            return mail.checkpoint(sb, GOAL, items, "Signed in as pat@example.test")
+        for changed in (dict(other, sender=row["sender"]), dict(other, sender=None)):
+            new = mail.candidates(URL, [row, changed], mail.intent(GOAL))
+            self.assertNotEqual(digest(found), digest(new))
+            self.assertNotIn("Which message", mail.question(new))
+            self.assertEqual(mail.reply("dispatch@example.test", dict(last, mail_results=mail.pending(new,"d"))), {})
+        info["time"] -= 601
+        self.assertEqual(mail.reply("riders@example.test", last), {})
+
+    def test_explicit_sender(self):
+        request = mail.intent("Open the Night bus survey from riders@example.test in my inbox.")
+        self.assertEqual(request, ("night bus survey", "night bus survey", False, "riders@example.test"))
+        row = dict(index=1, tag="tr", role="row", text="Night bus survey", message_id="one")
+        for el in (row, dict(row, sender="riders@example.test.other"), link("Night bus survey", sender="riders@example.test")):
+            self.assertFalse(mail.candidates(URL, [el], request))
+        self.assertTrue(mail.candidates(URL, [dict(row, sender="Riders@example.test")], request))
+
     def test_search(self):
         box = dict(index=5, type="search", label="Search mail")
         self.assertEqual(mail.search([box], mail.intent(GOAL)), dict(action="type", index=5, text="survey", press_enter=True))

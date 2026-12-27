@@ -5972,7 +5972,7 @@ class BrowserSandboxService:
                     elif len(found) != 1:
                         question = mail_results.question(found)
                         if question.startswith("Which message") and mission_record["chat_owner"]:
-                            mission_record["mail_results"] = dict(time=time.time(), count=len(found), digest=digest)
+                            mission_record["mail_results"] = mail_results.pending(found, digest)
                             if export_fields is not None and browser_part:
                                 question += f"\n\nTo also save the draft, add “and save as {browser_part[1]}”."
                         record("ask_user", True, question)
