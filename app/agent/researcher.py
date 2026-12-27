@@ -396,6 +396,14 @@ class AgenticResearcher:
                     return
                 if resolved:
                     user_query = resolved
+                elif user_query == person_query:
+                    from app.agent import grouped_question
+                    job, notice = await asyncio.to_thread(
+                        grouped_question.discover, route_query, active_workspace_path)
+                    if notice:
+                        yield {"type": "content", "content": notice}
+                        yield {"type": "done"}
+                        return
             if not job:
                 job = worker.route(user_query, messages)
             if job:

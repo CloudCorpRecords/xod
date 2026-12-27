@@ -1774,7 +1774,12 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                         answer += " Successfully read " + ", ".join(sorted(named & read)) + "."
                     verdict = {"done": False, "needs_person": True, "missing": left}
                     break
-        for i, tc in enumerate(calls[:4]):
+        # Read-only plans can bind up to six files. Finish the planned batch
+        # before preparing a result, preserving the first verification failure.
+        batch_limit = 6 if comparison else 4
+        for i, tc in enumerate(calls[:batch_limit]):
+            if comparison and comparison.error:
+                break
             name = tc.get("function", {}).get("name", "")
             raw = tc.get("function", {}).get("arguments") or "{}"
             # AGE-109: never run a tool on silently emptied arguments
