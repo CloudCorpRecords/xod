@@ -38,6 +38,7 @@ truer number. Both feed services/model_budget.py (engine "underkeel"), so the
 RAM budget sees Underkeel like the other engines.
 """
 import asyncio
+import hashlib
 import logging
 import os
 import re
@@ -162,12 +163,41 @@ def set_user_off(off: bool) -> None:
     set_setting(OFF_KEY, "1" if off else "")
 
 
+# Optional Windows CPU distribution. The ordinary distribution has no engine
+# directory. Do not scan for arbitrary executables or infer trust from a filename.
+BUNDLED_CPU = "underkeel-0.4.3-290393d-windows-x64-cpu.exe"
+BUNDLED_CPU_SHA256 = "b6377fb0cba4c708fcd5851a2ba1a92bed7a6d3aa75ff005c5c596f880062fc2"
+
+
+def _bundled_cpu(resources: Path) -> Optional[str]:
+    folder = resources / "underkeel"
+    binary = folder / BUNDLED_CPU
+    try:
+        if (not binary.is_file() or binary.is_symlink() or folder.is_symlink()
+                or binary.resolve().parent != resources.resolve() / "underkeel"):
+            return None
+        with binary.open("rb") as stream:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(131072), b""):
+                digest.update(chunk)
+        if digest.hexdigest() == BUNDLED_CPU_SHA256:
+            return str(binary)
+        logger.warning("Ignoring bundled Underkeel CPU server: checksum mismatch")
+    except (OSError, RuntimeError):
+        logger.warning("Cannot verify bundled Underkeel CPU server")
+    return None
+
+
 def binary_path() -> Optional[str]:
     """The Underkeel program, where Xod can start it: a configured path first, then the usual places."""
     from app.services.storage import get_setting
     for cand in (get_setting("underkeel_path", ""), os.environ.get("XOD_UNDERKEEL_PATH", "")):
         if cand and Path(cand).is_file():
             return cand
+    if os.name == "nt" and os.environ.get("XOD_PACKAGED") == "1":
+        bundled = _bundled_cpu(Path(__file__).resolve().parents[3])
+        if bundled:
+            return bundled
     home = Path.home()
     name = "underkeel.exe" if os.name == "nt" else "underkeel"
     for cand in (home / "underkeel-main" / "target" / "release" / name,
@@ -194,6 +224,8 @@ def launch_options(server_binary: Optional[str] = None) -> Dict[str, Any]:
     options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
     folder = models_folder()
     overrides = {}
+    if server_binary and Path(server_binary).name == BUNDLED_CPU:
+        overrides["UNDERKEEL_CPU"] = "1"
     if folder:
         overrides["UNDERKEEL_MODELS"] = folder
     # On Windows the 0.4.2 CUDA server can exit during batched prompt prefill.
