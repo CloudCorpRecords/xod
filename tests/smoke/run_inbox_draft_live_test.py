@@ -107,6 +107,8 @@ class Inbox(BaseHTTPRequestHandler):
             if EXPENSES:
                 body += (f'<p>Fare ${FARE}.50 + Fee $8.25 - Credit $4.00</p>'
                          '<label>Net total <input required id="total" type="text"></label>')
+            if "--optional-total" in sys.argv:
+                body = body.replace('required id="total"', 'id="total"')
             body += '<button>Submit survey</button></form>'
         elif u.path == "/message":
             body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
@@ -233,12 +235,26 @@ async def run():
     repair = []
     selections = []
     batch_calls = []
+    notes = []
+    if "--note-failure" in sys.argv:
+        def fail_note(site, tips):
+            notes.extend(tips)
+            raise OSError("Injected local site-note error")
+        bs.save_site_tips = fail_note
     check_batch = "--batch" in sys.argv
     if check_batch and not LIVE:
-        llm.llm_service.get_endpoint_info = lambda: {"provider":"underkeel","model":"llama3.2:1b"}
+        llm.llm_service.get_endpoint_info = lambda: ({"provider":"fireworks","model":"fixture"}
+            if "--cloud-batch" in sys.argv else {"provider":"underkeel","model":"llama3.2:1b"})
+    draft_tasks = []
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
+        if check_batch and sb.current_url.endswith("/draft"):
+            draft_tasks.append(kwargs.get("task"))
+            if kwargs.get("task") == "browser_draft_check":
+                assert (await sb.evaluate_js("[document.querySelector('#ref').value, document.querySelector('#total').value]"))["result"] == [CODE, TOTAL]
+                if "--review-unavailable" in sys.argv:
+                    raise ConnectionError("injected review outage")
         if check_batch and kwargs.get("task") == "browser_step":
             if sb.current_url.endswith("/draft"):
                 batch_calls.append("1. Fill " in str(messages) and " and Fill " in str(messages) and "2. Fill " not in str(messages))
@@ -535,7 +551,7 @@ async def run():
                     if foreground:
                         assert 1 not in requests, requests
                         if check_batch:
-                            assert requests == [2, 2, 4], requests
+                            assert (requests == [2, 2, 4] if LOCAL else len(requests) == 3), requests
                         print("PASS foreground model requests without router prefill", requests)
                 else:
                     assert Inbox.hits.count("/draft") == 1 and sb.active_tab_id not in extra_tabs
@@ -549,6 +565,15 @@ async def run():
                     expected = [CODE, "123"] if "--edit-batch" in sys.argv else ["", ""]
                     assert (await sb.evaluate_js("[document.querySelector('#ref').value, document.querySelector('#total').value]"))["result"] == expected
                     print("PASS stopped batch and preserved live fields")
+                    return
+                expected_reviews = 2 if REVIEW else 1
+                assert draft_tasks == ["browser_step"] + ["browser_draft_check"] * expected_reviews, draft_tasks
+                if "--review-edit" in sys.argv or "--review-unavailable" in sys.argv:
+                    assert outcome == "needs_input" and not output.exists() and not calls and sb.claimed_tab_id is None
+                    assert not any(p.startswith("/sent") for p in Inbox.hits)
+                    expected = "LATEEDIT" if "--review-edit" in sys.argv else CODE
+                    assert (await sb.evaluate_js("[document.querySelector('#ref').value, document.querySelector('#total').value]"))["result"] == [expected, TOTAL]
+                    print("PASS failed final check stopped without replanning, replay, submission or export")
                     return
                 assert rec.get("batched_fields") == 2, rec.get("final_answer")
                 print("PASS one model decision for two verified draft entries")
@@ -621,6 +646,10 @@ async def run():
                 assert repair == ["invalid", "menu"]
                 print("PASS one malformed action followed by a grounded menu")
             print("PASS verified export outcome", outcome, output.name)
+            if "--note-failure" in sys.argv:
+                assert len(notes) == 1 and "new tab" in notes[0] and CODE not in notes[0] and TOTAL not in notes[0]
+                assert outcome == "completed"
+                print("PASS unavailable site notes did not block verified export")
             if OUTAGE:
                 assert cloud_calls and failures == [sb.active_tab_id]*3 and local_calls == [sb.active_tab_id]*(1 if REVIEW else 2)
                 assert settings.llm_provider == "fireworks" and rec["draft_backup"] == model

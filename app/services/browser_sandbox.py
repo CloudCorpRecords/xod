@@ -5455,16 +5455,24 @@ class BrowserSandboxService:
             mission_record["elapsed_sec"] = round(time.time() - start_time, 2)
             mission_record["latest_screenshot_uri"] = self.latest_screenshot_uri
             self.latest_mission = mission_record
-            # Avoid holding the browser queue for a second full transcript
-            # inference on small local models. Store only observed behavior.
+            # Never send private form history through optional site-tip inference.
+            # A local note about an observed popup must not delay or fail an export.
             if status == "completed" and receipt:
                 browser_draft.forget(receipt["tab"])
             if draft_turn or recovery.endpoint or mission_record.get("mail_results"):
                 return mission_record
-            if compact_local and status == "completed":
+            if status != "completed":
+                return mission_record
+            if (compact_local or export_fields is not None
+                    or re.search(r"\b(?:draft|inbox|email|gmail|mail)\b", goal, re.I)
+                    or any(s.get("action") in ("type", "log_in", "create_password", "upload", "upload_resume")
+                           for s in mission_record["steps"])):
                 for source in popup_sites:
-                    save_site_tips(source, ["Some links here opened a new tab. Check the active tab after clicking."])
-            elif not compact_local:
+                    try:
+                        save_site_tips(source, ["Some links here opened a new tab. Check the active tab after clicking."])
+                    except Exception as exc:
+                        logger.debug("Could not save popup note (%s)", type(exc).__name__)
+            else:
                 await self._learn_site_tips(goal, history, sites_seen, status)
             return mission_record
 
@@ -5955,7 +5963,8 @@ class BrowserSandboxService:
                         or self._mission_steers or mission_record["steers"]):
                     return await finish("needs_input", batch_stop)
                 plan = batch.pending[0].copy()
-            elif (compact_local and choices and len(choices[1]) > 1 and not draft_turn and not recovery.endpoint
+            elif ((compact_local or mail_form) and choices and len(choices[1]) > 1
+                  and not draft_turn and not recovery.endpoint
                   and not queued and not done_gated and not mission_record["steers"] and not self.pending_submit):
                 proposal = browser_draft.DraftBatch.propose(
                     self, goal, elements, await self._page_text_snapshot(), choices[1])
@@ -6552,6 +6561,7 @@ class BrowserSandboxService:
                 if recovered_step:
                     _audited["recovered"] = True
 
+            completed_batch = None
             if batch:
                 if not ok or landing_kind != "read-back":
                     return await finish("needs_input", batch_stop)
@@ -6560,7 +6570,7 @@ class BrowserSandboxService:
                     if not await batch.valid(self, goal):
                         return await finish("needs_input", batch_stop)
                     mission_record["batched_fields"] = len(batch.written)
-                    batch = None
+                    completed_batch, batch = batch, None
 
             # Tell the model what its action actually did, so it doesn't repeat things that worked.
             if action == "extract":
@@ -6573,7 +6583,7 @@ class BrowserSandboxService:
                     held = await self._field_state(index)
                     if held:
                         effect = held if effect == "no visible change" else f"{held}; {effect}"
-                        if (action == "type" and not allow_submit and not queued and not done_gated
+                        if (action == "type" and not batch and not allow_submit and not queued and not done_gated
                                 and not _looks_like_search_box(element) and not _is_password_field(element)
                                 and landing_kind == "read-back" and not plan.get("press_enter")
                                 and re.search(r"\bdraft\b|\bsubmit(?:ting)?\b|\bstop before sending\b", goal, re.I)
@@ -6628,8 +6638,13 @@ class BrowserSandboxService:
                                 elif (draft_turn or recovery.endpoint) and not await browser_draft.validate(
                                         self, mission_record["goal"], receipt, filled=(index, str(plan.get("text") or ""))):
                                     return await finish("needs_input", draft_stop)
+                                if completed_batch and (not await completed_batch.valid(self, goal)
+                                                        or self._mission_steers or self.pending_submit):
+                                    return await finish("needs_input", batch_stop)
                                 record("finish", True, "Verified the requested draft and left it open.")
                                 return await finish("completed", summary)
+                if completed_batch:
+                    return await finish("needs_input", "I couldn't confirm the final draft. I left it open without submitting.")
                 if effect == "no visible change" and action in ("click", "press_key"):
                     blocked = await self._invalid_form_fields()
                     if blocked:
