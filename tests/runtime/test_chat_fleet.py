@@ -73,6 +73,36 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
         answer = "".join(e["content"] for e in events if e["type"] == "content")
         self.assertEqual(answer.split(worker.MARK)[0].strip(), "501")
 
+    async def test_wrong_row_is_hidden_even_on_final_retry(self):
+        workspace = profile / "wrong-row"
+        workspace.mkdir(exist_ok=True)
+        (workspace / "cases.csv").write_text("case,type,state,desk\nA,urgent,open,1\nB,urgent,closed,2\nC,normal,open,3")
+        (workspace / "agents.csv").write_text("desk,agent\n1,Bea\n2,Xi\n3,Kofi")
+        team.save(enabled=True, same_model_workers=True, max_parallel=2)
+        run_mode.desktop_state(True)
+        self.addCleanup(run_mode.desktop_state, False)
+        ready = dict(os="fixture", shell="fixture", home=str(profile), languages=[], online=False,
+                     free_gb=100, admin=False, notes=[], blockers=[])
+        ready["package managers"] = []
+
+        async def bad_answer(**kwargs):
+            yield dict(type="deliberation_complete", content="A, Xi")
+
+        query = ("Have two workers read cases.csv and agents.csv in parallel. "
+                 "Which urgent case is open? Give only the case ID and agent. Read only.")
+        with (patch.object(settings, "fixed_inference", True), patch.object(settings, "inference_paused", False),
+              patch.object(worker, "MAX_CHECKS", 1), patch.object(worker, "readiness", AsyncMock(return_value=ready)),
+              patch.object(llm_service, "deliberate_stream", bad_answer),
+              patch.object(llm_service, "chat_completion", AsyncMock(return_value={"content": '{"done":false}'}))):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
+                                                               "active_workspace_path": str(workspace)})
+        events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+        answer = "".join(e["content"] for e in events if e["type"] == "content")
+        self.assertIn("does not match the single source row", answer)
+        self.assertNotIn("A, Xi", answer)
+        self.assertNotIn("A, Bea", answer)
+
     async def test_persistent_lock_does_not_replay_batch_or_invent_answer(self):
         workspace = profile / "busy"
         workspace.mkdir(exist_ok=True)
