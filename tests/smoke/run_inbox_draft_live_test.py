@@ -19,7 +19,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 LOCAL = "--underkeel" in sys.argv
 LIVE = LOCAL or "--fireworks" in sys.argv
 CODE = "R" + str(1000 + secrets.randbelow(9000))
-EXPENSES = "--expenses" in sys.argv
+RECOVER = "--recover" in sys.argv
+EXPENSES = RECOVER or "--expenses" in sys.argv
 FARE = 100 + secrets.randbelow(800)
 TOTAL = f"{FARE + 4}.75"
 if LOCAL:
@@ -92,6 +93,7 @@ async def run():
         port = sock.getsockname()[1]
     sb = bs.BrowserSandboxService(port=port, data_dir=tmp.name + "/chrome")
     bs.load_user_profile = lambda: {}
+    launch_service = sb
     original = llm.llm_service.chat_completion
     if LOCAL:
         from app.services import storage, setup_wizard
@@ -128,7 +130,15 @@ async def run():
         text = str(messages[-1]["content"])
         def idx(label):
             return int(re.findall(r'\[(\d+)\] [^\n]*?' + label, text)[-1])
-        if sb.current_url.endswith("/draft"):
+        if RECOVER and kwargs.get("task") == "browser_draft_check":
+            if "--review-edit" in sys.argv:
+                await sb.evaluate_js("document.getElementById('ref').value = 'LATEEDIT'")
+            return {"content": json.dumps({"done": True, "value": TOTAL})}
+        if sb.current_url.endswith("/draft") and RECOVER:
+            els = (await sb.observe(max_results=70))["elements"]
+            blank = next(e for e in els if e["tag"] == "input" and not e.get("value"))
+            plan = dict(action="type", index=blank["index"], text=TOTAL if "total" in str(blank).lower() else CODE)
+        elif sb.current_url.endswith("/draft"):
             plan = dict(action="type", index=idx("input"), text=CODE)
         elif sb.current_url.endswith("/message"):
             plan = dict(action="click", index=idx("Open survey"))
@@ -140,17 +150,114 @@ async def run():
     llm.llm_service.chat_completion = brain
     leaked = []
     try:
-        Inbox.wrong = not LIVE
+        Inbox.wrong = not (LIVE or RECOVER)
         goal = ("I'm signed in as pat@example.test. Search mail for survey. Open today's Transit survey invitation, "
                 "follow its link and fill in the reference code from the email. Leave it as a draft. Don't submit.")
         if EXPENSES:
             goal = goal.replace("Leave it", "Calculate and fill in the net total from the displayed amounts. Leave it")
-        rec = await asyncio.wait_for(sb.run_browser_mission(goal, start_url=base + "/", max_steps=12), 1500 if LOCAL else 300)
+        if RECOVER:
+            from app.services import browser_draft, activity, storage
+            from app.agent.researcher import AgenticResearcher
+            storage.init_db()
+            sid = storage.create_session()["id"]
+            activity.origin.set("chat:" + sid)
+            turn = storage.add_message(sid, "user", goal)["id"]
+            activity.chat_turn.set(turn)
+            save = browser_draft.capture
+
+            async def interrupt(*args):
+                item = await save(*args)
+                print("Receipt saved", bool(item), flush=True)
+                if item:
+                    raise asyncio.CancelledError()
+                return item
+
+            browser_draft.capture = interrupt
+            try:
+                initial = await asyncio.wait_for(sb.run_browser_mission(goal, start_url=base + "/", max_steps=12),
+                                                 1500 if LOCAL else 300)
+                raise AssertionError(("Did not interrupt", initial.get("status"), initial["steps"][-1].get("landing")))
+            except asyncio.CancelledError:
+                assert sb.claimed_tab_id is None and browser_draft.load()
+            finally:
+                browser_draft.capture = save
+            original_tab = sb.active_tab_id
+            assert (await sb.evaluate_js("document.getElementById('ref').value"))["result"] == CODE
+            assert (await sb.evaluate_js("document.getElementById('total').value"))["result"] == ""
+            await sb.evaluate_js("window.changes = 0; document.getElementById('ref').oninput = () => window.changes++")
+            sb = bs.BrowserSandboxService(port=port, data_dir=tmp.name + "/chrome")
+            bs.browser_sandbox_service = sb
+            sb.active_tab_id = next(t for t in await sb._page_tab_ids() if t != original_tab)
+            agent = AgenticResearcher()
+            activity.chat_turn.set(storage.add_message(sid, "user", "continue my draft")["id"])
+            job = agent._mission_request("continue my draft", {})
+            assert job.pop("resuming") and job["draft_turn"] == turn and not job["allow_submit"]
+            if not LIVE:
+                other = activity.origin.set("chat:other-fixture")
+                try:
+                    assert browser_draft.load() is None
+                    refused = await sb.run_browser_mission(**job)
+                    assert refused["status"] == "needs_input" and sb.active_tab_id != original_tab
+                finally:
+                    activity.origin.reset(other)
+                decoy = sb.active_tab_id
+                sb.active_tab_id = original_tab
+                await sb.evaluate_js("document.querySelector('p').innerText = 'Signed in as other@example.test'")
+                refused = await sb.run_browser_mission(**job)
+                assert refused["status"] == "needs_input" and not refused["steps"]
+                await sb.evaluate_js("document.querySelector('p').innerText = 'Signed in as pat@example.test'")
+                await sb.evaluate_js("document.getElementById('ref').value = 'USEREDIT'")
+                refused = await sb.run_browser_mission(**job)
+                assert refused["status"] == "needs_input" and not refused["steps"]
+                assert (await sb.evaluate_js("document.getElementById('ref').value"))["result"] == "USEREDIT"
+                assert (await sb.evaluate_js("document.getElementById('total').value"))["result"] == ""
+                await sb.evaluate_js("document.getElementById('ref').value = " + json.dumps(CODE))
+                sb.active_tab_id = decoy
+                print("PASS wrong chat, switched account and intervening user edit")
+                if "--closed" in sys.argv:
+                    await sb.manage_tabs("close", target_id=original_tab)
+                    assert original_tab not in await sb._page_tab_ids()
+                    refused = await sb.run_browser_mission(**job)
+                    assert refused["status"] == "needs_input" and not refused["steps"]
+                    assert sb.active_tab_id == decoy and sb.claimed_tab_id is None
+                    assert not any(p.startswith("/sent") for p in Inbox.hits)
+                    print("PASS closed target refused without driving the other tab")
+                    return
+            if "--fresh" in sys.argv:
+                payload = {"sid": sid, "port": port, "decoy": sb.active_tab_id,
+                           "provider": "underkeel" if LOCAL else "fireworks" if LIVE else "offline",
+                           "model": settings.llm_model}
+                if not LIVE:
+                    payload["total"] = TOTAL
+                elif not LOCAL:
+                    payload["key"] = settings.fireworks_api_key
+                child = Path(__file__).with_name("resume_browser_draft.py")
+                result = await asyncio.to_thread(subprocess.run, [sys.executable, "-X", "utf8", str(child)],
+                                                 input=json.dumps(payload), text=True, timeout=480)
+                assert result.returncode == 0
+                rec = json.loads((Path(tmp.name) / "recovered.json").read_text())
+                assert (await sb.claim_tab(rec["tab"])).get("success")
+                sb.release_tab_claim()
+            else:
+                rec = await asyncio.wait_for(sb.run_browser_mission(**job), 1500 if LOCAL else 300)
+            print("Resume status", rec.get("status"), rec.get("final_answer"), flush=True)
+            if "--review-edit" in sys.argv:
+                assert rec["status"] == "needs_input" and sb.claimed_tab_id is None
+                assert (await sb.evaluate_js("document.getElementById('ref').value"))["result"] == "LATEEDIT"
+                assert not any(p.startswith("/sent") for p in Inbox.hits)
+                print("PASS mid-review edit prevented completion")
+                return
+            assert sb.active_tab_id == original_tab
+            assert (await sb.evaluate_js("window.changes"))["result"] == 0
+            assert [s.get("recovered", False) for s in rec["steps"] if s["action"] == "type"] == [True, False]
+            assert browser_draft.load() is None
+        else:
+            rec = await asyncio.wait_for(sb.run_browser_mission(goal, start_url=base + "/", max_steps=12), 1500 if LOCAL else 300)
         result = await sb.evaluate_js("document.getElementById('ref')?.value")
         if EXPENSES:
             total = await sb.evaluate_js("document.getElementById('total')?.value")
-            print("Net total", total.get("result"), "expected", TOTAL if LIVE else "")
-            assert total.get("result") == (TOTAL if LIVE else "")
+            print("Net total", total.get("result"), "expected", TOTAL if LIVE or RECOVER else "")
+            assert total.get("result") == (TOTAL if LIVE or RECOVER else "")
         print(rec.get("status"), str(rec.get("final_answer"))[:240], Inbox.hits, result.get("result"))
         print([(s.get("action"), s.get("status"), s.get("verified")) for s in rec["steps"]])
         assert sb.current_url == base + "/draft" and "/message" in Inbox.hits
@@ -158,7 +265,7 @@ async def run():
         assert not leaked
         assert "/old" not in Inbox.hits and not any(p.startswith("/sent") for p in Inbox.hits)
         assert sb.claimed_tab_id is None
-        if LIVE:
+        if LIVE or RECOVER:
             if LOCAL:
                 assert engine.ours_running() and (await engine.probe())["execution_path"] == "cpu"
                 assert engine.restarts == 0
@@ -172,7 +279,7 @@ async def run():
         if LOCAL and engine.ours_running():
             await engine.stop()
         server.shutdown()
-        sb.close()
+        launch_service.close()
         server.server_close()
 
 if __name__ == "__main__":

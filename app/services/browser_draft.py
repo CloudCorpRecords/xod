@@ -1,0 +1,144 @@
+"""Short-lived receipts for interrupted, explicitly unsubmitted browser drafts.
+
+Only store a tab identifier, chat message reference and fingerprints. Recover
+values from the live page, never from a stored copy of the form.
+"""
+from contextlib import closing
+import hashlib
+import json
+import re
+import time
+from urllib.parse import urlsplit
+
+from app.services import activity, storage, surface_policy
+
+COMMAND = re.compile(r"(?:(?:please )?(?:continue|resume|finish) (?:my |the |that )?(?:browser )?draft)[.!]?", re.I)
+TTL = 1800
+
+
+def owner():
+    value = activity.origin.get()
+    return value[5:] if value.startswith("chat:") else ""
+
+
+def load():
+    session = owner()
+    if not session:
+        return None
+    try:
+        with closing(storage.get_db_connection()) as db:
+            row = db.execute("SELECT receipt FROM browser_draft WHERE session=?", (session,)).fetchone()
+        item = json.loads(row[0]) if row else None
+        if not item or not 0 <= time.time() - item["ts"] <= TTL:
+            return None
+        message = storage.get_message(item["turn"])
+        if not message or message["session_id"] != session or message["role"] != "user":
+            return None
+        return {**item, "goal": message["content"]}
+    except Exception:
+        return None
+
+
+def forget(tab=None):
+    if not owner():
+        return
+    try:
+        with closing(storage.get_db_connection()) as db, db:
+            db.execute("DELETE FROM browser_draft WHERE session=? AND (? IS NULL OR tab=?)",
+                       (owner(), tab, tab))
+    except Exception:
+        pass
+
+
+def fingerprint(sb, goal, elements, text, targets):
+    """Demand the same positive identity, URL, labels, controls and visible text."""
+    identity = surface_policy.extract_signed_in_identity(text)
+    expected = surface_policy.expected_account_for(sb.current_url, {}, goal)
+    if (not identity or not expected or identity.casefold() != expected.casefold()
+            or not sb.active_tab_id
+            or sb.claimed_tab_id != sb.active_tab_id or not elements or len(elements) > 16
+            or urlsplit(sb.current_url).scheme not in ("https", "http")):
+        return None
+    controls, completed, empty = [], [], []
+    labels, indices = set(), set()
+    for element in elements:
+        tag = element.get("tag")
+        controls.append([element.get(k) for k in ("index", "tag", "type", "role", "label", "text",
+                                                   "href", "value", "is_disabled")])
+        if tag in ("a", "button"):
+            continue
+        label = element.get("label") or element.get("text") or ""
+        idx = element.get("index")
+        if (tag != "input" or element.get("type") not in (None, "", "text", "number")
+                or not isinstance(idx, int) or not re.fullmatch(r"[\w -]{2,50}", label)
+                or not re.search(r"\b" + re.escape(label) + r"\b", goal, re.I)
+                or re.search(r"password|passcode|login|security|verification|otp|card|secret", label, re.I)):
+            return None
+        if label.casefold() in labels or idx in indices:
+            return None
+        labels.add(label.casefold())
+        indices.add(idx)
+        value = element.get("value")
+        if value:
+            if idx not in targets or not re.fullmatch(r"[\w.-]{1,60}", value):
+                return None
+            completed.append({"action": "type", "target": idx, "verified": "read-back", "status": "success",
+                              "url": sb.current_url, "landing": f'field read back: "{label}" now = "{value}"',
+                              "reasoning": f"Rechecked the existing {label} field without retyping it.",
+                              "recovered": True, "step_num": len(completed) + 1})
+        else:
+            empty.append(idx)
+    if not empty or not completed or sorted(targets) != sorted(s["target"] for s in completed):
+        return None
+    data = [sb.browser_mode, sb.active_tab_id, sb.current_url, text, controls, goal]
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest(), completed, empty
+
+
+async def capture(sb, goal, steps, turn):
+    if (not owner() or not turn or not re.search(r"\bdraft\b", goal, re.I)
+            or not re.search(r"\b(?:do not|don['’]t|never) submit\b|\bwithout submitting\b", goal, re.I)):
+        return None
+    try:
+        message = storage.get_message(turn)
+        if not message or message["session_id"] != owner() or message["role"] != "user" or message["content"] != goal:
+            return None
+        writes = {s["target"]: s for s in steps if s.get("url") == sb.current_url
+                  and s.get("action") == "type" and s.get("verified") == "read-back" and s.get("status") == "success"}
+        fresh = await sb.observe(max_results=70)
+        snap = fingerprint(sb, goal, fresh.get("elements") or [], await sb._page_text_snapshot(), list(writes))
+        if not snap or any(writes[s["target"]].get("landing") != s["landing"] for s in snap[1]):
+            return None
+        receipt = {"tab": sb.active_tab_id, "mode": sb.browser_mode, "turn": turn, "ts": time.time(),
+                   "targets": list(writes), "digest": snap[0]}
+        with closing(storage.get_db_connection()) as db, db:
+            db.execute("CREATE TABLE IF NOT EXISTS browser_draft(session TEXT PRIMARY KEY,tab TEXT,receipt TEXT)")
+            db.execute("INSERT OR REPLACE INTO browser_draft VALUES(?,?,?)",
+                       (owner(), sb.active_tab_id, json.dumps(receipt)))
+            db.execute("DELETE FROM browser_draft WHERE session NOT IN "
+                       "(SELECT session FROM browser_draft ORDER BY rowid DESC LIMIT 50)")
+        return receipt
+    except Exception:
+        return None
+
+
+async def validate(sb, goal, receipt, filled=None):
+    try:
+        if (not receipt or receipt["tab"] != sb.active_tab_id or receipt["mode"] != sb.browser_mode
+                or not 0 <= time.time() - receipt["ts"] <= TTL):
+            return None
+        fresh = await sb.observe(max_results=70)
+        elements = fresh.get("elements") or []
+        if filled:
+            idx, value = filled
+            matches = [e for e in elements if e.get("index") == idx]
+            if (len(matches) != 1 or idx in receipt["targets"] or not value
+                    or matches[0].get("value") != value):
+                return None
+            # Compare all other fields, labels and account against the pre-write snapshot.
+            elements = [dict(e, value="") if e.get("index") == idx else e for e in elements]
+        snap = fingerprint(sb, goal, elements, await sb._page_text_snapshot(), receipt["targets"])
+        if snap and snap[0] == receipt["digest"]:
+            return snap
+    except Exception:
+        pass
+    return None

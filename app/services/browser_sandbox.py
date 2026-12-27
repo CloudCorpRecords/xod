@@ -5207,13 +5207,14 @@ class BrowserSandboxService:
         start_url: Optional[str] = None,
         max_steps: int = MISSION_DEFAULT_STEPS,
         allow_submit: bool = False,
+        draft_turn: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
             self._mission_lock = asyncio.Lock()
         async with self._mission_lock:
             try:
-                return await self._run_browser_mission_unlocked(goal, start_url, max_steps, allow_submit)
+                return await self._run_browser_mission_unlocked(goal, start_url, max_steps, allow_submit, **({"draft_turn": draft_turn} if draft_turn else {}))
             finally:
                 # finish() releases the mission's tab claim (AGE-100) on every
                 # normal exit; this covers an exception escaping the loop.
@@ -5234,6 +5235,7 @@ class BrowserSandboxService:
         start_url: Optional[str] = None,
         max_steps: int = MISSION_DEFAULT_STEPS,
         allow_submit: bool = False,
+        draft_turn: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5268,14 +5270,20 @@ class BrowserSandboxService:
             "final_answer": None,
         }
         # Resuming a paused task keeps what it already found.
-        prev = self.latest_mission or {}
+        from app.services import browser_draft, activity
+        receipt = browser_draft.load() if draft_turn else None
+        draft_stop = ("I couldn't verify the original tab, signed-in account and draft contents. "
+                      "I stopped without changing any more fields.")
+        prev = {} if draft_turn else (self.latest_mission or {})
         resume_here = (start_url or "").strip().lower() in ("current", "__current__")
         history: List[str] = []
-        if resume_here and prev.get("goal", "").split("\n")[0] == goal.split("\n")[0]:
+        if resume_here and prev.get("chat_owner") == browser_draft.owner() and prev.get("goal", "").split("\n")[0] == goal.split("\n")[0]:
             mission_record["notes"] = list(prev.get("notes", []))
             mission_record["plan"] = list(prev.get("plan", []))
             # What it already did on this page (typed the message, filled the form), so it doesn't redo it.
             history.extend(f"(before the pause) {h}" for h in (prev.get("log") or [])[-10:])
+        mission_record["chat_owner"] = browser_draft.owner()
+        mission_record["draft_recovery"] = bool(draft_turn)
         mission_record["log"] = history
         self.latest_mission = mission_record
         profile = load_user_profile()
@@ -5394,6 +5402,10 @@ class BrowserSandboxService:
             self.latest_mission = mission_record
             # Avoid holding the browser queue for a second full transcript
             # inference on small local models. Store only observed behavior.
+            if status == "completed" and receipt:
+                browser_draft.forget(receipt["tab"])
+            if draft_turn:
+                return mission_record
             if compact_local and status == "completed":
                 for source in popup_sites:
                     save_site_tips(source, ["Some links here opened a new tab. Check the active tab after clicking."])
@@ -5434,6 +5446,25 @@ class BrowserSandboxService:
         # in the sandbox browser) stops the mission here with a precise
         # report, before anything is navigated or typed.
         from app.services import surface_policy as _sp
+        if draft_turn:
+            if (not resume_here or allow_submit or not receipt or receipt["turn"] != draft_turn
+                    or receipt["goal"] != goal or receipt["mode"] != self.browser_mode
+                    or self.claimed_tab_id or self.pending_submit):
+                return await finish("needs_input", draft_stop)
+            self._mission_claim_id = mission_record["mission_id"]
+            try:
+                if await asyncio.to_thread(self._probe_devtools, 2.5) != "ready":
+                    return await finish("needs_input", draft_stop)
+                pinned = await self.claim_tab(receipt["tab"], owner=f"mission:{self._mission_claim_id}")
+                restored = await browser_draft.validate(self, goal, receipt) if pinned.get("success") else None
+            except Exception:
+                restored = None
+            if not restored:
+                return await finish("needs_input", draft_stop)
+            mission_record["steps"] = restored[1]
+            history.extend("Already verified: " + s["landing"] for s in restored[1])
+        elif not resume_here:
+            browser_draft.forget()
         _policy_target = self.current_url if resume_here else (start_url or _guess_start_url(goal))
         if not resume_here and not _policy_target:
             return await finish("needs_input", "Which signed-in mailbox should I use? I haven't searched the public web.")
@@ -5469,7 +5500,7 @@ class BrowserSandboxService:
         # mission: it continues unpinned, as missions did before AGE-100.
         self._mission_claim_id = mission_record["mission_id"]
         try:
-            claim_res = await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
+            claim_res = pinned if draft_turn else await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
         except Exception as e:
             claim_res = {"success": False, "error": f"{type(e).__name__}: {e}"}
         mission_record["claim"] = claim_res
@@ -5530,7 +5561,10 @@ class BrowserSandboxService:
             # Keep the tab claim honest (AGE-100): a browser restart or the
             # claimed tab closing behind the mission clears or stales the claim;
             # re-pin to the tab the mission is actually on before acting.
-            if mission_claimed and self.claimed_tab_id is None:
+            if draft_turn:
+                if not await browser_draft.validate(self, goal, receipt):
+                    return await finish("needs_input", draft_stop)
+            elif mission_claimed and self.claimed_tab_id is None:
                 try:
                     re_claim = await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
                 except Exception:
@@ -5857,6 +5891,9 @@ class BrowserSandboxService:
                     history.append("The page changed while choosing an action. Nothing was clicked or typed.")
                     continue
 
+            if draft_turn and (action != "type" or plan.get("press_enter") or plan.get("then")):
+                return await finish("needs_input", "I can only resume filling verified blank fields. Nothing was submitted.")
+
             if action == "finish":
                 dataset_recorder.label(step_example, 1, "finished the goal")
                 record("finish", True, reasoning or "Goal reached.")
@@ -5947,6 +5984,7 @@ class BrowserSandboxService:
                 history.append(f"NOTE: the site rejected the form, so retrying \"{label}\" once.")
             elif gated:
                 self.pending_submit = {
+                    "chat_owner": browser_draft.owner(),
                     "goal": goal.split("\nThe user approved")[0], "url": self.current_url, "title": self.current_title,
                     "index": index, "label": label, "created_at": time.time(),
                 }
@@ -6043,6 +6081,10 @@ class BrowserSandboxService:
                                 f"nothing. Sign in on the already-signed-in browser surface, or tell me another route.")
                         record("ask_user", True, _msg, index, status="waiting")
                         return await finish("needs_input", _msg)
+            if draft_turn:
+                verified = await browser_draft.validate(self, goal, receipt)
+                if not verified or index not in verified[2]:
+                    return await finish("needs_input", draft_stop)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
                 if action == "click":
@@ -6196,6 +6238,13 @@ class BrowserSandboxService:
                 _audited = mission_record["steps"][-1]
                 _audited["verified"] = landing_kind
                 _audited["landing"] = landing_detail
+                if (action == "type" and ok and landing_kind == "read-back" and not plan.get("press_enter")
+                        and not allow_submit and not _looks_like_search_box(element)
+                        and not _is_password_field(element) and re.search(r"\bdraft\b", goal, re.I)):
+                    saved = await browser_draft.capture(self, goal, mission_record["steps"],
+                                                        draft_turn or activity.chat_turn.get())
+                    if saved:
+                        receipt = saved
                 if recovered_step:
                     _audited["recovered"] = True
 
@@ -6237,6 +6286,9 @@ class BrowserSandboxService:
                                                                   str(plan.get("text") or ""), llm_service.chat_completion)
                             if (summary and draft_tab and draft_tab == self.active_tab_id
                                     and self.current_url == url_before and held == await self._field_state(index)):
+                                if draft_turn and not await browser_draft.validate(
+                                        self, goal, receipt, filled=(index, str(plan.get("text") or ""))):
+                                    return await finish("needs_input", draft_stop)
                                 record("finish", True, "Verified the requested draft and left it open.")
                                 return await finish("completed", summary)
                 if effect == "no visible change" and action in ("click", "press_key"):

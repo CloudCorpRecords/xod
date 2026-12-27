@@ -2731,7 +2731,16 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         query = (user_query or "").strip()
 
+        from app.services import browser_draft
+        if browser_draft.COMMAND.fullmatch(query):
+            saved = browser_draft.load() or {}
+            if saved or "browser" in query.lower():
+                return {"goal": saved.get("goal", query), "draft_turn": saved.get("turn") or "missing",
+                        "start_url": "current", "allow_submit": False, "max_steps": 12, "resuming": True}
+            return None
         pending = sandbox.pending_submit
+        if pending and pending.get("chat_owner", "") != browser_draft.owner():
+            pending = None
         if pending and time.time() - pending.get("created_at", 0) > 3600:
             sandbox.pending_submit = pending = None
         if pending and self._CONFIRM_RE.search(query) and len(query) < 120:
@@ -2746,6 +2755,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             }
 
         last = sandbox.latest_mission or {}
+        if last.get("chat_owner", "") != browser_draft.owner() or last.get("draft_recovery"):
+            last = {}
         if last.get("status") in ("blocked", "incomplete", "needs_input", "needs_confirmation", "failed") and self._CONTINUE_RE.search(query) and len(query) < 300:
             return {
                 "goal": f"{last.get('goal')}\nUser's latest message: {query}",
@@ -2836,7 +2847,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
 
     async def _stream_browser_mission(
         self, goal: str, start_url: Optional[str], allow_submit: bool, max_steps: int, resuming: bool,
-        messages: Optional[List[Dict[str, Any]]] = None
+        messages: Optional[List[Dict[str, Any]]] = None, draft_turn: Optional[str] = None
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
@@ -2911,7 +2922,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if not resuming or allow_submit:
             sandbox.pending_submit = None
         task = asyncio.create_task(sandbox.run_browser_mission(
-            goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit
+            goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
+            **({"draft_turn": draft_turn} if draft_turn else {})
         ))
         mission_id = None
         seen = 0

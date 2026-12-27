@@ -1,0 +1,73 @@
+"""Fresh chat backend for the isolated inbox recovery test. Chrome stays open."""
+import asyncio
+import json
+import logging
+import os
+from pathlib import Path
+import sys
+
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+
+async def main():
+    payload = json.load(sys.stdin)
+    from app.services import browser_sandbox as bs, llm, storage, run_mode
+    from app.config import settings
+    from app import main as app_main
+
+    root = Path(os.environ["XOD_DATA_DIR"])
+    storage.init_db()
+    run_mode.desktop_state(True)
+    sb = bs.BrowserSandboxService(port=payload["port"], data_dir=str(root / "chrome"))
+    bs.browser_sandbox_service = sb
+    sb.active_tab_id = payload["decoy"]
+    bs.load_user_profile = lambda: {}
+    provider = payload["provider"]
+    settings.fixed_inference = True
+    if provider == "underkeel":
+        from app.services import setup_wizard
+        assert setup_wizard.choose(provider, payload["model"], os.environ["XOD_UNDERKEEL_URL"] + "/v1", how="you")["success"]
+    elif provider == "fireworks":
+        settings.llm_provider = "fireworks"
+        settings.llm_model = payload["model"]
+        settings.fireworks_api_key = payload["key"]
+        settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
+    original = llm.llm_service.chat_completion
+    used = []
+
+    async def review(messages, **kwargs):
+        assert "other@example.test" not in str(messages)
+        used.append(kwargs.get("task"))
+        if provider != "offline":
+            response = await original(messages=messages, **kwargs)
+            assert response["_provider"] == provider
+            return response
+        if kwargs.get("task") == "browser_draft_check":
+            return {"content": json.dumps({"done": True, "value": payload["total"]})}
+        elements = (await sb.observe(max_results=70))["elements"]
+        blank = next(e for e in elements if e.get("tag") == "input" and not e.get("value"))
+        return {"content": json.dumps(dict(action="type", index=blank["index"], text=payload["total"]))}
+
+    llm.llm_service.chat_completion = review
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_main.app), base_url="http://127.0.0.1:8000") as client:
+        response = await client.post("/api/chat", json={"session_id": payload["sid"],
+            "messages": [{"role": "user", "content": "continue my draft"}]})
+        response.raise_for_status()
+    events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+    answer = "".join(e["content"] for e in events if e["type"] == "content")
+    rec = sb.latest_mission or {}
+    print("Recovery process:", used, rec.get("status"), answer[:210], flush=True)
+    assert rec.get("status") == "completed" and rec.get("draft_recovery") and "browser_draft_check" in used
+    assert sb.claimed_tab_id is None and sb.active_tab_id != payload["decoy"]
+    assert answer and storage.get_session_messages(payload["sid"])[-1]["content"].strip() == answer.strip()
+    (root / "recovered.json").write_text(json.dumps(dict(
+        status=rec["status"], final_answer=rec["final_answer"], tab=sb.active_tab_id,
+        steps=[{key: step.get(key) for key in ("action", "status", "verified", "recovered") if key in step}
+               for step in rec["steps"]])))
+
+
+if __name__ == "__main__":
+    logging.disable(logging.CRITICAL)
+    asyncio.run(main())

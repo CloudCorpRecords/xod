@@ -1,0 +1,77 @@
+"""Check draft eligibility, account and tab binding, and late changes."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+tmp = tempfile.TemporaryDirectory()
+os.environ.update(XOD_DATA_DIR=tmp.name, HOME=tmp.name, XOD_NO_UPDATE_CHECK="1",
+                  PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+from app.services import activity, browser_draft as draft, storage
+
+storage.init_db()
+GOAL = "I'm signed in as owner@example.test. Fill reference and net total. Leave a draft. Don't submit."
+TEXT = "Signed in as owner@example.test\nTotal $13.75"
+
+
+class Draft(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.sid = storage.create_session()["id"]
+        self.addCleanup(activity.origin.reset, activity.origin.set("chat:" + self.sid))
+        self.turn = storage.add_message(self.sid, "user", GOAL)["id"]
+        self.elements = [dict(index=1, tag="input", label="Reference", value="Z2345"),
+                         dict(index=2, tag="input", label="Net total", value="")]
+        self.sb = SimpleNamespace(active_tab_id="target", claimed_tab_id="target", browser_mode="sandbox",
+                                  current_url="https://example.test/form?token=sensitive",
+                                  observe=AsyncMock(return_value={"elements": self.elements}),
+                                  _page_text_snapshot=AsyncMock(return_value=TEXT))
+        self.steps = [dict(url=self.sb.current_url, action="type", target=1, verified="read-back",
+                           status="success", landing='field read back: "Reference" now = "Z2345"')]
+
+    async def test_receipt_does_not_duplicate_sensitive_data(self):
+        item = await draft.capture(self.sb, GOAL, self.steps, self.turn)
+        self.assertTrue(item)
+        for word in ("example.test", "Z2345", "sensitive", "13.75"):
+            self.assertNotIn(word, json.dumps(item))
+        self.assertEqual(draft.load()["goal"], GOAL)
+        with patch.object(draft.time, "time", return_value=item["ts"] + draft.TTL + 1):
+            self.assertIsNone(draft.load())
+            self.assertIsNone(await draft.validate(self.sb, GOAL, item))
+        draft.forget("other")
+        self.assertIsNotNone(draft.load())
+        draft.forget("target")
+        self.assertIsNone(draft.load())
+
+    async def test_tab_url_profile_identity_and_text_must_match(self):
+        item = await draft.capture(self.sb, GOAL, self.steps, self.turn)
+        self.assertTrue(await draft.validate(self.sb, GOAL, item))
+        for key in ("active_tab_id", "claimed_tab_id", "browser_mode", "current_url"):
+            with patch.object(self.sb, key, "different"):
+                self.assertIsNone(await draft.validate(self.sb, GOAL, item))
+        for text in ("", "Account: other@example.test", TEXT.replace("13.75", "23.75")):
+            self.sb._page_text_snapshot.return_value = text
+            self.assertIsNone(await draft.validate(self.sb, GOAL, item))
+
+    async def test_final_review_rechecks_other_fields(self):
+        item = await draft.capture(self.sb, GOAL, self.steps, self.turn)
+        self.elements[1]["value"] = "13.75"
+        self.assertTrue(await draft.validate(self.sb, GOAL, item, (2, "13.75")))
+        self.assertIsNone(await draft.validate(self.sb, GOAL, item, (2, "23.75")))
+        self.elements[0]["value"] = "EDITED"
+        self.assertIsNone(await draft.validate(self.sb, GOAL, item, (2, "13.75")))
+
+    async def test_unverified_and_sensitive_fields_are_ineligible(self):
+        for change in ({"type": "password"}, {"label": "Reference"}, {"index": 1}, {"value": "human"}):
+            elements = [self.elements[0], dict(self.elements[1], **change)]
+            self.assertIsNone(draft.fingerprint(self.sb, GOAL, elements, TEXT, [1]))
+        self.steps[0]["verified"] = "unknown"
+        self.assertIsNone(await draft.capture(self.sb, GOAL, self.steps, self.turn))
+
+
+if __name__ == "__main__":
+    unittest.main()
