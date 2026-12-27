@@ -2,9 +2,13 @@
 import asyncio
 from contextlib import closing
 import re
+import secrets
 import time
 
 from app.services import activity, browser_approval, job_context, storage, surface_policy
+
+# Task rows carry only the opaque id. A restart cannot replay a field write.
+_tasks = {}
 
 _PREFERENCES = {"preferred schedule": "preferred_schedule", "preferred work schedule": "preferred_schedule",
                 "preferred employment type": "preferred_employment_type",
@@ -17,7 +21,8 @@ async def stage(sb, mission, questions, previous=None):
     label, index = questions[0]
     owner = str(activity.origin.get() or "")
     turn = activity.chat_turn.get()
-    if not owner.startswith("chat:") or not turn or type(index) is not int:
+    task = owner.startswith("task:")
+    if (not task and (not owner.startswith("chat:") or not turn)) or type(index) is not int:
         return
     try:
         target = await asyncio.wait_for(browser_approval._check(sb, index, field={"label": label, "followup": previous is not None}), 5)
@@ -45,7 +50,16 @@ async def stage(sb, mission, questions, previous=None):
             mission.setdefault("application_sources", {})[key] = source
             more = await stage(sb, mission, ok["questions"], target) or "Please review the draft."
             return f'I selected “{matching[0]}” for “{label}” from {source}. {more}'
-    sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600)
+    if task:
+        now = time.monotonic()
+        for key, item in list(_tasks.items()):
+            if item["expires"] <= now or item["owner"] == owner:
+                _tasks.pop(key)
+        token = secrets.token_hex(16)
+        _tasks[token] = dict(owner=owner, label=label, target=target, expires=now + 600)
+        mission["application_question"] = token
+    else:
+        sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600)
     return _prompt(label, target)
 
 
@@ -98,6 +112,44 @@ def is_form_answer(query):
     from app.services.browser_sandbox import browser_sandbox_service as sb
     pending = getattr(sb, "application_question", None)
     return bool(pending and pending[0] == activity.origin.get() and _answer(query.strip(), pending[3], pending[4].get("choices")) is not None)
+
+
+def queue_answer(task, text):
+    token = (task.get("mission_json") or {}).get("application_question")
+    item = _tasks.get(token)
+    if (not item or item["owner"] != "task:" + task["id"] or "answer" in item
+            or item["expires"] <= time.monotonic() or task.get("tab_id") != item["target"]["tab"]):
+        return False
+    item["answer"] = text
+    return True
+
+
+async def resume_task(sb, task):
+    """Called under the browser mission lock. Never navigate, submit or restart."""
+    mission = task["mission_json"]
+    token = mission.pop("application_question", None)
+    item = _tasks.get(token)
+    if not item or item["owner"] != activity.origin.get() or item["owner"] != "task:" + task["id"]:
+        return
+    del _tasks[token]
+    target, label = item["target"], item["label"]
+    if (item["expires"] <= time.monotonic() or task.get("tab_id") != target["tab"]
+            or sb.pending_submit or sb.claimed_tab_id or not item.get("answer")
+            or surface_policy.check_browser_allowed(target["url"], sb.browser_mode)):
+        return
+    value = _answer(item.pop("answer"), label, target.get("choices"))
+    if value:
+        await sb.manage_tabs("switch", target_id=target["tab"])
+        result = await asyncio.wait_for(browser_approval._check(
+            sb, target["index"], target, field={"label": label, "value": value}), 6)
+        if not result:
+            return
+        if not result.get("invalidNumber"):
+            more = await stage(sb, mission, result["questions"], target)
+            return f'I filled “{label}”. ' + (more or "Please review this draft. Nothing was submitted.")
+    _tasks[token] = item
+    mission["application_question"] = token
+    return "I couldn't use that answer. " + _prompt(label, target)
 
 
 async def consume(query):

@@ -1837,6 +1837,16 @@ class TaskQueue:
         text = (text or "").strip()
         if not text:
             return {"success": False, "error": "Write an answer first."}
+        if (t.get("mission_json") or {}).get("application_question"):
+            from app.services import application_reply
+            if t["status"] != "waiting" or not application_reply.queue_answer(t, text):
+                return {"success": False, "error": "This draft question is no longer active. Check the original tab."}
+            if not self._update(task_id, _expected=t, note="Received your application answer",
+                                status="queued", next_action={"type": "application_answer"},
+                                waiting_kind=None, waiting_detail=None, now="Checking the draft"):
+                return {"success": False, "error": "The task changed. Check the draft."}
+            self._kick()
+            return {"success": True}
         resolved = self._locate_answer_resolution(t, text)
         if resolved is not None:
             self._finish(task_id, "done", resolved, note="Finished with your answer")
@@ -2726,6 +2736,34 @@ class TaskQueue:
         self._running_id = task_id
         self._touch_progress(task_id)  # the progress clock starts when the run does
 
+        if action["type"] == "application_answer":
+            from app.services import application_reply
+            report = None
+            try:
+                from app.services import resources
+                lease = await resources.wait_for("browser", f"task:{task_id}", max_wait=120, ttl=120)
+                if lease["granted"] and sb._mission_lock is not None:
+                    async with sb._mission_lock:
+                        if task_id not in self._cancel_requested:
+                            report = await application_reply.resume_task(sb, task)
+            except Exception:
+                logger.warning("Could not verify application field for %s", task_id)
+            finally:
+                self._running_id = None
+            if task_id in self._cancel_requested:
+                self._finish(task_id, "cancelled", "Stopped. Check your draft.", note="Stopped")
+            elif not report:
+                self._finish(task_id, "failed", "I lost the original question or page. Check your draft. "
+                             "I did not restart the application.", note="Draft needs review")
+            else:
+                mission = task["mission_json"]
+                mission["final_answer"] = report
+                asking = bool(mission.get("application_question"))
+                self._update(task_id, status="waiting", waiting_kind="question" if asking else "review",
+                             waiting_detail={"message": report}, mission_json=mission, result=report,
+                             next_action=None, now="Needs your answer" if asking else "Ready for review",
+                             note="Updated application draft")
+            return
         resuming = action["type"] in ("approve", "continue")
         # A task that names an external surface (the person's own Chrome
         # profile, a named app, the browser they are already signed in to)
@@ -2959,6 +2997,11 @@ class TaskQueue:
             notify(self.get(task_id)["title"], f"Ready to press \"{pending.get('label', 'Submit')}\". Needs your OK.")
             _phone(self.get(task_id), "approval")
         elif status in ("needs_input", "blocked"):
+            if mission.get("draft_review"):
+                self._update(task_id, note="Draft open", status="waiting", waiting_kind="review",
+                             waiting_detail={"message": mission.get("final_answer")},
+                             now="Ready for review", **common)
+                return
             kind = "question" if status == "needs_input" else "blocked"
             self._update(task_id, note="Waiting for you", status="waiting", waiting_kind=kind,
                          waiting_detail={"message": mission.get("final_answer")},

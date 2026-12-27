@@ -53,6 +53,17 @@ async def run():
         assert sum(f"board.invalid/{i} " in t["request"] for t in tasks) == 1
     assert set(jobs.profile_status()["missing"]) == {"full_name", "email"}, "raw chat details persisted"
     print("PASS generic request, remembered preferences, remote and title filters, three unique draft tasks")
+    prepare = "Prepare job applications using my earlier chats"
+    with patch.object(job_hunt, "hunt", board), patch.object(jobs, "fill_profile", side_effect=AssertionError), \
+            patch.object(job_tailor, "kits", side_effect=AssertionError), \
+            patch("app.services.browser_sandbox.load_user_profile", return_value={}):
+        events = [e async for e in jobs.stream(prepare, [], jobs.route(prepare, []), None)]
+    drafts = next(e["tasks"] for e in events if e["type"] == "jobs_applied")
+    assert len(drafts) == 3
+    for draft in drafts:
+        request = tq.task_queue.get(draft["task_id"])["request"]
+        assert "leave it open for review" in request and "earlier chats" in request and "upload" not in request
+    print("PASS prepare reaches draft queue from earlier chats without a resume")
     storage.add_message(session, "user", "I want nursing jobs.")
     assert not job_context.target(query)
     print("PASS conflicting career targets require clarification")

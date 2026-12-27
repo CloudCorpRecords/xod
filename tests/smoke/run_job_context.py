@@ -155,6 +155,50 @@ async def run():
         return {"content":"NO" if "--decline" in sys.argv else "YES"}
     llm.llm_service.chat_completion = choose
     try:
+        if "--queue" in sys.argv:
+            from app.agent import jobs
+            from app.services import task_queue as tq
+            queue = tq.task_queue
+            queue._wake = asyncio.Event()
+            queue._kick = queue._wake.set
+            async def wait_for_pause(key):
+                async def wait():
+                    while queue.get(key)["status"] in ("queued", "working"):
+                        await asyncio.sleep(.1)
+                    return queue.get(key)
+                return await asyncio.wait_for(wait(), 220)
+            tq.notify = tq._phone = lambda *a, **kw: None
+            rows = [dict(company="Sample", title="Developer", url=url + "?role=" + role) for role in ("A", "B")]
+            tasks = await jobs.apply(rows, request="Prepare job applications using my earlier chats")
+            ids = [item["task_id"] for item in tasks]
+            worker = asyncio.create_task(queue._loop())
+            for key in ids:
+                job = await wait_for_pause(key)
+                print("Task", job["status"], job.get("result", "")[:240])
+                assert job["status"] == "waiting" and job["mission_json"].get("application_question"), job.get("result")
+            assert queue.get(ids[0])["tab_id"] != queue.get(ids[1])["tab_id"]
+            if "--lost" in sys.argv:
+                await sb.manage_tabs("close", target_id=queue.get(ids[0])["tab_id"])
+            for key, answer in zip(ids, ("First answer", "Second answer")):
+                assert queue.answer(key, f'Use "{answer}"')["success"]
+                assert not queue.answer(key, 'Use "duplicate"')["success"]
+                assert answer not in str(queue.get(key))
+                job = await wait_for_pause(key)
+                print("Follow-up", job["status"], job.get("result"))
+                if "--lost" in sys.argv and key == ids[0]:
+                    assert job["status"] == "failed" and "did not restart" in job["result"]
+                    assert len(decisions) == 2
+                    print("PASS lost task tab stopped without rerunning or using the next draft")
+                    continue
+                assert job.get("waiting_kind") == "review"
+                assert sb.active_tab_id == job["tab_id"]
+                values = [e.get("value") for e in (await sb.observe())["elements"] if e["tag"] == "input"]
+                assert values == ["Riley Park", "riley@example.test", "Portland", "7", answer], values
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+            assert len(decisions) == 2 and not posts
+            print("PASS separate queued drafts, no submission")
+            return
         if "--chat" in sys.argv:
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1") as client:
                 response = await client.post("/api/chat", json={"messages":[{"role":"user","content":goal}]})

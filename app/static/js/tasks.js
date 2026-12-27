@@ -147,6 +147,10 @@
           onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();sendTaskAnswer('${t.id}')}"></textarea>`;
       actions = `<button class="task-btn task-btn-primary" onclick="sendTaskAnswer('${t.id}')">Send answer</button>
         <button class="task-btn task-btn-quiet" onclick="taskAction('${t.id}','cancel')">Cancel</button>`;
+    } else if (t.waiting_kind === "review") {
+      body = `<p class="text-[13px] text-zinc-200">${esc(d.message || "Review the open draft.")}</p>`;
+      actions = `<button class="task-btn task-btn-primary" onclick="showTaskPage('${t.id}')">Open draft</button>
+        <button class="task-btn task-btn-quiet" onclick="taskAction('${t.id}','cancel')">Cancel</button>`;
     } else if (t.waiting_kind === "maintenance") {
       // Phase 5: a self-maintenance fault Xod already tried to repair
       // itself. One calm sentence; the technical record sits in Details;

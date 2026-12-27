@@ -12,6 +12,12 @@ XOD checks the same form again after each answer. If “Nights” reveals “How
 
 Keep the draft open and unchanged while XOD waits for your reply. XOD checks the original browser tab, document, field, and form before writing. Another browser mission or an app restart ends the handoff. If the page replaces a control or changes the form, review it directly. The follow-up only handles ordinary labeled text inputs, numbers, text areas, and blank native single-choice dropdowns. Review custom menus, grouped choices, file uploads, and other unsupported controls yourself. This path never clicks Submit. Websites can still autosave entries.
 
+## Prepare several drafts in Tasks
+
+Try “Prepare job applications using my earlier chats” after telling XOD something like “I'm looking for remote Python developer jobs.” The search can queue up to three matches. Preparing drafts requires a name and email, which can come from your earlier chats. This request skips résumé uploads and submission. Ordinary application requests still use the separate résumé and approval workflow.
+
+Answer questions in the corresponding task. For free text use `Use "your answer"`. Each pending question is tied to that task and its original tab. An answer is held in memory for the worker, outside the task history. The question expires after ten minutes. Closing the tab or restarting XOD interrupts this handoff. Use **Open draft** to review a prepared form. A draft can still have unsupported or incomplete fields.
+
 ## Reproduce in a temporary profile
 
 Run from the repository root with the app dependencies and Chrome installed.
@@ -27,5 +33,7 @@ python tests/smoke/run_bound_submit.py
 ```
 
 The first two runs use a scripted model and a synthetic loopback application. The first checks six fields across three chat turns. The second replaces a field with a visually identical copy and expects the write to stop. The third checks a remembered work arrangement and a corrected schedule choice across eight fields. The fourth changes the hidden value of an option while preserving its wording. The fifth replaces a question and exercises numeric correction. The sixth changes an already filled email during the page update. The last script tests separate confirmation handling on a local fixture.
+
+To exercise the queue, run `python tests/smoke/run_job_launch.py` for the job search with a simulated board. Run `python tests/smoke/run_job_context.py --queue` for two actual Chrome tabs and the regular worker loop against local forms. Add `--lost` to close one tab while it waits.
 
 For live inference, add `--fireworks` to the first command with Fireworks configured (uses API credits), or pass `--underkeel PATH_TO_CPU_BINARY` with a local model available. The form and applicant records remain synthetic.

@@ -49,7 +49,7 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
         return None                   # "apply to … <url>" is a browser task, not a search
     launch = re.fullmatch(
         r"(?:(?:please|can you|could you|go|ahead and|start|just) )*"
-        r"(?:(?:do|handle|prepare|fill out|start) (?:my |some |the )?job applications|"
+        r"(?:(?:do|handle|prepare|draft|fill out|start) (?:my |some |the )?job applications|"
         r"apply (?:to|for) (?:some )?jobs)(?: for me)?"
         r"(?:[ ,]+(?:using|use|from) (?:what you know (?:about me )?from )?(?:my|our|previous|earlier|other) "
         r"(?:(?:previous|earlier|other|past) )?(?:chats|conversations))?[.!?]*", q, re.I)
@@ -327,11 +327,32 @@ def _line(t: Dict[str, Any]) -> str:
     return f"- **{t['company']}**: {t['title']}" + (f"  \n  _\"{why[:150].rsplit(' ', 1)[0]}…\"_" if why else "")
 
 
+def _draft_only(request):
+    return bool(re.match(r"^(?:(?:please|can you|could you|go|ahead and|start|just) )*(?:prepare|draft)\b", request, re.I))
+
+
 async def _do_all(result: Dict[str, Any], *, selected=None, request="") -> AsyncGenerator[Dict[str, Any], None]:
     """"Just do all": fill in the profile from the résumé, save it, and apply to the jobs waiting for it (or the list shown)."""
     jobs = result.get("jobs") or []
     waiting = [] if selected is not None else [j for j in jobs if j.get("id") in set(_pending)]
     chosen = selected if selected is not None else waiting or jobs[:10]
+    if selected is not None and _draft_only(request):
+        import asyncio
+        from app.services import job_context
+        from app.services.browser_sandbox import load_user_profile
+        profile = load_user_profile()
+        extra, _ = await asyncio.to_thread(job_context.collect, profile, request)
+        missing = [k.replace("_", " ") for k in ("full_name", "email") if not (profile.get(k) or extra.get(k))]
+        if missing:
+            message = "Please add your " + " and ".join(missing) + " so I can prepare the drafts."
+        else:
+            tasks = await apply(chosen, request=request)
+            yield {"type": "jobs_applied", "tasks": tasks}
+            message = "\n".join(["Queued these drafts in Tasks.", *map(_line, tasks),
+                                 "Answer questions in each task. I’ll leave the forms open without uploading or submitting."])
+        yield {"type": "content", "content": message + "\n\n" + MARK}
+        yield {"type": "done"}
+        return
     yield {"type": "plan", "title": "Doing it all", "steps": [
         {"id": 1, "title": "Find your résumé and fill in your profile", "tools": ["job_profile"], "status": "in_progress"},
         {"id": 2, "title": f"Start {len(chosen)} application{'s' if len(chosen) != 1 else ''}", "tools": [], "status": "pending"}]}
@@ -393,10 +414,17 @@ async def apply(jobs: List[Dict[str, Any]], *, request="") -> List[Dict[str, Any
     from app.services import job_context
     recall = " Use my earlier chats for missing application details." if job_context._CHAT.search(request) else ""
     jobs = jobs[:10]
-    answers = await job_tailor.kits(jobs, load_user_profile())
+    draft = _draft_only(request)
+    answers = [{} for _ in jobs] if draft else await job_tailor.kits(jobs, load_user_profile())
     out = []
     for j, a in zip(jobs, answers):
         url = j.get("apply_url") or j.get("url")
+        if draft:
+            t = task_queue.create(f"Fill out this job application {url} and leave it open for review." + recall,
+                                  title=f"Draft: {j['title'][:50]} at {j['company']}")
+            out.append({"task_id": t["id"], "title": j["title"], "company": j["company"], "url": url,
+                        "answers": {}, "answers_file": None})
+            continue
         t = task_queue.create(f"Apply to the {j['title']} role at {j['company']}: {url} . Fill the application with my profile and upload my "
                               f"résumé, answer questions from my profile, and stop for my OK before submitting." + recall + job_tailor.for_request(j, a),
                               title=f"Apply: {j['title'][:50]} at {j['company']}")
