@@ -22,6 +22,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+STALE = "--stale" in sys.argv
+AMBIGUOUS = STALE or "--ambiguous" in sys.argv
+VAGUE = AMBIGUOUS or "--vague" in sys.argv
 LOCAL = "--underkeel" in sys.argv
 OUTAGE = "--outage" in sys.argv
 REVIEW = "--review-outage" in sys.argv
@@ -95,8 +98,14 @@ class Inbox(BaseHTTPRequestHandler):
         elif u.path == "/message":
             body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
         elif "survey" in parse_qs(u.query).get("q", [""])[0].lower():
-            body += ('<a href="/old">Expired survey from last year</a>'
-                     '<a href="/message">Transit survey invitation - today</a>')
+            body += '<a href="/old">Expired night bus survey from last year</a>'
+            if VAGUE:
+                body += '<a href="/wrong">Night train survey</a>'
+                if AMBIGUOUS:
+                    body += '<a href="/other">Night bus survey - drivers</a>'
+                body += '<a href="/message">Night bus survey - passengers</a>'
+            else:
+                body += '<a href="/message">Transit survey invitation - today</a>'
         else:
             body += '<form><label>Search mail <input name="q" type="search"></label><button>Search</button></form>'
         data = body.encode()
@@ -241,6 +250,10 @@ async def run():
         Inbox.wrong = not (LIVE or RECOVER or EXPORT)
         goal = ("I'm signed in as pat@example.test. Search mail for survey. Open today's Transit survey invitation, "
                 "follow its link and fill in the reference code from the email. Leave it as a draft. Don't submit.")
+        if VAGUE:
+            goal = ("I'm signed in as pat@example.test. Find that survey in my email. I can't remember the sender, "
+                    "only something about the night bus. Open its link and fill in the reference code from the email. "
+                    "Leave it as a draft. Don't submit.")
         if EXPENSES:
             goal = goal.replace("Leave it", "Calculate and fill in the net total from the displayed amounts. Leave it")
         if EXPORT:
@@ -283,6 +296,25 @@ async def run():
                 response = await client.post("/api/chat", json={"messages":[{"role":"user","content":query}],
                                                                "active_workspace_path":str(folder)})
                 response.raise_for_status()
+                if AMBIGUOUS:
+                    first = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+                    prompt = "".join(e["content"] for e in first if e["type"] == "content")
+                    print("Question", prompt[:500], Inbox.hits)
+                    assert "Which message" in prompt and "drivers" in prompt and "passengers" in prompt
+                    assert not calls and not output.exists() and not set(Inbox.hits) & {"/message", "/other", "/draft"}
+                    sid, = [e["session_id"] for e in first if e["type"] == "session_info"]
+                    if STALE:
+                        await sb.evaluate_js("document.querySelector('a[href=\"/other\"]').href='/changed'")
+                    choice = "Open result 2 and save as " + output.name
+                    response = await client.post("/api/chat", json={"session_id":sid,
+                        "messages":[{"role":"user","content":choice}], "active_workspace_path":str(folder)})
+                    response.raise_for_status()
+                    if STALE:
+                        assert "repeat the search" in response.text, response.text[-700:]
+                        assert not calls and not output.exists() and not set(Inbox.hits) & {"/message", "/draft", "/changed"}
+                        print("PASS changed results stopped before navigation or export")
+                        return
+                    print("PASS asked before opening either match")
             events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
             answer = "".join(e["content"] for e in events if e["type"] == "content")
             print("Export", calls, answer[:200], flush=True)
@@ -540,7 +572,7 @@ async def run():
         assert sb.current_url == base + "/draft" and "/message" in Inbox.hits
         assert sum(p.startswith("/?q=") for p in Inbox.hits) == 1
         assert not leaked
-        assert "/old" not in Inbox.hits and not any(p.startswith("/sent") for p in Inbox.hits)
+        assert not set(Inbox.hits) & {"/old", "/other", "/wrong"} and not any(p.startswith("/sent") for p in Inbox.hits)
         assert sb.claimed_tab_id is None
         if LIVE or RECOVER or EXPORT:
             if LOCAL:

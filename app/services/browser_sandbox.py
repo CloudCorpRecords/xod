@@ -5212,6 +5212,7 @@ class BrowserSandboxService:
         allow_submit: bool = False,
         draft_turn: Optional[str] = None,
         export_fields: Optional[Dict[str, str]] = None,
+        mail_choice: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
@@ -5222,6 +5223,7 @@ class BrowserSandboxService:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
                     **({"draft_turn": draft_turn} if draft_turn else {}),
+                    **({"mail_choice": mail_choice} if mail_choice else {}),
                     **({"export_fields": export_fields} if export_fields is not None else {}))
             except asyncio.CancelledError:
                 record = self.latest_mission
@@ -5251,6 +5253,7 @@ class BrowserSandboxService:
         allow_submit: bool = False,
         draft_turn: Optional[str] = None,
         export_fields: Optional[Dict[str, str]] = None,
+        mail_choice: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5447,7 +5450,7 @@ class BrowserSandboxService:
             # inference on small local models. Store only observed behavior.
             if status == "completed" and receipt:
                 browser_draft.forget(receipt["tab"])
-            if draft_turn or recovery.endpoint:
+            if draft_turn or recovery.endpoint or mission_record.get("mail_results"):
                 return mission_record
             if compact_local and status == "completed":
                 for source in popup_sites:
@@ -5559,6 +5562,17 @@ class BrowserSandboxService:
             browser_part = split(goal)
             if browser_part:
                 goal = browser_part[0]
+
+        from app.services import mail_results
+        mail_request = mail_results.intent(goal) if not allow_submit and not draft_turn else None
+        mail_phase = "results" if mail_choice else "search" if mail_request else ""
+        changed = "I couldn't verify the same mailbox and results. Please repeat the search. I didn't open a message."
+        if mail_choice and (not mail_request or not resume_here or not browser_draft.owner()
+                            or prev.get("chat_owner") != browser_draft.owner()
+                            or prev.get("mission_id") != mail_choice.get("mission")
+                            or prev.get("goal") != mission_record["goal"]
+                            or prev.get("mail_results", {}).get("digest") != mail_choice.get("digest")):
+            return await finish("needs_input", changed)
 
         def engine_note(text: str) -> None:
             # The built-in model stopped answering and is being restarted (llm.py): say so on the task.
@@ -5817,6 +5831,34 @@ class BrowserSandboxService:
             ]
             choices = None
             observed_page = self.active_tab_id, self.current_url
+            mail_step = mail_phase
+            if mail_step:
+                if page_traps or walled or plan or self.pending_submit or self._mission_steers or mission_record["steers"]:
+                    return await finish("needs_input", changed)
+                found = mail_results.candidates(self.current_url, elements, mail_request) if mail_step == "results" else []
+                digest = mail_results.checkpoint(self, goal, found, await self._page_text_snapshot(), profile)
+                if not digest:
+                    return await finish("needs_input", "Please confirm the mailbox address and open its inbox. I didn't open a message.")
+                if mail_step == "search":
+                    plan = mail_results.search(elements, mail_request)
+                    if not plan:
+                        return await finish("needs_input", "I need one empty inbox search box before I can search.")
+                else:
+                    number = 1
+                    if mail_choice:
+                        number = mail_choice["number"]
+                        if (digest != mail_choice["digest"] or not 1 <= number <= len(found)
+                                or not 0 <= time.time() - mail_choice["time"] <= 600):
+                            return await finish("needs_input", changed)
+                    elif len(found) != 1:
+                        question = mail_results.question(found)
+                        if question.startswith("Which message") and mission_record["chat_owner"]:
+                            mission_record["mail_results"] = dict(time=time.time(), count=len(found), digest=digest)
+                            if export_fields is not None and browser_part:
+                                question += f"\n\nTo also save the draft, add “and save as {browser_part[1]}”."
+                        record("ask_user", True, question)
+                        return await finish("needs_input", question)
+                    plan = dict(action="click", index=found[number - 1][0])
             if ((compact_local or draft_turn) and not plan
                     and (not think or retry_menu) and not send_shot and not page_traps and not walled
                     and not allow_submit and not last_failed and not last_no_change):
@@ -5961,10 +6003,17 @@ class BrowserSandboxService:
             action = str(plan.get("action")).lower()
             reasoning = plan.get("reasoning") or ""
 
-            if choices:
+            if choices or mail_step:
                 # A small CPU model can spend seconds deciding. Check the
                 # actual tab and element again before using its old index.
                 fresh = await self.observe(max_results=70)
+                if mail_step:
+                    current = fresh.get("elements") or []
+                    matches = mail_results.candidates(self.current_url, current, mail_request) if mail_step == "results" else []
+                    if (mail_results.checkpoint(self, goal, matches, await self._page_text_snapshot(), profile) != digest
+                            or self._mission_steers or self.pending_submit
+                            or (mail_step == "search" and mail_results.search(current, mail_request) != plan)):
+                        return await finish("needs_input", changed)
                 if (observed_page != (self.active_tab_id, self.current_url)
                         or not browser_choices.still_current(elements, fresh.get("elements") or [], plan.get("index"))):
                     history.append("The page changed while choosing an action. Nothing was clicked or typed.")
@@ -6314,6 +6363,10 @@ class BrowserSandboxService:
                 detail = f"{reasoning} (failed: {step_res.get('error') or step_res.get('message') or 'unknown'})"
             target = index if index is not None else (plan.get("url") or plan.get("tab") or plan.get("text"))
             record(action, ok, detail, target)
+            if mail_step:
+                if not ok:
+                    return await finish("needs_input", "The mailbox action failed. Please check the inbox before continuing.")
+                mail_phase = "results" if mail_step == "search" else ""
             if mission_record["steps"]:
                 _audited = mission_record["steps"][-1]
                 _audited["verified"] = landing_kind

@@ -2771,6 +2771,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         last = sandbox.latest_mission or {}
         if last.get("chat_owner", "") != browser_draft.owner() or last.get("draft_recovery"):
             last = {}
+        from app.services import mail_results
+        selection = mail_results.reply(query, last)
+        if selection is not None:
+            return dict(goal=last["goal"] if selection else query, mail_choice=selection or {"invalid": True},
+                        start_url="current", allow_submit=False, max_steps=20, resuming=True)
         if last.get("status") in ("blocked", "incomplete", "needs_input", "needs_confirmation", "failed") and self._CONTINUE_RE.search(query) and len(query) < 300:
             return {
                 "goal": f"{last.get('goal')}\nUser's latest message: {query}",
@@ -2863,6 +2868,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         self, goal: str, start_url: Optional[str], allow_submit: bool, max_steps: int, resuming: bool,
         messages: Optional[List[Dict[str, Any]]] = None, draft_turn: Optional[str] = None,
         workspace: Optional[str] = None, user_request: Optional[str] = None,
+        mail_choice: Optional[Dict[str, Any]] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
@@ -2872,7 +2878,20 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         export_fields = {}
         target = None
         resume_name = browser_export.resume_destination(user_request or "")
-        if resume_name is not None:
+        if mail_choice:
+            from app.services import browser_draft, mail_results
+            last = sandbox.latest_mission or {}
+            name = mail_choice.get("destination")
+            if (not resuming or allow_submit or draft_turn or last.get("chat_owner") != browser_draft.owner()
+                    or last.get("goal") != goal or mail_results.reply(user_request or "", last) != mail_choice
+                    or (name and (not export or name != export[1]))):
+                yield {"type": "content", "content": "I couldn't verify that result or filename. Please repeat the inbox search."}
+                yield {"type": "done"}
+                return
+            if name:
+                resume_name = name
+                target = browser_export.destination(workspace, name)
+        elif resume_name is not None:
             if (not resuming or not draft_turn or allow_submit
                     or not browser_export.confirmed_resume(user_request, draft_turn, goal)):
                 yield {"type": "content", "content": "I couldn't verify a saved draft in this chat. I didn't touch the browser or save a file."}
@@ -2972,6 +2991,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             task = asyncio.create_task(sandbox.run_browser_mission(
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
                 **({"draft_turn": draft_turn} if draft_turn else {}),
+                **({"mail_choice": mail_choice} if mail_choice else {}),
                 **({"export_fields": export_fields} if export else {})
             ))
             mission_id = None
