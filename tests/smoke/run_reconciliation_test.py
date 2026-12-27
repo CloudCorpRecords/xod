@@ -168,11 +168,6 @@ async def test():
         answer = "".join(e["content"] for e in events if e["type"] == "content")
         team.tiers.assert_not_awaited()
         print("PASS ambiguous columns prompted before inference, zero reader model scans")
-        if "--stale" in sys.argv:
-            assert not reviews and len(calls) == 2 and "changed while I waited" in answer
-            assert not output.exists() and "00798" not in answer
-            print("PASS changed inputs rejected across turns before review")
-            return
     print("Calls", calls, "Answer", answer[:440])
     if fleet:
         workers = [e for e in events if e.get("type") == "subagent_tool_call"]
@@ -180,6 +175,11 @@ async def test():
         assert ready.is_set() and all(e["name"] == "computer_read_file" for e in workers)
         print("PASS two overlapping read-only workers")
     assert "PRIVATE_DECOY" not in response.text
+    if "--stale" in sys.argv:
+        assert not reviews and len(calls) == 2 and "changed while I waited" in answer
+        assert not output.exists() and "00798" not in answer
+        print("PASS changed inputs rejected across turns before review")
+        return
     if "--missing" in sys.argv:
         assert not reviews and not output.exists() and "No report written" in answer
         assert len(calls) == 2 and all(name == "computer_read_file" for name, _ in calls)
