@@ -80,7 +80,7 @@ def select_candidate(table, goal, answer):
     return selected[0].strip()
 
 
-def projection_gap(table, goal, answer):
+def projection_gap(table, goal, answer, *, receipts=None):
     """Veto inconsistent single-record lookups. Never certify the entire task here."""
     clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
     if not clause:
@@ -126,4 +126,11 @@ def projection_gap(table, goal, answer):
         return ("The response does not match the single source row for " +
                 ", ".join(f"{k}={v}" for k, v in criteria.items()) +
                 ". Return only these columns in order: " + ", ".join(fields) + ".")
+    if (receipts is not None and len(criteria) >= 2 and len(fields) >= 2
+            and [v.strip() for v in answer.split(",")] == expected):
+        # Only record the fields needed to substantiate the answer. The model
+        # must still independently accept it and the file receipts must pass.
+        receipts.append("Unique joined row matching " +
+                        ", ".join(f"{k}={v}" for k, v in criteria.items()) +
+                        " yielded " + ", ".join(f"{k}={matches[0][k]}" for k in fields))
     return ""

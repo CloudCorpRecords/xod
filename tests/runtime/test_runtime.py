@@ -44,6 +44,14 @@ class Runtime(unittest.IsolatedAsyncioTestCase):
             checker.assert_not_awaited()
             self.assertTrue((await worker.done_check(goal, log, "A, Bea, 003"))["done"])
             checker.assert_awaited_once()
+            checker.return_value = {"content": '{"done":true}'}
+            verified = await worker.done_check(goal, log, "A, Bea, 003")
+            self.assertTrue(verified["done"])
+            self.assertIn("state=open", verified["proof"])
+            self.assertIn("phone=003", verified["proof"])
+            self.assertFalse((await worker.done_check(goal, log, "A, Bea, -003"))["done"])
+            checker.return_value = {"content": '{"done":false}'}
+            self.assertFalse((await worker.done_check(goal, log, "A, Bea, 003"))["done"])
 
     async def test_busy_cpu_waits_for_one_request_and_cancels_cleanly(self):
         from app.services import llm

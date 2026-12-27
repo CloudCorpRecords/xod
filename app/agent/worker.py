@@ -704,12 +704,13 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
     is_step = _is_orchestrated_step(goal)
     effective_goal = _step_goal(goal) if is_step else goal
     fin_key = "computer_step" if (is_step and kind == "computer") else kind
+    row_receipts = []
     if fin_key == "computer":
         evidence = _read_evidence(goal, log, final)
         table = _linked_lookup(goal, dict(evidence)) if evidence else None
         if table:
             from app.agent.tabular_evidence import projection_gap
-            gap = projection_gap(table, goal, final)
+            gap = projection_gap(table, goal, final, receipts=row_receipts)
             if gap:
                 return {"done": False, "proof": "", "missing": gap, "needs_person": False}
     read_check = _read_check(goal, log, final) if fin_key == "computer" else None
@@ -735,6 +736,8 @@ async def done_check(goal: str, log: List[Dict[str, Any]], final: str, kind: str
         return {"done": False, "checker_error": True, "retry_format": True, "needs_person": False,
                 "missing": "The verifier returned no valid decision. Check the existing evidence again."}
     verdict["done"] = str(verdict["done"]).lower() in {"true", "yes"}
+    if verdict["done"] and row_receipts and not verdict.get("needs_person") and not verdict.get("missing"):
+        verdict["proof"] = row_receipts[0]
     if verdict["done"] and (not isinstance(verdict.get("proof"), str) or not verdict["proof"].strip()):
         return {"done": False, "checker_error": True, "retry_format": True, "needs_person": False,
                 "missing": "The verifier supplied no supporting evidence."}
