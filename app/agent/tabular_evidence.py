@@ -1,23 +1,33 @@
 """Compact small related source tables without asking a model to copy join keys."""
+import contextvars
 import csv
 import io
 import re
+from pathlib import Path
 
 
-def linked_table(sources, *, allow_unused_lookup_keys=False):
+# Internal to the explicit, bounded read-only lookup. No model-supplied
+# argument can enable this mode for a general read.
+joint_read = contextvars.ContextVar("joint_read", default=None)
+
+
+def linked_table(sources, *, allow_unused_lookup_keys=False, _large=False):
     """Keep all base rows. Only explicit exports may ignore unrelated lookup keys."""
     if not 2 <= len(sources) <= 6:
         return None
+    limit = 60000 if _large else 6000
     tables = []
     for name, text in sources.items():
-        if not name.lower().endswith((".csv", ".tsv")) or not isinstance(text, str) or len(text) > 6000:
+        if not name.lower().endswith((".csv", ".tsv")) or not isinstance(text, str) or len(text) > limit:
             return None
         try:
             rows = list(csv.reader(io.StringIO(text.lstrip("\ufeff")), strict=True,
                                    delimiter="\t" if name.lower().endswith(".tsv") else ","))
         except csv.Error:
             return None
-        if len(rows) < 2 or len(rows) > 201:
+        if len(rows) < 2 or len(rows) > (5001 if _large else 201):
+            return None
+        if _large and (len(rows[0]) > 100 or "\x00" in text or "\ufffd" in text):
             return None
         fields = rows[0]
         if (len(fields) < 2 or len(set(fields)) != len(fields)
@@ -55,10 +65,117 @@ def linked_table(sources, *, allow_unused_lookup_keys=False):
     writer.writerow(columns)
     for record in records:
         writer.writerow(record[c] for c in columns)
+        if _large and output.tell() > 600000:
+            return None
     content = output.getvalue()
-    if len(content) > min(6000, sum(map(len, sources.values())) + 256):
+    if not _large and len(content) > min(6000, sum(map(len, sources.values())) + 256):
         return None
     return {"base": tables[0][0], "base_fields": tables[0][1], "lookups": links, "rows": len(records), "csv": content}
+
+
+def lookup_question(text):
+    """Recognize a literal single-field question about an explicit list of local files."""
+    if len(text) > 700 or not re.search(r"\.(?:csv|tsv)\b", text, re.I):
+        return None
+    match = re.fullmatch(
+        r"(?:what(?: is|['’]s)|(?:can you |could you |please )?(?:look up|get|check|tell me)) "
+        r"(?:the )?([\w-]+(?: [\w-]+){0,3}) for ([\w-]+(?: [\w-]+){0,2}) #?([\w-]+)"
+        r"(?: in | from | using |[.?] (?:use|check) )(.+?)[.?!]?", text.strip(), re.I)
+    if not match:
+        return None
+    field, entity, value, listing = match.groups()
+    files = re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", listing, flags=re.I)
+    if (not 2 <= len(files) <= 6 or len(set(n.casefold() for n in files)) != len(files)
+            or not all(re.fullmatch(r"[\w-][\w.-]*\.(?:csv|tsv)", n, re.I) for n in files)
+            or re.search(r"\b(?:not|or|and|without|except|unless|instead|write|send|post|delete|upload|"
+                         r"skip|ignore|run|change|move|edit|first|last|all|total|count|average|each)\b",
+                         f"{field} {entity} {value}", re.I)):
+        return None
+    listing = ", ".join(files[:-1]) + " and " + files[-1]
+    question = f"Return only the {field} for {entity} {value}. Read only."
+    return {"files": files, "solo": f"Read {listing}. {question}",
+            "parallel": f"Have {len(files)} workers read {listing} in parallel. {question}"}
+
+
+class JointReads:
+    """Keep bounded file contents inside the current batch, out of model transcripts."""
+
+    def __init__(self, goal, names, execute):
+        self.goal = goal
+        self.names = sorted(names, key=goal.index)
+        self.execute = execute
+        self.sources = {}
+        self.failure = ""
+
+    @classmethod
+    def plan(cls, goal, names, execute):
+        clause = _CLAUSE.search(goal)
+        if (clause and 2 <= len(names) <= 6 and all(n in goal and n.lower().endswith((".csv", ".tsv")) for n in names)
+                and _lookup_request(names, goal, clause)):
+            return cls(goal, names, execute)
+        return None
+
+    async def read(self, tool, args):
+        name = args.get("filepath")
+        if tool != "computer_read_file" or name not in self.names or set(args) != {"filepath"}:
+            return {"success": False, "error": "This lookup requires a complete read of a named table."}
+        token = joint_read.set(name)
+        try:
+            result = await self.execute(tool, args)
+        finally:
+            joint_read.reset(token)
+        if not isinstance(result, dict) or not result.get("success") or result.get("needs_approval"):
+            if isinstance(result, dict) and result.get("error") == "File exceeds the recovery read limit.":
+                self.failure = f"{name} exceeds the 60,000-byte limit for a complete table lookup."
+                return {"success": False, "error": self.failure}
+            return result
+        if result.get("embedded_instructions"):
+            self.failure = f"I found instructions addressed to an AI inside {name}. I did not follow them."
+            return {"success": False, "error": self.failure}
+        text = result.get("content")
+        if (result.get("is_truncated") or result.get("sliced_range") or not isinstance(text, str)
+                or Path(result.get("filepath") or "").name != name or name in self.sources
+                or len(text.encode("utf8")) > 60000):
+            return {"success": False, "error": "No complete, bounded source for " + name}
+        self.sources[name] = text
+        return {"success": True, "filepath": name, "joint_table": True,
+                "summary": f"Collected {name} for local matching."}
+
+    def project(self):
+        try:
+            return self._project()
+        finally:
+            self.sources.clear()
+
+    def _project(self):
+        if set(self.sources) != set(self.names):
+            return None
+        table = linked_table({n:self.sources[n] for n in self.names}, _large=True)
+        if not table:
+            return None
+        lookup = _named_lookup(table, self.goal, _CLAUSE.search(self.goal))
+        if not lookup:
+            return None
+        key, _, output, _, row = lookup
+        keep = {key, output, *(link for _, link in table["lookups"])}
+        selected = {}
+        for name in self.names:
+            sep = "\t" if name.lower().endswith(".tsv") else ","
+            header = next(csv.reader(io.StringIO(self.sources[name].lstrip("\ufeff")), delimiter=sep))
+            fields = [k for k in header if k in keep]
+            if len(fields) < 2 or any("\r" in row[k] or "\n" in row[k] for k in fields):
+                return None
+            buf = io.StringIO()
+            csv.writer(buf, delimiter=sep, lineterminator="\n").writerows([fields, [row[k] for k in fields]])
+            if buf.tell() >= 600:
+                return None
+            selected[name] = buf.getvalue()
+        # All required relations must still resolve from the reduced evidence.
+        reduced = linked_table(selected)
+        confirmed = reduced and _named_lookup(reduced, self.goal, _CLAUSE.search(self.goal))
+        if not confirmed or confirmed[:4] != lookup[:4]:
+            return None
+        return selected
 
 
 def select_candidate(table, goal, answer):
@@ -95,7 +212,10 @@ def select_candidate(table, goal, answer):
     return selected[0].strip()
 
 
-def _named_lookup(table, goal, clause):
+_CLAUSE = re.compile(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", re.I)
+
+
+def _lookup_request(names, goal, clause):
     """Resolve an explicit field for one named key. Leave other questions to synthesis."""
     match = re.fullmatch(r"([\w -]+?)\s+for\s+([\w -]+?)\s+#?([\w-]+)", clause[1], re.I)
     if not match:
@@ -111,10 +231,18 @@ def _named_lookup(table, goal, clause):
         files = re.split(r"\s*(?:,\s*(?:and\s+)?|\band\b)\s*", preamble[1], flags=re.I)
         if not all(re.fullmatch(r"[\w.-]+\.(?:csv|tsv)", name, re.I) for name in files):
             return None
-        sources = [table.get("base", "")] + [name for name, _ in table.get("lookups", [])]
-        if sorted(files) != sorted(sources):
+        if sorted(files) != sorted(names):
             return None
     if not re.fullmatch(r"[.!?]?(?:\s*read[- ]only[.!]?)?", suffix, re.I):
+        return None
+
+    return match
+
+
+def _named_lookup(table, goal, clause):
+    names = [table.get("base", "")] + [name for name, _ in table.get("lookups", [])]
+    match = _lookup_request(names, goal, clause)
+    if not match:
         return None
 
     def label(value):
@@ -147,7 +275,7 @@ def _named_lookup(table, goal, clause):
 
 def projection_gap(table, goal, answer, *, receipts=None, columns=None, candidate=None, check=None):
     """Veto inconsistent single-record lookups. Never certify the entire task here."""
-    clause = re.search(r"\b(?:give|return|show|provide|output)(?: me)? (?:just|only) (?:the )?([^.!?\n]+)", goal, re.I)
+    clause = _CLAUSE.search(goal)
     if not clause:
         return ""
     lookup = _named_lookup(table, goal, clause)

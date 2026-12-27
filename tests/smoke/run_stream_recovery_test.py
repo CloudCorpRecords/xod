@@ -1,6 +1,8 @@
 """Drop a real provider stream after a worker reads its file. --fireworks bills inference.
 Add --join to inject a 503 during verification of a three-source chat lookup.
 Use --value 840,902,009 with --join to repeat specific synthetic identifiers.
+Add --large to --join for 700 rows per file and one transient read failure.
+Add --solo to this scenario to disable Team and use sequential reads.
 """
 import asyncio
 import json
@@ -24,6 +26,8 @@ if not local and "--child" not in sys.argv:
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
     raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, "--fireworks", "--child",
                                      *(["--join"] if "--join" in sys.argv else []),
+                                     *(["--large"] if "--large" in sys.argv else []),
+                                     *(["--solo"] if "--solo" in sys.argv else []),
                                      *(["--value", sys.argv[sys.argv.index("--value")+1]] if "--value" in sys.argv else [])],
                      input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=360).returncode)
 
@@ -55,7 +59,10 @@ else:
     settings.llm_model, settings.fireworks_api_key = json.loads(sys.stdin.read())
     settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
 run_mode.desktop_state(True)
-team.save(enabled=True, same_model_workers=True, max_parallel=2)
+solo = "--solo" in sys.argv
+if solo and not ("--join" in sys.argv and "--large" in sys.argv):
+    raise SystemExit("--solo requires --large --join")
+team.save(enabled=not solo, same_model_workers=True, max_parallel=2)
 
 
 async def exercise():
@@ -113,9 +120,17 @@ async def cross_file(expected=None):
     values = {"tickets.csv": "id,team\n14,Blue\n15,Red",
               "leads.csv": "team,lead\nRed,Bob\nBlue,Ana",
               "contact.csv": "lead,ext\nBob,237\nAna," + expected}
+    large = "--large" in sys.argv
+    if large:
+        values = {
+            "tickets.csv": "id,team,notes\n" + "".join(f"{i},T{i},PRIVATE{i}\n" for i in range(700)),
+            "leads.tsv": "team\tlead\n" + "".join(f"T{i}\tL{i}\n" for i in reversed(range(700))),
+            "contact.csv": "lead,ext\n" + "".join(
+                f"L{i},{expected if i == 317 else 'DECOY'}\n" for i in range(700))}
     for name, value in values.items():
         (workspace / name).write_text(value)
     reads = []
+    locked = []
     checks = []
     original = httpx.AsyncClient.send
 
@@ -125,6 +140,9 @@ async def cross_file(expected=None):
             assert str(request.url).startswith((base + "/v1/") if local else "https://api.fireworks.ai/inference/v1/")
             assert sorted(reads) == sorted(values)
             assert expected in str(payload["messages"])
+            if large:
+                assert all(x not in str(payload["messages"]) for x in ("PRIVATE", "DECOY", "T318"))
+                assert len(str(payload["messages"])) < 1200
             checks.append(payload)
             if len(checks) == 1:
                 print("Injected HTTP 503 after reads", reads, flush=True)
@@ -134,10 +152,15 @@ async def cross_file(expected=None):
     async def scoped(name, arguments, active_workspace_path=None):
         assert name == "computer_read_file" and arguments["filepath"] in values
         assert str(workspace) == active_workspace_path
+        if large and arguments["filepath"] == "leads.tsv" and not locked:
+            locked.append(True)
+            return {"success": False, "error": "temporary lock", "transient_read": True}
         reads.append(arguments["filepath"])
         return await tools.execute_tool(name, arguments, active_workspace_path=active_workspace_path)
     query = ("Have three workers read tickets.csv, leads.csv and contact.csv in parallel. "
              "Give only the extension for ticket 14. Read only.")
+    if large:
+        query = "What's the extension for ticket 317? Use tickets.csv, leads.tsv and contact.csv."
     with patch.object(researcher, "execute_tool", scoped), patch.object(httpx.AsyncClient, "send", send):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url="http://127.0.0.1:8000") as client:
             response = await client.post("/api/chat", json={"messages": [{"role": "user", "content": query}],
@@ -150,6 +173,12 @@ async def cross_file(expected=None):
     assert sorted(reads) == sorted(values)
     assert answer.split(worker.MARK)[0].strip() == expected
     assert any(e.get("name") == "xod_self_check" and e["type"] == "tool_result" and e["data"]["done"] for e in events)
+    if large:
+        assert locked == [True] and "PRIVATE" not in response.text and "DECOY" not in response.text
+        event_type = "tool_call" if solo else "subagent_tool_call"
+        assert sum(e["type"] == event_type and e["name"] == "computer_read_file" for e in events) == 4
+        assert any(e["type"] == "swarm_plan" for e in events) == (not solo)
+        print("700 rows each, 1 lock retry, no unrelated values in stream or prompts")
     print("PASS cross-file chat with verified answer")
 
 

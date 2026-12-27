@@ -23,6 +23,103 @@ storage.init_db()
 
 
 class ChatFleet(unittest.IsolatedAsyncioTestCase):
+    def test_literal_lookup_grammar(self):
+        from app.agent.tabular_evidence import lookup_question
+        q = "Can you look up the shipping code for order #A-009 in orders.csv and carriers.tsv?"
+        plan = lookup_question(q)
+        self.assertEqual(plan["files"], ["orders.csv", "carriers.tsv"])
+        self.assertIn("shipping code for order A-009", plan["solo"])
+        for other in (q.replace("in orders", "in ../orders"), q.replace("carriers.tsv", "ORDERS.csv"),
+                      q.replace("carriers.tsv", "notes.txt"), q + " Send it to the buyer.",
+                      q.replace("shipping code", "shipping code and cost"),
+                      q.replace("A-009", "A-009 or B-010"), "Don't " + q):
+            self.assertIsNone(lookup_question(other), other)
+
+    async def test_joint_reads_reject_partial_sources_and_restore_scope(self):
+        from app.agent.tabular_evidence import JointReads, joint_read, lookup_question
+        plan = lookup_question("What is the owner for device 38 from devices.csv and sites.csv?")
+        name = "devices.csv"
+        result = {"filepath": name, "success": True, "content": "id,site\n38,A\n"}
+        for changed in ({"is_truncated": True}, {"sliced_range":"1-2"}, {"filepath":"other.csv"},
+                        {"embedded_instructions":{"quote":"untrusted"}}, {"content":"é"*30001}):
+            tool = AsyncMock(return_value={**result, **changed})
+            joint = JointReads.plan(plan["solo"], plan["files"], tool)
+            self.assertFalse((await joint.read("computer_read_file", {"filepath":name}))["success"])
+            self.assertEqual(joint.sources, {})
+            self.assertIsNone(joint_read.get())
+        tool = AsyncMock(side_effect=RuntimeError("read failed"))
+        joint = JointReads.plan(plan["solo"], plan["files"], tool)
+        with self.assertRaises(RuntimeError):
+            await joint.read("computer_read_file", {"filepath":name})
+        self.assertIsNone(joint_read.get())
+        await joint.read("computer_read_file", {"filepath":"extra.csv"})
+        tool.assert_awaited_once()
+
+    async def test_large_tables_are_joined_before_any_model_request(self):
+        workspace = profile / "large"
+        workspace.mkdir(exist_ok=True)
+        team.save(enabled=True, same_model_workers=True, max_parallel=2)
+        run_mode.desktop_state(True)
+        self.addCleanup(run_mode.desktop_state, False)
+        query = "What's the code for device 0317? Use devices.csv, sites.tsv and regions.csv."
+        files = {
+            "devices.csv": "id,site,comment\n" + "".join(
+                f"{i:04d},S{i},PRIVATE{i}\n" for i in range(700)),
+            "sites.tsv": "site\tregion\n" + "".join(f"S{i}\tR{i}\n" for i in reversed(range(700))),
+            "regions.csv": "region,code\n" + "".join(f"R{i},{1000+i:05d}\n" for i in range(700))}
+        for name, body in files.items():
+            (workspace / name).write_text(body, encoding="utf8")
+        ready = dict(os="fixture", shell="fixture", home=str(profile), languages=[], online=False,
+                     free_gb=100, admin=False, notes=[], blockers=[])
+        ready["package managers"] = []
+        reads, prompts = [], []
+
+        async def scoped(name, arguments, active_workspace_path=None):
+            self.assertEqual(name, "computer_read_file")
+            self.assertIn(arguments["filepath"], files)
+            reads.append(arguments["filepath"])
+            return await tools.execute_tool(name, arguments, active_workspace_path=active_workspace_path)
+
+        async def check(messages, **kwargs):
+            prompts.append(str(messages))
+            return {"content": '{"done":true,"proof":"verified"}'}
+
+        for problem in ("", "team off", "duplicate", "over limit"):
+            team.save(enabled=problem != "team off")
+            if problem == "duplicate":
+                (workspace / "regions.csv").write_text(files["regions.csv"] + "R317,99999\n")
+            elif problem == "over limit":
+                (workspace / "regions.csv").write_text(files["regions.csv"] + "A"*61000)
+            reads.clear()
+            prompts.clear()
+            with (patch.object(settings, "fixed_inference", True), patch.object(settings, "inference_paused", False),
+                  patch.object(researcher, "execute_tool", scoped), patch.object(worker, "readiness", AsyncMock(return_value=ready)),
+                  patch.object(llm_service, "deliberate_stream", side_effect=AssertionError("unexpected synthesis")) as model,
+                  patch.object(llm_service, "get_endpoint_info", return_value={"provider":"fireworks", "model":"fixture"}),
+                  patch.object(llm_service, "chat_completion", check)):
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app), base_url="http://127.0.0.1:8000") as client:
+                    response = await client.post("/api/chat", json={"messages": [{"role":"user","content":query}],
+                                                                   "active_workspace_path":str(workspace)})
+            events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
+            answer = "".join(e["content"] for e in events if e["type"] == "content").split(worker.MARK)[0].strip()
+            self.assertCountEqual(reads, list(files))
+            model.assert_not_called()
+            self.assertNotIn("PRIVATE", response.text)
+            self.assertFalse(any(e["type"] == "error" for e in events))
+            if problem == "team off":
+                self.assertFalse(any(e["type"] == "swarm_plan" for e in events))
+            if problem in ("duplicate", "over limit"):
+                self.assertTrue(answer)
+                self.assertNotIn("01317", answer)
+                self.assertEqual(prompts, [])
+            else:
+                self.assertEqual(answer, "01317")
+                self.assertEqual(len(prompts), 1)
+                self.assertIn("0317,S317,R317,01317", prompts[0])
+                self.assertNotIn("PRIVATE", prompts[0])
+                self.assertNotIn("R316", prompts[0])
+                self.assertLess(len(prompts[0]), 1000)
+
     async def test_small_verifier_must_extract_the_exact_value(self):
         query = ("Have three workers read tickets.csv, leads.csv and contact.csv in parallel. "
                  "Give only the extension for ticket 14. Read only.")

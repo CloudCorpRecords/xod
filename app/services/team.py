@@ -406,6 +406,10 @@ async def run_subagent(label: str, task: str, tier: str, execute_tool: Callable,
             if lookup and name == "computer_read_file" and not log[-1]["failed"]:
                 assignment = task.partition("\nOriginal request: ")[0]
                 collect = direct and assignment == f"Read {direct}. Return the file for joint analysis."
+                if collect and isinstance(res, dict) and res.get("joint_table") and len(log) == 1 + read_retries:
+                    complete_read = True
+                    report = f"Read {direct} in full for local matching."
+                    break
                 source = _complete_source(assignment if collect else task, res)
                 if source is not None:
                     if collect and len(log) == 1 + read_retries and len(source) < 600 and log[-1]["out"] == source:

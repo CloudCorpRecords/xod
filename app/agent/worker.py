@@ -175,6 +175,10 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
         return None
     if _INSTALL_RE.search(match_q) or _DEV_RE.search(match_q):
         return {"goal": q, "kind": "computer", "resume": "", "extra": ""}
+    from app.agent.tabular_evidence import lookup_question
+    lookup = lookup_question(q)
+    if lookup:
+        return {"goal": q, "kind": "computer", "lookup_request": lookup}
     if _QUESTION_RE.match(match_q) or len(match_q) > 1500:
         return None
     if wants_phone(match_q):
@@ -658,7 +662,7 @@ def _completion_gate(goal, log, content, verdict, kind):
 def _linked_lookup(goal, sources):
     from app.agent.tabular_evidence import linked_table
     if not _answer_only(goal) or re.search(
-            r"\b(?:order|sort|sequence|first|last|separate|per file|each file|missing|duplicates?|unmatched|"
+            r"\b(?:(?<!for )order|sort|sequence|first|last|separate|per file|each file|missing|duplicates?|unmatched|"
             r"headers?|columns?|differences?|count|sum|average|total)\b", goal, re.I):
         return None
     return linked_table(sources)
@@ -671,7 +675,8 @@ def _table_prompt(goal, table):
 
 
 def _read_evidence(goal, log, final):
-    if not final.strip() or not _parallel_request(goal) or not re.search(r"\bread[- ]only\b", goal, re.I):
+    solo = bool(log) and all(e.get("joint_projection") and e.get("name") == "computer_read_file" for e in log)
+    if not final.strip() or not (solo or _parallel_request(goal)) or not re.search(r"\bread[- ]only\b", goal, re.I):
         return None
     # Only a later success on the same path by the same worker supersedes
     # a transient failure. Keep all attempts in the original audit log.
@@ -679,8 +684,8 @@ def _read_evidence(goal, log, final):
         successful = set()
         kept = []
         for e in reversed(log):
-            if e.get("name") == "computer_read_file" and e.get("delegated_by"):
-                key = (e["delegated_by"], e["args"].get("filepath"))
+            if e.get("name") == "computer_read_file" and (solo or e.get("delegated_by")):
+                key = (e.get("delegated_by"), e["args"].get("filepath"))
                 if not e.get("failed"):
                     successful.add(key)
                 elif e.get("recovered_read") and key in successful:
@@ -692,7 +697,12 @@ def _read_evidence(goal, log, final):
     evidence = [(e["args"].get("filepath"), e.get("out")) for e in log if e["name"] == "computer_read_file"]
     if not 2 <= len(evidence) <= 6 or any(not p or not v or len(v) >= 600 for p, v in evidence):
         return None
-    if len({p for p, _ in evidence}) != len(evidence) or sum(e["name"] == "team_delegate" for e in log) != len(evidence):
+    if len({p for p, _ in evidence}) != len(evidence):
+        return None
+    if solo:
+        if any(e.get("delegated_by") for e in log):
+            return None
+    elif sum(e["name"] == "team_delegate" for e in log) != len(evidence):
         return None
     return evidence
 
@@ -1104,6 +1114,29 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         tools = [t for t in tools if t["function"]["name"] in {
             "computer_read_file", "computer_list_directory", "computer_find_files", "locate_files"}]
         team_note = "\nThis is a read-only local file check. Only use the supplied file tools."
+    solo_lookup = None
+    if decision.get("lookup_request"):
+        if not decision.get("workspace"):
+            yield {"type": "content", "content": "Select the folder containing those tables so I can check them."}
+            yield {"type": "done"}
+            return
+        from app.agent.tabular_evidence import JointReads
+        lookup = decision["lookup_request"]
+        files = set(lookup["files"])
+        if (any(t["function"]["name"] == "team_delegate" for t in tools)
+                and _explicit_read_plan(lookup["parallel"], files)):
+            query = goal = lookup["parallel"]
+        else:
+            # A single model or a disabled team should not require model-planned
+            # file reads. The normal tool loop still handles policy and approvals.
+            query = goal = lookup["solo"]
+            solo_lookup = JointReads.plan(goal, files, execute_tool)
+            if not solo_lookup:
+                yield {"type": "content", "content": "I couldn't identify a unique set of tables to read."}
+                yield {"type": "done"}
+                return
+            execute_tool = solo_lookup.read
+            tools = [t for t in tools if t["function"]["name"] == "computer_read_file"]
     parallel = kind == "computer" and _parallel_request(query)
     if (kind == "computer" and not parallel and not decision.get("local_file_worker")
             and _folder_transfer(query)):
@@ -1207,6 +1240,10 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         planned_reads = False
         current_reads = summarize_reads
         offered = tools
+        if solo_lookup:
+            path = next(p for p in solo_lookup.names if p not in solo_lookup.sources)
+            calls = [{"id": f"lookup_{step}", "type": "function", "function": {
+                "name": "computer_read_file", "arguments": json.dumps({"filepath": path})}}]
         if readbacks and readbacks.error:
             left = readbacks.error
             answer = "Verification failed. " + left
@@ -1385,13 +1422,25 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 jobs.append(a if isinstance(a, dict) else {})
             yield {"type": "status", "content": f"Handing {len(jobs)} piece{'s' if len(jobs) != 1 else ''} to the team…"}
             results = []
-            async with aclosing(team.delegate_many(jobs, execute_tool, start_index=subs + 1)) as delegated:
+            from app.agent.tabular_evidence import JointReads
+            joint = JointReads.plan(goal, named, execute_tool) if planned_reads else None
+            dispatch = joint.read if joint else execute_tool
+            async with aclosing(team.delegate_many(jobs, dispatch, start_index=subs + 1)) as delegated:
                 async for ev in delegated:
                     if ev.get("type") == "_results":
                         results = ev["results"]
                     else:
                         yield ev
             subs += len(jobs)
+            projection = None
+            if joint:
+                projection = joint.project()
+                if projection:
+                    for result in results:
+                        for entry in result.get("evidence", []):
+                            path = entry.get("args", {}).get("filepath")
+                            if entry.get("ok") and entry.get("tool") == "computer_read_file" and path in projection:
+                                entry.update(summary=projection[path], projection=True)
             if file_team and named and results and all(r.get("success") for r in results):
                 read_paths = {e["args"].get("filepath") for r in results for e in _delegated_tool_log(r)
                               if e["name"] == "computer_read_file" and not e["failed"]}
@@ -1430,6 +1479,16 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                 yield {"type": "approval_hold", "data": pending_approval}
                 answer = "**Waiting for your OK** on the team's approval card. No further steps were run."
                 left = "waited for teammate approval"
+                break
+            if joint and joint.failure:
+                answer = left = joint.failure
+                verdict = {"done": False, "needs_person": True, "missing": left}
+                break
+            if joint and not projection and all(r.get("success") for r in results):
+                left = ("I couldn't verify one matching record across these files. Check the column names, "
+                        "duplicate keys, missing links and file sizes.")
+                answer = left
+                verdict = {"done": False, "needs_person": True, "missing": left}
                 break
             if planned_reads and any(not r.get("success") for r in results):
                 # An explicit read plan has already tried the exact paths. Do not
@@ -1517,6 +1576,29 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                       "After you approve it, say **continue** and I'll carry on.")
             left = f"waited for approval of {held.get('tool')}"
             break
+
+        if solo_lookup:
+            if log[-1]["failed"]:
+                attempts = sum(e["args"].get("filepath") == path for e in log)
+                if (isinstance(res, dict) and res.get("transient_read") is True
+                        and not res.get("refused") and attempts < 3):
+                    log[-1]["recovered_read"] = True
+                    yield {"type": "status", "content": f"Temporary read failure for {path}. Retrying…"}
+                    await asyncio.sleep(0.25 * attempts)
+                    continue
+                left = answer = solo_lookup.failure or f"I couldn't read {path} in full."
+                break
+            if len(solo_lookup.sources) == len(solo_lookup.names):
+                selected = solo_lookup.project()
+                solo_lookup = None
+                if not selected:
+                    left = answer = "I couldn't verify one matching record across these files."
+                    break
+                for entry in log:
+                    entry["joint_projection"] = True
+                    if not entry["failed"]:
+                        entry["out"] = selected[entry["args"]["filepath"]]
+                summarize_reads = _linked_lookup(goal, selected) or selected
 
     if not answer and not stopped:
         if run:

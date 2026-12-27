@@ -5484,10 +5484,13 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
                     return int(v) if v not in (None, "") else None
                 except (TypeError, ValueError):
                     return None
-            options = {"verify_bytes": True} if arguments.get("verify_bytes") is True else {}
+            from app.agent.tabular_evidence import joint_read
+            expected = joint_read.get()
+            joint = expected is not None and expected == Path(filepath).name and not (start or end or tail)
+            options = {"verify_bytes": True} if joint or arguments.get("verify_bytes") is True else {}
             res = system_control_service.read_file(filepath=filepath, start_line=num(start), end_line=num(end),
                                                    tail=num(tail), **options)
-            if isinstance(res, dict) and res.get("success") and (res.get("lines_count") or 0) > 200 and start is None and end is None and not tail:
+            if not joint and isinstance(res, dict) and res.get("success") and (res.get("lines_count") or 0) > 200 and start is None and end is None and not tail:
                 # A long file read whole: the model's copy is cut short, so it only ever saw the start ("the last line is
                 # 'ok'"). The end goes first, said plainly, where the cut can't reach it.
                 lines = str(res.get("content") or "").rstrip("\n").splitlines()
