@@ -189,6 +189,7 @@ class ChatFleet(unittest.IsolatedAsyncioTestCase):
             prompt = checks.call_args.kwargs["messages"][0]["content"]
             self.assertIn("id=14", prompt)
             self.assertIn("value of ext?", prompt)
+            self.assertNotIn("14", prompt.splitlines()[-1])
             self.assertEqual(prompt.count("009"), 1)
             self.assertNotIn("237", prompt)
             self.assertEqual(checks.call_args.kwargs["max_tokens"], 9)

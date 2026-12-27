@@ -1,4 +1,5 @@
 """Evidence for choosing a message when a user remembers only part of its title."""
+import asyncio
 import hashlib
 import json
 import re
@@ -33,7 +34,10 @@ def intent(goal):
 
 
 def search(elements, request):
-    boxes = [el for el in elements if (el.get("type") == "search" or el.get("role") == "searchbox")
+    boxes = [el for el in elements if el.get("type") in ("text", "search", None, "")
+             and (el.get("type") == "search" or el.get("role") == "searchbox"
+             or (el.get("tag") == "input" and el.get("type") in ("text", None, "")
+                 and "search" in (el.get("label") or "").casefold().split()))
              and re.search(r"\b(?:mail|email|inbox|gmail)\b", el.get("label") or el.get("text") or "", re.I)
              and not el.get("value") and not el.get("is_disabled") and el.get("is_in_viewport") is not False]
     if len(boxes) == 1 and isinstance(boxes[0].get("index"), int):
@@ -48,8 +52,14 @@ def candidates(url, elements, request):
         words = set(re.findall(r"\w+", label.casefold()))
         if kind not in words or _EXCLUDE.search(label) or (today and "today" not in words):
             continue
-        if (el.get("tag") != "a" or not el.get("href") or len(label) > 160 or not isinstance(el.get("index"), int)
+        if (len(label) > 160 or not isinstance(el.get("index"), int)
                 or el.get("is_disabled") or el.get("is_in_viewport") is False):
+            continue
+        if el.get("role") == "row" and el.get("message_id") and not el.get("href"):
+            if terms <= words:
+                found.append((el["index"], label, ("row", el["message_id"])))
+            continue
+        if el.get("tag") != "a" or not el.get("href"):
             continue
         try:
             dest = urlsplit(urljoin(url, el["href"]))
@@ -65,9 +75,17 @@ def candidates(url, elements, request):
     return found
 
 
-def checkpoint(sb, goal, found, text, profile=None):
+def checkpoint(sb, goal, found, text, profile=None, state=None):
     expected = surface_policy.expected_account_for(sb.current_url, profile or {}, goal)
     actual = surface_policy.extract_signed_in_identity(text)
+    if state is not None:
+        if state.get("url") != sb.current_url or state.get("busy"):
+            return None
+        accounts = state.get("accounts", [])
+        if accounts:
+            if len(accounts) != 1 or (actual and accounts[0].casefold() != actual.casefold()):
+                return None
+            actual = accounts[0]
     if (not expected or not actual or expected.casefold() != actual.casefold() or not sb.active_tab_id
             or sb.active_tab_id != sb.claimed_tab_id):
         return None
@@ -97,3 +115,87 @@ def reply(query, last):
         return {}
     return dict(digest=info["digest"], number=int(match[1]), mission=last["mission_id"],
                 destination=match[2], time=info["time"])
+
+
+# The normal model-facing observation truncates links and may include row
+# controls instead of subjects. Keep full destinations in this local check.
+_SCAN = r"""(expected, index) => {
+    const visible = el => {
+        const r = el.getBoundingClientRect();
+        return r.width > 2 && r.height > 2 && r.top >= 0 && r.bottom <= innerHeight &&
+            r.left < innerWidth && r.right > 0 && el.checkVisibility({opacityProperty:true, visibilityProperty:true}) &&
+            !el.closest('[hidden],[aria-hidden=true],[inert]');
+    };
+    const busy = [...document.querySelectorAll('[aria-busy=true],[role=progressbar]')].some(visible);
+    const rowSelector = 'tr,[role=row],[role=option][data-message-id]';
+    const idSelector = '[data-thread-id],[data-legacy-thread-id],[data-message-id]';
+    const elements = [], targets = [];
+    for (const el of document.querySelectorAll('a[href],' + rowSelector)) {
+        if (!visible(el) || el.closest('[aria-disabled=true],[disabled],nav,[role=navigation]')) continue;
+        const anchor = el.matches('a[href]');
+        let subject = el, message_id = null;
+        if (!anchor) {
+            const id = el.matches(idSelector) ? el : el.querySelector(idSelector);
+            if (!id) continue;
+            subject = el.querySelector('[data-subject],.bog,[data-thread-id],[data-legacy-thread-id]') || id;
+            if (subject === el || !visible(subject) || subject.closest('a,button,input,[role=button],[role=checkbox]') ||
+                subject.querySelector('a,button,input,[role=button],[role=checkbox]')) continue;
+            message_id = id.dataset.threadId || id.dataset.legacyThreadId || id.dataset.messageId;
+            if (!message_id || message_id.length > 512) continue;
+        } else if (el.hasAttribute('download') || el.hasAttribute('ping') || el.getAttribute('role') === 'button') continue;
+        const text = (subject.innerText || subject.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim();
+        if (!text || text.length > 160) continue;
+        targets.push(subject);
+        elements.push({index:targets.length, tag:el.localName, role:anchor?'link':'row',
+            text, href:anchor?el.href:null, message_id, is_in_viewport:true});
+    }
+    const accounts = new Set();
+    // Only trust explicit account controls in the header, never an address in a subject.
+    const controls = document.querySelectorAll('header [aria-label], [role=banner] [aria-label]');
+    for (const el of controls) {
+        if (!visible(el)) continue;
+        const label = el.getAttribute('aria-label');
+        if (!/^(?:signed in as|logged in as|account)[:\s]/i.test(label) &&
+            !(location.hostname === 'mail.google.com' && /^Google Account:/i.test(label))) continue;
+        for (const email of label.match(/[\w.%+-]+@[\w.-]+\.[a-z]{2,}/ig) || []) accounts.add(email.toLowerCase());
+    }
+    const state = {url:location.href, busy, elements, accounts:[...accounts].sort()};
+    if (!expected) return state;
+    const target = targets[index-1];
+    if (!target || busy || JSON.stringify(state) !== JSON.stringify(expected)) return {found:false};
+    const rect = target.getClientRects()[0];
+    const top = rect && document.elementFromPoint(rect.x + rect.width/2, rect.y + rect.height/2);
+    if (!top || !target.contains(top)) return {found:false};
+    target.click();
+    return {found:true, index, action:'click'};
+}"""
+
+
+def click_script(state, index):
+    # Re-resolve and click in a single JS task. Never fall back to a stale
+    # numbered node or a click at the center of a row full of toolbar buttons.
+    return f"({_SCAN})({json.dumps(state)}, {int(index)})"
+
+
+async def snapshot(sb):
+    state = (await sb.evaluate_js(f"({_SCAN})()")).get("result")
+    return state if isinstance(state, dict) and isinstance(state.get("elements"), list) else None
+
+
+async def settled(sb, before, request, timeout=7):
+    """Wait for asynchronous search without replaying Enter on a slow inbox."""
+    deadline = time.monotonic() + timeout
+    previous = None
+    while True:
+        state = await snapshot(sb)
+        if not state or sb.active_tab_id != sb.claimed_tab_id:
+            return None
+        matches = candidates(state["url"], state["elements"], request)
+        if (state == previous and not state["busy"] and matches
+                and (not before or [m[1:] for m in matches] !=
+                     [m[1:] for m in candidates(before["url"], before["elements"], request)])):
+            return state
+        if time.monotonic() >= deadline:
+            return None
+        previous = state
+        await asyncio.sleep(.35)

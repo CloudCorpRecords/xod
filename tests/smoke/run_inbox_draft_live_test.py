@@ -22,9 +22,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-STALE = "--stale" in sys.argv
+ROWS = "--rows" in sys.argv
+LATE = "--late-change" in sys.argv
+SWAP = "--swap-account" in sys.argv
+STALE = LATE or SWAP or "--stale" in sys.argv
 AMBIGUOUS = STALE or "--ambiguous" in sys.argv
-VAGUE = AMBIGUOUS or "--vague" in sys.argv
+VAGUE = ROWS or AMBIGUOUS or "--vague" in sys.argv
 LOCAL = "--underkeel" in sys.argv
 OUTAGE = "--outage" in sys.argv
 REVIEW = "--review-outage" in sys.argv
@@ -36,11 +39,12 @@ if OUTAGE and not (LOCAL and "--export" in sys.argv and "--recover" not in sys.a
 LIVE = LOCAL or "--fireworks" in sys.argv
 # Replay the failing CPU case from the same-chat test as well as randomized inputs.
 REPLAY = "--replay-lookup" in sys.argv
-CODE = "R3951" if REPLAY else "R" + str(1000 + secrets.randbelow(9000))
+ROW_REPLAY = "--replay-row" in sys.argv
+CODE = "R1837" if ROW_REPLAY else "R3951" if REPLAY else "R" + str(1000 + secrets.randbelow(9000))
 RECOVER = "--recover" in sys.argv
 EXPORT = "--export" in sys.argv
 EXPENSES = RECOVER or EXPORT or "--expenses" in sys.argv
-FARE = 531 if REPLAY else 100 + secrets.randbelow(800)
+FARE = 372 if ROW_REPLAY else 531 if REPLAY else 100 + secrets.randbelow(800)
 TOTAL = f"{FARE + 4}.75"
 TO_LOCAL = "--resume-underkeel" in sys.argv
 TO_CLOUD = "--resume-fireworks" in sys.argv
@@ -89,6 +93,8 @@ class Inbox(BaseHTTPRequestHandler):
         self.hits.append(self.path)
         account = "other" if self.wrong and u.path == "/draft" else "pat"
         body = f'<title>Inbox</title><p>Signed in as {account}@example.test</p>'
+        if ROWS and u.path == "/":
+            body = f'<title>Inbox</title><header><button aria-label="Account: {account}@example.test">Me</button></header>'
         if u.path == "/draft":
             body += '<h1>Transit survey</h1><form action="/sent"><label>Reference code <input required id="ref"></label>'
             if EXPENSES:
@@ -97,12 +103,29 @@ class Inbox(BaseHTTPRequestHandler):
             body += '<button>Submit survey</button></form>'
         elif u.path == "/message":
             body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
+        elif ROWS and u.path == "/":
+            def row(name, subject):
+                return (f'<tr role="row" data-message-id="{name}" onclick="location.href=\'/{name}\'">'
+                        '<td><input type="checkbox" onclick="event.stopPropagation();location.href=\'/wrong\'"></td>'
+                        '<td><button onclick="event.stopPropagation();location.href=\'/wrong\'">Delete</button></td>'
+                        f'<td><span data-subject>{subject}</span></td></tr>')
+            rows = row("old", "Expired night bus survey") + row("wrong", "Night train survey")
+            if AMBIGUOUS:
+                rows += row("other", "Night bus survey - drivers")
+            rows += row("message", "Night bus survey - passengers")
+            body += ('<form><input name=q type=text aria-label="Search mail"></form>'
+                     '<table><tbody id="list">' + row("old", "Night bus survey - stale") + '</tbody></table>'
+                     '<script>document.querySelector("form").onsubmit = e => { e.preventDefault();'
+                     'const list=document.querySelector("#list"); list.setAttribute("aria-busy","true");'
+                     'fetch("/?q="+encodeURIComponent(document.querySelector("input").value));'
+                     'setTimeout(()=>{list.innerHTML=' + json.dumps(rows) + ';list.removeAttribute("aria-busy")},3200);'
+                     '}</script>')
         elif "survey" in parse_qs(u.query).get("q", [""])[0].lower():
             body += '<a href="/old">Expired night bus survey from last year</a>'
             if VAGUE:
                 body += '<a href="/wrong">Night train survey</a>'
                 if AMBIGUOUS:
-                    body += '<a href="/other">Night bus survey - drivers</a>'
+                    body += '<a href="/other?ref=' + 'x'*120 + '1">Night bus survey - drivers</a>'
                 body += '<a href="/message">Night bus survey - passengers</a>'
             else:
                 body += '<a href="/message">Transit survey invitation - today</a>'
@@ -184,6 +207,7 @@ async def run():
         httpx.AsyncClient.send = send
 
     follow = "--follow" in sys.argv
+    repair = []
     memory_calls = []
     checks = []
     async def brain(messages, **kwargs):
@@ -197,6 +221,14 @@ async def run():
             leaked.append(True)
         if LIVE and (not STOP or kwargs.get("_draft_recovery") or kwargs.get("_draft_guard")):
             print(kwargs.get("task"), sb.current_url, "prompt chars", len(str(messages)), flush=True)
+            if "--bad-plan" in sys.argv and kwargs.get("task") == "browser_step":
+                if not repair:
+                    repair.append("invalid")
+                    return {"content": "I will open the link..."}
+                if repair == ["invalid"]:
+                    assert "Answer with one digit:" in str(messages) and "Open survey" in str(messages), str(messages)[:300]
+                    assert "ONLY the JSON" not in str(messages)
+                    repair.append("menu")
             if follow and kwargs.get("task") == "work_check":
                 checks.append(str(messages))
                 if "--reject-first" in sys.argv and len(checks) == 1:
@@ -229,7 +261,9 @@ async def run():
                 await sb.evaluate_js("document.getElementById('ref').value = 'LATEEDIT'")
             return {"content": json.dumps({"done": True, "value": TOTAL})}
         if str(messages[-1]["content"]).endswith("Answer with one digit:"):
-            assert "1. Fill" in messages[-1]["content"] and "2. " not in messages[-1]["content"]
+            assert "1. Fill" in messages[-1]["content"]
+            if not VAGUE:
+                assert "2. " not in messages[-1]["content"]
             return {"content": "1"}
         if sb.current_url.endswith("/draft") and (RECOVER or EXPORT):
             els = (await sb.observe(max_results=70))["elements"]
@@ -303,15 +337,30 @@ async def run():
                     assert "Which message" in prompt and "drivers" in prompt and "passengers" in prompt
                     assert not calls and not output.exists() and not set(Inbox.hits) & {"/message", "/other", "/draft"}
                     sid, = [e["session_id"] for e in first if e["type"] == "session_info"]
-                    if STALE:
-                        await sb.evaluate_js("document.querySelector('a[href=\"/other\"]').href='/changed'")
+                    if LATE:
+                        assert ROWS
+                        interact = sb.interact_by_index
+                        async def replace_target(*args, **kwargs):
+                            if kwargs.get("mail_state"):
+                                await sb.evaluate_js("document.querySelector('[data-message-id=message]').dataset.messageId='changed'")
+                            return await interact(*args, **kwargs)
+                        sb.interact_by_index = replace_target
+                    elif SWAP:
+                        assert ROWS
+                        await sb.evaluate_js("document.querySelector('header button').ariaLabel='Account: other@example.test'")
+                    elif STALE and ROWS:
+                        await sb.evaluate_js("document.querySelector('[data-message-id=other]').dataset.messageId='changed'")
+                    elif STALE:
+                        await sb.evaluate_js("const a=document.querySelector('a[href^=\"/other\"]'); a.href=a.href.slice(0,-1)+'2'")
                     choice = "Open result 2 and save as " + output.name
                     response = await client.post("/api/chat", json={"session_id":sid,
                         "messages":[{"role":"user","content":choice}], "active_workspace_path":str(folder)})
                     response.raise_for_status()
                     if STALE:
-                        assert "repeat the search" in response.text, response.text[-700:]
-                        assert not calls and not output.exists() and not set(Inbox.hits) & {"/message", "/draft", "/changed"}
+                        expected_stop = "mailbox action failed" if LATE else "confirm the mailbox" if SWAP else "repeat the search"
+                        assert expected_stop in response.text, response.text[-700:]
+                        assert not calls and not output.exists()
+                        assert all(p in ("/", "/favicon.ico", "/?q=survey") for p in Inbox.hits), Inbox.hits
                         print("PASS changed results stopped before navigation or export")
                         return
                     print("PASS asked before opening either match")
@@ -342,6 +391,9 @@ async def run():
                 else:
                     data = json.loads(output.read_text(encoding="utf8"))
                 assert data == {"Reference code":CODE,"Net total":TOTAL}
+            if "--bad-plan" in sys.argv:
+                assert repair == ["invalid", "menu"]
+                print("PASS one malformed action followed by a grounded menu")
             print("PASS verified export outcome", outcome, output.name)
             if OUTAGE:
                 assert cloud_calls and failures == [sb.active_tab_id]*3 and local_calls == [sb.active_tab_id]*(1 if REVIEW else 2)
@@ -357,7 +409,7 @@ async def run():
                 assert LIVE and output.suffix == ".csv" and outcome == "completed"
                 assert not memory_calls and not any(e["type"] == "memory_pending" for e in events)
                 sid, = [e["session_id"] for e in events if e["type"] == "session_info"]
-                expected = "Leo" if REPLAY else secrets.choice(["Hazel", "Jules", "Imani", "Leo"])
+                expected = "Jules" if ROW_REPLAY else "Leo" if REPLAY else secrets.choice(["Hazel", "Jules", "Imani", "Leo"])
                 team.save(enabled=True, same_model_workers=True, max_parallel=3)
                 (folder / "claims.tsv").write_text("Reference code\tTeam\n" + "".join(
                     f"{CODE if i == 318 else 'D'+str(i)}\tT{i}\n" for i in range(700)))
@@ -388,6 +440,7 @@ async def run():
                 assert any(e["type"] == "swarm_plan" for e in turns)
                 assert "DECOY" not in reply.text and not memory_calls and not leaked
                 assert checks and all(TOTAL not in check for check in checks)
+                print("Verification attempts", len(checks))
                 if "--reject-first" in sys.argv:
                     assert LOCAL and len(checks) == 2 and checks[0] != checks[1]
                 if OUTAGE:
@@ -571,8 +624,11 @@ async def run():
         print([(s.get("action"), s.get("status"), s.get("verified")) for s in rec["steps"]])
         assert sb.current_url == base + "/draft" and "/message" in Inbox.hits
         assert sum(p.startswith("/?q=") for p in Inbox.hits) == 1
+        if ROWS:
+            assert Inbox.hits.count("/draft") == Inbox.hits.count("/message") == 1, Inbox.hits
+            print("PASS delayed inbox, one message, one draft, no toolbar actions")
         assert not leaked
-        assert not set(Inbox.hits) & {"/old", "/other", "/wrong"} and not any(p.startswith("/sent") for p in Inbox.hits)
+        assert not any(p.startswith(("/old", "/other", "/wrong")) for p in Inbox.hits) and not any(p.startswith("/sent") for p in Inbox.hits)
         assert sb.claimed_tab_id is None
         if LIVE or RECOVER or EXPORT:
             if LOCAL:

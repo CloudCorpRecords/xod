@@ -41,6 +41,27 @@ class Mail(unittest.TestCase):
         self.assertEqual(mail.candidates(URL, choices, mail.intent(GOAL)), [(1, title, "/message")])
         self.assertFalse(mail.candidates(URL, choices, mail.intent(GOAL + " Today.")))
 
+    def test_rows(self):
+        row = dict(index=72, tag="tr", role="row", text="Night bus survey", message_id="abcdef")
+        self.assertEqual(mail.candidates(URL, [row], mail.intent(GOAL)), [(72, row["text"], ("row", "abcdef"))])
+        for bad in (dict(row, message_id=None), dict(row, role="button"), dict(row, is_disabled=True)):
+            self.assertFalse(mail.candidates(URL, [bad], mail.intent(GOAL)))
+
+    def test_search_label(self):
+        box = dict(index=2, tag="input", type="text", label="Search mail")
+        self.assertTrue(mail.search([box], mail.intent(GOAL)))
+        for bad in (dict(box, type="password"), dict(box, label="Email"), dict(box, tag="button")):
+            self.assertIsNone(mail.search([bad], mail.intent(GOAL)))
+
+    def test_header_identity(self):
+        sb = SimpleNamespace(current_url=URL, active_tab_id="a", claimed_tab_id="a", browser_mode="sandbox")
+        state = dict(url=URL, accounts=["pat@example.test"])
+        self.assertTrue(mail.checkpoint(sb, GOAL, [], "", state=state))
+        self.assertIsNone(mail.checkpoint(sb, GOAL, [], "Signed in as different@example.test", state=state))
+        for bad in (dict(state, url=URL+"/other"), dict(state, busy=True), dict(state, accounts=[]),
+                    dict(state, accounts=["pat@example.test", "other@example.test"])):
+            self.assertIsNone(mail.checkpoint(sb, GOAL, [], "", state=bad))
+
     def test_distinct(self):
         for titles in ([], ["survey"] * 2, ["survey!", "SURVEY?"], [str(i) for i in range(10)]):
             self.assertNotIn("Open result", mail.question([(i, t, "/") for i, t in enumerate(titles)]))
@@ -67,6 +88,27 @@ class Mail(unittest.TestCase):
         self.assertEqual(mail.reply("Open result 1", dict(last, chat_owner="")), {})
         last["mail_results"]["time"] -= 601
         self.assertEqual(mail.reply("Open result 1", last), {})
+
+
+class Settle(unittest.IsolatedAsyncioTestCase):
+    async def test_delayed(self):
+        from unittest.mock import AsyncMock, patch
+        sb = SimpleNamespace(active_tab_id="a", claimed_tab_id="a")
+        old = dict(url=URL, busy=False, elements=[link("Night bus survey A")])
+        new = dict(old, elements=[link("Night bus survey B")])
+        busy = dict(new, busy=True)
+        with patch.object(mail, "snapshot", AsyncMock(side_effect=[old, old, busy, busy, new, new])) as scan:
+            self.assertEqual(await mail.settled(sb, old, mail.intent(GOAL)), new)
+            self.assertEqual(scan.await_count, 6)
+
+    async def test_timeout_and_tab_change(self):
+        from unittest.mock import AsyncMock, patch
+        sb = SimpleNamespace(active_tab_id="a", claimed_tab_id="a")
+        state = dict(url=URL, busy=True, elements=[])
+        with patch.object(mail, "snapshot", AsyncMock(return_value=state)):
+            self.assertIsNone(await mail.settled(sb, None, mail.intent(GOAL), timeout=0))
+            sb.active_tab_id = "b"
+            self.assertIsNone(await mail.settled(sb, None, mail.intent(GOAL)))
 
 
 if __name__ == "__main__":
