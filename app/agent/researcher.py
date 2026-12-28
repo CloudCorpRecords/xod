@@ -3340,6 +3340,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         overall = result.get("status", "failed")
         if follow_on and overall == "completed" and not verified:
             overall = "incomplete"
+        # A completed chat has no more browser operations. Let the next
+        # conversation take the slot now, while keeping paused drafts pinned.
+        if (_chat and owned and overall == "completed" and not draft_turn and not export
+                and not sandbox.pending_submit and not getattr(sandbox, "pending_draft_export", None)):
+            _resources.release(owned)
         report_data = {**result, "status": overall}
         yield {"type": "tool_result", "name": "browser_run_mission",
                "summary": f"{overall} after {len(result.get('steps', []))} steps",

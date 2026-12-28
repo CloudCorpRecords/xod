@@ -142,7 +142,7 @@ async def main():
         show_run("PROBE bbc.com (not gated)", probe)
     finally:
         try:
-            await sb.stop_browser()
+            await asyncio.to_thread(sb.close)
         except Exception:
             pass
 

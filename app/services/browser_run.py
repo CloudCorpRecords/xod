@@ -44,6 +44,7 @@ at the same time. The claim is released when the run ends, pass or fail.
 import asyncio
 import json
 import time
+from urllib.parse import urlsplit
 from typing import Any, Dict, List, Optional
 
 ACTIONS = ("navigate", "open_tab", "switch_tab", "close_tab", "click", "type",
@@ -102,8 +103,13 @@ async def page_text(sb) -> str:
 
 async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bool, str):
     """Verify an expect dict against live state. Returns (landed, detail)."""
-    if not expect:
-        return True, "no expectation"
+    if not isinstance(expect, dict) or not expect:
+        return False, "a check needs an expectation"
+    allowed = {"url_contains", "title_contains", "text_contains", "selector", "value_equals"}
+    if set(expect) - allowed:
+        return False, "unsupported expectation"
+    if any(not isinstance(v, str) or not v.strip() for k, v in expect.items() if k != "value_equals"):
+        return False, "empty expectation"
     if "url_contains" in expect and expect["url_contains"] not in (state.get("url") or ""):
         return False, f"url {state.get('url')!r} does not contain {expect['url_contains']!r}"
     if "title_contains" in expect and expect["title_contains"] not in (state.get("title") or ""):
@@ -126,6 +132,19 @@ async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bo
     return True, "expectation met"
 
 
+def reached_url(want: str, got: str) -> bool:
+    """Compare parsed destinations, never a substring of a host, path or query."""
+    if not want or not got:
+        return False
+    try:
+        target, actual = urlsplit(want), urlsplit(got)
+    except ValueError:
+        return False
+    return (target.scheme == actual.scheme and target.netloc.lower() == actual.netloc.lower()
+            and target.path.rstrip("/") == actual.path.rstrip("/") and target.query == actual.query
+            and (not target.fragment or target.fragment == actual.fragment))
+
+
 async def _default_check(sb, step: Dict[str, Any], before: Dict[str, Any],
                          state: Dict[str, Any], result: Dict[str, Any]) -> (bool, str):
     """The landing check a step gets when it carries no explicit expect."""
@@ -133,9 +152,11 @@ async def _default_check(sb, step: Dict[str, Any], before: Dict[str, Any],
     if action == "navigate":
         want = step.get("url", "")
         got = state.get("url") or ""
-        if want and want.rstrip("/") not in got and got.rstrip("/") not in want:
+        if not reached_url(want, got):
             return False, f"navigated to {got!r}, want {want!r}"
         return True, "landed on the target URL"
+    if action == "assert":
+        return False, "assert requires a nonempty expectation"
     if action == "open_tab":
         if state["tab_count"] <= before["tab_count"]:
             return False, "tab count did not grow"
@@ -315,6 +336,11 @@ async def _recheck(sb, step: Dict[str, Any], before: Dict[str, Any],
     try:
         if step.get("expect"):
             return await check_expect(sb, step["expect"], state)
+        # A readable tab alone cannot prove a failed primitive succeeded.
+        if step["action"] == "wait" and step.get("target"):
+            return await check_expect(sb, {"selector": step["target"]}, state)
+        if step["action"] not in {"navigate", "open_tab", "close_tab", "type", "fill", "extract"}:
+            return False, "no independent evidence of success"
         return await _default_check(sb, step, before, state, {})
     except Exception as e:
         return False, f"verification error: {type(e).__name__}: {e}"
@@ -377,6 +403,15 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
             rec["attempts"].append({"strategy": "settle-recheck", "verified": True, "detail": detail2})
             ok, detail, after = True, f"landed late ({detail2})", state_now
             break
+        # A dispatch may have committed even if its receipt was lost. An
+        # uncertain submission must not be repeated just to obtain evidence.
+        if (step.get("submit_index") is not None or step.get("press_enter")
+                or step["action"] in ("press_key", "upload", "dialog", "close_tab")
+                or (step["action"] == "click" and ("error" in rec["attempts"][0]
+                    or step.get("once") or any(w in str(step.get("target", "")).lower()
+                    for w in ("submit", "send", "pay", "purchase", "place order", "delete", "save"))))):
+            detail = "Could not verify delivery. Stopped before repeating the action. " + detail
+            break
         # Rung 2: re-pin the claim if the active tab drifted, then retry once.
         claimed = getattr(sb, "claimed_tab_id", None)
         if claimed and state_now.get("active_tab_id") != claimed:
@@ -402,8 +437,11 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         # The snapshot taken during the action can predate the page settling
         # (a fresh tab, a client-rendered page). Store the text as it reads
         # now that the step has landed, not the early capture.
+        settled_text = None
         try:
             settled_text = await page_text(sb)
+            if not settled_text.strip():
+                ok, detail = False, "page became empty before evidence could be saved"
             extracts[step.get("name", "extract")] = settled_text
             lf_sid = extracts.get("__longform_session__")
             if lf_sid and settled_text.strip():
@@ -416,8 +454,12 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                 )
                 rec["longform_source"] = ing.get("source_id")
                 rec["longform_chunks"] = ing.get("chunks")
-        except Exception:
-            pass
+        except Exception as exc:
+            if settled_text is None:
+                ok, detail = False, "final evidence read failed: " + type(exc).__name__
+                extracts.pop(step.get("name", "extract"), None)
+            else:
+                rec["longform_error"] = type(exc).__name__
     rec["status"] = "landed" if ok and len(rec["attempts"]) == 1 else ("recovered" if ok else "failed")
     rec["detail"] = detail
     rec["url_after"] = after.get("url")

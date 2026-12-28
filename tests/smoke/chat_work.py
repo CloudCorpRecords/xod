@@ -22,6 +22,8 @@ async def exercise(app, provider):
         assert chat_work.classify(prompt), prompt
     assert chat_work.classify("Could you look through one.txt and two.txt and compare them?", "x")["files"] == ["one.txt", "two.txt"]
     assert "files" not in chat_work.classify("Look at one.txt and two.txt then search the web.", "x")
+    assert not chat_work.classify("Find https://docs.python.org/ and read the tutorial.")
+    assert not chat_work.classify("Inspect my current tab and extract the headings.")
     assert not chat_work.classify("Review it and draft the response.")
     assert not chat_work.classify("Review a.md and b.md then open the browser.", "x")
     from app.agent.record_comparison import ranked_facts

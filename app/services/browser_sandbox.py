@@ -5982,6 +5982,7 @@ class BrowserSandboxService:
                 {"role": "user", "content": user_content},
             ]
             choices = None
+            document_menu = None
             proposal = None
             observed_page = self.active_tab_id, self.current_url
             mail_step = mail_phase
@@ -6075,6 +6076,14 @@ class BrowserSandboxService:
                 choices = browser_choices.menu(goal, elements, harvested_parts, mission_record["steps"],
                                                 draft_total=draft_total,
                                                 remaining=remaining if draft_turn or recovery.endpoint else None)
+                if (not choices and compact_local and self.browser_mode == "sandbox" and not mail_step
+                        and not draft_turn and not recovery.endpoint and not self.pending_submit
+                        and not self._mission_steers and not mission_record["steers"] and not resumed_tab):
+                    from app.services import document_choices
+                    moved = any(s.get("action") in ("click","navigate") and s.get("status") == "success"
+                                for s in mission_record["steps"][1:])
+                    document_menu = await document_choices.menu(self, goal, self.current_url, moved)
+                    choices = document_menu
                 if mail_form and choices and not all(option["action"] == "type" and not option.get("press_enter")
                                                     for option in choices[1]):
                     choices = None
@@ -6085,7 +6094,7 @@ class BrowserSandboxService:
                         or self._mission_steers or mission_record["steers"]):
                     return await finish("needs_input", batch_stop)
                 plan = batch.pending[0].copy()
-            elif ((compact_local or mail_form) and choices and len(choices[1]) > 1
+            elif ((compact_local or mail_form) and choices and not document_menu and len(choices[1]) > 1
                   and not draft_turn and not recovery.endpoint
                   and not queued and not done_gated and not mission_record["steers"] and not self.pending_submit):
                 proposal = browser_draft.DraftBatch.propose(
@@ -6106,12 +6115,12 @@ class BrowserSandboxService:
             if choices and (retry_menu or repair_plan):
                 messages[0]["content"] += " No words or explanation."
             elif llm_failures and not choices:
-                messages.append({"role": "user", "content": "Your last reply had no usable JSON. Reply with ONLY the JSON object for the next action."})
+                messages.append({"role": "user", "content": "Your last reply had no usable JSON. Output exactly one JSON action object. No prose or markdown. If the page already supplies the answer use {\"action\":\"finish\",\"answer\":\"your answer\"}. Otherwise choose the next browser action."})
             retry_menu = False
             if think and not escalate_reason:
                 escalate_reason = ("the user just approved a click; check what the page shows now" if just_approved_before
                                    else "the last step didn't work" if last_failed else "the last steps went nowhere")
-            if think and not choices:
+            if think and not choices and not llm_failures:
                 messages.append({"role": "user", "content": f"Think this step through carefully before choosing ({escalate_reason}). "
                                  "Keep the thinking focused: a few short lines checking the page against the goal, the profile and the log "
                                  "(what's filled in, what's left, what this click will do). Then reply with the JSON action; don't ask to think again."})
@@ -6132,6 +6141,7 @@ class BrowserSandboxService:
                                     MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS),
                         think=None if think and not choices else False,
                         task="browser_step",
+                        json_object=not choices,
                         group_id=mission_record["mission_id"],
                     )
                 finally:
@@ -6144,13 +6154,15 @@ class BrowserSandboxService:
                     plan = job_pending.pop(0)
                 else:
                     plan = (browser_choices.decode(llm_reply.get("content"), choices[1])
-                            if choices else parse_llm_json(llm_reply.get("content", "")))
+                            if choices else parse_llm_json(llm_reply.get("content", ""), salvage=False))
+                    if not choices and llm_reply.get("_finish_reason") in ("max_tokens", "length"):
+                        plan = {}  # Never dispatch the prefix of a truncated browser action.
                 if proposal:
                     if plan != proposal.pending[0]:
                         return await finish("needs_input", "I couldn't confirm all draft entries. I left them blank.")
                     batch = proposal
                 retry_menu = bool(choices and not plan and not llm_failures
-                                  and str(llm_reply.get("content", "")).strip() not in ("0", "0."))
+                                  and (document_menu or str(llm_reply.get("content", "")).strip() not in ("0", "0.")))
                 step_example = llm_reply.get("_example_id", "")
                 mission_record["specialist_steps"] = mission_record.get("specialist_steps", 0) + (llm_reply.get("_provider") == "specialist")
                 if think:
@@ -6243,7 +6255,12 @@ class BrowserSandboxService:
             action = str(plan.get("action")).lower()
             reasoning = plan.get("reasoning") or ""
 
-            if choices or mail_step:
+            if document_menu:
+                fresh_menu = await document_choices.menu(self, goal, self.current_url, moved)
+                if (fresh_menu != document_menu or observed_page != (self.active_tab_id, self.current_url)
+                        or self._mission_steers or self.pending_submit or plan not in document_menu[1]):
+                    return await finish("needs_input", "The documentation changed during the read. Please check the page.")
+            elif choices or mail_step:
                 # A small CPU model can spend seconds deciding. Check the
                 # actual tab and element again before using its old index.
                 if mail_step == "results":
@@ -7087,7 +7104,8 @@ class BrowserSandboxService:
             if action == "navigate":
                 want = plan.get("url") or plan.get("target") or ""
                 got = self.current_url or ""
-                if want and want.rstrip("/") not in got and got.rstrip("/") not in want:
+                from app.services.browser_run import reached_url
+                if not reached_url(want, got):
                     return False, f"navigated to {got!r}, want {want!r}", "read-back"
                 return True, "on the target URL", "read-back"
             if action == "type":

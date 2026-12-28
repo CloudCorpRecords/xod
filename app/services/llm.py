@@ -679,6 +679,10 @@ def _temperature_rejected(payload: Dict[str, Any], info: Dict[str, Any], status:
 
 async def _adapt_request(payload, info, status, body):
     """Apply at most one provider compatibility adjustment per retry."""
+    if ("response_format" in payload and status in (400, 422)
+            and any(key in body.lower() for key in ("response_format", "json_object", "json mode"))):
+        payload.pop("response_format")
+        return True
     return (_tools_effort_rejected(payload, info, status, body)
             or _effort_rejected(payload, info, status, body)
             or _budget_param_rejected(payload, info, status, body)
@@ -1811,6 +1815,7 @@ class LLMService:
         _export_guard=None,
         _draft_recovery: bool = False,
         _draft_guard=None,
+        json_object: bool = False,
     ) -> Dict[str, Any]:
         """
         think=False asks local reasoning models (Gemma 4, Qwen 3...) to answer without a
@@ -1897,6 +1902,10 @@ class LLMService:
             pass
         _quiet_thinking(payload, info, think)
         _apply_tools_effort(payload, info)
+
+        # Numeric action menus and normal chat must keep their own formats.
+        if json_object and info["provider"] == "fireworks" and not tools:
+            payload["response_format"] = {"type": "json_object"}
 
         # Our HTTP client keeps both directions open until the reply. On
         # cancellation its socket closes, letting Underkeel end buffered decode.

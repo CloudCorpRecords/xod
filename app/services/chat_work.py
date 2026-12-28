@@ -29,6 +29,13 @@ def classify(text, workspace=None):
     text = text.strip()
     if _SPECIAL.search(text) or re.search(r"\x60{3}|(?:^|\n)\s*(?:>|#|user:|assistant:)", text, re.I):
         return
+    from app.services import web_watch
+    if watch := web_watch.parse(text):
+        return {"web_watch": watch}
+    # Let the interactive browser routing honor a named profile, open tab
+    # or explicit URL before a general multi-step plan can swallow it.
+    if re.search(r"https?://|\b(?:chrome|firefox|safari|browser|active tab|current tab|signed in|logged in)\b", text, re.I):
+        return
     cmd = _PREFIX.sub("", text, count=1)
     if re.match(_ACTION + r"\s+(?:it|them|this|that|those|these|the above|the previous)\b", cmd, re.I):
         return
@@ -78,6 +85,8 @@ def event(mid):
 
 def start(sid, turn, goal, workspace, route):
     def link(db, mid):
+        if route.get("web_watch"):
+            db.execute("INSERT INTO web_watches(mission) VALUES(?)", (mid,))
         db.execute("INSERT INTO chat_work(turn,session,mission,reply,files) VALUES(?,?,?,?,?)",
                    (turn, sid, mid, "work_" + turn, json.dumps(route.get("files") or [])))
         db.execute("""INSERT INTO messages(id,session_id,role,content,reasoning,tool_events,created_at)
@@ -119,6 +128,13 @@ async def plan_for(mission, ask):
         row = db.execute("SELECT files,workspace_json FROM chat_work JOIN missions ON missions.id=mission WHERE mission=?", (mission["id"],)).fetchone()
     if not row:
         return await M.decompose(mission["goal"], ask)
+    with closing(M._conn()) as db:
+        if db.execute("SELECT 1 FROM web_watches WHERE mission=?", (mission["id"],)).fetchone():
+            from app.services import web_watch
+            spec = web_watch.parse(mission["goal"])
+            if not spec:
+                raise ValueError("Please specify the pages, frequency and duration again.")
+            return web_watch.plan(spec)
     folder = task_workspace.restore(row[1])
     if names := json.loads(row[0]):
         return file_plan(mission["goal"], folder, names)
@@ -127,6 +143,11 @@ async def plan_for(mission, ask):
 
 def state_text(m):
     steps = m["subtasks"]
+    if (m.get("plan") or {}).get("web_watch") and steps:
+        prefix = {"done":"Monitoring complete.", "failed":m.get("failure_reason") or "Monitoring stopped."}.get(
+            m["state"], "Monitoring public pages. Ask for progress or say “stop” at any time.")
+        return (prefix + "\n\n" + (steps[0].get("claimed") or "Waiting for the first reading.")
+                + "\n\nSay “show the page checks” to see the timeline.")
     done = [s for s in steps if s["status"] == "done"]
     current = next((s for s in steps if s["status"] not in ("done", "skipped", "failed", "blocked")), None)
     if m["state"] == "failed":
@@ -216,6 +237,9 @@ async def stop(mid):
 async def followup(sid, turn, text):
     from app.services.task_queue import task_queue
     with closing(M._conn()) as db:
+        if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?(?:page checks|watch history|monitoring history|web checks)[.?! ]*", text, re.I):
+            from app.services import web_watch
+            return web_watch.history(db, sid)
         previous = db.execute("""SELECT c.mission FROM chat_work c WHERE c.session=?
             AND c.reply=(SELECT id FROM messages WHERE session_id=? AND rowid <
             (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 1)""", (sid, sid, turn)).fetchone()

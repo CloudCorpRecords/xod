@@ -1700,6 +1700,8 @@ def _conn() -> sqlite3.Connection:
     c.execute("""CREATE TABLE IF NOT EXISTS chat_work (
         turn TEXT PRIMARY KEY, session TEXT NOT NULL, mission TEXT UNIQUE NOT NULL,
         reply TEXT UNIQUE NOT NULL, files TEXT NOT NULL, finished INTEGER DEFAULT 0)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS web_watches (
+        mission TEXT PRIMARY KEY, due REAL NOT NULL DEFAULT 0, token TEXT, samples TEXT NOT NULL DEFAULT '[]')""")
     if "workspace_json" not in mcols:
         c.execute("ALTER TABLE missions ADD COLUMN workspace_json TEXT")
     if "origin" not in mcols:
@@ -1882,8 +1884,9 @@ def list_subtasks(mission_id: str) -> List[Dict[str, Any]]:
 
 def _missions_needing_drive() -> List[str]:
     c = _conn()
-    rows = c.execute("SELECT id FROM missions WHERE state IN ('planning', 'running', 'paused') "
-                     "ORDER BY created_at ASC").fetchall()
+    rows = c.execute("""SELECT m.id FROM missions m LEFT JOIN web_watches w ON w.mission=m.id
+                     WHERE m.state IN ('planning','running','paused')
+                     AND (w.due IS NULL OR w.due<=?) ORDER BY m.created_at ASC""", (time.time(),)).fetchall()
     c.close()
     return [r["id"] for r in rows]
 
@@ -3484,6 +3487,13 @@ class MissionRunner:
             if not await self._plan(mission):
                 return
             mission = get_mission(mission_id)
+        if not mission:
+            return
+        if (mission.get("plan") or {}).get("web_watch"):
+            from app.services import web_watch
+            if mission["subtasks"][0]["status"] in ("done", "failed") or await web_watch.tick(mission):
+                self._finish(mission_id)
+            return
         if mission["state"] == "paused":
             _save_mission(mission_id, state="running")
         while True:
@@ -4298,6 +4308,8 @@ class MissionRunner:
     # ------------------------------------------------------------ finishing
     def _finish(self, mission_id: str, reason: Optional[str] = None) -> None:
         mission = get_mission(mission_id)
+        if not mission:
+            return
         if mission["state"] in ("done", "failed") and mission.get("finished_at"):
             # Already finished (a stop-on-failure finish, then the loop's
             # own). Fix round 5: the finish may have been written by a

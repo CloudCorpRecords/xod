@@ -112,7 +112,10 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--chat-work" in sys.argv:
+            if "--live-navigation" in sys.argv:
+                from live_navigation import exercise as navigate
+                await navigate("underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            elif "--chat-work" in sys.argv:
                 from chat_work import exercise as run_chat_work
                 await run_chat_work(main.app, "underkeel" if LOCAL else "fireworks" if CLOUD else None)
             elif "--mission-plan" in sys.argv:

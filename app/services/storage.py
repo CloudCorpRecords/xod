@@ -380,6 +380,16 @@ def delete_session(session_id: str):
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_checkpoints'").fetchone():
         conn.execute("DELETE FROM chat_checkpoints WHERE session_id=?", (session_id,))
     cursor = conn.cursor()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='web_watches'").fetchone():
+        # Only the chat owns its scheduled public reads. Retire outstanding
+        # leases atomically so even a browser finishing now cannot repopulate it.
+        watched = conn.execute("""SELECT c.mission FROM chat_work c JOIN web_watches w
+                                  ON c.mission=w.mission WHERE c.session=?""", (session_id,)).fetchall()
+        for (mid,) in watched:
+            conn.execute("DELETE FROM web_watches WHERE mission=?", (mid,))
+            conn.execute("DELETE FROM mission_subtasks WHERE mission_id=?", (mid,))
+            conn.execute("DELETE FROM missions WHERE id=?", (mid,))
+            conn.execute("DELETE FROM chat_work WHERE mission=?", (mid,))
     cursor.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
     cursor.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
     conn.commit()

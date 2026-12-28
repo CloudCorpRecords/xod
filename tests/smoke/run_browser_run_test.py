@@ -340,9 +340,41 @@ async def part_b():
           str(rec6["steps"]))
 
 
+async def part_c():
+    class Failed(FakeRun):
+        async def click(self, target):
+            self.calls.append(("click", target))
+            raise TimeoutError("no receipt")
+        async def press_key(self, key):
+            self.calls.append(("press_key", key))
+            return {"success": False}
+    sb = Failed()
+    for step in ({"action":"click","target":"#confirm"}, {"action":"press_key","key":"Enter"}):
+        rec = await BR.run_browser_steps(sb, [step], owner="unit")
+        check("C1 uncertain " + step["action"] + " stops without a replay",
+              rec["status"] == "incomplete" and sum(c[0]==step["action"] for c in sb.calls)==1)
+    for url in ("", "https://example.org.invalid/path", "https://example.org/pathology", "https://example.org/"):
+        ok, _ = await BR._default_check(sb, {"action":"navigate","url":"https://example.org/path"},
+                                        {}, {"url":url}, {})
+        check("C2 unrelated navigation rejected " + url, not ok)
+    for expect in ({"title_contain":"Xod"}, {"text_contains":""}, {}):
+        ok, _ = await BR.check_expect(sb, expect, {})
+        check("C3 invalid expectation rejected " + str(expect), not ok)
+    class Vanished(FakeRun):
+        reads = 0
+        async def extract_content(self):
+            self.reads += 1
+            if self.reads == 3:
+                raise TimeoutError()
+            return {"content":"temporary text"}
+    rec = await BR.run_browser_steps(Vanished(), [{"action":"extract"}], owner="unit")
+    check("C4 stale observation never delivered", rec["status"] == "incomplete" and not rec["extracts"])
+
+
 async def main():
     await part_a()
     await part_b()
+    await part_c()
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
     return 1 if failed else 0
