@@ -598,6 +598,49 @@ def supported_pages(rows,topic=""):
     return sum(bool(r.get("score")) and not r.get("fallback") and any(evidence(r,topic)) for r in rows)
 
 
+def _connected_quotes(topic, rows):
+    """For a subject with several constraints, prefer evidence linking them in one quote."""
+    parts = re.split(r"\b(?:for|with|using)\b", topic.casefold())
+    if not 3 <= len(parts) <= 5 or len(terms(parts[0])) < 2:
+        return
+    # A single head noun is unreliable for coordinated subjects and comparisons.
+    if re.search(r"\b(?:or|and|versus|between|compare)\b|[,;/]", topic, re.I):
+        return
+    head = re.findall(r"[a-z0-9]+", parts[0])[-1]
+    qualifiers = [terms(part) for part in parts[1:]]
+    if len(head)<3 or not all(2<=len(q)<=5 for q in qualifiers):
+        return
+    def nearby(sequence, group):
+        # A phrase may have a modifier or two, but terms from opposite ends
+        # of a passage don't establish a relationship.
+        width = len(group)+2
+        for start in range(max(1,len(sequence)-width+1)):
+            chunk = set(sequence[start:start+width])
+            if group <= (chunk | word_forms(chunk)):
+                return True
+        return False
+
+    hits = []
+    for row in rows:
+        if row.get("review") != "QUOTE" or row.get("fallback"):
+            continue
+        for excerpt in evidence(row, topic):
+            words = terms(excerpt)
+            available = words | word_forms(words)
+            if head not in available:
+                continue
+            # Count a qualifier only when all its content words occur in this excerpt.
+            sequence = re.findall(r"[a-z0-9]+",excerpt.casefold())
+            matched = sum(q<=available and nearby(sequence,q) for q in qualifiers)
+            if re.match(r"^(?:this|that|it|these|they|those)\b",excerpt,re.I):
+                continue
+            if matched and not re.match(r"^(?:how to|guide to)\b[^.!?]{0,100}$",excerpt,re.I):
+                hits.append((row, matched, matched==len(qualifiers) and terms(topic)<=available))
+    if len({urlsplit(r["url"]).netloc for r,_,_ in hits}) < 2:
+        return
+    return hits
+
+
 def report(spec, rows, reason):
     useful = [r for r in rows if r.get("score")]
     host = lambda r:urlsplit(r["url"]).netloc
@@ -647,6 +690,15 @@ def report(spec, rows, reason):
             heading += " No matching evidence for " + ", ".join(sorted(missing-related)[:8]) + "."
         if related:
             heading += " Singular or plural matches only for " + ", ".join(sorted(related)[:8]) + "."
+    linked = (_connected_quotes(spec["research"],useful)
+              if reason and not spec.get("focus") and not spec.get("comparison") else None)
+    priority = {}
+    if linked:
+        priority = {row["url"]:(full,count) for row,count,full in linked}
+        useful = [row for row,_,_ in linked]
+        if not any(full for _,_,full in linked):
+            heading = ("No single verified excerpt below connects all parts of the request. "
+                       "These sources cover parts of the question.\n\n" + heading)
     lines = [heading]
     focus = terms(spec.get("focus",""))
     topic = terms(spec["research"])
@@ -658,13 +710,15 @@ def report(spec, rows, reason):
             row,excerpt = r
             tokens = terms(excerpt)
             new = (tokens & topic) - covered
-            return (not weak_match(spec["research"],excerpt),row.get("review")=="QUOTE",
+            return (priority.get(row["url"], (False,0)),not weak_match(spec["research"],excerpt),row.get("review")=="QUOTE",
                     len(focus & tokens),len(new),not shown[host(row)],
                     len(tokens & topic),-shown[host(row)])
         row,excerpt = max(((r,p) for r in useful for p in evidence(r,spec["research"])),key=rank)
         useful.remove(row)
         covered.update(terms(excerpt))
         shown[host(row)] += 1
+        if linked and shown[host(row)] >= 2:
+            useful = [r for r in useful if host(r)!=host(row)]
         label = plain(row["title"].strip()[:98])
         if row.get("fallback"):
             label += " (keyword match, review unavailable)"
