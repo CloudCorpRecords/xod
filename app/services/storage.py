@@ -383,6 +383,8 @@ def delete_session(session_id: str):
     conn = get_db_connection()
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_form_wait'").fetchone():
         conn.execute("DELETE FROM chat_form_wait WHERE session_id=?", (session_id,))
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_signin_wait'").fetchone():
+        conn.execute("DELETE FROM chat_signin_wait WHERE session_id=?", (session_id,))
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_checkpoints'").fetchone():
         conn.execute("DELETE FROM chat_checkpoints WHERE session_id=?", (session_id,))
     cursor = conn.cursor()

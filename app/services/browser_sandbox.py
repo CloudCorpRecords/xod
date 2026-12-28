@@ -5312,12 +5312,23 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
+        signin_receipt: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
             self._mission_lock = asyncio.Lock()
         async with self._mission_lock:
             previous = self.latest_mission
+            if signin_receipt:
+                from app.services import browser_signin
+                try:
+                    ok = (not allow_submit and not approval and start_url=="current" and not draft_turn
+                          and not mail_choice and export_fields is None and await asyncio.wait_for(
+                              browser_signin.reconnect(self,signin_receipt,goal),8))
+                except Exception:
+                    ok = False
+                if not ok:
+                    return dict(status="needs_input",signin_return=True,steps=[],final_answer=browser_signin.STOP)
             self.application_question = None
             try:
                 return await self._run_browser_mission_unlocked(

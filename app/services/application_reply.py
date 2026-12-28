@@ -270,10 +270,13 @@ def is_form_answer(query):
     from app.services.browser_sandbox import browser_sandbox_service as sb
     pending = getattr(sb, "application_question", None)
     if pending:
-        return bool(pending[0] == activity.origin.get() and
-                    _answer(query.strip(), pending[3], pending[4].get("choices")) is not None)
-    item = _saved_chat(activity.origin.get())
-    return bool(item and _candidate(item,query.strip()))
+        return bool(pending[0] == activity.origin.get() and time.monotonic() < pending[5]
+                    and _answer(query.strip(), pending[3], pending[4].get("choices")) is not None
+                    and _adjacent(pending[0], pending[1], query.strip(), pending[3]))
+    owner = activity.origin.get()
+    item = _saved_chat(owner)
+    return bool(item and time.time() < item["expires"] <= time.time()+_CHAT_TTL
+                and _candidate(item,query.strip()) and _adjacent(owner,item["turn"],query.strip(),item["label"]))
 
 
 def queue_answer(task, text):

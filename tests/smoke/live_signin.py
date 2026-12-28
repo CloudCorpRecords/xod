@@ -1,5 +1,10 @@
 """Chat-level handoff on a public practice site. Only the fixture enters its demo values."""
 import asyncio
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sys
 import socket
 import tempfile
 from unittest.mock import patch
@@ -45,21 +50,54 @@ async def exercise(app):
                 assert sb.latest_mission.get("signin_return")
                 tab=sb.active_tab_id
                 print("PASS chat stopped at login without model inference",flush=True)
-                assert "original tab" in await send("Continue")
+                restart = "--restart-signin" in sys.argv
+                if restart:
+                    with closing(storage.get_db_connection()) as db:
+                        saved = db.execute("SELECT * FROM chat_signin_wait WHERE session_id=?", (sid,)).fetchone()
+                        assert saved and saved["tab"]==tab and "https" not in str(dict(saved))
+                else:
+                    assert "original tab" in await send("Continue")
                 assert not attempts
                 await fill_demo(sb)
                 step=await run_browser_steps(sb,[dict(action="click",target="button[type=submit]",once=True,
                     expect={"url_contains":"/secure"})],owner="practice",max_recoveries=0)
                 assert step["status"]=="completed" and sb.current_url==site+"/secure"
+                changed = "--change" in sys.argv
+                if restart and changed:
+                    await sb.navigate(site+"/secure?different=1")
                 assert (await sb.manage_tabs("new",url="about:blank"))["success"]
                 assert tab!=sb.active_tab_id
                 started=asyncio.get_running_loop().time()
+                if restart:
+                    payload = dict(sid=sid,root=os.environ["XOD_DATA_DIR"],tab=tab,folder=folder,
+                                   port=sb.active_port(),decoy=sb.active_tab_id,changed=changed)
+                    proc=await asyncio.create_subprocess_exec(sys.executable,"-B","-X","utf8",
+                        str(Path(__file__).with_name("resume_signin.py")),stdin=asyncio.subprocess.PIPE)
+                    try:
+                        await asyncio.wait_for(proc.communicate(json.dumps(payload).encode()),100)
+                    finally:
+                        if proc.returncode is None:
+                            proc.kill()
+                            await proc.wait()
+                        await sb.manage_tabs("switch",target_id=tab)
+                        await sb.navigate(site+"/logout")
+                        await sb.navigate(site+"/secure")
+                        assert sb.current_url==site+"/login"
+                        print("PASS signed out after restart trial")
+                    assert proc.returncode==0
+                    if not changed:
+                        from app.services import browser_signin
+                        assert not browser_signin._consume(sb._signin_return)
+                        print("PASS original backend cannot replay used sign-in handoff")
+                    return
                 result=await send("I'm signed in now, continue")
                 print("Resume elapsed",round(asyncio.get_running_loop().time()-started,2),flush=True)
                 assert sb.active_tab_id==tab and sb.current_url==site+"/secure"
                 assert "secure area" in result.lower() and sb.latest_mission["status"]=="completed"
                 assert not attempts and not sb.claimed_tab_id
                 print("PASS resumed exact tab after sign-in with unrelated active tab",planned,flush=True)
+                with closing(storage.get_db_connection()) as db:
+                    assert not db.execute("SELECT 1 FROM chat_signin_wait WHERE session_id=?", (sid,)).fetchone()
                 await sb.navigate(site+"/logout")
                 await sb.navigate(site+"/secure")
                 assert sb.current_url==site+"/login"

@@ -216,6 +216,19 @@ async def run():
     sentinel.permissionless_mode = lambda: False
 
     from app.services import user_memory, job_context
+    # Never infer name order, accept a contact field of the wrong type, or pick from duplicates.
+    def field(i, label, kind="text"):
+        return dict(index=i, tag="input", type=kind, label=label, is_in_viewport=True)
+    first_name = field(1,"First name *")
+    last_name = field(2,"Family name")
+    profile = {"full_name":"Jordan Van Dyke"}
+    assert not job_context.entries([first_name,last_name],profile)
+    assert not job_context.entries([field(1,"Name")],profile)
+    assert not job_context.entries([field(1,"Full name","email")],profile)
+    profile.update(first_name="Jordan",last_name="Van Dyke")
+    assert not job_context.entries([first_name,last_name,field(3,"Surname")],profile)
+    assert not job_context.entries([first_name,field(2,"Password","password")],profile)
+    assert [x[2] for x in job_context.entries([first_name,last_name],profile)]==["Jordan","Van Dyke"]
     first = storage.create_session("Profile")["id"]
     second = storage.create_session("Experience")["id"]
     if "--fit" in sys.argv:
@@ -512,7 +525,12 @@ async def run():
                                     proc.kill()
                                     await proc.wait()
                             assert proc.returncode==0 and not posts
-                        changed="--change" in sys.argv
+                        changed="--change" in sys.argv or "--expire" in sys.argv
+                        if "--expire" in sys.argv:
+                            from contextlib import closing
+                            with closing(storage.get_db_connection()) as db, db:
+                                db.execute("UPDATE chat_form_wait SET expires=0 WHERE session_id=?",(sid,))
+                            assert not application_reply._claim_answer(owner,checkpoint["token"])
                         if "--date" in sys.argv:
                             await restart(answer)
                             for date in ["2029-12-31","2030-02-30"]:
@@ -528,7 +546,8 @@ async def run():
                             assert (await sb.evaluate_js("document.querySelector('[name=authorization]').value"))["result"]==""
                             storage.delete_session(sid)
                             assert not application_reply._saved_chat(owner)
-                            print("PASS changed control stayed blank and deleting chat cleared saved question")
+                            reason = "expired checkpoint" if "--expire" in sys.argv else "changed control"
+                            print("PASS",reason,"kept field blank and deleting chat cleared saved question")
                             return
                         assert not application_reply._claim_answer(owner,checkpoint["token"])
                         motivation="I want to focus on data engineering."
