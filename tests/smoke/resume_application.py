@@ -41,7 +41,10 @@ async def run():
         assert "original field" in answer,answer[:150]
         print("PASS replacement backend rejected changed draft")
         return
-    assert "same draft" in answer,answer[:150]
+    if msg["invalid"]:
+        assert "valid date" in answer and "2030-01-01" in answer and "2030-12-31" in answer,answer[:150]
+    else:
+        assert "same draft" in answer,answer[:150]
     assert sb.active_tab_id==old["tab"]
     assert not reply._claim_answer(owner,old["token"])
     saved=reply._saved_chat(owner)

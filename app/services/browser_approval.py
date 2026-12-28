@@ -24,14 +24,32 @@ async function(index, expected, field) {
     getComputedStyle(o).display === 'none' || getComputedStyle(o).visibility !== 'visible'
   ]);
   const label = e => {
-    if (e.labels?.length !== 1) return null;
-    const source = e.labels[0];
-    if (source.contains(e) && e.matches('select')) {
-      const copy = source.cloneNode(true);
-      copy.querySelectorAll('select').forEach(s => s.remove());
-      return copy.textContent.trim().replace(/\s+/g,' ');
+    if (!e.labels || e.labels.length > 1) return null;
+    const names = [];
+    const clean = value => (value||'').trim().replace(/\s+/g,' ');
+    if (e.labels.length) {
+      const source = e.labels[0];
+      if (source.contains(e) && e.matches('select')) {
+        const copy = source.cloneNode(true);
+        copy.querySelectorAll('select').forEach(s => s.remove());
+        names.push(clean(copy.textContent));
+      } else names.push(clean(source.innerText));
     }
-    return source.innerText.trim().replace(/\s+/g,' ');
+    if (e.hasAttribute('aria-labelledby')) {
+      const ids = clean(e.getAttribute('aria-labelledby')).split(' ');
+      if (!ids[0] || ids.length>6 || new Set(ids).size!==ids.length) return null;
+      const parts = [];
+      for (const id of ids) {
+        const refs = document.querySelectorAll('#'+CSS.escape(id));
+        if (refs.length!==1 || !refs[0].getClientRects().length ||
+            refs[0].contains(e) || refs[0].closest('[hidden],[aria-hidden=true]') ||
+            getComputedStyle(refs[0]).visibility !== 'visible') return null;
+        parts.push(refs[0].innerText);
+      }
+      names.push(clean(parts.join(' ')));
+    }
+    if (e.hasAttribute('aria-label')) names.push(clean(e.getAttribute('aria-label')));
+    return names[0] && new Set(names).size===1 ? names[0] : null;
   };
   const destination = form => JSON.stringify([location.href, form?.id, form?.action,
     form?.method, form?.target, form?.enctype]);
@@ -50,7 +68,7 @@ async function(index, expected, field) {
       }
       if (dropdown && (button.options.length > 300 || button.size > 1 ||
           button.querySelector('optgroup') || button.multiple)) return null;
-      if (!button.matches('input,textarea,select') || !['text','textarea','select-one','number'].includes(button.type) ||
+      if (!button.matches('input,textarea,select') || !['text','textarea','select-one','number','date'].includes(button.type) ||
           button.readOnly || button.value || label(button) !== field.label ||
           controls.filter(e => label(e) === field.label).length !== 1 ||
           /password|one.time|credit.card|signature|ssn|social.security|secret|token|verification.code/i.test(
@@ -75,6 +93,7 @@ async function(index, expected, field) {
   const hash = Array.from(new Uint8Array(bytes), n => n.toString(16).padStart(2,'0')).join('');
   if (snapshot() !== before) return null;
   if (!expected) {
+    if (field && button.type==='date') return {hash, choices:null, kind:'date'};
     if (!dropdown) return hash;
     const usable = options().filter(([,name,value,disabled]) => name && value && !disabled);
     if (!usable.length || usable.some(([,name]) => name.length > 100) ||
@@ -92,6 +111,15 @@ async function(index, expected, field) {
     const retained = form ? Array.from(form.elements).filter(e => e !== button &&
       e.matches('input,textarea,select') && (e.value || e.checked))
       .map(e => [e,e.name,e.type,e.value,e.checked]) : [];
+    if (button.type === 'date') {
+      const probe = button.cloneNode();
+      const iso = /^\d{4}-\d{2}-\d{2}$/;
+      probe.value = field.value;
+      if (!iso.test(field.value) || probe.value!==field.value || !probe.validity.valid) {
+        return {invalidDate:true, min:iso.test(button.min)?button.min:'',
+                max:iso.test(button.max)?button.max:'', questions:[]};
+      }
+    }
     if (button.type === 'number') {
       const probe = button.cloneNode();
       probe.value = field.value;
@@ -137,7 +165,7 @@ async function(index, expected, field) {
     if (form.elements.length > 300) return null;
     for (const e of form.elements) {
       if (!e.matches('input,textarea,select') || e.value || e.readOnly ||
-          !['text','number','textarea','select-one'].includes(e.type) ||
+          !['text','number','textarea','select-one','date'].includes(e.type) ||
           e.matches(':disabled,[aria-disabled="true"]') || e.closest('[hidden],[inert]') ||
           !e.getClientRects().length || getComputedStyle(e).visibility !== 'visible') continue;
       const name = label(e);
@@ -189,6 +217,8 @@ async def _check(sb, index, expected=None, *, field=None):
                     return value if isinstance(value, dict) and isinstance(value.get("questions"), list) else None
                 return value is True
             if field and isinstance(value, dict):
+                if value.get("kind")=="date":
+                    identity["kind"]="date"
                 identity["choices"] = value["choices"]
                 value = value["hash"]
             return dict(identity, hash=value) if isinstance(value, str) and len(value) == 64 else None

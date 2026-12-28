@@ -172,7 +172,7 @@ async def stage(sb, mission, questions, previous=None, answers=None):
             checked = None
         if not checked:
             return f'I could not verify “{label}”. Please check the draft.'
-        if not checked.get("invalidNumber"):
+        if not checked.get("invalidNumber") and not checked.get("invalidDate"):
             more = await stage(sb, mission, checked["questions"], target, answers) or "Please review the draft."
             return f'I filled “{label}”. {more}'
     key = _PREFERENCES.get(label.strip(" *").casefold())
@@ -204,6 +204,8 @@ async def stage(sb, mission, questions, previous=None, answers=None):
 
 
 def _prompt(label, target):
+    if target.get("kind")=="date":
+        return f'What date should I enter for “{label}”? Reply with Use "YYYY-MM-DD".'
     choices = target.get("choices")
     if choices:
         hint = "Reply with the exact option from the dropdown."
@@ -244,6 +246,8 @@ def _answer(text, label, choices=None, *, remaining=None):
         return
     if explicit:
         return explicit[1]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}",text) and application_answers.field_key(label)=="start":
+        return text
     if re.fullmatch(r"\d{1,5}", text) and re.search(r"\b(years|months|days|weeks|hours|nights|how many)\b", label, re.I):
         return text
     if (answers and set(answers) == {"authorization"} and answers["authorization"] == text
@@ -329,7 +333,7 @@ async def resume_task(sb, task):
         sb, target["index"], target, field={"label": label, "value": value}), 6)
     if not result:
         return
-    if result.get("invalidNumber"):
+    if result.get("invalidNumber") or result.get("invalidDate"):
         mission["application_question"] = _save_question(item["owner"], label, target)
         return "I couldn't use that answer. " + _prompt(label, target)
     more = await stage(sb, mission, result["questions"], target, remaining)
@@ -382,6 +386,10 @@ async def consume(query):
                 sb, target["index"], target, field={"label": label, "value": value}), 6)
             if not ok:
                 return stop
+            if ok.get("invalidDate"):
+                _remember_chat(sb,mission,label,target,ttl=expires-time.monotonic())
+                limits = (f' from {ok["min"]} to {ok["max"]}' if ok.get("min") and ok.get("max") else "")
+                return f'“{label}” needs a valid date{limits}. Reply with Use "YYYY-MM-DD".'
             if ok.get("invalidNumber"):
                 _remember_chat(sb,mission,label,target,ttl=expires-time.monotonic())
                 limits = (f' from {ok["min"]} to {ok["max"]}' if ok.get("min") and ok.get("max") else "")

@@ -54,8 +54,11 @@ class Form(BaseHTTPRequestHandler):
         <label>Email<input type="email" name="email"></label>
         <label>Location<input type="text" name="location"></label>
         <label>Years of experience<input type="number" name="years"></label>
-        <label>Work authorization<input type="text" name="authorization"></label>
-        """ + (b'<label>Earliest start date<textarea name="start"></textarea></label>' if "--multi" in sys.argv else b"")
+        """ + (b'<span id="auth">Work authorization</span><input aria-labelledby="auth" name="authorization">'
+               b'<input aria-label="Earliest start date" type="date" name="start" min="2030-01-01" max="2030-12-31">'
+               if "--date" in sys.argv else
+               b'<label>Work authorization<input type="text" name="authorization"></label>' +
+               (b'<label>Earliest start date<textarea name="start"></textarea></label>' if "--multi" in sys.argv else b""))
         + (b'<label>Describe your relevant work experience<textarea name="work"></textarea></label>'
            if "--experience" in sys.argv else b"")
         + (b'<label>Why are you leaving your current job?<textarea name="reason"></textarea></label>'
@@ -480,7 +483,6 @@ async def run():
                                                          ["Days","Nights"]) == ""
                     if "--restart-chat" in sys.argv:
                         assert batch and "--dynamic" in sys.argv and "--experience" in sys.argv
-                        from contextlib import closing
                         owner="chat:"+sid
                         checkpoint=application_reply._saved_chat(owner)
                         assert checkpoint and checkpoint["tab"]==sb.active_tab_id
@@ -489,9 +491,9 @@ async def run():
                         assert (await sb.manage_tabs("new",url="about:blank"))["success"]
                         decoy=sb.active_tab_id
                         assert decoy!=checkpoint["tab"]
-                        async def restart(text,last=False,reject=False):
+                        async def restart(text,last=False,reject=False,invalid=False):
                             payload=dict(sid=sid,answer=text,root=tmp.name,port=port,decoy=decoy,
-                                         last=last,reject=reject)
+                                         last=last,reject=reject,invalid=invalid)
                             proc=await asyncio.create_subprocess_exec(sys.executable,"-B","-X","utf8",
                                 str(Path(__file__).with_name("resume_application.py")),stdin=asyncio.subprocess.PIPE)
                             try:
@@ -502,7 +504,16 @@ async def run():
                                     await proc.wait()
                             assert proc.returncode==0 and not posts
                         changed="--change" in sys.argv
-                        await restart(message,reject=changed)
+                        if "--date" in sys.argv:
+                            await restart(answer)
+                            for date in ["2029-12-31","2030-02-30"]:
+                                await restart(date,invalid=True)
+                                await sb.manage_tabs("switch",target_id=checkpoint["tab"])
+                                assert (await sb.evaluate_js("document.querySelector('[name=start]').value"))["result"]==""
+                            await restart("I can start 2030-02-28, I prefer nights, and I can work three nights a week.")
+                            print("PASS out-of-range and impossible dates rejected, explicit correction accepted")
+                        else:
+                            await restart(message,reject=changed)
                         await sb.manage_tabs("switch",target_id=checkpoint["tab"])
                         if changed:
                             assert (await sb.evaluate_js("document.querySelector('[name=authorization]').value"))["result"]==""
@@ -516,11 +527,13 @@ async def run():
                         elements=(await sb.observe(max_results=30))["elements"]
                         def values(tag):
                             return [e.get("value","") for e in elements if e["tag"]==tag]
-                        assert values("input")==["Riley Park","riley@example.test","Portland","7",answer,"3"]
+                        expected=["Riley Park","riley@example.test","Portland","7",answer]
+                        dates=["2030-02-28"] if "--date" in sys.argv else []
+                        assert values("input")==expected+dates+["3"],values("input")
                         assert values("select")==["H","N"]
-                        assert values("textarea")==["in two weeks",work,motivation]
+                        assert values("textarea")==([] if dates else ["in two weeks"])+[work,motivation]
                         assert not posts and len(decisions)==1
-                        print("PASS two backend replacements, eleven verified fields, no duplicate write or submission")
+                        print("PASS",5 if dates else 2,"backend replacements, eleven verified fields, no duplicate write or submission")
                         return
                     response = await client.post("/api/chat", json={"session_id":sid,
                         "messages":[{"role":"user","content":message}]})
