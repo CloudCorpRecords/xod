@@ -33,7 +33,9 @@ async def exercise(app,folder):
         comparison = "--compare-live" in sys.argv
         if comparison:
             assert not blind
-            goal = "Can you compare Playwright and Selenium on screenshots and timeouts online?"
+            goal = ("Compare Firefox and Safari on extensions and bookmarks online."
+                    if "--second-pair" in sys.argv else
+                    "Can you compare Playwright and Selenium on screenshots and timeouts online?")
         events = await send(goal)
         mid = next(e["id"] for e in events if e["type"]=="chat_work")
         start = time.monotonic()

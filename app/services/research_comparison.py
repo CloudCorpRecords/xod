@@ -79,12 +79,28 @@ def matches(config,url,text):
         return set()
     names = config["items"]
     present = [name for name in names if _mentions(name,text)]
-    if not present:
-        domain = (urlsplit(url).hostname or "").split(".")
-        present = [name for name in names if name.casefold() in domain[:-1]]
-    if len(present)!=1:
+    domain = (urlsplit(url).hostname or "").split(".")
+    site = [name for name in names if name.casefold() in domain[:-1]]
+    if len(present)>1 or len(site)>1:
         return set()
-    return {(present[0],feature) for feature in config["criteria"] if _criterion(feature,text)}
+    if not present and not site:
+        return set()
+    name = (present or site)[0]
+    hits = set()
+    for sentence in re.split(r"(?<=[.!?])\s+|\n+",text):
+        if not substantial(sentence):
+            continue
+        # Do not join a feature in one sentence to a different subject in the next.
+        if name not in site and not _mentions(name,sentence):
+            continue
+        if re.search(r"\b(?:see (?:also|our|the|more)|click (?:here|to)|read (?:more|our|also)|"
+                     r"related (?:posts|articles)|check out|comparison hub|learn more|"
+                     r"see [\w .-]+ vs\.? |visit (?:the|our)|table of contents)\b",sentence,re.I):
+            continue
+        for feature in config["criteria"]:
+            if _criterion(feature,sentence):
+                hits.add((name,feature))
+    return hits
 
 
 def passages(row):
@@ -93,17 +109,24 @@ def passages(row):
         yield from row.get("support",[])
 
 
-def matrix(config,rows):
-    best = {}
+def evidence(config,rows):
+    sources = {}
     for n,row in enumerate(rows,1):
         url = row.get("resolved",row["url"])
         for excerpt in passages(row):
             for pair in matches(config,url,excerpt):
+                host = urlsplit(url).hostname or ""
                 rank = (row.get("review")!="NO",_mentions(pair[0],excerpt),
-                        len(excerpt)<300, row.get("score",0))
-                if pair not in best or rank>best[pair][0]:
-                    best[pair] = (rank,n,url,excerpt)
-    return best
+                        pair[0].casefold() in host.split(".")[:-1],
+                        _criterion(pair[1],excerpt,exact=True),len(excerpt)<300,row.get("score",0))
+                sites = sources.setdefault(pair,{})
+                if host not in sites or rank>sites[host][0]:
+                    sites[host] = (rank,n,url,excerpt)
+    return {pair:sorted(sites.values(),key=lambda h:h[0],reverse=True) for pair,sites in sources.items()}
+
+
+def matrix(config,rows):
+    return {pair:hits[0] for pair,hits in evidence(config,rows).items()}
 
 
 def missing(config,rows):
@@ -127,17 +150,17 @@ def query(config,rows):
 
 
 def summary(config,rows,reason):
-    cells = matrix(config,rows)
+    cells = evidence(config,rows)
     sections = []
     for label in config["criteria"]:
-        sections.append("**"+_plain(label)+"**")
+        sections.append("\n**"+_plain(label)+"**")
         for name in config["items"]:
             prefix = "- **"+_plain(name)+"**"
             hit = cells.get((name,label))
             if not hit:
                 sections.append(prefix+" · No matching passage found.")
                 continue
-            rank,n,url,excerpt = hit
+            rank,n,url,excerpt = hit[0]
             host = urlsplit(url).hostname
             via = " · matched by site name" if not rank[1] else ""
             if not _criterion(label,excerpt,exact=True):
@@ -145,9 +168,13 @@ def summary(config,rows,reason):
             if not rank[0]:
                 via += " · uncertain relevance"
             sections.append(f"{prefix} · [{n}. {host}]({url}){via}  \n  “{_plain(excerpt)}”")
+            if len(hit)>1:
+                others = [f"[{urlsplit(link).hostname}]({link})" for _,_,link,_ in hit[1:3]]
+                sections[-1] += "  \n  Also mentioned by " + ", ".join(others)
     count = len(config["criteria"])*2
     heading = " vs. ".join(map(_plain,config["items"]))
     lines = [f"**{heading}**","",
-             f"Found passages for {len(cells)} of {count} comparisons across {len(rows)} page attempts. "+reason,
+             f"Found passages for {len(cells)} of {count} entries across {len(rows)} page attempts. "+reason,
+             "These excerpts may describe third-party tools. A mention alone doesn’t confirm built-in support. "
              "A missing passage doesn’t establish that a feature is unavailable.",""]
     return "\n".join(lines+sections+["","Ask “show research sources” for the full reading history."])
