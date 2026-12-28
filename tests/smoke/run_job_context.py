@@ -478,6 +478,50 @@ async def run():
                             assert not application_reply._answer(text, "Preferred schedule", ["Days","Nights"])
                         assert application_reply._answer("I prefer nights. I prefer days.", "Preferred schedule",
                                                          ["Days","Nights"]) == ""
+                    if "--restart-chat" in sys.argv:
+                        assert batch and "--dynamic" in sys.argv and "--experience" in sys.argv
+                        from contextlib import closing
+                        owner="chat:"+sid
+                        checkpoint=application_reply._saved_chat(owner)
+                        assert checkpoint and checkpoint["tab"]==sb.active_tab_id
+                        assert all(word not in str(dict(checkpoint)) for word in (url,work,"Riley","Portland","Northwind"))
+                        assert not application_reply._saved_chat("chat:"+second)
+                        assert (await sb.manage_tabs("new",url="about:blank"))["success"]
+                        decoy=sb.active_tab_id
+                        assert decoy!=checkpoint["tab"]
+                        async def restart(text,last=False,reject=False):
+                            payload=dict(sid=sid,answer=text,root=tmp.name,port=port,decoy=decoy,
+                                         last=last,reject=reject)
+                            proc=await asyncio.create_subprocess_exec(sys.executable,"-B","-X","utf8",
+                                str(Path(__file__).with_name("resume_application.py")),stdin=asyncio.subprocess.PIPE)
+                            try:
+                                await asyncio.wait_for(proc.communicate(json.dumps(payload).encode()),80)
+                            finally:
+                                if proc.returncode is None:
+                                    proc.kill()
+                                    await proc.wait()
+                            assert proc.returncode==0 and not posts
+                        changed="--change" in sys.argv
+                        await restart(message,reject=changed)
+                        await sb.manage_tabs("switch",target_id=checkpoint["tab"])
+                        if changed:
+                            assert (await sb.evaluate_js("document.querySelector('[name=authorization]').value"))["result"]==""
+                            storage.delete_session(sid)
+                            assert not application_reply._saved_chat(owner)
+                            print("PASS changed control stayed blank and deleting chat cleared saved question")
+                            return
+                        assert not application_reply._claim_answer(owner,checkpoint["token"])
+                        motivation="I want to focus on data engineering."
+                        await restart('Use "'+motivation+'"',last=True)
+                        elements=(await sb.observe(max_results=30))["elements"]
+                        def values(tag):
+                            return [e.get("value","") for e in elements if e["tag"]==tag]
+                        assert values("input")==["Riley Park","riley@example.test","Portland","7",answer,"3"]
+                        assert values("select")==["H","N"]
+                        assert values("textarea")==["in two weeks",work,motivation]
+                        assert not posts and len(decisions)==1
+                        print("PASS two backend replacements, eleven verified fields, no duplicate write or submission")
+                        return
                     response = await client.post("/api/chat", json={"session_id":sid,
                         "messages":[{"role":"user","content":message}]})
                     print("Reply", response.text[-480:])

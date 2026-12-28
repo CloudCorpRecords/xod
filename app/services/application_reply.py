@@ -15,6 +15,89 @@ _QUESTION_TTL = 24 * 3600
 _ANSWER_TTL = 600
 
 
+_CHAT_TTL = 3600
+
+
+def _remember_chat(sb, mission, label, target, *, ttl=_CHAT_TTL):
+    """Store only the pending question identity, never an answer or a page snapshot."""
+    owner, turn = activity.origin.get(), activity.chat_turn.get()
+    token = secrets.token_hex(16)
+    now = time.time()
+    ttl = min(_CHAT_TTL, max(0, ttl))
+    with closing(storage.get_db_connection()) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_form_wait (
+            session_id TEXT PRIMARY KEY, turn TEXT, initial_turn TEXT, token TEXT, tab TEXT, label TEXT,
+            field_index INTEGER, dropdown INTEGER, proof TEXT, expires REAL)""")
+        db.execute("DELETE FROM chat_form_wait WHERE expires<=?", (now,))
+        initial = mission.setdefault("application_turn",turn)
+        proof = _proof(token, [sb.browser_mode, sb.active_port(), target, mission["goal"]])
+        db.execute("INSERT OR REPLACE INTO chat_form_wait VALUES(?,?,?,?,?,?,?,?,?,?)",
+                   (owner[5:], turn, initial, token, target["tab"], label, target["index"],
+                    bool(target.get("choices")), proof, now+ttl))
+    sb._chat_field_token = token
+    sb.application_question = (owner, turn, mission, label, target, time.monotonic()+ttl)
+
+
+def _saved_chat(owner):
+    if not owner or not owner.startswith("chat:"):
+        return
+    with closing(storage.get_db_connection()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_form_wait'").fetchone():
+            return
+        return db.execute("SELECT * FROM chat_form_wait WHERE session_id=?", (owner[5:],)).fetchone()
+
+
+def _claim_answer(owner, token):
+    with closing(storage.get_db_connection()) as db, db:
+        now = time.time()
+        return db.execute("""DELETE FROM chat_form_wait WHERE session_id=? AND token=?
+            AND expires>? AND expires<=?""", (owner[5:], token, now, now+_CHAT_TTL)).rowcount==1
+
+
+def _candidate(item, text):
+    if _answer(text, item["label"]) is not None:
+        return True
+    # The option list is private and available only on the original document.
+    return (item["dropdown"] and bool(re.fullmatch(r"[\w .+&/'()-]{1,40}",text))
+            and not application_answers.ACTION.search(text)
+            and not re.match(r"^(?:stop|cancel|submit|continue|go ahead|send|apply)\b",text,re.I))
+
+
+async def _restore_chat(sb, owner, text, item):
+    """Reattach to a surviving sandbox. Never launch Chrome or navigate to a saved URL."""
+    if (not time.time()<item["expires"]<=time.time()+_CHAT_TTL
+            or sb.browser_mode!="sandbox" or sb.pending_submit or sb.claimed_tab_id
+            or sb._mission_steers or sb.latest_mission or getattr(sb,"application_question",None)
+            or not _adjacent(owner,item["turn"],text,item["label"])):
+        return
+    with closing(storage.get_db_connection()) as db:
+        start = db.execute("SELECT content FROM messages WHERE session_id=? AND id=? AND role='user'",
+                           (owner[5:],item["initial_turn"])).fetchone()
+    if not start or not job_context.application(start["content"]):
+        return
+    goal = start["content"]
+    if await asyncio.to_thread(sb._probe_devtools,2.5)!="ready":
+        return
+    tabs = (await sb.manage_tabs("list")).get("tabs",[])
+    if not any(t.get("id")==item["tab"] for t in tabs):
+        return
+    await sb.manage_tabs("switch",target_id=item["tab"])
+    if (sb.active_tab_id!=item["tab"] or sb.browser_mode!="sandbox"
+            or surface_policy.check_browser_allowed(sb.current_url,sb.browser_mode)):
+        return
+    target = await asyncio.wait_for(browser_approval._check(
+        sb,item["field_index"],field={"label":item["label"]}),5)
+    if not target or _proof(item["token"],[sb.browser_mode,sb.active_port(),target,goal])!=item["proof"]:
+        return
+    mission = dict(status="needs_input",goal=goal,chat_owner=owner,recovered_field=True,
+                   application_turn=item["initial_turn"],steps=[],mission_id="field_"+secrets.token_hex(8))
+    sb._chat_field_token=item["token"]
+    sb.latest_mission=mission
+    sb.application_question=(owner,item["turn"],mission,item["label"],target,
+                             time.monotonic()+item["expires"]-time.time())
+    return sb.application_question
+
+
 def _proof(token, target):
     # Bind the live snapshot, URL, tab, loader, backend node and option list
     # without storing the URL, form values or options in the checkpoint.
@@ -115,7 +198,7 @@ async def stage(sb, mission, questions, previous=None, answers=None):
     if task:
         mission["application_question"] = _save_question(owner, label, target)
     else:
-        sb.application_question = (owner, turn, mission, label, target, time.monotonic() + 600)
+        _remember_chat(sb,mission,label,target)
     notice = "I couldn't use all your answers. " if answers or supplied is not None else ""
     return notice + _prompt(label, target)
 
@@ -182,7 +265,11 @@ def is_form_answer(query):
     """Keep one-off answers out of automatic profile extraction."""
     from app.services.browser_sandbox import browser_sandbox_service as sb
     pending = getattr(sb, "application_question", None)
-    return bool(pending and pending[0] == activity.origin.get() and _answer(query.strip(), pending[3], pending[4].get("choices")) is not None)
+    if pending:
+        return bool(pending[0] == activity.origin.get() and
+                    _answer(query.strip(), pending[3], pending[4].get("choices")) is not None)
+    item = _saved_chat(activity.origin.get())
+    return bool(item and _candidate(item,query.strip()))
 
 
 def queue_answer(task, text):
@@ -252,16 +339,30 @@ async def resume_task(sb, task):
 async def consume(query):
     from app.services.browser_sandbox import browser_sandbox_service as sb
     pending = getattr(sb, "application_question", None)
-    if not pending or pending[0] != activity.origin.get():
-        return
-    owner, turn, mission, label, target, expires = pending
+    owner = activity.origin.get()
     text = query.strip()
-    remaining = {}
-    value = _answer(text, label, target.get("choices"), remaining=remaining)
-    if value is None:
-        return
     stop = "I couldn't verify the original field. Please check the draft before continuing."
+    if pending and pending[0]!=owner:
+        return
+    item = None if pending else _saved_chat(owner)
+    if not pending and (not item or not _candidate(item,text)
+                        or not _adjacent(owner,item["turn"],text,item["label"])):
+        return
+    if sb._mission_lock is None:
+        sb._mission_lock = asyncio.Lock()
     async with sb._mission_lock:
+        if not pending:
+            try:
+                pending = await _restore_chat(sb,owner,text,item)
+            except Exception:
+                return stop
+            if not pending:
+                return stop
+        owner, turn, mission, label, target, expires = pending
+        remaining = {}
+        value = _answer(text,label,target.get("choices"),remaining=remaining)
+        if value is None:
+            return
         if sb.application_question is not pending:
             return stop
         sb.application_question = None
@@ -272,15 +373,17 @@ async def consume(query):
                     or time.monotonic() >= expires or sb.pending_submit or sb.claimed_tab_id
                     or surface_policy.check_browser_allowed(target["url"], sb.browser_mode)):
                 return stop
+            if not _claim_answer(owner,sb._chat_field_token):
+                return stop
             if not value:
-                sb.application_question = (owner, activity.chat_turn.get(), mission, label, target, expires)
+                _remember_chat(sb,mission,label,target,ttl=expires-time.monotonic())
                 return "I couldn't match that to one answer. " + _prompt(label, target)
             ok = await asyncio.wait_for(browser_approval._check(
                 sb, target["index"], target, field={"label": label, "value": value}), 6)
             if not ok:
                 return stop
             if ok.get("invalidNumber"):
-                sb.application_question = (owner, activity.chat_turn.get(), mission, label, target, expires)
+                _remember_chat(sb,mission,label,target,ttl=expires-time.monotonic())
                 limits = (f' from {ok["min"]} to {ok["max"]}' if ok.get("min") and ok.get("max") else "")
                 return f'The field “{label}” needs a valid number{limits}. What number should I use?'
         except Exception:

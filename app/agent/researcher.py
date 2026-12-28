@@ -2952,7 +2952,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             }
 
         last = sandbox.latest_mission or {}
-        if last.get("chat_owner", "") != browser_draft.owner() or last.get("draft_recovery"):
+        if last.get("chat_owner", "") != browser_draft.owner() or last.get("draft_recovery") or last.get("recovered_field"):
             last = {}
         from app.services import mail_results
         from app.services import browser_signin
