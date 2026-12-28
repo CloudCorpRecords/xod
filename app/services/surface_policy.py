@@ -158,7 +158,6 @@ def expected_account_for(url: str, profile: Optional[Dict[str, Any]] = None,
 _SIGNED_IN_RES = [
     re.compile(r"signed in as[:\s]+(" + _EMAIL_RE.pattern + r")", re.I),
     re.compile(r"logged in as[:\s]+(" + _EMAIL_RE.pattern + r")", re.I),
-    re.compile(r"sign(?:ed)? in as[:\s]+(" + _EMAIL_RE.pattern + r")", re.I),
     re.compile(r"account[:\s]+(" + _EMAIL_RE.pattern + r")", re.I),
 ]
 
@@ -186,7 +185,7 @@ def identity_mismatch(page_text: str, expected: Optional[str]) -> Optional[str]:
     seen = extract_signed_in_identity(page_text or "")
     if not seen:
         return None
-    if seen.lower() == expected.lower() or seen.lower() in expected.lower() or expected.lower() in seen.lower():
+    if seen.casefold() == expected.strip().casefold():
         return None
     return (f"This page is signed in as {seen}, not {expected}. I stopped before acting "
             f"and typed nothing. Use the surface that is signed in as {expected}, "
@@ -199,6 +198,13 @@ def looks_like_login_wall(page_text: str) -> bool:
     be signed in means the surface is logged out)."""
     if not page_text:
         return False
-    low = page_text.lower()
-    return ("sign in" in low or "log in" in low) and ("password" in low) \
-        and not extract_signed_in_identity(page_text)
+    if extract_signed_in_identity(page_text):
+        return False
+    low = " ".join(page_text.casefold().split())
+    if not re.search(r"\b(?:sign|log)[ -]?in\b",low):
+        return False
+    # Federated and passwordless walls need not contain a password field.
+    return "password" in low or bool(len(low) <= 1200 and re.search(
+        r"\b(?:(?:sign|log)[ -]?in (?:is )?(?:required|to continue|to access|to view)|"
+        r"please (?:sign|log)[ -]?in again|session (?:has )?expired|"
+        r"(?:sign|log)[ -]?in (?:with|as) (?:google|microsoft|apple|sso|[\w.+-]+@))", low))

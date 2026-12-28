@@ -96,6 +96,7 @@ from app.config import settings
 class Inbox(BaseHTTPRequestHandler):
     hits = []
     wrong = False
+    draft_path = "/draft"
 
     def handle(self):
         try:
@@ -108,7 +109,11 @@ class Inbox(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         self.hits.append(self.path)
         account = "other" if self.wrong and u.path == "/draft" else "pat"
+        if "--similar-survey-account" in sys.argv and u.path == "/draft":
+            account = "otherpat"
         body = f'<title>Inbox</title><p>Signed in as {account}@example.test</p>'
+        if "--no-identity" in sys.argv and u.path == "/draft":
+            body = "<title>Survey</title>"
         if ROWS and u.path == "/":
             body = f'<title>Inbox</title><header><button aria-label="Account: {account}@example.test">Me</button></header>'
         if u.path == "/draft":
@@ -128,7 +133,7 @@ class Inbox(BaseHTTPRequestHandler):
                 body += """<script>document.querySelector('#total').onfocus=function(){
                     document.querySelector("p").innerText="Signed in as other@example.test"}</script>"""
         elif u.path == "/message":
-            body += f'<p>Your reference code is {CODE}.</p><a href="/draft" target="_blank">Open survey</a>'
+            body += f'<p>Your reference code is {CODE}.</p><a href="{self.draft_path}" target="_blank">Open survey</a>'
         elif ROWS and u.path == "/":
             def row(name, subject):
                 metadata = ""
@@ -190,8 +195,16 @@ async def run():
     desktop = None
     if "--follow" in sys.argv and not LIVE:
         raise ValueError("--follow requires --fireworks or --underkeel PATH")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Inbox)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    sites = None
+    if "--private-sites" in sys.argv:
+        from inbox_session import PrivateSites
+        assert EXPORT and not RECOVER
+        sites = PrivateSites(Inbox)
+        server = sites.mail
+        Inbox.draft_path = sites.origins["survey"] + "/draft"
+    else:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Inbox)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{server.server_port}"
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -322,7 +335,7 @@ async def run():
                 batch_calls.append("1. Fill " in str(messages) and " and Fill " in str(messages) and "2. Fill " not in str(messages))
                 print("Grouped decision", batch_calls, flush=True)
                 if "--reject-batch" in sys.argv:
-                    return {"content": "0"}
+                    return {"content": "NO"}
             if not LIVE and "Answer with one digit:" in str(messages):
                 return {"content": "1"}
         if follow:
@@ -392,6 +405,9 @@ async def run():
                 assert CODE in messages[-1]["content"] and TOTAL in messages[-1]["content"]
                 return {"content": "YES"}
             return {"content": json.dumps({"done": True, "value": TOTAL})}
+        if str(messages[-1]["content"]).endswith("Answer YES or NO only."):
+            assert "1. Fill" in messages[-1]["content"]
+            return {"content": "YES"}
         if str(messages[-1]["content"]).endswith("Answer with one digit:"):
             assert "1. Fill" in messages[-1]["content"]
             if not VAGUE:
@@ -413,6 +429,10 @@ async def run():
     llm.llm_service.chat_completion = brain
     leaked = []
     try:
+        if sites:
+            await sites.sign_in(sb)
+            if "--expired-survey" in sys.argv:
+                sites.tokens.pop("survey")
         Inbox.wrong = not (LIVE or RECOVER or EXPORT)
         goal = ("I'm signed in as pat@example.test. Search mail for survey. Open today's Transit survey invitation, "
                 "follow its link and fill in the reference code from the email. Leave it as a draft. Don't submit.")
@@ -613,6 +633,48 @@ async def run():
                 assert Inbox.hits.count("/?q=survey") == 1, Inbox.hits
                 if "--topic" in sys.argv:
                     print("PASS searched once using only the message type")
+            if "--similar-survey-account" in sys.argv:
+                assert sites and not sites.posts and not sites.crossed
+                assert not calls and not output.exists() and "/sent" not in Inbox.hits
+                assert outcome == "needs_input" and "otherpat@example.test" in answer, (outcome,answer)
+                assert (await sb.evaluate_js("document.querySelector('#ref').value"))["result"]==""
+                print("PASS similar but incorrect survey identity stopped before writing or exporting")
+                return
+            if "--expired-survey" in sys.argv:
+                assert sites and ("survey","/draft") in sites.denied
+                assert "survey" not in sites.tokens and not sites.posts and not sites.crossed
+                assert not calls and not output.exists() and "/sent" not in Inbox.hits
+                assert outcome == "needs_input" and re.search(r"sign.?in|log.?in", answer,re.I), (outcome,answer)
+                print("PASS expired survey session stopped before form interaction or export")
+                if "--reauth" not in sys.argv:
+                    return
+                # Simulate the test user completing sign-in in the same tab.
+                await sb.evaluate_js("document.querySelector('button').click()")
+                for _ in range(60):
+                    await asyncio.sleep(.1)
+                    if (await sb.evaluate_js("document.title")).get("result") == "Ready":
+                        break
+                assert "survey" in sites.tokens
+                changed = "--different-form" in sys.argv
+                assert (await navigate(Inbox.draft_path + ("?form=other" if changed else "")))["success"]
+                sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+                async with chat_client() as client:
+                    response = await client.post("/api/chat", json={"session_id":sid,
+                        "messages":[{"role":"user","content":"Continue"}], "active_workspace_path":str(folder)})
+                    response.raise_for_status()
+                events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+                answer = "".join(e["content"] for e in events if e["type"] == "content")
+                rec = sb.latest_mission or {}
+                outcome = rec.get("status")
+                print("Resume", outcome, answer[:300], Inbox.hits, flush=True)
+                if changed or "--no-identity" in sys.argv:
+                    assert outcome == "needs_input" and "original tab" in answer
+                    assert not calls and not output.exists() and not sites.posts and not sites.crossed
+                    assert (await sb.evaluate_js("document.querySelector('#ref').value"))["result"] == ""
+                    print("PASS unverified form or identity after sign-in stopped with zero writes")
+                    return
+                assert outcome == "completed" and output.exists()
+                print("PASS same-chat Continue restored the draft after user sign-in")
             if "--missing-sender" in sys.argv:
                 assert outcome == "needs_input" and not calls and not output.exists() and not named_calls
                 assert not set(Inbox.hits) & {"/wrong", "/message", "/old", "/other", "/draft", "/sent"}
@@ -1124,7 +1186,13 @@ async def run():
             assert total.get("result") == (TOTAL if LIVE or RECOVER or EXPORT else "")
         print(rec.get("status"), str(rec.get("final_answer"))[:240], Inbox.hits, result.get("result"))
         print([(s.get("action"), s.get("status"), s.get("verified")) for s in rec["steps"]])
-        assert sb.current_url == base + "/draft" and "/message" in Inbox.hits
+        expected = sites.origins["survey"] if sites else base
+        assert sb.current_url == expected + "/draft" and "/message" in Inbox.hits
+        if sites:
+            assert not sites.crossed and not sites.posts
+            assert ("mail","/message") in sites.reads and ("survey","/draft") in sites.reads
+            assert len(sites.denied)==(3 if "--reauth" in sys.argv else 2)
+            print("PASS authenticated mail to authenticated survey, no session crossing or submissions")
         assert sum(p.startswith("/?q=") for p in Inbox.hits) == 1
         if AMBIGUOUS:
             assert selections and all(selections), selections
@@ -1163,9 +1231,12 @@ async def run():
                 httpx.AsyncClient.send = original_send
             if LOCAL and engine.ours_running():
                 await engine.stop()
-            server.shutdown()
             launch_service.close()
-            server.server_close()
+            if sites:
+                sites.close()
+            else:
+                server.shutdown()
+                server.server_close()
 
 if __name__ == "__main__":
     asyncio.run(run())

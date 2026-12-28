@@ -124,8 +124,15 @@ def grouped_prompt(choices):
     """Combine only the trailing menu entries, preserving the user's request."""
     prompt, options = choices
     prefix, *lines = prompt.rsplit("\n", len(options) + 1)
-    *rows, suffix = lines
-    return prefix + "\n1. " + " and ".join(row.split(". ", 1)[1] for row in rows) + "\n" + suffix
+    rows = lines[:-1]
+    entries = " and ".join(row.split(". ", 1)[1] for row in rows)
+    evidence = []
+    for row, option in zip(rows, options):
+        source = "Calculated from displayed amounts" if " with calculated " in row else "Unique matching value from prior page"
+        evidence.append(source + ": " + json.dumps(option["text"]))
+    return (prefix.rsplit("\n", 1)[0] + "\n" + "\n".join(evidence)
+            + "\nDraft plan:\n1. " + entries + ". Leave all other fields unchanged. Stop before submission."
+            + "\nDoes this plan match the draft request and the evidence? Answer YES or NO only.")
 
 
 def decode(text, options):

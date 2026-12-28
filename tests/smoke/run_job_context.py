@@ -57,8 +57,9 @@ class Form(BaseHTTPRequestHandler):
         <label>Work authorization<input type="text" name="authorization"></label>
         """ + (b'<label>Earliest start date<textarea name="start"></textarea></label>' if "--multi" in sys.argv else b"")
         + (b'<label>Describe your relevant work experience<textarea name="work"></textarea></label>'
-           b'<label>Why are you leaving your current job?<textarea name="reason"></textarea></label>'
            if "--experience" in sys.argv else b"")
+        + (b'<label>Why are you leaving your current job?<textarea name="reason"></textarea></label>'
+           if "--experience" in sys.argv and "--dynamic" not in sys.argv else b"")
         + (b"""<label for="arr">Preferred work arrangement</label><select id="arr">
         <option value="">Choose</option><option value="R">Remote</option><option value="H">Hybrid</option>
         </select>""" if "--preference" in sys.argv else b"")
@@ -75,6 +76,10 @@ class Form(BaseHTTPRequestHandler):
           next.textContent = 'How many nights per week?';
           next.innerHTML += '<input type="number" min="1" max="7" name="frequency">';
           shift.form.append(next);
+          if (shift.form.querySelector('[name=work]')) {
+            shift.form.insertAdjacentHTML('beforeend',
+              '<label>Why are you leaving your current job?<textarea name="reason"></textarea></label>');
+          }
         }, 260));
         shift.form.insertAdjacentHTML('beforeend','<label id="old">Daytime availability<input></label>');
         </script>""" if "--dynamic" in sys.argv else b"")
@@ -522,7 +527,7 @@ async def run():
                             await sb.evaluate_js("const e=document.querySelector('[name=reason]');e.replaceWith(e.cloneNode(true))")
                         before = (await sb.observe())["elements"]
                         areas = [el for el in before if el["tag"] == "textarea"]
-                        assert [el.get("value") for el in areas] == [work, ""]
+                        assert [el.get("value") for el in areas[-2:]] == [work, ""]
                         assert len({el["index"] for el in before}) == len(before)
                         assert (areas[-1]["index"] == ticket) == ("--renumber" not in sys.argv)
                         motivation = "I want to focus on data engineering."
@@ -556,7 +561,7 @@ async def run():
             return
         last = answer if "--reply" in sys.argv and "--change" not in sys.argv else ""
         if "--multi" in sys.argv:
-            assert [e.get("value") for e in elements if e["tag"] == "textarea"] == ["in two weeks" if "--batch" in sys.argv else "Two weeks after an offer"]
+            assert [e.get("value") for e in elements if e["tag"] == "textarea"][:1] == ["in two weeks" if "--batch" in sys.argv else "Two weeks after an offer"]
         if "--select" in sys.argv:
             expected = ["H"] if "--preference" in sys.argv else []
             expected.append("" if "--swap" in sys.argv else "N")
@@ -568,7 +573,8 @@ async def run():
         expected_sources = 5 if "--preference" in sys.argv else 4
         if "--experience" in sys.argv:
             expected = "" if "--conflict" in sys.argv else work
-            assert [e.get("value", "") for e in elements if e["tag"] == "textarea"] == [expected, motivation]
+            areas = [e.get("value", "") for e in elements if e["tag"] == "textarea"]
+            assert len(areas) == 2 + int("--multi" in sys.argv) and areas[-2:] == [expected, motivation]
             if expected:
                 assert result["application_sources"]["relevant_experience"] == "your earlier chat"
                 expected_sources += 1

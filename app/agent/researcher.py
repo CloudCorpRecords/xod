@@ -2955,6 +2955,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if last.get("chat_owner", "") != browser_draft.owner() or last.get("draft_recovery"):
             last = {}
         from app.services import mail_results
+        if last.get("mail_signin") and re.fullmatch(r"(?:please )?(?:continue|resume)[.!]?", query.strip(), re.I):
+            return dict(goal=last["goal"], start_url="current", allow_submit=False,
+                        max_steps=25, resuming=True)
         selection = mail_results.reply(query, last)
         if selection is not None:
             return dict(goal=last["goal"] if selection else query, mail_choice=selection or {"invalid": True},
@@ -3094,6 +3097,18 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 return
             export = (export[0] if export else goal, resume_name)
             target = browser_export.destination(workspace, resume_name)
+        elif export and resuming and (sandbox.latest_mission or {}).get("mail_signin"):
+            from app.services import browser_draft
+            last = sandbox.latest_mission
+            saved = getattr(sandbox, "_mail_signin", None) or {}
+            resume_name = export[1]
+            target = browser_export.destination(workspace, resume_name)
+            if (not saved or saved["mission"] != last["mission_id"] or saved["target"] != target
+                    or last.get("chat_owner") != browser_draft.owner() or goal != last["goal"]
+                    or not re.fullmatch(r"(?:please )?(?:continue|resume)[.!]?", (user_request or "").strip(), re.I)):
+                yield {"type": "content", "content": "I couldn't verify the original chat, request and export folder. I left the browser and file untouched."}
+                yield {"type": "done"}
+                return
         elif export and draft_turn and resuming:
             yield {"type": "content", "content": "This draft also requested a file. Select the folder and name a new file, for example, “Finish my draft and save it as answers.csv.” I left the draft untouched."}
             yield {"type": "done"}
@@ -3188,6 +3203,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 return
             if not resuming or allow_submit:
                 sandbox.pending_submit = None
+            if export and target is not None:
+                export_fields["_destination"] = target
             task = asyncio.create_task(sandbox.run_browser_mission(
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
                 **({"approval": approval} if approval else {}),

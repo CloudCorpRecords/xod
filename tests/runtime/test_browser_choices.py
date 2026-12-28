@@ -19,7 +19,10 @@ class Choices(unittest.TestCase):
         self.assertIn(goal, prompt)
         self.assertEqual(prompt.count("\n2. Fill "), 1)
         self.assertIn('1. Fill "Reference" with "T9944" and Fill "Invoice" with "A9933" and Fill "Net total" with calculated 37.50', prompt)
-        self.assertTrue(prompt.endswith("Answer with one digit:"))
+        self.assertTrue(prompt.endswith("Answer YES or NO only."))
+        self.assertIn('Unique matching value from prior page: "T9944"', prompt)
+        self.assertIn('Calculated from displayed amounts: "37.50"', prompt)
+        self.assertNotIn("Choose the next browser action", prompt)
 
     def test_bounded_scope_and_stale_page(self):
         for model in ("llama3.2:1b", "Qwen3-0.6B-Q8_0", "3B", "llama3.2:3b-instruct"):

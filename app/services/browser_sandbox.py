@@ -5414,6 +5414,9 @@ class BrowserSandboxService:
         draft_stop = ("I couldn't verify the original tab, signed-in account and draft contents. "
                       "I stopped without changing any more fields.")
         import hashlib
+        signin = getattr(self, "_mail_signin", None)
+        self._mail_signin = None
+        destination = export_fields.pop("_destination", None) if export_fields is not None else None
         pending_tab = getattr(self, "_pending_mail_tab", None)
         self._pending_mail_tab = None
         prev = {} if draft_turn else (self.latest_mission or {})
@@ -5692,6 +5695,54 @@ class BrowserSandboxService:
         mail_phase = "results" if mail_choice else "search" if mail_request else ""
         before_search = None
         selection_note = ""
+        returning_to_form = resume_here and prev.get("mail_signin")
+        if returning_to_form:
+            if (not signin or not mail_request or allow_submit or mail_choice or not mission_claimed
+                    or not browser_draft.owner() or prev.get("chat_owner") != browser_draft.owner()
+                    or prev["goal"] != mission_record["goal"] or signin["mission"] != prev["mission_id"]
+                    or signin["target"] != destination or signin["mode"] != self.browser_mode
+                    or not 0 <= time.monotonic() - signin["time"] <= 900
+                    or self.claimed_tab_id != signin["tab"] or self.active_tab_id != signin["tab"]
+                    or self.current_url != signin["url"]):
+                return await finish("needs_input", draft_stop)
+            tabs = (await self.manage_tabs("list")).get("tabs", [])
+            if not any(t.get("id") == signin["tab"] and t.get("url") == signin["url"] for t in tabs):
+                return await finish("needs_input", draft_stop)
+            _harvest(signin["source"])
+            mail_phase = ""
+            selection_note = "The original linked draft is already open. Stay on this form.\n"
+
+        def same_signed_in_form(text, expected):
+            if not returning_to_form:
+                return True
+            return (self.claimed_tab_id == self.active_tab_id == signin["tab"]
+                    and self.current_url == signin["url"]
+                    and bool(expected and _sp.extract_signed_in_identity(text))
+                    and not _sp.identity_mismatch(text, expected))
+
+        form_started = False
+
+        async def request_signin(host):
+            prompt = (f"Please sign in on the open {host or 'browser'} tab and check the account. "
+                      "I stopped before interacting with the sign-in page.")
+            if (mail_request and not mail_phase and mission_claimed and self.claimed_tab_id
+                    and self.active_tab_id == self.claimed_tab_id and browser_draft.owner()
+                    and not form_started and harvested_parts and expected):
+                # Retain only the message that opened the form, in memory for this handoff.
+                self._mail_signin = dict(mission=mission_record["mission_id"], tab=self.claimed_tab_id,
+                                         source=harvested_parts[-1],
+                                         url=self.current_url, mode=self.browser_mode,
+                                         target=destination, time=time.monotonic())
+                def expire(mission=mission_record["mission_id"]):
+                    if (self._mail_signin or {}).get("mission") == mission:
+                        self._mail_signin = None
+
+                asyncio.get_running_loop().call_later(900, expire)
+                mission_record["mail_signin"] = True
+                prompt += " Return to this form in the same tab and say Continue within 15 minutes."
+            record("ask_user", True, prompt, status="waiting")
+            return await finish("needs_input", prompt)
+
         changed = "I couldn't verify the same mailbox and results. Please repeat the search. I didn't open a message."
         if mail_choice and (not mail_request or not resume_here or not browser_draft.owner()
                             or prev.get("chat_owner") != browser_draft.owner()
@@ -5892,11 +5943,16 @@ class BrowserSandboxService:
             if blocked:
                 return await finish("blocked", blocked)
             expected = _sp.expected_account_for(self.current_url, profile, goal)
-            if expected:
-                mismatch = _sp.identity_mismatch(await self._page_text_snapshot(), expected)
+            if expected or mail_request:
+                surface_text = await self._page_text_snapshot()
+                mismatch = _sp.identity_mismatch(surface_text, expected)
                 if mismatch:
                     record("ask_user", True, mismatch, status="waiting")
                     return await finish("needs_input", mismatch)
+                if _sp.looks_like_login_wall(surface_text):
+                    return await request_signin(site)
+                if not same_signed_in_form(surface_text, expected):
+                    return await finish("needs_input", draft_stop)
             page_key = (self.current_url, len(page_md))
             if page_key != last_page_key:
                 page_offset, last_page_key = 0, page_key
@@ -6177,7 +6233,7 @@ class BrowserSandboxService:
                     llm_reply = await draft_model(
                         messages=messages,
                         temperature=0.1,
-                        max_tokens=((8 if repair_plan or mail_form or job_menu else 2) if choices else
+                        max_tokens=((8 if repair_plan or mail_form or job_menu or proposal else 2) if choices else
                                     MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS),
                         think=None if think and not choices else False,
                         task="browser_step",
@@ -6192,15 +6248,17 @@ class BrowserSandboxService:
                     job_pending = list(choices[1])
                     job_layout = layout
                     plan = job_pending.pop(0)
+                elif proposal:
+                    if (llm_reply.get("_finish_reason") in ("max_tokens","length")
+                            or not re.fullmatch(r"\s*yes[.!]?\s*", str(llm_reply.get("content") or ""), re.I)):
+                        return await finish("needs_input", "I couldn't confirm all draft entries. I left them blank.")
+                    plan = proposal.pending[0].copy()
+                    batch = proposal
                 else:
                     plan = (browser_choices.decode(llm_reply.get("content"), choices[1])
                             if choices else parse_llm_json(llm_reply.get("content", ""), salvage=False))
                     if not choices and llm_reply.get("_finish_reason") in ("max_tokens", "length"):
                         plan = {}  # Never dispatch the prefix of a truncated browser action.
-                if proposal:
-                    if plan != proposal.pending[0]:
-                        return await finish("needs_input", "I couldn't confirm all draft entries. I left them blank.")
-                    batch = proposal
                 retry_menu = bool(choices and not plan and not llm_failures
                                   and (document_menu or str(llm_reply.get("content", "")).strip() not in ("0", "0.")))
                 step_example = llm_reply.get("_example_id", "")
@@ -6546,6 +6604,10 @@ class BrowserSandboxService:
                     if _mismatch:
                         record("ask_user", True, _mismatch, index, status="waiting")
                         return await finish("needs_input", _mismatch)
+                    if not same_signed_in_form(text_before, _expected_here):
+                        return await finish("needs_input", draft_stop)
+                    if (_expected_here or mail_request) and _sp.looks_like_login_wall(text_before):
+                        return await request_signin(_host)
                     _pol_here = _sp.policy_for_url(self.current_url)
                     if _pol_here and _pol_here.get("never_login") and _sp.looks_like_login_wall(text_before):
                         _msg = (f"{_pol_here.get('surface') or _host} is a never-login surface, and this page is a "
@@ -6553,6 +6615,8 @@ class BrowserSandboxService:
                                 f"nothing. Sign in on the already-signed-in browser surface, or tell me another route.")
                         record("ask_user", True, _msg, index, status="waiting")
                         return await finish("needs_input", _msg)
+                if mail_request and not mail_phase and action not in ("click", "press_key"):
+                    form_started = True
             draft_guard = {} if batch or draft_turn or recovery.endpoint else None
             if (draft_guard is None and observed_guard is not None and action == "type"
                     and element and element.get("tag") == "input" and not _looks_like_search_box(element)

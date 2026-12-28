@@ -46,6 +46,9 @@ async def main():
             return response
         if kwargs.get("task") == "browser_draft_check":
             return {"content": json.dumps({"done": True, "value": payload["total"]})}
+        if str(messages[-1]["content"]).endswith("Answer YES or NO only."):
+            assert "1. Fill" in messages[-1]["content"]
+            return {"content": "YES"}
         if str(messages[-1]["content"]).endswith("Answer with one digit:"):
             assert "1. Fill" in messages[-1]["content"] and "2. " not in messages[-1]["content"]
             return {"content": "1"}

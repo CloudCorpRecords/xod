@@ -52,6 +52,15 @@ check("match_ok", sp.identity_mismatch("Signed in as alex@example.test", "alex@e
 check("unknown_page_ok", sp.identity_mismatch("A page with no identity statement", "alex@example.test") is None)
 check("no_expected_ok", sp.identity_mismatch("Signed in as guest@example.test", None) is None)
 
+check("substring_not_identity", bool(sp.identity_mismatch("Signed in as otherpat@example.test","pat@example.test")))
+check("different_domain_suffix", bool(sp.identity_mismatch("Account: pat@example.test.org","pat@example.test")))
+check("casefold_identity", sp.identity_mismatch("Signed in as Pat@example.test","PAT@example.test") is None)
+check("invitation_not_identity", sp.extract_signed_in_identity("Sign in as pat@example.test") is None)
+check("passwordless_gate", sp.looks_like_login_wall("Sign in required\nContinue as Pat"))
+check("federated_gate", sp.looks_like_login_wall("Sign in with Google"))
+check("expired_session", sp.looks_like_login_wall("Your session has expired. Log in"))
+check("public_link", not sp.looks_like_login_wall("Sign in | Help | Read the public guide"))
+
 # Login wall detection.
 check("login_wall", sp.looks_like_login_wall("Sign in to continue\nEmail\nPassword\n[Sign in]"))
 check("no_login_wall_when_signed_in", not sp.looks_like_login_wall("Signed in as alex@example.test\nSign in\nPassword"))
