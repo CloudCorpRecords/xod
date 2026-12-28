@@ -20,6 +20,8 @@ async def exercise(app, provider):
                    "Can you research bike racks and draft a comparison?",
                    "Please fix the crash and run the tests.", "Audit the project in the background."):
         assert chat_work.classify(prompt), prompt
+    assert chat_work.classify("Could you look through one.txt and two.txt and compare them?", "x")["files"] == ["one.txt", "two.txt"]
+    assert "files" not in chat_work.classify("Look at one.txt and two.txt then search the web.", "x")
     assert not chat_work.classify("Review it and draft the response.")
     assert not chat_work.classify("Review a.md and b.md then open the browser.", "x")
     from app.agent.record_comparison import ranked_facts
@@ -158,6 +160,23 @@ async def restart_check(app):
             events = [json.loads(s[6:]) for s in res.text.splitlines() if s.startswith("data: ")]
             sid = events[0]["session_id"]
             pending = next(e["id"] for e in events if e["type"] == "chat_work")
+            async def follow(text):
+                res = await client.post("/api/chat", json={"session_id": sid,
+                    "messages":[{"role":"user","content":text}]})
+                res.raise_for_status()
+                return [json.loads(s[6:]) for s in res.text.splitlines() if s.startswith("data: ")]
+            second = next(e["id"] for e in await follow("Investigate shipping costs and draft a comparison.")
+                          if e["type"] == "chat_work")
+            for query in ("What are you working on?", "Stop that", "Answer: Tuesday"):
+                reply = next(e["content"] for e in await follow(query) if e["type"] == "content")
+                assert all("#" + key[-10:] in reply for key in (second, pending))
+                assert all(missions.get_mission(key)["state"] == "planning" for key in (second, pending))
+            await follow("stop #" + mid[-10:])
+            assert missions.get_mission(second)["state"] == "planning"
+            await follow("stop #" + second[-10:])
+            assert missions.get_mission(second)["state"] == "failed"
+            assert missions.get_mission(pending)["state"] == "planning"
+            print("PASS concurrent progress and targeted cancellation")
             for query in ("Any progress?", "Stop that"):
                 reply = await client.post("/api/chat", json={"session_id": sid,
                     "messages":[{"role":"user","content":query}]})

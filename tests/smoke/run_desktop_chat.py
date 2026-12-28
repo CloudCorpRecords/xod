@@ -55,6 +55,8 @@ async def run():
     process = subprocess.run([sys.executable, "-B", "ingest.py"], cwd=folder, capture_output=True, text=True)
     assert process.returncode == 1 and key in process.stderr
     (folder/"crash.log").write_text(process.stderr,encoding="utf8")
+    (folder/"east.md").write_text("Aster offers a warranty of 3 years.")
+    (folder/"west.md").write_text("Cedar offers a warranty of 6 years.")
     storage.init_db()
     run_mode.desktop_state(True)
     storage.set_setting("setup_complete","1")

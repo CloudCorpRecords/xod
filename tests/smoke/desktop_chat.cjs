@@ -96,6 +96,18 @@ async function run() {
     await page.waitForFunction(key => document.body.innerText.includes(key),field,{timeout:12000});
     assert.deepEqual(sent,[folder]);
     console.log("PASS restored answer without replay");
+    await input.fill("Compare east.md and west.md. Which has the longer warranty?");
+    await page.locator("#sendButton").click({timeout:10000});
+    const chat = page.locator("#chatMessages");
+    await chat.getByText("Highest: Cedar (6 years)", {exact:false}).first().waitFor({timeout:25000});
+    assert.deepEqual(sent, [folder, folder]);
+    assert.ok((await chat.innerText()).includes("Aster: 3 years"));
+    await page.reload();
+    await input.waitFor();
+    await page.locator('[data-kind="chat"]:visible').first().click({timeout:15000});
+    await chat.getByText("Highest: Cedar (6 years)", {exact:false}).first().waitFor({timeout:12000});
+    assert.deepEqual(sent, [folder, folder]);
+    console.log("PASS automatic background work rendered in chat and persisted on reload");
   } finally { await app.close(); }
 }
 run().catch(e => {console.error(e);process.exitCode=1;});

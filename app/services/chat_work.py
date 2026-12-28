@@ -9,10 +9,10 @@ from app.services import missions as M
 
 _ACTION = (r"(?:analy[sz]e|audit|build|check|collect|compare|compile|convert|count|"
            r"create|debug|design|draft|extract|find|fix|gather|generate|implement|inspect|"
-           r"investigate|list|make|organize|prepare|read|research|review|run|save|scan|"
+           r"investigate|list|look (?:at|through|into|for)|make|organize|prepare|put together|read|research|review|run|save|scan|"
            r"search|sort|summari[sz]e|test|update|validate|verify|write)")
 _PREFIX = re.compile(r"^(?:(?:can|could|would|will) you |i (?:want|need) you to |please |go ahead and |"
-                     r"first[, ]+|go (?:and )?|in the background[, ]+|\d+[.)] +)*", re.I)
+                     r"help me |i.d like you to |first[, ]+|go (?:and )?|in the background[, ]+|\d+[.)] +)*", re.I)
 _SPECIAL = re.compile(
     r"\b(?:pay|purchase|send|post|apply|delete|overwrite|remove|buy|book|transfer|charge|"
     r"publish|share|submit|email|mail|message|upload|install|uninstall|password|credentials?|"
@@ -34,13 +34,14 @@ def classify(text, workspace=None):
         return
     if not re.match(_ACTION + r"\b", cmd, re.I):
         return
-    if workspace and re.match(r"(?:read|inspect|review|compare|analy[sz]e|summari[sz]e|extract|count)\b", cmd, re.I):
+    if workspace and re.match(r"(?:read|look (?:at|through)|inspect|review|compare|analy[sz]e|summari[sz]e|extract|count)\b", cmd, re.I):
         names = [next(x for x in m.groups() if x) for m in _FILE.finditer(text)]
         if (2 <= len(names) <= 6 and len({n.casefold() for n in names}) == len(names)
                 and all(Path(n).suffix.lower() in _EXT for n in names)
                 and not re.search(r"[/\\]|\b(?:write|create|save|edit|change|modify|make|run|execute|"
                                   r"open|download|draft|prepare|generate|export|update|fix|build|online|web|folder|directory|other files|rename)\b", cmd, re.I)):
-            return {"files": names}
+            if not re.search(r"\b(?:search|research|find online|browse|visit|fetch|website|browser|internet|another|other sources)\b", cmd, re.I):
+                return {"files": names}
     movement = re.search(r"(?:\b(?:and|then|next|finally|after that|also)\b|[;,.]|\n)"
                          r"[\s,:]*(?:\d+[.)] *)?(?:then |please )?"+_ACTION+r"\b", cmd, re.I)
     if movement or re.search(r"\b(?:in the background|while i.m away|keep working until)\b", text, re.I):
@@ -218,35 +219,55 @@ async def followup(sid, turn, text):
         previous = db.execute("""SELECT c.mission FROM chat_work c WHERE c.session=?
             AND c.reply=(SELECT id FROM messages WHERE session_id=? AND rowid <
             (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 1)""", (sid, sid, turn)).fetchone()
-        status = re.fullmatch(r"(?:any (?:updates?|progress)|status|how(?:'s| is) (?:it|that) going|are you done)[?.! ]*", text, re.I)
-        cancel = re.fullmatch(r"(?:stop|cancel)(?: (?:it|that|the background (?:work|job)))?[.! ]*", text, re.I)
-        if not previous and (status or cancel or re.match(r"^answer:", text, re.I)):
-            active = db.execute("""SELECT mission FROM chat_work WHERE session=? AND finished=0 LIMIT 2""",
-                                (sid,)).fetchall()
-            if len(active) == 1:
+        status = re.fullmatch(r"(?:any (?:updates?|progress)|status|progress|how far along are you|what.s the status|how(?:'s| is) (?:it|that) going|are you done|what are you working on)[?.! ]*", text, re.I)
+        cancel = re.fullmatch(r"(?:please )?(?:stop|cancel)(?: (?:it|that|this|working|the background (?:work|job)|#([a-f0-9]{10})))?[.! ]*", text, re.I)
+        answer = re.match(r"^(?:answer|use|my answer is|the answer is)[: ]+", text, re.I)
+        targeted = re.fullmatch(r"answer #([a-f0-9]{10}):\s*(.+)", text, re.I | re.S)
+        if re.match(r"^answer\s+#", text, re.I) and not targeted:
+            return "Use “answer #ID: your reply” with the ID from the progress list."
+        if status or cancel or answer:
+            active = db.execute("""SELECT c.mission, m.goal FROM chat_work c JOIN missions m ON m.id=c.mission
+                WHERE c.session=? AND m.state IN ('planning','running','paused')
+                ORDER BY m.created_at""", (sid,)).fetchall()
+            target = targeted[1] if targeted else cancel[1] if cancel else None
+            if target:
+                previous = next((r for r in active if r[0] == "mission-" + target.lower()), None)
+                if not previous:
+                    return "I couldn’t find that active job in this conversation."
+            elif len(active) == 1:
                 previous = active[0]
             elif len(active) > 1:
-                return "More than one job is active in this conversation. Open the specific task to continue."
+                lines = []
+                for mid, goal in active:
+                    info = sync(mid, sid)
+                    if info:
+                        lines.append(f"- #{mid.removeprefix('mission-')} · {goal[:80]} — {info['content'].splitlines()[0][:120]}")
+                return "\n".join(lines) + "\n\nUse “stop #ID” or “answer #ID: your reply” with the ID above."
     if not previous:
         return
     mid = previous[0]
     if cancel:
         return await stop(mid)
     if status:
-        return sync(mid, sid)["content"]
+        info = sync(mid, sid)
+        return info["content"] if info else None
     m = M.get_mission(mid)
-    if not m or m["state"] != "paused":
+    if not m or m["state"] not in ("paused", "running"):
         return
     for step in m["subtasks"]:
         if not step.get("task_id"):
             continue
         task = task_queue.get(step["task_id"])
         if task and task["status"] == "waiting" and task.get("waiting_kind") == "question":
-            if not re.match(r"^(?:answer|use|my answer is|the answer is)[: ]+", text, re.I):
+            if not answer:
                 return
-            value = re.sub(r"^(?:answer|my answer is|the answer is)[: ]+", "", text, flags=re.I)
+            value = targeted[2] if targeted else re.sub(r"^(?:answer|my answer is|the answer is)[: ]+", "", text, flags=re.I)
+            if not value.strip():
+                return "Please include your answer after “Answer:” so I can continue."
             result = task_queue.answer(task["id"], value)
             if result.get("success"):
                 M._spawn(mid)
                 return "I’ll continue with your answer and update the original reply."
             return result.get("error") or "Please check the pending question."
+    if targeted:
+        return "That job has no pending question."
