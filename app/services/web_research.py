@@ -679,6 +679,48 @@ def _connected_queries(topic, rows):
             return query
 
 
+def _reference_only(excerpt):
+    """Discard navigation instructions and short title fragments in the final digest."""
+    if re.search(r"^(?:see|visit|read|check out|learn more|click)\b|"
+                 r"^to [^.!?]{1,140},\s*(?:see|visit|read|check out|click)\b",excerpt,re.I):
+        return True
+    words = re.findall(r"[A-Za-z]+",excerpt)
+    return (len(words)<=16 and not re.search(r"[.!?]|\d",excerpt)
+            and not re.search(r"\b(?:is|are|has|have|was|were|can|must|will|costs?)\b",excerpt,re.I)
+            and sum(word[0].isupper() for word in words)*4>=len(words)*3)
+
+
+def _coverage_note(parts, selected):
+    """Explain the gap using only the excerpts that made it into the response."""
+    phrases, _, qualifiers = parts
+    subject = terms(phrases[0])
+    covered = set()
+    joint = []
+    subject_seen = False
+    for excerpt in selected:
+        matched = _links(parts,excerpt)
+        covered.update(matched)
+        words = terms(excerpt)
+        missing = subject - (words | word_forms(words))
+        subject_seen |= not missing
+        if len(matched)==len(qualifiers):
+            if not missing:
+                return "I found a passage mentioning all the requested terms together."
+            joint.append(missing)
+    if joint:
+        missing = min(joint,key=len)
+        omitted = " ".join(w for w in phrases[0].split() if w in missing)
+        note = ("The first excerpt connects the conditions" if len(joint)==1 else
+                "The closest excerpt connects the conditions")
+        note += f" but omits “{W._plain(omitted)}”."
+    else:
+        gaps = ([phrases[0]] if not subject_seen else []) + [
+            p for n,p in enumerate(phrases[1:]) if n not in covered]
+        note = ("I couldn't verify " + " or ".join(f"“{W._plain(part)}”" for part in gaps) + " in full."
+                if gaps else "The sources address the conditions separately.")
+    return "Partial coverage. No single verified excerpt connects all parts of the request. " + note
+
+
 def _connected_quotes(topic, rows):
     """Prefer evidence linking a subject to its constraints in one excerpt."""
     parts = _conditions(topic)
@@ -695,7 +737,7 @@ def _connected_quotes(topic, rows):
             matched = len(_links(parts,excerpt))
             if re.match(r"^(?:this|that|it|these|they|those)\b",excerpt,re.I):
                 continue
-            if matched and not re.match(r"^(?:how to|guide to)\b[^.!?]{0,100}$",excerpt,re.I):
+            if matched and not _reference_only(excerpt) and not re.match(r"^(?:how to|guide to)\b[^.!?]{0,100}$",excerpt,re.I):
                 hits.append((row, matched, matched==len(qualifiers) and terms(topic)<=available))
     if not any(r.get("review")=="QUOTE" for r in rows):
         return
@@ -762,20 +804,7 @@ def report(spec, rows, reason):
         if not linked:
             heading = ("Partial coverage. I found keyword matches, but no verified excerpt tied the subject "
                        "to the requested conditions.")
-        elif not any(full for _,_,full in linked):
-            covered_conditions = set()
-            subject = False
-            for row in useful:
-                covered_conditions.update(_links(parts,row["quote"]))
-                words = terms(row["quote"])
-                subject |= terms(phrases[0]) <= (words | word_forms(words))
-            gaps = ([phrases[0]] if not subject else []) + [
-                p for n,p in enumerate(phrases[1:]) if n not in covered_conditions]
-            note = ("I couldn't verify " + " or ".join(f"“{plain(part)}”" for part in gaps) + " in full."
-                    if gaps else "The sources address the conditions separately.")
-            heading = "Partial coverage. No single verified excerpt connects all parts of the request. " + note
-        else:
-            heading = "I found a passage mentioning all the requested terms together."
+    selected_quotes = []
     groups = {}
     included = set()
     lines = [heading]
@@ -807,11 +836,14 @@ def report(spec, rows, reason):
             label += " (limited keyword overlap)"
         destination = lines
         if linked:
+            selected_quotes.append(excerpt)
             matched = _links(parts,excerpt)
             included.update(matched)
             group = " + ".join(plain(phrases[i+1]) for i in sorted(matched))
             destination = groups.setdefault(group,[])
         destination.append(f"- [{label}]({row.get('resolved',row['url'])})  \n  “{plain(excerpt)}{'…' if len(excerpt)==300 else ''}”")
+    if linked:
+        lines[0] = _coverage_note(parts,selected_quotes)
     for group, sources in groups.items():
         lines.append("**" + group[0].upper() + group[1:] + "**")
         lines.extend(sources)

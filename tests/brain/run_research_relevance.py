@@ -32,6 +32,13 @@ none=R.report(spec,[rows[2]],"Done.")
 assert "no verified excerpt" in none and rows[2]["url"] not in none
 assert not R._connected_quotes("portable batteries and torches for camping trips with solar charging",rows)
 assert rows[2]["url"] in R.report(dict(spec,focus="camping store"),rows,"Done.")
+joint=fixture(7,"A battery works on camping trips with solar charging.")
+links=[fixture(8,"To compare portable batteries for camping trips, see our catalog."),
+       fixture(9,"Choosing Portable Batteries and Accessories for Long Camping Trips")]
+mixed=R.report(spec,rows[:2]+[joint]+links,"Done.")
+assert "omits “portable”" in mixed and "separately" not in mixed and joint["url"] in mixed
+assert all(link["url"] not in mixed for link in links)
+print("PASS joint qualifiers, missing subject qualifier and rejection of title and navigation fragments")
 print("PASS split evidence, singular nouns, distant words, weak sources, full match, focus and coordination")
 
 if len(sys.argv)>1:
