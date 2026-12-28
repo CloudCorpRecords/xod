@@ -1,6 +1,7 @@
 """Read-only integration. Resolve current listings from chat, inspect blank forms in isolated Chrome."""
 import asyncio
 import socket
+import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
@@ -62,6 +63,21 @@ async def inspect(sb, job, host):
     assert " ".join(job["title"].lower().split()) in combined
     assert data["visible"] >= 3 and data["resume"] and data["email"]
     assert rec["status"] == "completed"
+    if "--coverage" in sys.argv:
+        from app.services import job_context
+        # Evaluate the mapping in Python only. Never fill an employer's page.
+        print("Scrolled", host, await job_context.reveal_contact(sb), flush=True)
+        await asyncio.sleep(.4)
+        fields = (await sb.observe(max_results=70)).get("elements",[])
+        labels = [(e.get("tag"),e.get("type"),e.get("label","")[:48],e.get("is_in_viewport"))
+                  for e in fields if e.get("tag") in ("input","select","textarea")]
+        print("Controls",host,labels[:15],flush=True)
+        profile = {key:"synthetic" for key in ("full_name","first_name","last_name","email","phone",
+                                                 "location","linkedin","github","years_of_experience")}
+        matches = job_context.entries(fields,profile)
+        keys = {key for _,key,_ in matches}
+        print("Matches",host,sorted(keys),flush=True)
+        assert "email" in keys and ("full_name" in keys or {"first_name","last_name"} <= keys), keys
 
 
 async def run():

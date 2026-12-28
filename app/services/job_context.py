@@ -9,6 +9,8 @@ _FIELDS = {
     "preferred_schedule": (r"my preferred (?:work )?schedule is", r"days|nights|evenings|weekends|flexible hours"),
     "preferred_work_arrangement": (r"my preferred work arrangement is", r"remote|hybrid|on-site|in-office"),
     "preferred_employment_type": (r"my preferred employment type is", r"full-time|part-time|contract|temporary"),
+    "first_name": (r"(?:my )?(?:first|given) name is", r"[^\W\d_][^\W\d_'.-]*(?: [^\W\d_][^\W\d_'.-]*){0,2}"),
+    "last_name": (r"(?:my )?(?:last name|family name|surname) is", r"[^\W\d_][^\W\d_'.-]*(?: [^\W\d_][^\W\d_'.-]*){0,3}"),
     "full_name": (r"(?:my )?(?:full )?name is", r"[^\W\d_][^\W\d_'.-]*(?:[ '-][^\W\d_][^\W\d_'.-]*){1,4}"),
     "email": (r"(?:my )?e-?mail(?: address)? is", r"[\w.+-]+@[\w.-]+\.[a-z]{2,20}"),
     "phone": (r"(?:my )?(?:mobile |cell )?phone(?: number)? is", r"\+?[\d(][\d .()-]{6,20}\d"),
@@ -85,6 +87,8 @@ def collect(current, goal=""):
 
 
 _LABELS = {"full name": "full_name", "your name": "full_name", "email": "email",
+           "first name": "first_name", "given name": "first_name",
+           "last name": "last_name", "family name": "last_name", "surname": "last_name",
            "email address": "email", "phone": "phone", "phone number": "phone",
            "location": "location", "current location": "location", "github": "github",
            "github url": "github", "linkedin": "linkedin", "linkedin url": "linkedin",
@@ -109,10 +113,42 @@ def draft_details(profile, goal):
     return extra, sources, quote
 
 
+async def reveal_contact(sb):
+    """Scroll once to a unique email in an application. No focus, typing or clicks."""
+    result = await sb.evaluate_js("""(() => {
+        const visible = e => !e.matches(':disabled,[readonly]') &&
+            !e.closest('[inert],[hidden],[aria-hidden=true]') && e.getClientRects().length &&
+            getComputedStyle(e).visibility === 'visible';
+        const candidates = [...document.querySelectorAll(
+            'input[type=email],input[name=email],input#email,input[autocomplete=email]')].filter(visible);
+        if (candidates.length !== 1 || document.querySelector('input[type=password]')) return false;
+        const email = candidates[0], area = email.form || email.closest('main') || document;
+        if (!area.querySelector('input[type=file]') ||
+            ![...area.querySelectorAll('input')].some(e => e.type === 'text' && visible(e))) return false;
+        const r = email.getBoundingClientRect();
+        if (r.top >= innerHeight * .25 && r.bottom <= innerHeight * .75) return false;
+        email.scrollIntoView({block:'center', behavior:'instant'});
+        return Math.abs(email.getBoundingClientRect().top - r.top) > 1;
+    })()""")
+    return result.get("result") is True
+
+
+def _field_label(el):
+    label = el.get("label") or el.get("text") or ""
+    return " ".join(label.split()).strip(" *:\u2731\u2217\uff0a").casefold()
+
+
 def entries(elements, profile, *, work_quote=None):
     """Allow one exact experience prompt. Keep other long answers and attestations manual."""
     fields = []
     seen = set()
+    visible = [el for el in elements if el.get("tag") == "input" and not el.get("is_disabled")
+               and el.get("is_in_viewport") is not False]
+    # A bare Name can also mean a company or reference. Require a contact block.
+    allow_name = (any(el.get("type") == "email" and _LABELS.get(_field_label(el)) == "email"
+                      for el in visible)
+                  and not any(_LABELS.get(_field_label(el)) in ("first_name", "last_name", "full_name")
+                              for el in visible))
     for el in elements:
         if el.get("is_disabled") or el.get("is_in_viewport") is False:
             continue
@@ -131,8 +167,11 @@ def entries(elements, profile, *, work_quote=None):
             return []
         if kind not in ("email", "text", "tel", "url", "number"):
             continue
-        label = (el.get("label") or el.get("text") or "").strip(" *:\n").casefold()
-        key = _LABELS.get(label)
+        label = _field_label(el)
+        key = "full_name" if label == "name" and allow_name else _LABELS.get(label)
+        if kind != "text" and key not in {"email": ("email",), "tel": ("phone",),
+                                           "number": ("years_of_experience",), "url": ("github", "linkedin")}[kind]:
+            continue
         if not key or not isinstance(el.get("index"), int):
             continue
         if key in seen:

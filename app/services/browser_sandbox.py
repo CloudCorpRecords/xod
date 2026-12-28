@@ -5439,6 +5439,7 @@ class BrowserSandboxService:
         job_pending = []
         job_layout = None
         job_page = None
+        contact_checked = False
         job_application = job_context.application(goal) and not allow_submit and not draft_turn
         if job_application:
             job_extra, _, job_quote = await asyncio.to_thread(job_context.draft_details, profile, goal)
@@ -6179,6 +6180,13 @@ class BrowserSandboxService:
             if job_page and (not job_eligible or observed_page != job_page):
                 return await finish("needs_input", "The application changed. Check the open draft before continuing.")
             if job_eligible:
+                if not contact_checked and job_page is None:
+                    contact_checked = True
+                    if await job_context.reveal_contact(self):
+                        # Re-run all page and account checks before planning on the new viewport.
+                        job_page = observed_page
+                        await asyncio.sleep(.3)
+                        continue
                 fields = job_context.entries(elements, {**profile, **job_extra}, work_quote=job_quote)
                 layout = [(el["index"], key, value) for el, key, value in fields]
                 if job_layout is not None and job_layout != layout:

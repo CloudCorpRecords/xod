@@ -49,9 +49,13 @@ class Form(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        self.wfile.write(b"""<title>Job application</title><form method="post">
-        <label>Full name<input type="text" name="name"></label>
-        <label>Email<input type="email" name="email"></label>
+        self.wfile.write(b"""<meta charset="UTF-8"><title>Job application</title><form method="post">"""
+        + (b'<div style="height:3000px">Role description</div><input type="file" hidden>'
+           b'<label>First Name &#10033;<input name="first"></label><label>Last Name *<input name="last"></label>'
+           b'<label>Email &#10033;<input type="email" name="email"></label>'
+           if "--split" in sys.argv else
+           b'<label>Full name<input type="text" name="name"></label><label>Email<input type="email" name="email"></label>')
+        + b"""
         <label>Location<input type="text" name="location"></label>
         <label>Years of experience<input type="number" name="years"></label>
         """ + (b'<span id="auth">Work authorization</span><input aria-labelledby="auth" name="authorization">'
@@ -220,6 +224,9 @@ async def run():
         storage.add_message(first, "user", "My full name is Riley Park.")
     if "--preference" in sys.argv:
         storage.add_message(second, "user", "My preferred work arrangement is hybrid.")
+    if "--split" in sys.argv:
+        storage.add_message(first, "user", "My first name is Riley.")
+        storage.add_message(second, "user", "My family name is Park.")
     storage.add_message(first, "user", "My email is riley@example.test")
     storage.add_message(first, "assistant", "My phone is 1234567890")
     storage.add_message(first, "user", "My phone is 1234567890. Password is PRIVATE")
@@ -240,6 +247,8 @@ async def run():
     if "--preference" in sys.argv:
         assert fields.pop("preferred_work_arrangement") == "hybrid"
         assert "preferred_work_arrangement" not in job_context.collect({}, "Fill out this job application")[0]
+    if "--split" in sys.argv:
+        assert fields.pop("first_name") == "Riley" and fields.pop("last_name") == "Park"
     assert fields == dict(full_name="Riley Park", email="riley@example.test", location="Portland", years_of_experience="7"), fields
     assert job_context.collect({"email":"saved@example.test"}, goal)[0].get("email") is None
     user_memory.settings({"recall":False})
@@ -527,13 +536,18 @@ async def run():
                         elements=(await sb.observe(max_results=30))["elements"]
                         def values(tag):
                             return [e.get("value","") for e in elements if e["tag"]==tag]
-                        expected=["Riley Park","riley@example.test","Portland","7",answer]
+                        names = ["Riley","Park"] if "--split" in sys.argv else ["Riley Park"]
+                        expected=names+["riley@example.test","Portland","7",answer]
                         dates=["2030-02-28"] if "--date" in sys.argv else []
                         assert values("input")==expected+dates+["3"],values("input")
                         assert values("select")==["H","N"]
                         assert values("textarea")==([] if dates else ["in two weeks"])+[work,motivation]
                         assert not posts and len(decisions)==1
-                        print("PASS",5 if dates else 2,"backend replacements, eleven verified fields, no duplicate write or submission")
+                        if "--split" in sys.argv:
+                            assert (await sb.evaluate_js("window.scrollY"))["result"] > 1500
+                            print("PASS scrolled from job description to separate first and last name fields")
+                        print("PASS",5 if dates else 2,"backend replacements,",11+int("--split" in sys.argv),
+                              "verified fields, no duplicate write or submission")
                         return
                     response = await client.post("/api/chat", json={"session_id":sid,
                         "messages":[{"role":"user","content":message}]})
