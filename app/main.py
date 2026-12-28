@@ -2820,7 +2820,12 @@ async def chat_endpoint(request: ChatRequest):
                 and request.persona in (None, "", "ultimate_researcher")):
             from app.services import chat_work
             follow = await chat_work.followup(session_id, chat_turn_id, last_msg.strip()) if not is_new_session else None
-            route_work = None if follow else chat_work.classify(last_msg, request.active_workspace_path)
+            from app.services import job_inspection
+            route_work = None if follow else job_inspection.route(last_msg, session_id)
+            if route_work and route_work.get("error"):
+                follow = route_work["error"]
+            if not follow and not route_work:
+                route_work = chat_work.classify(last_msg, request.active_workspace_path)
             if follow or route_work:
                 mid = None
                 if not follow:

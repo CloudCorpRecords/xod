@@ -27,6 +27,14 @@ async def run():
     desc = job_hunt._description("About us. "*110 + "<li>Minimum of 6 years of experience.</li>")
     assert len(desc["summary"]) <= 700 and desc["required_years"] == 6
     assert not job_constraints.apply([dict(desc,remote=True,pay="$150k")],query)[0]
+    remote = dict(company="A",remote=True,location="Remote",title="Software Engineer",match=1)
+    both = [remote,dict(remote,remote=False,location="Boston")]
+    assert job_constraints.apply(both,"Find remote software engineer jobs")[0] == [remote]
+    for mixed in ("remote or hybrid","remote preferred","onsite or remote","prefer remote"):
+        assert job_constraints.apply(both,mixed)[0] == both
+    ties = [dict(remote,company=x) for x in "AAABBC"]
+    ties.append(dict(remote,company="D",match=.6))
+    assert [j["company"] for j in job_hunt.rank(ties,{})] == list("ABCABAD")
     assert job_constraints.required_years("5+ years of engineering experience running systems") == 5
     assert job_constraints.required_years("7 years of professional software development experience") == 7
     assert job_constraints.required_years("3 years of engineering experience preferred") is None

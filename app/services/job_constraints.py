@@ -47,10 +47,13 @@ def apply(jobs, query):
     strict = bool(re.search(r"\b(?:only remote|remote[- ]only|fully remote|strictly remote|must be remote)\b", low))
     cap = re.search(r"\b(?:at most|no more than|up to|maximum of|max|exclude (?:roles |jobs )?requiring (?:over|more than))\s+(\d{1,2})\s*(?:years?|yrs?)\b", low)
     order = bool(re.search(r"\b(?:highest[- ]paying|highest salary|highest pay first|best[- ]paid)\b", low))
-    if not (strict or cap or order):
-        return jobs, []
+    # "Find remote jobs" is a requirement on its own. Keep mixed and
+    # explicitly optional arrangements as ranking preferences.
+    wants_remote = re.search(r"\bremote\b", low) and not re.search(
+        r"\b(?:hybrid|on[ -]?site|in[ -]?office|not remote|non[ -]?remote|prefer(?:ably|red)? remote|"
+        r"remote (?:is )?(?:preferred|optional|a plus)|open to remote)\b", low)
     notes = []
-    if strict or (re.search(r"\bremote\b", low) and not re.search(r"\b(?:hybrid|onsite|not remote|non-remote)\b", low)):
+    if strict or wants_remote:
         jobs = [job for job in jobs if remote(job)]
         notes.append("remote")
     if cap:

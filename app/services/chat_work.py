@@ -85,7 +85,16 @@ def event(mid):
 
 def start(sid, turn, goal, workspace, route):
     def link(db, mid):
-        if route.get("web_watch"):
+        if route.get("forms"):
+            current = db.execute("SELECT snapshot FROM chat_job_views WHERE session_id=? AND search_id=?",
+                                 (sid, route["search_id"])).fetchone()
+            from app.services.job_inspection import targets_for
+            selected = route["forms"]
+            if not current or selected != targets_for(json.loads(current[0])["jobs"], len(selected)):
+                raise ValueError("The job list changed. Please choose again from the current list.")
+            db.execute("INSERT INTO web_watches(mission,form_targets) VALUES(?,?)",
+                       (mid, json.dumps(route["forms"])))
+        elif route.get("web_watch"):
             db.execute("INSERT INTO web_watches(mission) VALUES(?)", (mid,))
         db.execute("INSERT INTO chat_work(turn,session,mission,reply,files) VALUES(?,?,?,?,?)",
                    (turn, sid, mid, "work_" + turn, json.dumps(route.get("files") or [])))
@@ -129,7 +138,13 @@ async def plan_for(mission, ask):
     if not row:
         return await M.decompose(mission["goal"], ask)
     with closing(M._conn()) as db:
-        if db.execute("SELECT 1 FROM web_watches WHERE mission=?", (mission["id"],)).fetchone():
+        watch = db.execute("SELECT form_targets FROM web_watches WHERE mission=?", (mission["id"],)).fetchone()
+        if watch and watch[0]:
+            targets = json.loads(watch[0])
+            return {"web_watch":{"forms":targets,"urls":[t["url"] for t in targets],"rounds":1,"interval":0},
+                    "subtasks":[{"title":"Check application forms","instruction":"Read blank forms without filling or submitting.",
+                                 "expected_effects":[]}]}
+        if watch:
             from app.services import web_watch
             spec = web_watch.parse(mission["goal"])
             if not spec:
@@ -143,6 +158,11 @@ async def plan_for(mission, ask):
 
 def state_text(m):
     steps = m["subtasks"]
+    watch = (m.get("plan") or {}).get("web_watch") or {}
+    if watch.get("forms") and steps:
+        prefix = {"failed":"Application checks stopped.", "done":"Application checks complete."}.get(
+            m["state"], "On hold. Say “resume” to continue." if m.get("held") else "Checking public application forms.")
+        return prefix + "\n\n" + (steps[0].get("claimed") or "Waiting for the first form.")
     if m.get("held"):
         count = sum(step["status"] == "done" for step in steps)
         progress = f"{count} of {len(steps)} steps complete." if steps else "Planning is pending."

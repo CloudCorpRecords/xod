@@ -79,7 +79,7 @@ def valid_url(url):
         return False
 
 
-async def observe(url):
+async def observe(url, *, form=None):
     """One ephemeral profile per page. Never read from, or navigate, a personal tab."""
     from app.services.browser_sandbox import BrowserSandboxService
     from app.services.browser_run import run_browser_steps
@@ -96,6 +96,9 @@ async def observe(url):
         sb = BrowserSandboxService(port=port, data_dir=profile, session_id="watch-" + uuid.uuid4().hex)
         sb.headless = True
         try:
+            if form:
+                from app.services.job_inspection import inspect
+                return await inspect(sb, form)
             rec = await run_browser_steps(sb, [
                 {"action":"navigate","url":url},
                 {"action":"wait","target":selector,"timeout_sec":8},
@@ -177,27 +180,45 @@ async def tick(mission, now=time.time):
                 (token, stamp + 100, mid, stamp, mid)).rowcount:
             return False
         rows = json.loads(db.execute("SELECT samples FROM web_watches WHERE mission=?", (mid,)).fetchone()[0])
+    forms = spec.get("forms")
     total = len(spec["urls"]) * spec["rounds"]
     # Skip an outage in one scan, without replaying historical requests.
     while len(rows) < total:
         n, index = divmod(len(rows), len(spec["urls"]))
         url = spec["urls"][index]
         due = start + n * spec["interval"]
-        if stamp - due >= spec["interval"]:
+        if not forms and stamp - due >= spec["interval"]:
             rows.append({"url":url, "at":due, "round":n, "error":"missed interval"})
             continue
         row = {"url":url, "at":stamp, "round":n}
         try:
-            row["titles"] = await asyncio.wait_for(observe(url), timeout=45)
+            if forms:
+                from app.services import job_inspection
+                if not job_inspection.supported(url):
+                    raise ValueError("Unsupported application address")
+                row["form"] = await asyncio.wait_for(observe(url, form=forms[index]), timeout=45)
+            else:
+                row["titles"] = await asyncio.wait_for(observe(url), timeout=45)
         except Exception as exc:
-            row["error"] = str(exc)[:100] if type(exc) is ValueError else type(exc).__name__
+            if forms and isinstance(exc, TimeoutError):
+                row["error"] = "The page took too long to respond."
+            elif forms and type(exc) is not ValueError:
+                row["error"] = "The application page could not be read."
+            else:
+                row["error"] = str(exc)[:100] if type(exc) is ValueError else type(exc).__name__
         rows.append(row)
         break
     last = len(rows) == total
     next_due = 0 if last else start + len(rows) // len(spec["urls"]) * spec["interval"]
-    report = summary(spec, rows)
-    verified = sum(bool(r.get("titles")) for r in rows)
-    usable = all(sum(bool(r.get("titles")) for r in rows if r["url"] == u) >= 2 for u in spec["urls"])
+    if forms:
+        from app.services import job_inspection
+        report = job_inspection.report(spec, rows)
+        verified = sum("form" in r for r in rows)
+        usable = verified > 0
+    else:
+        report = summary(spec, rows)
+        verified = sum(bool(r.get("titles")) for r in rows)
+        usable = all(sum(bool(r.get("titles")) for r in rows if r["url"] == u) >= 2 for u in spec["urls"])
     with closing(M._conn()) as db, db:
         finished = now()
         if not db.execute("""UPDATE web_watches SET samples=?, due=?, token=NULL
@@ -219,7 +240,7 @@ def history(db, sid):
     """Summarize captured changes for the most recent watch in this thread."""
     item = db.execute("""SELECT w.samples FROM web_watches w JOIN chat_work c ON c.mission=w.mission
         JOIN messages m ON m.id=c.reply AND m.session_id=c.session
-        WHERE c.session=? ORDER BY m.rowid DESC LIMIT 1""", (sid,)).fetchone()
+        WHERE c.session=? AND w.form_targets IS NULL ORDER BY m.rowid DESC LIMIT 1""", (sid,)).fetchone()
     if not item:
         return
     rows = json.loads(item[0])

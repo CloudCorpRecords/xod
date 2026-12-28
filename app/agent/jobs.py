@@ -116,9 +116,13 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     if reply:
         return reply
     follow = _last_jobs_turn(messages) and job_hunt.last()
+    if follow and re.search(r"\b(?:check|inspect|review|compare|look at)\b.*\b(?:forms?|applications?|still open)\b", q, re.I):
+        return None
     if follow and DO_ALL_RE.search(q) and not re.search(r"\b\d{1,3}\b", q):
         return {"mode": "do_all"}
     if follow and APPLY_RE.search(q):
+        if re.search(r"^(?:what|when|why|how|where|who|which|should|could i|can i|do i|would i)\b", q, re.I):
+            return None
         return {"mode": "apply"}
     if follow and NARROW_RE.search(q) and not (JOB_RE.search(q) and INTENT_RE.search(q) and job_hunt.understand(q)["role"]):
         return {"mode": "narrow"}

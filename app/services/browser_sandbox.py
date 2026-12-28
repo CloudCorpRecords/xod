@@ -1091,6 +1091,7 @@ class BrowserSandboxService:
         # JS dialog handling (C15): auto-captures and resolves alert/confirm/prompt without hanging CDP
         self.last_dialog: Optional[Dict[str, Any]] = None
         self._next_dialog_policy: Optional[Dict[str, Any]] = None
+        self.inspection_profile = False
         # Live mid-mission steering inbox (Replit/Muse-style steer-while-running)
         self._mission_steers: List[Dict[str, Any]] = []
         self._steer_event: Optional[asyncio.Event] = None
@@ -1626,7 +1627,8 @@ class BrowserSandboxService:
             data = json.loads(raw)
             if data.get("method") == "Page.javascriptDialogOpening":
                 dp = data.get("params") or {}
-                policy = self._next_dialog_policy or {"accept": True, "prompt_text": None}
+                policy = ({"accept": False} if self.inspection_profile else
+                          self._next_dialog_policy or {"accept": True, "prompt_text": None})
                 self._next_dialog_policy = None
                 self.last_dialog = {
                     "type": dp.get("type"),
@@ -2287,16 +2289,20 @@ class BrowserSandboxService:
         except Exception:
             return {"success": False, "dismissed_count": 0, "details": []}
 
-    async def navigate(self, url: str) -> Dict[str, Any]:
-        """Navigates to URL, waits for load, injects stealth/network hooks, auto-resolves CAPTCHAs, auto-dismisses popups, and captures integrated perceptual state with auto-recovery."""
+    async def navigate(self, url: str, *, inspect_only: bool = False) -> Dict[str, Any]:
+        """Load a page. For isolated inspections deny downloads and leave overlays untouched."""
+        if inspect_only:
+            # This mode is sticky for the lifetime of a disposable profile.
+            self.inspection_profile = True
+        inspect_only = self.inspection_profile
         try:
-            return await self._navigate_internal(url)
+            return await self._navigate_internal(url, inspect_only=inspect_only)
         except (websockets.exceptions.ConnectionClosed, TimeoutError, ConnectionRefusedError, RuntimeError) as nav_err:
             logger.warning(f"Browser navigation hit failure ({nav_err}). Self-healing with restart_browser and retrying...")
             await self.restart_browser(clear_profile=False)
-            return await self._navigate_internal(url)
+            return await self._navigate_internal(url, inspect_only=inspect_only)
 
-    async def _navigate_internal(self, url: str) -> Dict[str, Any]:
+    async def _navigate_internal(self, url: str, *, inspect_only: bool = False) -> Dict[str, Any]:
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
@@ -2308,32 +2314,35 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Page.enable")
                 await self._send_cdp(ws, "Runtime.enable")
 
-                # Configure download behavior if workspace is set
-                download_target = self.active_workspace_path or "/tmp/xod_ai_downloads"
-                os.makedirs(download_target, exist_ok=True)
-                try:
-                    await self._send_cdp(ws, "Page.setDownloadBehavior", {
-                        "behavior": "allow",
-                        "downloadPath": download_target
-                    })
-                except Exception:
-                    pass
+                if inspect_only:
+                    await self._send_cdp(ws, "Page.setDownloadBehavior", {"behavior": "deny"})
+                else:
+                    download_target = self.active_workspace_path or "/tmp/xod_ai_downloads"
+                    os.makedirs(download_target, exist_ok=True)
+                    try:
+                        await self._send_cdp(ws, "Page.setDownloadBehavior", {
+                            "behavior": "allow",
+                            "downloadPath": download_target
+                        })
+                    except Exception:
+                        pass
 
-                # Register stealth & network hooks on document creation
-                try:
-                    await self._send_cdp(ws, "Page.addScriptToEvaluateOnNewDocument", {"source": BOOTSTRAP_SCRIPT})
-                except Exception:
-                    pass
+                if not inspect_only:
+                    # Register stealth & network hooks on document creation
+                    try:
+                        await self._send_cdp(ws, "Page.addScriptToEvaluateOnNewDocument", {"source": BOOTSTRAP_SCRIPT})
+                    except Exception:
+                        pass
 
-                # Set realistic User-Agent override
-                try:
-                    await self._send_cdp(ws, "Network.setUserAgentOverride", {
-                        "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-                        "acceptLanguage": "en-US,en;q=0.9",
-                        "platform": "MacIntel"
-                    })
-                except Exception:
-                    pass
+                    # Set realistic User-Agent override
+                    try:
+                        await self._send_cdp(ws, "Network.setUserAgentOverride", {
+                            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+                            "acceptLanguage": "en-US,en;q=0.9",
+                            "platform": "MacIntel"
+                        })
+                    except Exception:
+                        pass
 
                 # Navigate
                 await self._send_cdp(ws, "Page.navigate", {"url": url})
@@ -2354,16 +2363,17 @@ class BrowserSandboxService:
                         break
                     await asyncio.sleep(0.12)
 
-                # Inject stealth & network snooping hooks into current DOM
-                try:
-                    await self._send_cdp(ws, "Runtime.evaluate", {"expression": BOOTSTRAP_SCRIPT})
-                except Exception:
-                    pass
+                if not inspect_only:
+                    # Inject stealth & network snooping hooks into current DOM
+                    try:
+                        await self._send_cdp(ws, "Runtime.evaluate", {"expression": BOOTSTRAP_SCRIPT})
+                    except Exception:
+                        pass
 
                 # Navigation may be a read-only inspection. A verification
                 # widget is never permission to click or dismiss it.
                 captcha_res = await self.detect_captcha_internal(ws)
-                if captcha_res.get("has_captcha"):
+                if inspect_only or captcha_res.get("has_captcha"):
                     overlay_res = {}
                 else:
                     overlay_res = await self._dismiss_overlays_internal(ws)
@@ -2435,11 +2445,13 @@ class BrowserSandboxService:
                 percept_data = percept_res.get("result", {}).get("value") or {}
                 self.indexed_elements = percept_data.get("interactive_elements", [])
 
-                # Capture fresh screenshot
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                if inspect_only:
+                    self.latest_screenshot_uri = None
+                else:
+                    ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
+                    b64 = ss_res.get("data", "")
+                    if b64:
+                        self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
 
                 action_record = {
                     "action": "navigate",

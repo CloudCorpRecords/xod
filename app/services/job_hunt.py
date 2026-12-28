@@ -124,7 +124,7 @@ def title_matcher(role: str, aliases: Iterable[str]):
         tw = set(re.findall(r"[a-z0-9+#]+", t))
         best = 0.0
         for n, ws in zip(names, wordsets):
-            if n.replace("-", " ") in t:
+            if re.search(r"(?<![\w+#])" + re.escape(n.replace("-", " ")) + r"(?![\w+#])", t):
                 best = max(best, 1.0)
                 continue
             core = ws - stop or ws
@@ -340,7 +340,16 @@ def rank(jobs: List[Dict[str, Any]], spec: Dict[str, Any], resume_words: Optiona
             j["fit"] = min(100, overlap * 4)
             s += min(15, overlap)
         j["score"] = round(s, 1)
-    return sorted(jobs, key=lambda j: -j["score"])
+    # Boards arrive grouped by company. For equal scores give each employer
+    # one position before showing a second posting from the same company.
+    counts = {}
+    ordered = []
+    for index, job in enumerate(jobs):
+        key = (job["score"], str(job.get("company") or "").casefold())
+        slot = counts.get(key, 0)
+        counts[key] = slot + 1
+        ordered.append((-job["score"], slot, index, job))
+    return [entry[-1] for entry in sorted(ordered)]
 
 
 # ------------------------------------------------------------------ all together

@@ -1704,6 +1704,13 @@ def _conn() -> sqlite3.Connection:
         mission TEXT PRIMARY KEY, requested_at REAL NOT NULL)""")
     c.execute("""CREATE TABLE IF NOT EXISTS web_watches (
         mission TEXT PRIMARY KEY, due REAL NOT NULL DEFAULT 0, token TEXT, samples TEXT NOT NULL DEFAULT '[]')""")
+    if "form_targets" not in {r[1] for r in c.execute("PRAGMA table_info(web_watches)")}:
+        try:
+            c.execute("ALTER TABLE web_watches ADD COLUMN form_targets TEXT")
+        except sqlite3.OperationalError:
+            # Another backend may have upgraded the same workspace first.
+            if "form_targets" not in {r[1] for r in c.execute("PRAGMA table_info(web_watches)")}:
+                raise
     if "workspace_json" not in mcols:
         c.execute("ALTER TABLE missions ADD COLUMN workspace_json TEXT")
     if "origin" not in mcols:

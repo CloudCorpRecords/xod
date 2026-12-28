@@ -38,6 +38,11 @@ from app import paths
 paths.DEV_ENV_PATH = TMP / "absent.env"
 
 PAGES = {
+    "/read-only": """<!doctype html><title>Blank application</title>
+      <script>window.clicked=0; document.addEventListener('click',()=>window.clicked++,true);
+        window.accepted=confirm('Should a reading task accept this dialog?')</script>
+      <h1>Blank application</h1>
+      <button id="consent">Accept all cookies</button>""",
     "/verify": """<!doctype html><title>Verification fixture</title>
       <script>window.clicks=0; document.addEventListener('click',()=>window.clicks++,true)</script>
       <button class="g-recaptcha" style="width:180px;height:90px">Test verification</button>""",
@@ -199,6 +204,12 @@ async def main():
                          and attempt.call_count == 0 and clicks == 0)
             print("verification fixture", page.get("captcha_type"), "attempts", attempt.call_count, "clicks", clicks)
             ok &= bool(untouched)
+        with patch.object(sb, "_dismiss_overlays_internal", AsyncMock()) as dismiss:
+            page = await sb.navigate(base + "/read-only", inspect_only=True)
+            result = (await sb.evaluate_js("[window.clicked,window.accepted]")).get("result")
+            print("inspection fixture", result, "dismiss calls", dismiss.call_count)
+            ok &= bool(page.get("success") and result == [0,False] and not dismiss.call_count
+                       and page.get("screenshot_uri") is None)
     finally:
         process = sb.proc
         try:
