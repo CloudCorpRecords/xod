@@ -1894,12 +1894,14 @@ def list_subtasks(mission_id: str) -> List[Dict[str, Any]]:
 
 
 def _missions_needing_drive() -> List[str]:
-    c = _conn()
-    rows = c.execute("""SELECT m.id FROM missions m LEFT JOIN web_watches w ON w.mission=m.id
-                     WHERE m.state IN ('planning','running','paused')
-                     AND NOT EXISTS (SELECT 1 FROM chat_work_holds h WHERE h.mission=m.id)
-                     AND (w.due IS NULL OR w.due<=?) ORDER BY m.created_at ASC""", (time.time(),)).fetchall()
-    c.close()
+    from app.services import web_watch
+    from contextlib import closing
+    with closing(_conn()) as c:
+        web_watch.recover_abandoned(c)
+        rows = c.execute("""SELECT m.id FROM missions m LEFT JOIN web_watches w ON w.mission=m.id
+                         WHERE m.state IN ('planning','running','paused')
+                         AND NOT EXISTS (SELECT 1 FROM chat_work_holds h WHERE h.mission=m.id)
+                         AND (w.due IS NULL OR w.due<=?) ORDER BY m.created_at ASC""", (time.time(),)).fetchall()
     return [r["id"] for r in rows]
 
 

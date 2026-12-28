@@ -30,6 +30,16 @@ async def run():
     assert R.parse("Please spend the next hour researching glass recycling with sources")["research"]=="glass recycling"
     assert R.parse("Look into glass recycling for ten minutes and summarize the findings")["duration"]==600
     print("PASS duration, intent, origin, path and action boundaries")
+    root="https://publisher.example/"
+    other="https://elsewhere.example/"
+    limits=dict(research="glass recycling methods",urls=[root,other])
+    guide=root+"guide/"
+    trail=[dict(url=root,review="THIN",links=[[guide,"Glass recycling guide"]])]
+    assert R.frontier(limits,trail,automatic=True)[0][1]==guide
+    assert R.frontier(limits,trail)[0][1]==other
+    trail.extend([dict(url=root+str(i)) for i in range(2)])
+    assert R.frontier(limits,trail,automatic=True)[0][1]==other
+    print("PASS topical links outrank generic search homepages without overriding named sites or host rotation")
     long = R.parse("Spend an hour researching open source AI agents for long running tasks with local models")
     traces = [dict(url=a+str(i),passage_text=phrase,links=[]) for i,phrase in enumerate(
         ["open source agents","long running tasks","local models","open source","agents","agents"])]
@@ -89,10 +99,22 @@ async def run():
     answer = R.followup(db,"fixture","What did you find about museums?")
     assert "singular or plural" in answer and a in answer
     assert "singular or plural" not in R.followup(db,"fixture","What did you find about museum?")
+    fact = "A virtual environment isolates a Python interpreter and its packages."
+    long = fact+" The virtual environment has its own Python binary and its own set of installed packages, but shares the standard"
+    assert R.review_text("Python packaging and virtual environments",long)==fact
+    assert R.review_text("unrelated argument",long)==long
+    weak = dict(url=a,title="News",passage_text="Python news",score=1,fallback=True)
+    assert a not in R.report(dict(research="Python virtual environments"),[weak],"Done")
     print("PASS long paragraph boundary and explicitly labeled noun variants")
     model = llm.llm_service
     with patch.object(model,"get_endpoint_info",return_value={"provider":"underkeel","model":"llama3.2:1b"}):
         fact = "Glass recycling conserves raw materials."
+        promo = "Listen to our episode on glass recycling and conserving raw materials."
+        assert R.promotion("glass recycling",promo) and not R.promotion("glass recycling podcasts",promo)
+        with patch.object(model,"chat_completion",AsyncMock(return_value={"content":fact})) as call:
+            choice = await R.choose("glass recycling",[promo,fact],[])
+            assert choice["passage"]==2 and promo not in str(call.await_args)
+        print("PASS invitations are not findings and requests for media retain matching results")
         for response,status in [({"content":fact},"QUOTE"),({"content":"NONE"},"NO"),
                                 ({"content":fact,"_finish_reason":"length"},"INVALID"),
                                 ({"content":"Glass recycling reduces costs."},"INVALID"),
@@ -176,8 +198,10 @@ async def run():
                          [b,"Glass"],[a+"logout","More glass"],["https://invalid.example/","Glass"]]}
     async def decide(topic,paragraphs,links):
         assert topic=="recycling glass"
-        if len(observed)>2:
+        if len(observed)==3:
             raise TimeoutError()
+        if len(observed)>3:
+            return dict(next=0,passage=1)
         return dict(next=next(i for i,(url,_) in enumerate(links,1) if url==a+'costs'),passage=1)
 
     with patch.object(W,"observe",read),patch.object(R,"choose",decide):
@@ -302,6 +326,9 @@ async def run():
         row = await asyncio.wait_for(R.read(scoped["plan"]["web_watch"],[],(1,a,"",""),
                                             remaining=lambda:.02),1)
         assert row["fallback"] and row["score"] and not row.get("provider")
+        assert R.supported_pages([row,row])==0
+        assert R.supported_pages([row,dict(row,fallback=False)])==1
+        assert R.missing_terms(dict(research="glass recycling"),[row])=={"glass","recycling"}
         print("PASS deadline cuts off inference without losing browser evidence")
 
 

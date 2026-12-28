@@ -169,12 +169,49 @@ def summary(spec, rows):
     return "\n\n".join(lines)
 
 
+def _claim_token():
+    # Local SQLite workspace. Retain a unique nonce to fence late writes,
+    # including a second attempt by the same process.
+    import psutil
+    nonce = uuid.uuid4().hex
+    try:
+        owner = psutil.Process()
+        return f"read:{owner.pid}:{owner.create_time()}:{nonce}"
+    except (psutil.Error,OSError):
+        return nonce
+
+
+def recover_abandoned(db):
+    """Only reclaim dead owners. Legacy or unverifiable readers keep their lease."""
+    claims = db.execute("""SELECT w.mission,w.token FROM web_watches w
+        JOIN missions m ON m.id=w.mission
+        WHERE m.state='running' AND w.token LIKE 'read:%' AND w.due>?""",
+        (time.time(),)).fetchall()
+    if not claims:
+        return
+    import psutil
+    for mid, token in claims:
+        try:
+            if not re.fullmatch(r"read:[1-9]\d*:\d+\.\d+:[0-9a-f]{32}", token):
+                continue
+            _,pid,birth,_ = token.split(":")
+            owner = psutil.Process(int(pid))
+            if abs(owner.create_time()-float(birth))<.01:
+                continue
+        except psutil.NoSuchProcess:
+            pass
+        except (psutil.Error,OSError,ValueError,OverflowError):
+            continue
+        with db:
+            db.execute("""UPDATE web_watches SET due=0,token=NULL
+                          WHERE mission=? AND token=?""",(mid,token))
+
+
 async def tick(mission, now=time.time):
     """Claim one due page. Advance the cursor and evidence in the same transaction."""
     mid = mission["id"]
     spec = mission["plan"]["web_watch"]
-    token = uuid.uuid4().hex
-    start = mission["started_at"]
+    token = _claim_token()
     with closing(M._conn()) as db, db:
         stamp = now()
         if not db.execute("""UPDATE web_watches SET token=?, due=? WHERE mission=? AND due<=?
@@ -183,6 +220,21 @@ async def tick(mission, now=time.time):
                 (token, stamp + (240 if spec.get("research") else 100), mid, stamp, mid)).rowcount:
             return False
         rows = json.loads(db.execute("SELECT samples FROM web_watches WHERE mission=?", (mid,)).fetchone()[0])
+    try:
+        return await _read_claim(mission,now,token,stamp,rows)
+    except (asyncio.CancelledError,Exception):
+        # A graceful shutdown can leave the process alive. Do not make a
+        # replacement driver wait for its own old lease to expire.
+        with closing(M._conn()) as db, db:
+            db.execute("UPDATE web_watches SET token=NULL,due=0 WHERE mission=? AND token=?",
+                       (mid,token))
+        raise
+
+
+async def _read_claim(mission,now,token,stamp,rows):
+    mid = mission["id"]
+    start = mission["started_at"]
+    spec = mission["plan"]["web_watch"]
     if spec.get("research"):
         from app.services import web_research
         last, report, verified = await web_research.step(mission,rows,now)

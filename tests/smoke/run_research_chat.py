@@ -15,7 +15,9 @@ async def exercise(app,folder):
     path = Path(folder)
     path.mkdir(exist_ok=False)
     sid = storage.create_session("Public research")["id"]
-    M.start()
+    interrupt = "--interrupt-read" in sys.argv
+    if not interrupt:
+        M.start()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://127.0.0.1") as client:
         async def send(text):
             res = await client.post("/api/chat",json={"session_id":sid,"messages":[{"role":"user","content":text}]})
@@ -36,9 +38,17 @@ async def exercise(app,folder):
             goal = ("Compare Firefox and Safari on extensions and bookmarks online."
                     if "--second-pair" in sys.argv else
                     "Can you compare Playwright and Selenium on screenshots and timeouts online?")
-        events = await send(goal)
+        if interrupt:
+            from unittest.mock import patch
+            with patch.object(M,"_spawn"):
+                events = await send(goal)
+        else:
+            events = await send(goal)
         mid = next(e["id"] for e in events if e["type"]=="chat_work")
         start = time.monotonic()
+        if interrupt:
+            from interrupted_read import recover
+            await recover(mid,path)
         count = 0
         while time.monotonic()-start < (540 if blind else 4000):
             with closing(M._conn()) as db:

@@ -113,6 +113,56 @@ async def main():
     assert not M.get_mission(m["id"]) and m["id"] not in M._missions_needing_drive()
     print("PASS deleting the originating chat retires active watches")
 
+    import psutil
+    sid,m = await create()
+    mid=m["id"]
+    started.clear()
+    release.clear()
+    with patch.object(W,"observe",slow):
+        work = asyncio.create_task(W.tick(m))
+        await asyncio.wait_for(started.wait(),3)
+        assert mid not in M._missions_needing_drive()
+        with patch.object(psutil,"Process",side_effect=psutil.AccessDenied()):
+            assert mid not in M._missions_needing_drive()
+            assert len(W._claim_token())==32
+        work.cancel()
+        try:
+            await work
+        except asyncio.CancelledError:
+            pass
+        else:
+            raise AssertionError("Cancellation swallowed")
+    assert mid in M._missions_needing_drive() and not samples(mid)
+    print("PASS live and inaccessible readers protected, cancelled read immediately retryable")
+
+    def replace(token):
+        with closing(M._conn()) as db, db:
+            db.execute("UPDATE web_watches SET token=?, due=? WHERE mission=?",
+                       (token,m["started_at"]+240,mid))
+    replace("legacy")
+    assert mid not in M._missions_needing_drive()
+    replace("read:broken")
+    assert mid not in M._missions_needing_drive()
+    parts=W._claim_token().split(":")
+    parts[2]=str(float(parts[2])-60)
+    replace(":".join(parts))
+    await chat_work.followup(sid,"unused","pause")
+    assert mid not in M._missions_needing_drive()
+    with patch.object(M,"_spawn"):
+        await chat_work.followup(sid,"unused","resume")
+    assert mid in M._missions_needing_drive()
+    print("PASS legacy lease preserved and PID reuse recovered without bypassing a hold")
+
+    started.clear()
+    with patch.object(W,"observe",slow):
+        work=asyncio.create_task(W.tick(m))
+        await asyncio.wait_for(started.wait(),3)
+        replace(W._claim_token())
+        work.cancel()
+        await asyncio.gather(work,return_exceptions=True)
+    assert mid not in M._missions_needing_drive() and not samples(mid)
+    print("PASS cancelled old reader cannot release a newer claim")
+
 
 if __name__ == "__main__":
     asyncio.run(main())
