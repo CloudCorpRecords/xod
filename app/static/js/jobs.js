@@ -6,7 +6,6 @@
   const api = async (url, body) => (await fetch(url, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })).json();
   const age = (d) => d == null ? "" : d < 1 ? "today" : d < 2 ? "yesterday" : d < 60 ? `${Math.floor(d)}d ago` : `${Math.floor(d / 30)}mo ago`;
   const isRemote = (j) => j.remote || /remote/i.test(j.location || "");
-  let pendingApply = null;           // what to apply to once the profile is filled in
   // Starting applications writes answers for each job first (services/job_tailor.py): say so while it does.
   const startApplying = (ids) => { if (typeof showToast === "function") showToast(`Writing answers for ${ids.length === 1 ? "this job" : `${ids.length} jobs`} from your résumé…`); return api("/api/jobs/apply", { ids }); };
 
@@ -69,12 +68,12 @@
       if (!ids.length) return;
       b.disabled = true;
       const r = await api("/api/jobs/profile").then((p) => p.status.ready ? startApplying(ids) : api("/api/jobs/apply", { ids })).finally(() => { b.disabled = false; });
-      if (r.needs_profile) { pendingApply = { ids, after: (tasks) => { tasks.forEach((t) => S.applied.add(ids[tasks.indexOf(t)])); S.picked.clear(); draw(); } }; return openProfile(r.missing); }
+      if (r.needs_profile) { const pending = { ids, after: (tasks) => { tasks.forEach((t) => S.applied.add(ids[tasks.indexOf(t)])); S.picked.clear(); draw(); } }; return openProfile(r.missing, {}, pending); }
       if (!r.ok) { if (typeof showToast === "function") showToast(r.error || "Couldn't start that."); return; }
       ids.forEach((id) => S.applied.add(id));
       S.picked.clear();
       draw();
-      if (typeof showToast === "function") showToast(`Started ${r.tasks.length} application${r.tasks.length === 1 ? "" : "s"} in Tasks`);
+      if (typeof showToast === "function") showToast(r.tasks.some(t => t.reused) ? 'Already queued applications were not repeated.' : `Started ${r.tasks.length} application${r.tasks.length === 1 ? "" : "s"} in Tasks`);
       window.dispatchEvent(new CustomEvent("xod:build", { detail: { phase: "launch", title: "applications" } }));
     });
     draw();
@@ -96,13 +95,17 @@
     ["years_of_experience", "Years of experience", "text"], ["desired_salary", "Desired salary", "text"], ["willing_to_relocate", "Willing to relocate?", "text", "yes / no / within the US"],
     ["short_bio", "A few lines about you", "area"], ["common_answers", "Answers to common questions", "area", "Why this company? Notice period? Anything you'd always say…"],
   ];
-  let modal = null;
+  let activeModal = null;
+  let profileRequest = 0;
   const areaText = (v) => typeof v === "string" ? v : (v && typeof v === "object" && Object.keys(v).length) ? JSON.stringify(v) : "";
   // opts: {suggested: {field: value}, from: {field: where}, choices: [files], note} from the chat (agent/jobs.py)
-  async function openProfile(missing, opts = {}) {
+  async function openProfile(missing, opts = {}, pendingApply = null) {
+    const request = ++profileRequest;
+    activeModal?.remove();
     const { profile } = await api("/api/jobs/profile");
-    modal?.remove();
-    modal = document.createElement("div");
+    if (request !== profileRequest) return;
+    const modal = document.createElement("div");
+    activeModal = modal;
     modal.className = "jp-wrap";
     const need = new Set(missing || []);
     modal.innerHTML = `<form class="jp" autocomplete="on">
@@ -176,8 +179,11 @@
     });
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (!modal.isConnected || request !== profileRequest || form.dataset.saving) return;
       const body = Object.fromEntries(new FormData(form).entries());
-      const r = await api("/api/jobs/profile", body);
+      form.dataset.saving = "1";
+      const r = await api("/api/jobs/profile", body).finally(() => { delete form.dataset.saving; });
+      if (!modal.isConnected || request !== profileRequest) return;
       if (!r.status.ready) {
         const names = { full_name: "your name", email: "your email", resume_path: "a résumé file that exists" };
         if (typeof showToast === "function") showToast(`Still needed: ${r.status.missing.map((m) => names[m] || m).join(", ")}`);
@@ -189,7 +195,8 @@
         const p = pendingApply;
         pendingApply = null;
         const res = p.ids ? await startApplying(p.ids) : null;
-        if (res && res.ok) { p.after && p.after(res.tasks); if (typeof showToast === "function") showToast(`Started ${res.tasks.length} application${res.tasks.length === 1 ? "" : "s"} in Tasks`); }
+        if (res && res.ok) { p.after && p.after(res.tasks); if (typeof showToast === "function") showToast(res.tasks.some(t => t.reused) ? 'Already queued applications were not repeated.' : `Started ${res.tasks.length} application${res.tasks.length === 1 ? "" : "s"} in Tasks`); }
+        else if (res?.error && typeof showToast === "function") showToast(res.error);
         else if (p.prompt && typeof quickSendPrompt === "function") quickSendPrompt(p.prompt);
       } else if (typeof showToast === "function") showToast("Saved your job profile");
     });
@@ -197,14 +204,13 @@
 
   // From the chat: "apply to 2 and 5" but the profile isn't ready -> the form, then the same request again.
   function onProfileNeeded(ev) {
-    pendingApply = { ids: ev.ids || [] };
-    openProfile(ev.missing, { suggested: ev.suggested, from: ev.from, choices: ev.choices, note: ev.note });
+    openProfile(ev.missing, { suggested: ev.suggested, from: ev.from, choices: ev.choices, note: ev.note }, { ids: ev.ids || [] });
   }
 
   // "do it all" in the chat saved the profile and started them: the form (if it's open) is done.
   function onApplied(ev) {
-    pendingApply = null;
-    modal?.remove();
+    ++profileRequest;
+    activeModal?.remove();
     window.dispatchEvent(new CustomEvent("xod:build", { detail: { phase: "launch", title: "applications" } }));
   }
 

@@ -2360,15 +2360,13 @@ class BrowserSandboxService:
                 except Exception:
                     pass
 
-                # Auto-dismiss cookie banners and modal overlays
-                overlay_res = await self._dismiss_overlays_internal(ws)
-
-                # Auto-detect and resolve CAPTCHAs / Cloudflare barriers if present
+                # Navigation may be a read-only inspection. A verification
+                # widget is never permission to click or dismiss it.
                 captcha_res = await self.detect_captcha_internal(ws)
-                captcha_resolved_info = None
                 if captcha_res.get("has_captcha"):
-                    logger.info(f"Detected {captcha_res.get('type')} on {url}. Auto-attempting resolution...")
-                    captcha_resolved_info = await self.handle_captcha_internal(ws, auto_click=True)
+                    overlay_res = {}
+                else:
+                    overlay_res = await self._dismiss_overlays_internal(ws)
 
                 # Get title & URL
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
@@ -2462,8 +2460,9 @@ class BrowserSandboxService:
                     "overlays_dismissed": overlay_res.get("dismissed_count", 0),
                     "captcha_detected": captcha_res.get("has_captcha", False),
                     "captcha_type": captcha_res.get("type"),
-                    "captcha_resolved": (captcha_resolved_info or {}).get("resolved", False),
-                    "captcha_details": (captcha_resolved_info or {}).get("message"),
+                    "captcha_resolved": False,
+                    "captcha_details": ("Complete verification in the browser if required."
+                                        if captcha_res.get("has_captcha") else None),
                     "headings": percept_data.get("headings", []),
                     "interactive_elements": self.indexed_elements,
                     "forms_detected": percept_data.get("forms_detected", []),

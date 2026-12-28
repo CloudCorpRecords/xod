@@ -232,9 +232,10 @@ summarizer: Callable[[List[Dict[str, Any]], str], Awaitable[str]] = _default_sum
 
 def _cost(message):
     text = _content_text(message.get("content"))
-    calls = message.get("tool_calls")
+    calls = message.get("tool_calls") or message.get("function_call")
     if calls:
         text += json.dumps(calls, ensure_ascii=False)
+    text += str(message.get("tool_call_id") or "") + str(message.get("name") or "")
     return 6 + math.ceil(len(text.encode("utf-8")) / 4)
 
 
@@ -248,13 +249,14 @@ def _anchors(messages, cap):
             line = line.strip()
             if 0 < len(line) <= 320 and re.search(
                     r"\b(?:never|do not|don['’]t|must|only|without|avoid|instead|limit|at most|"
-                    r"stop before|ask before|no more than|leave .{0,30}open)\b", line, re.I):
+                    r"actually|correction|change .{1,40} to|stop before|ask before|no more than|leave .{0,30}open)\b", line, re.I):
                 lines.append(line)
     kept = []
     for line in reversed(lines):
-        if line not in kept and len(line) + 1 <= cap:
+        cost = len(line.encode("utf8")) + 1
+        if line not in kept and cost <= cap:
             kept.append(line)
-            cap -= len(line) + 1
+            cap -= cost
     return "\n".join(reversed(kept))
 
 
@@ -390,6 +392,8 @@ def _digest(middle: List[Dict[str, Any]], budget_tokens: int) -> str:
     seen = set()
     for i in [0, *range(len(middle) - 1, 0, -1)] if middle else []:
         m = middle[i]
+        if m.get("role") in ("tool", "function"):
+            continue  # never elevate page or tool output into a user checkpoint
         line = f"{m.get('role', 'user')}: {_content_text(m.get('content'))[:240]}"
         if line in seen or len(line) > cap:
             continue
@@ -413,6 +417,45 @@ def history_budget():
     if info.get("context_length") or info.get("provider") in LOCAL_PROVIDERS:
         return min(DEFAULT_HISTORY_BUDGET, max(256, int(info.get("context_length") or 8192) // 2))
     return DEFAULT_HISTORY_BUDGET
+
+
+def _pending_tools(turns, room):
+    """Preserve call IDs and result order when the newest turn is a tool batch."""
+    i = len(turns)
+    while i and turns[i-1].get("role") in ("tool","function"):
+        i -= 1
+    call = turns[i-1] if i else {}
+    results = turns[i:]
+    ids = [c.get("id") for c in call.get("tool_calls") or []]
+    seen = [r.get("tool_call_id") for r in results]
+    linked = (bool(ids) and all(ids) and len(ids) == len(seen) == len(set(ids))
+              and set(ids) == set(seen) and all(r["role"] == "tool" for r in results))
+    legacy = (call.get("function_call") and len(results) == 1 and results[0]["role"] == "function"
+              and call["function_call"].get("name") == results[0].get("name"))
+    start = i-1 if call.get("role") == "assistant" and (ids or call.get("function_call")) else i
+    if start and turns[start-1].get("role") == "user" and _cost(turns[start-1]) < room // 2:
+        start -= 1
+    prefix = turns[start:i]
+    available = room - sum(map(_cost, prefix)) - sum(_cost(dict(r,content="")) for r in results)
+    if call.get("role") != "assistant" or not (linked or legacy) or available < 12 * len(results):
+        # No invented call arguments, unmatched responses or raw output promoted to user text.
+        return turns[:start], [m for m in prefix if m.get("role") == "user"] + [
+            {"role":"assistant", "content":"Tool evidence unavailable in this context. Do not replay prior actions."}]
+    remaining = available
+    capped = {}
+    for pos, idx in enumerate(sorted(range(len(results)), key=lambda j: _cost(results[j]))):
+        result = results[idx]
+        allowance = remaining // (len(results) - pos)
+        overhead = _cost(dict(result,content=""))
+        if _cost(result) > overhead + allowance:
+            data = _content_text(result.get("content")).encode("utf8")
+            marker = "\n[truncated]\n"
+            size = (4 * allowance - len(marker) - 4) // 2
+            result = dict(result, content=data[:size].decode("utf8","ignore") + marker
+                          + data[-size:].decode("utf8","ignore"))
+        remaining -= _cost(result) - overhead
+        capped[idx] = result
+    return turns[:start], prefix + [capped[j] for j in range(len(results))]
 
 
 async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
@@ -452,8 +495,10 @@ async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
     while len(tail) > 1 and tail[0].get("role") in ("tool", "function"):
         tail.pop(0)
     middle = rest[:len(rest) - len(tail)]
+    if tail and tail[0].get("role") in ("tool", "function"):
+        middle, tail = _pending_tools(rest, budget_tokens - sum(map(_cost, head)))
     if not middle:
-        return messages
+        return head + tail
     # Instant extractive digest (0 ms): never stall a live user turn 15-30s waiting on a
     # synchronous LLM summarization call before the first token can even start.
     summary = _digest(middle, budget_tokens)

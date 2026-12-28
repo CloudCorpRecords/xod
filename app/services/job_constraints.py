@@ -24,7 +24,7 @@ def required_years(text, base=None):
         for match in re.finditer(r"\b(\d{1,2})(?:\+|\s*[-–]\s*\d{1,2})?\s*(?:years?|yrs?)\b", clause):
             before, after = clause[:match.start()], clause[match.end():]
             if (re.search(r"(?:require[sd]?|minimum(?: of)?|at least|experience[: ]+)\s*$", before)
-                    or re.match(r"\s*(?:of )?(?:(?:professional|relevant|work|industry|prior) )?experience\b", after)):
+                    or re.match(r"\s*(?:of )?(?:(?:professional|relevant|work|industry|prior|hands-on|technical|software|engineering|development|commercial|full[- ]time|programming|related) ){0,4}experience\b", after)):
                 values.append(int(match[1]))
     return max(values, default=None)
 

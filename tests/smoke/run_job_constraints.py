@@ -27,6 +27,9 @@ async def run():
     desc = job_hunt._description("About us. "*110 + "<li>Minimum of 6 years of experience.</li>")
     assert len(desc["summary"]) <= 700 and desc["required_years"] == 6
     assert not job_constraints.apply([dict(desc,remote=True,pay="$150k")],query)[0]
+    assert job_constraints.required_years("5+ years of engineering experience running systems") == 5
+    assert job_constraints.required_years("7 years of professional software development experience") == 7
+    assert job_constraints.required_years("3 years of engineering experience preferred") is None
     spec = job_hunt.understand(query)
     assert spec["role"]=="Python Developer", spec
     score = job_hunt.title_matcher(spec["role"],spec["aliases"])

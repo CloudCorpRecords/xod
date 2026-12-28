@@ -172,6 +172,7 @@ async def tick(mission, now=time.time):
     with closing(M._conn()) as db, db:
         stamp = now()
         if not db.execute("""UPDATE web_watches SET token=?, due=? WHERE mission=? AND due<=?
+                AND NOT EXISTS (SELECT 1 FROM chat_work_holds h WHERE h.mission=web_watches.mission)
                 AND EXISTS (SELECT 1 FROM missions WHERE id=? AND state='running')""",
                 (token, stamp + 100, mid, stamp, mid)).rowcount:
             return False

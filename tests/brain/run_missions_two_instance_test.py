@@ -118,9 +118,9 @@ TEST_PY = ("import subprocess\nimport sys\n\n\n"
            "    assert out.returncode == 0\n"
            "    return out.stdout\n\n\n"
            "def test_counts(tmp_path):\n"
-           "    assert run_tool(tmp_path, 'the cat and the dog\n') == 'the: 2\nand: 1\ncat: 1\ndog: 1\n'\n\n\n"
+           "    assert run_tool(tmp_path, 'the cat and the dog\\n') == 'the: 2\\nand: 1\\ncat: 1\\ndog: 1\\n'\n\n\n"
            "def test_case(tmp_path):\n"
-           "    assert run_tool(tmp_path, 'Dog DOG dog\n') == 'dog: 3\n'\n")
+           "    assert run_tool(tmp_path, 'Dog DOG dog\\n') == 'dog: 3\\n'\n")
 
 
 def run_tool(name, args):
@@ -152,7 +152,12 @@ def log_line(**kw):
 
 
 def plan_for(goal):
+    # Legacy planners accept ~/ but reject Windows drive letters. Exercise
+    # their common path syntax only when explicitly testing that pairing.
     s = SCRATCH
+    if os.environ.get("XOD_TEST_HOME_PLANS") == "1":
+        assert os.path.samefile(os.path.expanduser("~/scratch"), SCRATCH)
+        s = "~/scratch"
     if "word-frequency" in goal:
         if VARIANT == "beta":
             titles = ["Make the sample file", "Build the counter tool", "Test the tool"]
@@ -265,7 +270,7 @@ def do_worker(request, offered):
             return NO_TOOLS_REPORT
         run_tool("computer_write_file", {"filepath": p, "content": '{"summary": "result ready"}'})
         return f"Created `{p}`."
-    if pd in request and "note.txt" not in request:
+    if (pd in request or "~/scratch/proofdir" in request) and "note.txt" not in request:
         if not dir_ok:
             return NO_TOOLS_REPORT
         run_tool("computer_manage_file", {"action": "mkdir", "src": pd})
@@ -387,7 +392,8 @@ def seat_env(cfg: Path, seat_root: Path, tag: str, variant: str, delay: str) -> 
             env["PYTHONUSERBASE"] = str(cand)
             break
     env.update({
-        "HOME": str(cfg / "home"),
+        "HOME": str(cfg),
+        "USERPROFILE": str(cfg),
         "XOD_DATA_DIR": str(cfg / "data"),
         "XOD_SCRATCH": str(cfg / "scratch"),
         "XOD_LOG_DIR": str(cfg / "logs"),
@@ -398,7 +404,7 @@ def seat_env(cfg: Path, seat_root: Path, tag: str, variant: str, delay: str) -> 
         "XOD_PLAN_DELAY": delay,
         "XOD_NO_UPDATE_CHECK": "1",
         "PYTHON_KEYRING_BACKEND": "tests.support.filekeyring.FileKeyring",
-        "PATH": "/usr/bin:" + env.get("PATH", ""),
+        "PATH": ("" if os.name == "nt" else "/usr/bin:") + env.get("PATH", ""),
     })
     return env
 

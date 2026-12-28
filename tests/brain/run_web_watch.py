@@ -55,6 +55,14 @@ async def main():
             raise TimeoutError()
         return ["First heading" if len(reads) == 1 else "<img src=x>"]
     with patch.object(W, "observe", read):
+        await chat_work.followup(sid,"unused","pause")
+        assert mid not in M._missions_needing_drive()
+        assert not await W.tick(m, lambda:clock)
+        assert not reads and not samples(mid)
+        with patch.object(M,"_spawn"):
+            await chat_work.followup(sid,"unused","resume")
+        assert mid in M._missions_needing_drive()
+        print("PASS held watch rejects stale read and resumes when requested")
         await asyncio.gather(W.tick(m,lambda:clock), W.tick(m,lambda:clock))
         assert len(reads) == 1 and len(samples(mid)) == 1
         assert mid not in M._missions_needing_drive()

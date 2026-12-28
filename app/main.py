@@ -7767,14 +7767,16 @@ async def jobs_apply(req: JobsApplyRequest):
     """Starts application tasks for jobs from the last search. Each stops for your OK before submitting."""
     from app.services import job_hunt
     from app.agent import jobs as job_lane
+    if len(req.ids) > 10:
+        return {"ok": False, "error": "Choose up to 10 jobs at a time."}
+    view, chosen = job_hunt.card_selection(req.ids)
+    if not chosen:
+        return {"ok": False, "error": "This job selection changed. Choose the jobs again from the latest results in this chat."}
     status = job_lane.profile_status()
     if not status["ready"]:
-        job_lane._pending[:] = list(req.ids)      # "do it all" in the chat afterwards applies to these
+        job_hunt.set_pending(view, req.ids)
         return {"ok": False, "needs_profile": True, "missing": status["missing"]}
-    last = job_hunt.last() or {}
-    chosen = [j for j in last.get("jobs", []) if j.get("id") in set(req.ids)]
-    if not chosen:
-        return {"ok": False, "error": "Those jobs aren't in the last search any more. Search again."}
+    job_hunt.set_pending(view, [])
     return {"ok": True, "tasks": await job_lane.apply(chosen)}
 
 

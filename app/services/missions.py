@@ -1379,7 +1379,7 @@ def _effect_is_directory(subtask: Dict[str, Any], eff: Dict[str, Any]) -> bool:
     is the creation the step's single create effect performs (and the
     wording does not place that creation inside another folder)."""
     raw = str(eff.get("path", "") or "")
-    base = raw.rstrip("/").rsplit("/", 1)[-1]
+    base = raw.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
     if not base or _FILE_LIKE_SUFFIX_RE.search(base):
         return False
     words = f"{subtask.get('title', '')} {subtask.get('instruction', '')}"
@@ -1700,6 +1700,8 @@ def _conn() -> sqlite3.Connection:
     c.execute("""CREATE TABLE IF NOT EXISTS chat_work (
         turn TEXT PRIMARY KEY, session TEXT NOT NULL, mission TEXT UNIQUE NOT NULL,
         reply TEXT UNIQUE NOT NULL, files TEXT NOT NULL, finished INTEGER DEFAULT 0)""")
+    c.execute("""CREATE TABLE IF NOT EXISTS chat_work_holds (
+        mission TEXT PRIMARY KEY, requested_at REAL NOT NULL)""")
     c.execute("""CREATE TABLE IF NOT EXISTS web_watches (
         mission TEXT PRIMARY KEY, due REAL NOT NULL DEFAULT 0, token TEXT, samples TEXT NOT NULL DEFAULT '[]')""")
     if "workspace_json" not in mcols:
@@ -1839,11 +1841,13 @@ def _emit_subtask_change(subtask_id, old, fields):
 
 def get_mission(mission_id: str) -> Optional[Dict[str, Any]]:
     c = _conn()
-    r = c.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+    r = c.execute("""SELECT m.*, EXISTS(SELECT 1 FROM chat_work_holds h WHERE h.mission=m.id) AS held
+                     FROM missions m WHERE m.id=?""", (mission_id,)).fetchone()
     c.close()
     if not r:
         return None
     m = _mission_row(r)
+    m["held"] = bool(r["held"]) and m["state"] not in ("done", "failed")
     m["subtasks"] = list_subtasks(mission_id)
     done = sum(1 for s in m["subtasks"] if s["status"] == "done")
     verified = sum(1 for s in m["subtasks"] if s.get("verified_status") == "verified")
@@ -1886,6 +1890,7 @@ def _missions_needing_drive() -> List[str]:
     c = _conn()
     rows = c.execute("""SELECT m.id FROM missions m LEFT JOIN web_watches w ON w.mission=m.id
                      WHERE m.state IN ('planning','running','paused')
+                     AND NOT EXISTS (SELECT 1 FROM chat_work_holds h WHERE h.mission=m.id)
                      AND (w.due IS NULL OR w.due<=?) ORDER BY m.created_at ASC""", (time.time(),)).fetchall()
     c.close()
     return [r["id"] for r in rows]
@@ -2188,6 +2193,27 @@ Use 2 to 5 steps. Each uses the previous answer. No tools, files or external act
 Request: {goal}"""
 
 
+def _source_step(instruction, source):
+    """Match a planner restatement of a supplied fact, allowing a tense change."""
+    text = instruction.split("without alternatives or commentary. ")[-1]
+    words = re.findall(r"[\w+#-]+", text.casefold())
+    fact = re.findall(r"[\w+#-]+", source.casefold())
+    if words[:1] == ["i"]:
+        words = words[1:]
+    if len(fact) < 5 or len(words) != len(fact)-1 or words[1:] != fact[2:]:
+        return False
+    return fact[1] in {words[0], words[0]+"ed", words[0]+"d"}
+
+
+def _claim_without_draft(answer):
+    """Detect a bare delivery claim. A preamble followed by a draft is allowed."""
+    return bool(re.fullmatch(
+        r"(?:(?:sure|done|okay)[,.! ]+)?(?:i(?:['’]ve| have)?\s+(?:successfully\s+)?"
+        r"(?:drafted|prepared|written|created|completed)\b(?=[^.!?\n:]*\b(?:introduction|intro|letter|summary|report|draft|email|message|response|update|comparison|document|proposal|plan|request|task)\b)|(?:the|your)\s+"
+        r"(?:draft|introduction|summary|report|letter|message)\s+(?:is ready|has been (?:created|written|drafted)))"
+        r"[^.!?\n:]*[.!]?", answer.strip(), re.I))
+
+
 def _chat_steps(raw):
     if not isinstance(raw, dict) or set(raw) != {"steps"}:
         return {}
@@ -2290,7 +2316,8 @@ async def decompose(goal: str, ask: Callable[[str], Any], *, chat_scope=None) ->
                 # Leave unrelated tasks and richer goals on the ordinary path.
                 if source and all(re.search(
                         r"\b(?:experience|introduction|intro|notes|summary|summarize|draft)\b",
-                        step["title"] + " " + step["instruction"], re.I) for step in plan["subtasks"]):
+                        step["title"] + " " + step["instruction"], re.I)
+                        or _source_step(step["instruction"], source) for step in plan["subtasks"]):
                     # Fold redundant paraphrase/presentation steps into the draft.
                     plan, problems = validate_plan(_chat_steps({"steps": [
                         "Quote the supplied work history verbatim.",
@@ -3481,13 +3508,13 @@ class MissionRunner:
         its subtasks in order until it finishes, fails, or a subtask waits
         on the user (the mission pauses and a later drive call resumes it)."""
         mission = get_mission(mission_id)
-        if not mission or mission["state"] in ("done", "failed"):
+        if not mission or mission.get("held") or mission["state"] in ("done", "failed"):
             return
         if mission["state"] == "planning" or not mission.get("plan"):
             if not await self._plan(mission):
                 return
             mission = get_mission(mission_id)
-        if not mission:
+        if not mission or mission.get("held") or mission["state"] in ("done", "failed"):
             return
         if (mission.get("plan") or {}).get("web_watch"):
             from app.services import web_watch
@@ -3498,7 +3525,7 @@ class MissionRunner:
             _save_mission(mission_id, state="running")
         while True:
             active = get_mission(mission_id)
-            if not active or active["state"] != "running":
+            if not active or active.get("held") or active["state"] != "running":
                 return
             subs = active["subtasks"]
             current = next((s for s in subs if s["status"] not in ("done", "failed", "skipped", "blocked")), None)
@@ -3791,6 +3818,7 @@ class MissionRunner:
                 "input_delivery=?, contract=COALESCE(?, contract) "
                 "WHERE id=? AND mission_id=? AND task_id IS ? "
                 "AND status NOT IN ('done','failed','skipped','blocked') "
+                "AND NOT EXISTS (SELECT 1 FROM chat_work_holds h WHERE h.mission=mission_subtasks.mission_id) "
                 "AND EXISTS (SELECT 1 FROM missions WHERE id=? AND state='running')",
                 (task_id, fields["started_at"], json.dumps(delivery),
                  json.dumps(retry_contract) if retry_contract is not None else None,

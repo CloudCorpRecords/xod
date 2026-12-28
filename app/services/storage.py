@@ -76,6 +76,10 @@ def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
 
+    cursor.execute("""CREATE TABLE IF NOT EXISTS chat_job_views (
+        session_id TEXT PRIMARY KEY, search_id TEXT UNIQUE NOT NULL, snapshot TEXT NOT NULL,
+        pending TEXT NOT NULL DEFAULT '[]', updated_at REAL NOT NULL)""")
+
     # 1. Settings Table
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS settings (
@@ -385,12 +389,22 @@ def delete_session(session_id: str):
         # leases atomically so even a browser finishing now cannot repopulate it.
         watched = conn.execute("""SELECT c.mission FROM chat_work c JOIN web_watches w
                                   ON c.mission=w.mission WHERE c.session=?""", (session_id,)).fetchall()
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_work_holds'").fetchone():
+            # Deleting a chat must never release held work to the driver.
+            conn.execute("""UPDATE missions SET state='failed', finished_at=?, updated_at=?,
+                failure_reason='Originating chat deleted while on hold.'
+                WHERE state IN ('planning','running','paused') AND id IN
+                (SELECT h.mission FROM chat_work_holds h JOIN chat_work c ON c.mission=h.mission
+                 WHERE c.session=?)""", (time.time(), time.time(), session_id))
+            conn.execute("DELETE FROM chat_work_holds WHERE mission IN (SELECT mission FROM chat_work WHERE session=?)",
+                         (session_id,))
         for (mid,) in watched:
             conn.execute("DELETE FROM web_watches WHERE mission=?", (mid,))
             conn.execute("DELETE FROM mission_subtasks WHERE mission_id=?", (mid,))
             conn.execute("DELETE FROM missions WHERE id=?", (mid,))
             conn.execute("DELETE FROM chat_work WHERE mission=?", (mid,))
     cursor.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
+    cursor.execute("DELETE FROM chat_job_views WHERE session_id=?", (session_id,))
     cursor.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
     conn.commit()
     conn.close()

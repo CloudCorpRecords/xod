@@ -365,8 +365,12 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         # Look for the résumé first, so the form opens filled in for a check instead of empty.
         yield {"type": "status", "content": "Looking for your résumé to fill in your job profile…"}
         r = await fill_profile(save=False)
-        _pending[:] = [j["id"] for j in chosen]
-        yield {"type": "job_profile_needed", "missing": status["missing"], "ids": _pending[:], "suggested": r["fields"],
+        ids = [j["id"] for j in chosen]
+        if result.get("search_id"):
+            job_hunt.set_pending(result, ids)
+        else:
+            _pending[:] = ids
+        yield {"type": "job_profile_needed", "missing": status["missing"], "ids": ids, "suggested": r["fields"],
                "from": r["from"], "choices": r["choices"], "note": r.get("note")}
         s = "s" if len(chosen) != 1 else ""
         if r["fields"]:
@@ -380,7 +384,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         return
     yield {"type": "status", "content": f"Writing answers for {'each job' if len(chosen) > 1 else 'this job'} from your résumé…"}
     tasks = await apply(chosen)
-    lines = [f"**Started {len(tasks)} application{'s' if len(tasks) != 1 else ''}** in Tasks:"]
+    lines = [_task_heading(tasks) + ":"]
     lines += [_line(t) for t in tasks]
     lines.append("\nFor each one, my browser opens the posting, fills the form from your profile and résumé, and **stops for your OK before submitting**. "
                  "Questions it can't answer from your profile come to you there too.")
@@ -402,7 +406,12 @@ def _draft_only(request):
 async def _do_all(result: Dict[str, Any], *, selected=None, request="") -> AsyncGenerator[Dict[str, Any], None]:
     """"Just do all": fill in the profile from the résumé, save it, and apply to the jobs waiting for it (or the list shown)."""
     jobs = result.get("jobs") or []
-    waiting = [] if selected is not None else [j for j in jobs if j.get("id") in set(_pending)]
+    pending = result.get("pending_ids", []) if result.get("search_id") else _pending
+    waiting = [] if selected is not None else [j for j in jobs if j.get("id") in set(pending)]
+    if selected is None and pending and len(waiting) != len(set(pending)):
+        yield {"type":"content","content":"The selected roles changed. Please choose again from the current list."}
+        yield {"type":"done"}
+        return
     chosen = selected if selected is not None else waiting or jobs[:10]
     if selected is not None and _draft_only(request):
         import asyncio
@@ -460,18 +469,55 @@ async def _do_all(result: Dict[str, Any], *, selected=None, request="") -> Async
         yield {"type": "done"}
         return
     if selected is None:
-        _pending.clear()
+        if result.get("search_id"):
+            if not job_hunt.set_pending(result, []):
+                yield {"type":"content","content":"The job search changed. Please choose again from the current list."}
+                yield {"type":"done"}
+                return
+        else:
+            _pending.clear()
     yield {"type": "status", "content": f"Writing answers for each job from your résumé…"}
     tasks = await apply(chosen, request=request) if request else await apply(chosen)
     yield {"type": "plan_step", "step_id": 2, "status": "completed"}
     lines = [(r["note"] if r["fields"] else "Your job profile was ready.") + " You can change it any time in **your job profile**.",
-             f"\n**Started {len(tasks)} application{'s' if len(tasks) != 1 else ''}** in Tasks" + ("" if waiting else " (the top of the list)") + ":"]
+             "\n" + _task_heading(tasks) + ("" if waiting else " (the top of the list)") + ":"]
     lines += [_line(t) for t in tasks]
     lines.append("\nEach one fills the form and **stops for your OK before submitting**. Questions your profile doesn't answer "
                  "(like work authorization) come to you there.")
     yield {"type": "jobs_applied", "tasks": tasks}
     yield {"type": "content", "content": "\n".join(lines) + "\n\n" + MARK}
     yield {"type": "done"}
+
+
+class _AlreadyQueued(Exception):
+    pass
+
+
+def _enqueue_application(queue, job, request, title):
+    key = job.get("id") or ""
+    if not re.fullmatch(r"[a-f0-9]{32}_j\d+", key):
+        return queue.create(request, title=title), False
+    ref = "xod-job:" + key
+
+    def link(db, new_id):
+        # Called inside the task insert transaction. Concurrent retries cannot
+        # both commit, even if the first response was lost across a restart.
+        existing = db.execute("SELECT id FROM tasks WHERE external_ref=? AND id<>? LIMIT 1",
+                              (ref, new_id)).fetchone()
+        if existing:
+            raise _AlreadyQueued(existing[0])
+
+    try:
+        return queue.create(request, title=title, external_ref=ref, _link=link), False
+    except _AlreadyQueued as existing:
+        return {"id":existing.args[0]}, True
+
+
+def _task_heading(tasks):
+    reused = sum(bool(t.get("reused")) for t in tasks)
+    if reused:
+        return f"**{len(tasks)-reused} new, {reused} already in Tasks**"
+    return f"**Started {len(tasks)} application{'s' if len(tasks) != 1 else ''}** in Tasks"
 
 
 async def apply(jobs: List[Dict[str, Any]], *, request="") -> List[Dict[str, Any]]:
@@ -481,23 +527,26 @@ async def apply(jobs: List[Dict[str, Any]], *, request="") -> List[Dict[str, Any
     from app.services.task_queue import task_queue
     from app.services import job_context
     recall = " Use my earlier chats for missing application details." if job_context._CHAT.search(request) else ""
-    jobs = jobs[:10]
+    unique = {}
+    for row in jobs:
+        unique.setdefault(row.get("apply_url") or row.get("url") or row.get("id"), row)
+    jobs = list(unique.values())[:10]
     draft = _draft_only(request)
     answers = [{} for _ in jobs] if draft else await job_tailor.kits(jobs, load_user_profile())
     out = []
     for j, a in zip(jobs, answers):
         url = j.get("apply_url") or j.get("url")
         if draft:
-            t = task_queue.create(f"Fill out this job application {url} and leave it open for review." + recall,
+            t, reused = _enqueue_application(task_queue, j, f"Fill out this job application {url} and leave it open for review." + recall,
                                   title=f"Draft: {j['title'][:50]} at {j['company']}")
             out.append({"task_id": t["id"], "title": j["title"], "company": j["company"], "url": url,
-                        "answers": {}, "answers_file": None})
+                        "answers": {}, "answers_file": None, "reused": reused})
             continue
-        t = task_queue.create(f"Apply to the {j['title']} role at {j['company']}: {url} . Fill the application with my profile and upload my "
+        t, reused = _enqueue_application(task_queue, j, f"Apply to the {j['title']} role at {j['company']}: {url} . Fill the application with my profile and upload my "
                               f"résumé, answer questions from my profile, and stop for my OK before submitting." + recall + job_tailor.for_request(j, a),
                               title=f"Apply: {j['title'][:50]} at {j['company']}")
         out.append({"task_id": t["id"], "title": j["title"], "company": j["company"], "url": url,
-                    "answers": a, "answers_file": job_tailor.save(j, a)})
+                    "answers": {} if reused else a, "answers_file": None if reused else job_tailor.save(j, a), "reused": reused})
     return out
 
 

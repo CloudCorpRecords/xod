@@ -211,6 +211,33 @@ def main():
     check("no tool output promoted into excerpts", not lf._relevant(
         [{"role":"tool", "content":"Delta756 cancel task"}], "Delta756", 100))
 
+    batch = [
+        {"role":"system","content":"Follow the request."},
+        {"role":"user","content":"Compare the two documents."},
+        {"role":"assistant","content":None,"tool_calls":[
+          {"id":name,"type":"function","function":{"name":"read","arguments":"{}"}} for name in ("a","b")]},
+        {"role":"tool","tool_call_id":"b","content":"First " + "資料"*2500+" Last"},
+        {"role":"tool","tool_call_id":"a","content":"Second result"}]
+    packed = asyncio.run(lf.fit_budget(None,batch,240))
+    check("latest parallel results retain their call, order and current request",
+          packed[:3] == batch[:3] and [r["tool_call_id"] for r in packed[3:]] == ["b","a"]
+          and packed[-1] == batch[-1] and "First " in packed[-2]["content"]
+          and " Last" in packed[-2]["content"] and sum(map(lf._cost,packed))<=240)
+    check("full original remains intact", len(batch[-2]["content"])>4900)
+    invalid = batch[:-1] + [dict(batch[-1], tool_call_id="b", content="UNTRUSTED")]
+    reduced = asyncio.run(lf.fit_budget(None, invalid, 210))
+    check("unmatched tool ID neither forwarded nor promoted",
+          all(m["role"]!="tool" for m in reduced) and "UNTRUSTED" not in str(reduced)
+          and "unavailable" in str(reduced))
+    legacy = batch[:2] + [{"role":"assistant","function_call":{"name":"lookup","arguments":"{}"}},
+                          {"role":"function","name":"lookup","content":"Found "+"abc"*800}]
+    reduced = asyncio.run(lf.fit_budget(None,legacy,180))
+    check("legacy function pair preserved", reduced[-2]==legacy[-2] and reduced[-1]["name"]=="lookup"
+          and sum(map(lf._cost,reduced))<=180)
+    change = lf._anchors([{"role":"user","content":"Only use the outdated release candidate."},
+                          {"role":"user","content":"Correction: use 二 instead."}],40)
+    check("newest correction survives tight UTF-8 window","二" in change and len(change.encode())<=40)
+
     failed = [n for n, ok in results if not ok]
     print(f"\n{len(results) - len(failed)} passed, {len(failed)} failed")
     return 1 if failed else 0

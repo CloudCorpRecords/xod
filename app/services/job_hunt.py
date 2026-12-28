@@ -24,6 +24,8 @@ import logging
 import os
 import re
 import time
+import uuid
+from contextlib import closing
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -396,9 +398,10 @@ async def hunt(query: str, search, on_progress=None, max_boards: int = 40) -> Di
     resume_words = _resume_words()
     from app.services import job_constraints
     ranked, constraints = job_constraints.apply(practice_jobs(score) + rank(unique, spec, resume_words), query)
+    search_id = uuid.uuid4().hex
     for i, j in enumerate(ranked):
-        j["id"] = f"j{i + 1}"
-    result = {"spec": spec, "jobs": ranked, "others": others[:8], "boards_checked": len(boards),
+        j["id"] = f"{search_id}_j{i + 1}"
+    result = {"search_id": search_id, "spec": spec, "jobs": ranked, "others": others[:8], "boards_checked": len(boards),
               "companies": len({j['company'] for j in ranked}), "checked_at": time.time(), "used_resume": bool(resume_words)}
     if constraints:
         result["narrowed"] = constraints
@@ -406,17 +409,72 @@ async def hunt(query: str, search, on_progress=None, max_boards: int = 40) -> Di
     return result
 
 
+def _session():
+    from app.services import activity
+    origin = activity.origin.get() or ""
+    return origin[5:] if origin.startswith("chat:") else ""
+
+
 def save_view(result: Dict[str, Any]) -> None:
-    """The list as you last saw it (after "only remote" etc.), so "apply to 2" means the 2 on screen."""
+    """One durable view per conversation. Never reuse a row ID from another search."""
+    from app.services import storage
+    sid = _session()
+    search_id = result.get("search_id")
+    if sid:
+        if not search_id:
+            return
+        with closing(storage.get_db_connection()) as db, db:
+            db.execute("""INSERT INTO chat_job_views(session_id,search_id,snapshot,updated_at)
+                          SELECT ?,?,?,? WHERE EXISTS (SELECT 1 FROM sessions WHERE id=?)
+                          ON CONFLICT(session_id) DO UPDATE SET
+                          pending=CASE WHEN search_id=excluded.search_id THEN pending ELSE '[]' END,
+                          search_id=excluded.search_id, snapshot=excluded.snapshot, updated_at=excluded.updated_at""",
+                       (sid,search_id,json.dumps(result),time.time(),sid))
+        return
     LAST_FILE.parent.mkdir(parents=True, exist_ok=True)
     LAST_FILE.write_text(json.dumps(result))
 
 
-def last() -> Optional[Dict[str, Any]]:
+def last(search_id=None) -> Optional[Dict[str, Any]]:
+    from app.services import storage
+    sid = _session()
+    with closing(storage.get_db_connection()) as db:
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_job_views'").fetchone():
+            if search_id:
+                row = db.execute("SELECT snapshot,pending FROM chat_job_views WHERE search_id=?", (search_id,)).fetchone()
+            elif sid:
+                row = db.execute("SELECT snapshot,pending FROM chat_job_views WHERE session_id=?", (sid,)).fetchone()
+            else:
+                row = db.execute("SELECT snapshot,pending FROM chat_job_views ORDER BY updated_at DESC LIMIT 1").fetchone()
+            if row:
+                return dict(json.loads(row[0]), pending_ids=json.loads(row[1]))
+    if sid or search_id:
+        return None
     try:
         return json.loads(LAST_FILE.read_text())
     except (OSError, ValueError):
         return None
+
+
+def card_selection(ids):
+    """Resolve the whole selection against the same still-current search."""
+    if not ids or len(set(ids)) != len(ids):
+        return None, []
+    match = re.fullmatch(r"([a-f0-9]{32})_j\d+", ids[0])
+    if not match:
+        return None, []
+    view = last(match[1])
+    rows = {j["id"]:j for j in (view or {}).get("jobs", [])}
+    if any(key not in rows for key in ids):
+        return None, []
+    return view, [rows[key] for key in ids]
+
+
+def set_pending(view, ids):
+    from app.services import storage
+    with closing(storage.get_db_connection()) as db, db:
+        return bool(db.execute("UPDATE chat_job_views SET pending=? WHERE search_id=?",
+                               (json.dumps(ids),view["search_id"])).rowcount)
 
 
 def _resume_words() -> Set[str]:

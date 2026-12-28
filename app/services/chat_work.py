@@ -143,6 +143,11 @@ async def plan_for(mission, ask):
 
 def state_text(m):
     steps = m["subtasks"]
+    if m.get("held"):
+        count = sum(step["status"] == "done" for step in steps)
+        progress = f"{count} of {len(steps)} steps complete." if steps else "Planning is pending."
+        timing = " Scheduled checks keep their original deadlines." if (m.get("plan") or {}).get("web_watch") else ""
+        return f"On hold. {progress} Work already dispatched may finish.{timing} Say “resume” to continue."
     if (m.get("plan") or {}).get("web_watch") and steps:
         prefix = {"done":"Monitoring complete.", "failed":m.get("failure_reason") or "Monitoring stopped."}.get(
             m["state"], "Monitoring public pages. Ask for progress or say “stop” at any time.")
@@ -197,7 +202,8 @@ def sync(mid, sid=None):
             if terminal and changed:
                 db.execute("UPDATE chat_work SET finished=1 WHERE mission=?", (mid,))
                 db.execute("UPDATE sessions SET updated_at=? WHERE id=?", (time.time(), link["session"]))
-        return {"id": mid, "content": text, "finished": terminal, "state": m["state"]}
+        return {"id": mid, "content": text, "finished": terminal,
+                "state": "paused" if m.get("held") else m["state"], "held": m.get("held", False)}
 
 
 def recover():
@@ -218,6 +224,7 @@ async def stop(mid):
                                 AND state IN ('planning','running','paused')""", (now, now, mid))
         if not changed.rowcount:
             return "That job already ended."
+        db.execute("DELETE FROM chat_work_holds WHERE mission=?", (mid,))
         db.execute("""UPDATE mission_subtasks SET status='skipped', finished_at=?
                       WHERE mission_id=? AND status NOT IN ('done','failed','skipped','blocked')""",
                    (now, mid))
@@ -234,6 +241,28 @@ async def stop(mid):
     return "I stopped scheduling new steps and requested cancellation of any running work."
 
 
+def set_hold(mid, sid, hold):
+    """A user hold survives restarts independently of a worker waiting for input."""
+    with closing(M._conn()) as db, db:
+        now = time.time()
+        changed = db.execute("""UPDATE missions SET updated_at=? WHERE id=?
+            AND state IN ('planning','running','paused')
+            AND EXISTS (SELECT 1 FROM chat_work WHERE session=? AND mission=? AND finished=0)""",
+            (now, mid, sid, mid)).rowcount
+        if not changed:
+            return "That job is no longer active in this conversation."
+        if hold:
+            db.execute("INSERT OR IGNORE INTO chat_work_holds(mission,requested_at) VALUES(?,?)",
+                       (mid, now))
+        elif not db.execute("DELETE FROM chat_work_holds WHERE mission=?", (mid,)).rowcount:
+            return "That job isn’t on hold. Ask for progress to check its status."
+    info = sync(mid, sid)
+    if not hold:
+        M._spawn(mid)
+        return "Resumed. I’ll update the original reply as work continues."
+    return info["content"] if info else "On hold."
+
+
 async def followup(sid, turn, text):
     from app.services.task_queue import task_queue
     with closing(M._conn()) as db:
@@ -245,19 +274,22 @@ async def followup(sid, turn, text):
             (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 1)""", (sid, sid, turn)).fetchone()
         status = re.fullmatch(r"(?:any (?:updates?|progress)|status|progress|how far along are you|what.s the status|how(?:'s| is) (?:it|that) going|are you done|what are you working on)[?.! ]*", text, re.I)
         cancel = re.fullmatch(r"(?:please )?(?:stop|cancel)(?: (?:it|that|this|working|the background (?:work|job)|#([a-f0-9]{10})))?[.! ]*", text, re.I)
+        control = re.fullmatch(r"(?:please )?(pause|hold|resume|continue)(?: (?:it|that|this|working|the (?:job|task)|#([a-f0-9]{10})))?[.! ]*", text, re.I)
         answer = re.match(r"^(?:answer|use|my answer is|the answer is)[: ]+", text, re.I)
         targeted = re.fullmatch(r"answer #([a-f0-9]{10}):\s*(.+)", text, re.I | re.S)
         if re.match(r"^answer\s+#", text, re.I) and not targeted:
             return "Use “answer #ID: your reply” with the ID from the progress list."
-        if status or cancel or answer:
+        if status or cancel or answer or control:
             active = db.execute("""SELECT c.mission, m.goal FROM chat_work c JOIN missions m ON m.id=c.mission
                 WHERE c.session=? AND m.state IN ('planning','running','paused')
                 ORDER BY m.created_at""", (sid,)).fetchall()
-            target = targeted[1] if targeted else cancel[1] if cancel else None
+            target = targeted[1] if targeted else cancel[1] if cancel else control[2] if control else None
             if target:
                 previous = next((r for r in active if r[0] == "mission-" + target.lower()), None)
                 if not previous:
                     return "I couldn’t find that active job in this conversation."
+            elif not active:
+                return None
             elif len(active) == 1:
                 previous = active[0]
             elif len(active) > 1:
@@ -266,16 +298,20 @@ async def followup(sid, turn, text):
                     info = sync(mid, sid)
                     if info:
                         lines.append(f"- #{mid.removeprefix('mission-')} · {goal[:80]} — {info['content'].splitlines()[0][:120]}")
-                return "\n".join(lines) + "\n\nUse “stop #ID” or “answer #ID: your reply” with the ID above."
+                return "\n".join(lines) + "\n\nUse “pause #ID”, “resume #ID”, “stop #ID” or “answer #ID: your reply” with the ID above."
     if not previous:
         return
     mid = previous[0]
+    if control:
+        return set_hold(mid, sid, control[1].lower() in ("pause", "hold"))
     if cancel:
         return await stop(mid)
     if status:
         info = sync(mid, sid)
         return info["content"] if info else None
     m = M.get_mission(mid)
+    if m and m.get("held") and answer:
+        return "This job is on hold. Resume it before answering the pending question."
     if not m or m["state"] not in ("paused", "running"):
         return
     for step in m["subtasks"]:

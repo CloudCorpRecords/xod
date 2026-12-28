@@ -103,7 +103,7 @@ T1B3 = {"title": "Write research file",
                    {"source": "prior_step", "ref": "2"}],
         "tools": ["computer_write_file"]}
 T1D1 = {"title": "Create proof directory",
-        "instruction": f"Create the directory {SCRATCH}/proofdir.",
+        "instruction": f"Create the directory {SCRATCH / 'proofdir'}.",
         "expected_effects": [{"kind": "create", "path": str(SCRATCH / "proofdir"),
                               "content": None}],
         "inputs": [{"source": "goal"}], "tools": ["computer_create_directory"]}
@@ -146,7 +146,7 @@ def case_d9_classification():
           and _eff_is_dir(T1B3, T1B3["expected_effects"][0]) is False)
     req = M.render_request(T1B3)
     check("D9: the rendered task asks for the file, not a directory at its path",
-          f"Create the file at {SCRATCH}/research.md." in req
+          f"Create the file at {SCRATCH / 'research.md'}." in req
           and "Create the directory at" not in req, req)
     tools, what = M._effect_tools(T1B3, T1B3["expected_effects"][0])
     check("D9: the step is equipped with file tools, not directory tools",
@@ -158,7 +158,7 @@ def case_d9_classification():
 
     check("D9: the genuine directory step (T1D step 1) still classifies as one",
           _eff_is_dir(T1D1, T1D1["expected_effects"][0]) is True
-          and f"Create the directory at {SCRATCH}/proofdir." in M.render_request(T1D1))
+          and f"Create the directory at {SCRATCH / 'proofdir'}." in M.render_request(T1D1))
     check("D9: a file created inside a named directory (T1D step 2) is a file step",
           _eff_is_dir(T1D2, T1D2["expected_effects"][0]) is False
           and M._effect_tools(T1D2, T1D2["expected_effects"][0])[1] == "write the file")
@@ -226,17 +226,19 @@ async def case_d9_mission_end_to_end():
           and s3["verified_status"] == "verified",
           f"state={m['state']} sub={s3}")
     check("D9: the step was told to create the file at its path",
-          any(f"Create the file at {SCRATCH}/research.md." in c["request"]
+          any(f"Create the file at {SCRATCH / 'research.md'}." in c["request"]
               for c in q.created), str([c["request"][:80] for c in q.created]))
 
 
 # --------------------------------------------------------------------- D10
 def _make_shim_venv():
     shim = TMP / "shimvenv"
-    if not (shim / "bin" / "python").exists():
+    interpreter = shim / "Scripts" / "python.exe" if os.name == "nt" else shim / "bin" / "python"
+    if not interpreter.exists():
         subprocess.run([sys.executable, "-m", "venv", str(shim)],
                        check=True, capture_output=True)
-    return shim / "bin" / "python"
+    assert interpreter.is_file(), interpreter
+    return interpreter
 
 
 def case_d10_detector():
@@ -250,6 +252,9 @@ def case_d10_detector():
           TQ._is_pytest_invocation(TQ._split_command("python3 -B -m pip install x")) is False)
     check("D10: a pinned absolute interpreter still runs verbatim",
           TQ._is_pytest_invocation(["/opt/x/bin/python", "-B", "-m", "pytest", "t.py"]) is False)
+    check("D10: the active interpreter is pinned with native or forward separators",
+          all(not TQ._is_pytest_invocation([path, "-m", "pytest", "t.py"])
+              for path in (sys.executable, Path(sys.executable).as_posix())))
     check("D10: the Xcode stub is never respected as pinned",
           TQ._is_pytest_invocation(["/Applications/Xcode.app/Contents/Developer/usr/bin/python3",
                                     "-m", "pytest", "t.py"]) is True)

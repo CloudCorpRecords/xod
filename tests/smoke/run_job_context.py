@@ -112,7 +112,11 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--continuous-shortlist" in sys.argv:
+            if "--unassisted-hour" in sys.argv:
+                assert LOCAL and not CLOUD
+                from unassisted_hour import exercise as trial
+                await trial(sys.argv[sys.argv.index("--unassisted-hour")+1])
+            elif "--continuous-shortlist" in sys.argv:
                 assert LOCAL and not CLOUD
                 from continuous_shortlist import exercise as continuous
                 await continuous(sys.argv[sys.argv.index("--continuous-shortlist")+1])

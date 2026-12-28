@@ -1429,7 +1429,7 @@ def _is_pytest_invocation(argv: List[str]) -> bool:
     if mi is None or mi + 1 >= len(argv) or argv[mi + 1] != "pytest":
         return False
     if os.path.basename(argv[0]).lower() in ("python", "python3", "python.exe", "python3.exe"):
-        return os.path.sep not in argv[0] or _is_disqualified_python(argv[0])
+        return os.path.basename(argv[0]) == argv[0] or _is_disqualified_python(argv[0])
     return False
 
 
@@ -2752,12 +2752,19 @@ class TaskQueue:
                     budget = missions._plan_budget(prompt)
                     if budget < 128:
                         raise ValueError("The step and its inputs exceed the available context.")
-                    reply = await llm.llm_service.chat_completion(
-                        messages=[{"role": "user", "content": prompt}],
-                        temperature=0.2, max_tokens=budget, think=False, task="mission_chat")
-                    answer = (reply.get("content") or "").strip()
-                    if not answer or reply.get("tool_calls") or reply.get("_finish_reason") in ("length", "max_tokens"):
-                        raise ValueError("The model did not return a complete text answer.")
+                    for attempt in range(2):
+                        reply = await llm.llm_service.chat_completion(
+                            messages=[{"role": "user", "content": prompt}],
+                            temperature=0.2, max_tokens=budget, think=False, task="mission_chat")
+                        answer = (reply.get("content") or "").strip()
+                        if not answer or reply.get("tool_calls") or reply.get("_finish_reason") in ("length", "max_tokens"):
+                            raise ValueError("The model did not return a complete text answer.")
+                        if not missions._claim_without_draft(answer):
+                            break
+                        prompt += "\nReturn the requested text itself. Omit any statement about preparing it."
+                        budget = missions._plan_budget(prompt)
+                        if attempt or budget < 128:
+                            raise ValueError("The model reported completion without supplying the requested text.")
             except missions.ExperienceNeeded as exc:
                 current = self.get(task_id)
                 if current and current["status"] == "working" and self._update(

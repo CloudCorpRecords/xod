@@ -4,6 +4,7 @@ import json
 import re
 import tempfile
 from pathlib import Path
+from contextlib import closing
 from unittest.mock import patch
 
 import httpx
@@ -118,8 +119,13 @@ async def restart_check(app):
         if kw["task"] == "mission_plan":
             return {"content": json.dumps({"steps": ["Extract the rollout status", "Write the final update"]})}
         if len(calls) == 2:
+            # User requests a hold while the first task is still executing.
+            chat_work.set_hold(mid, sid, True)
             return {"content": "The canary passed at 09:40."}
         assert "09:40" in str(kw["messages"])
+        if len(calls) == 3:
+            return {"content": "I've prepared the requested update."}
+        assert "Return the requested text itself" in str(kw["messages"])
         return {"content": "Release canary passed at 09:40."}
 
     async def drive(mid, stop=False):
@@ -142,6 +148,22 @@ async def restart_check(app):
             events = [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
             sid = events[0]["session_id"]
             mid = next(e["id"] for e in events if e["type"] == "chat_work")
+            await drive(mid)
+            held = missions.list_subtasks(mid)
+            assert held[0]["status"] == "done" and not held[1].get("task_id")
+            assert missions.get_mission(mid)["held"]
+            with closing(missions._conn()) as db:
+                count = db.execute("SELECT count(*) FROM tasks").fetchone()[0]
+            try:
+                missions.MissionRunner(queue=T.TaskQueue())._dispatch(mid, held[1], "Stale dispatch", {})
+                raise AssertionError("Held step was dispatched")
+            except missions._DispatchLost:
+                pass
+            with closing(missions._conn()) as db:
+                assert count == db.execute("SELECT count(*) FROM tasks").fetchone()[0]
+            assert not missions.list_subtasks(mid)[1].get("task_id")
+            chat_work.set_hold(mid, sid, False)
+            print("PASS hold during step, no next dispatch, stale enqueue rolled back")
             try:
                 await drive(mid, True)
                 raise AssertionError("Expected interruption")
@@ -156,7 +178,14 @@ async def restart_check(app):
             chat_work.recover()
             history = storage.get_session_messages(sid)
             assert len(history) == 2 and "09:40" in history[-1]["content"], history[-1]
-            assert calls == ["mission_plan", "mission_chat", "mission_chat"], calls
+            assert calls == ["mission_plan", "mission_chat", "mission_chat", "mission_chat"], calls
+            finished_calls = calls.copy()
+            assert missions._claim_without_draft("I have drafted a two-sentence introduction based on your experience.")
+            assert not missions._claim_without_draft("I created dashboards at Northwind.")
+            assert not missions._claim_without_draft("I have prepared the report.\nThe deployment succeeded.")
+            assert not missions._source_step("Maintain production dashboards at Eastwind for two years",
+                                             "I maintained production dashboards at Northwind for two years.")
+            print("PASS rejected a status-only reply and recovered the actual draft")
             print("PASS restarted between steps, used saved output once and delivered after disconnect")
             res = await client.post("/api/chat", json={"messages":[{"role":"user","content":goal}]})
             events = [json.loads(s[6:]) for s in res.text.splitlines() if s.startswith("data: ")]
@@ -169,25 +198,53 @@ async def restart_check(app):
                 return [json.loads(s[6:]) for s in res.text.splitlines() if s.startswith("data: ")]
             second = next(e["id"] for e in await follow("Investigate shipping costs and draft a comparison.")
                           if e["type"] == "chat_work")
-            for query in ("What are you working on?", "Stop that", "Answer: Tuesday"):
+            for query in ("What are you working on?", "Stop that", "Answer: Tuesday", "Pause", "Resume"):
                 reply = next(e["content"] for e in await follow(query) if e["type"] == "content")
                 assert all("#" + key[-10:] in reply for key in (second, pending))
                 assert all(missions.get_mission(key)["state"] == "planning" for key in (second, pending))
             await follow("stop #" + mid[-10:])
             assert missions.get_mission(second)["state"] == "planning"
+            await follow("pause #" + second[-10:])
+            assert missions.get_mission(second)["held"] and not missions.get_mission(pending)["held"]
+            assert second not in missions._missions_needing_drive()
+            await missions.runner.drive(second)
+            assert not missions.list_subtasks(second)
+            assert not chat_work.sync(second, "another-session")
+            chat_work.set_hold(second, "another-session", False)
+            assert missions.get_mission(second)["held"]
+            chat_work.recover()
+            assert (await client.get(f"/api/sessions/{sid}/work/{second}")).json()["held"]
+            await follow("resume #" + second[-10:])
+            assert not missions.get_mission(second)["held"] and second in missions._missions_needing_drive()
+            await follow("pause #" + second[-10:])
             await follow("stop #" + second[-10:])
+            assert not missions.get_mission(second)["held"]
+            print("PASS hold survives recovery, blocks direct drive and rejects cross-session resume")
             assert missions.get_mission(second)["state"] == "failed"
             assert missions.get_mission(pending)["state"] == "planning"
             print("PASS concurrent progress and targeted cancellation")
+            await follow("pause")
+            assert missions.get_mission(pending)["held"]
+            await follow("continue")
+            assert not missions.get_mission(pending)["held"]
             for query in ("Any progress?", "Stop that"):
                 reply = await client.post("/api/chat", json={"session_id": sid,
                     "messages":[{"role":"user","content":query}]})
                 assert "chat_work" not in reply.text
             assert missions.get_mission(pending)["state"] == "failed"
             await missions.runner.drive(pending)
-            assert calls == ["mission_plan", "mission_chat", "mission_chat"]
+            assert calls == finished_calls
             assert "Stopped from chat" in storage.get_session_messages(sid)[1]["content"]
             print("PASS status, cancellation, stale drive refused")
+            abandoned = next(e["id"] for e in await follow("Investigate alternatives and draft a comparison.")
+                             if e["type"] == "chat_work")
+            await follow("pause")
+            assert missions.get_mission(abandoned)["held"]
+            storage.delete_session(sid)
+            await missions.runner.drive(abandoned)
+            assert missions.get_mission(abandoned)["state"] == "failed"
+            assert not missions.list_subtasks(abandoned)
+            print("PASS chat deletion does not resume held work")
     with tempfile.TemporaryDirectory() as root:
         attempts = []
         async def repair(prompt):
