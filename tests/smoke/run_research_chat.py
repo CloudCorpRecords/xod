@@ -61,12 +61,13 @@ async def exercise(app,folder):
             assert len(hosts) >= 2, hosts
             if museum:
                 import re
-                answer = str(await send("What did you find about museums?"))
+                reply = await send("What did you find about museums?")
+                answer = "".join(e["content"] for e in reply if e["type"]=="content")
                 evidence = [r for r in rows if any(re.search(r"\bmuseums\b",p,re.I)
                             for p in [r.get("passage_text",""),*r.get("support",[])])]
                 assert evidence and "No saved passage" not in answer
-                cited = [r.get("resolved",r["url"]) for r in evidence if r.get("resolved",r["url"]) in answer]
-                assert cited and re.search(r"\bmuseums\b", answer,re.I)
+                cited = [r.get("resolved",r["url"]) for r in evidence if "]("+r.get("resolved",r["url"])+")" in answer]
+                assert cited and re.search(r"“[^”]*\bmuseums\b",answer,re.I)
                 (path/"lookup.json").write_text(json.dumps({"sources":cited},indent=2),encoding="utf8")
                 print("PASS direct museum passage and verified source",len(evidence),flush=True)
             assert "Research sources" in str(await send("show research sources"))

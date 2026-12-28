@@ -72,7 +72,7 @@ def audit(folder,final=False,chicago=False):
     result = dict(attempts=len(rows),loaded=sum("read_at" in r for r in rows),
                   with_keyword_overlap=sum(bool(r.get("score")) for r in rows),linked=followed,
                   hosts=len({urlsplit(r["url"]).netloc for r in rows if r.get("read_at")}),
-                  calls=sum(bool(r.get("provider")) for r in rows),valid_passage_choices=sum(bool(r.get("passage")) for r in rows),
+                  calls=sum(bool(r.get("provider")) for r in rows),valid_passage_choices=sum(bool(r.get("passage")) and not r.get("review") for r in rows),
                   searches=searches,supporting_passages=sum(len(r.get("support",[])) for r in rows),
                   saved_passages=sum(bool(r.get("passage_text")) for r in rows),
                   model_selections_used=sum(bool(r.get("passage")) and not r.get("review")
@@ -80,7 +80,9 @@ def audit(folder,final=False,chicago=False):
                   reviews=sum(r.get("review") in ("YES","NO","INVALID") for r in rows),
                   endorsed=sum(r.get("review")=="YES" and bool(r.get("passage"))
                                and r["passage"]==r.get("selected") for r in rows),
-                  link_preferences=sum(bool(r.get("next")) for r in rows),parent_choice_matches=selected,
+                  link_preferences=sum(bool(r.get("next")) and not r.get("review") for r in rows),
+                  endorsed_links=sum(bool(r.get("next")) and r.get("review")=="YES" for r in rows),
+                  parent_choice_matches=selected,
                   tokens=sum(r.get("tokens",0) for r in rows),elapsed=round(elapsed,2),
                   active=round(active,2),reading=round(reading,2),model_step=round(thinking,2),max_gap=round(gap,2))
     print(json.dumps(result),flush=True)
