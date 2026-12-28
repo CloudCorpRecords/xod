@@ -286,12 +286,16 @@ async def run():
                             "messages":[{"role":"user","content":text}]})
                         response.raise_for_status()
                         return [json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")]
-                    with patch.object(job_hunt, "hunt", board):
-                        events = await chat(request)
-                        if "--clarify" in sys.argv:
-                            assert not queue.list() and "What kind of job" in str(events)
-                            sid = next(e["session_id"] for e in events if e["type"] == "session_info")
-                            events = await chat("Remote Python developer", sid)
+                    if "--checked" in sys.argv:
+                        from checked_drafts import prepare
+                        events = await prepare(chat, rows, pin)
+                    else:
+                        with patch.object(job_hunt, "hunt", board):
+                            events = await chat(request)
+                            if "--clarify" in sys.argv:
+                                assert not queue.list() and "What kind of job" in str(events)
+                                sid = next(e["session_id"] for e in events if e["type"] == "session_info")
+                                events = await chat("Remote Python developer", sid)
                     tasks = next((e["tasks"] for e in events if e["type"] == "jobs_applied"), [])
                     assert len(tasks) == len(queue.list()) == 2, str(events)[-650:]
                     assert [t["url"] for t in tasks] == [r["url"] for r in rows]

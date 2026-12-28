@@ -102,6 +102,9 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     q = (query or "").strip()
     if not q or len(q) > 600 or re.search(r"https?://", q):
         return None                   # "apply to … <url>" is a browser task, not a search
+    from app.services import job_inspection
+    if inspection := job_inspection.draft_route(q):
+        return inspection
     if re.search(r"\b(?:do not|don['’]t|never|stop|avoid|without|not) (?:ever )?(?:apply|applying|submit|submitting|do it|do them|go ahead)\b", q, re.I):
         return None
     launch = _launch(q)
@@ -271,6 +274,19 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                  spoken: bool = False) -> AsyncGenerator[Dict[str, Any], None]:
     mode = decision["mode"]
     original_request = decision.get("request") or query
+    if mode == "checked":
+        from app.services import job_inspection
+        result = job_hunt.last() or {}
+        chosen = job_inspection.resolve(result, decision.get("targets", []))
+        if not chosen:
+            yield {"type":"content","content":decision.get("error") or
+                   "The job list changed. Check the forms again before preparing drafts."}
+            yield {"type":"done"}
+            return
+        chosen = [dict(job, _checked_session=job_hunt._session()) for job in chosen]
+        async for ev in _do_all(result, selected=chosen, request="Draft applications. " + query):
+            yield ev
+        return
     if mode == "applications":
         import asyncio
         from app.services import job_context
@@ -421,17 +437,31 @@ async def _do_all(result: Dict[str, Any], *, selected=None, request="") -> Async
         import asyncio
         from app.services import job_context
         from app.services.browser_sandbox import load_user_profile
+        from app.services import job_inspection
+        checked = bool(chosen and chosen[0].get("_checked_session"))
         profile = load_user_profile()
         extra, _ = await asyncio.to_thread(job_context.collect, profile, request)
         missing = [k.replace("_", " ") for k in ("full_name", "email") if not (profile.get(k) or extra.get(k))]
         if missing:
             message = "Please add your " + " and ".join(missing) + " so I can prepare the drafts."
+            if checked:
+                message = job_inspection.MISSING + message
+                if not job_context._CHAT.search(request):
+                    message += " If you’ve shared those details before, repeat your draft request with “using my earlier chats”."
         else:
             tasks = await apply(chosen, request=request)
             yield {"type": "jobs_applied", "tasks": tasks}
-            message = "\n".join(["Queued these drafts in Tasks.", *map(_line, tasks),
-                                 "Answer questions in each task. I’ll leave the forms open without uploading or submitting."])
-        yield {"type": "content", "content": message + "\n\n" + MARK}
+            if tasks:
+                heading = _task_heading(tasks) if any(t.get("reused") for t in tasks) else "Queued these drafts in Tasks."
+                message = "\n".join([heading, *map(_line, tasks),
+                                     "Answer questions in each task. New drafts stop before uploads and submission."])
+            else:
+                message = "No drafts started."
+            if len(tasks) < len({j.get("apply_url") or j.get("url") for j in chosen}):
+                message += " The list changed. Check the remaining forms again before drafting."
+        # A draft receipt is not a fresh search card. A later "go ahead"
+        # must not widen this selection to other jobs from the search.
+        yield {"type": "content", "content": message if checked else message + "\n\n" + MARK}
         yield {"type": "done"}
         return
     yield {"type": "plan", "title": "Doing it all", "steps": [
@@ -493,6 +523,10 @@ async def _do_all(result: Dict[str, Any], *, selected=None, request="") -> Async
     yield {"type": "done"}
 
 
+class _StaleInspection(Exception):
+    pass
+
+
 class _AlreadyQueued(Exception):
     pass
 
@@ -506,6 +540,12 @@ def _enqueue_application(queue, job, request, title):
     def link(db, new_id):
         # Called inside the task insert transaction. Concurrent retries cannot
         # both commit, even if the first response was lost across a restart.
+        if sid := job.get("_checked_session"):
+            from app.services import job_inspection
+            view = db.execute("SELECT snapshot FROM chat_job_views WHERE session_id=? AND search_id=?",
+                              (sid,key.split("_",1)[0])).fetchone()
+            if not view or not job_inspection.resolve(json.loads(view[0]), job_inspection.targets_for([job],1)):
+                raise _StaleInspection()
         existing = db.execute("SELECT id FROM tasks WHERE external_ref=? AND id<>? LIMIT 1",
                               (ref, new_id)).fetchone()
         if existing:
@@ -541,8 +581,11 @@ async def apply(jobs: List[Dict[str, Any]], *, request="") -> List[Dict[str, Any
     for j, a in zip(jobs, answers):
         url = j.get("apply_url") or j.get("url")
         if draft:
-            t, reused = _enqueue_application(task_queue, j, f"Fill out this job application {url} and leave it open for review." + recall,
-                                  title=f"Draft: {j['title'][:50]} at {j['company']}")
+            try:
+                t, reused = _enqueue_application(task_queue, j, f"Fill out this job application {url} and leave it open for review." + recall,
+                                      title=f"Draft: {j['title'][:50]} at {j['company']}")
+            except _StaleInspection:
+                break
             out.append({"task_id": t["id"], "title": j["title"], "company": j["company"], "url": url,
                         "answers": {}, "answers_file": None, "reused": reused})
             continue

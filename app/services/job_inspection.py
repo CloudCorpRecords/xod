@@ -1,5 +1,7 @@
 """Read-only checks of the blank application forms for a saved job search."""
 import asyncio
+from contextlib import closing
+import json
 import re
 from urllib.parse import urlsplit
 
@@ -25,7 +27,8 @@ _REQUEST = re.compile(
 
 
 def targets_for(jobs, count):
-    return [{"url":j.get("apply_url") or j.get("url",""), "title":j["title"], "company":j["company"]}
+    return [{**({"id":j["id"]} if j.get("id") else {}),
+             "url":j.get("apply_url") or j.get("url",""), "title":j["title"], "company":j["company"]}
             for j in jobs[:count]]
 
 
@@ -57,6 +60,73 @@ def route(text, sid):
     if not 1 <= count <= 10:
         return {"error":"I can check one to ten application forms at a time. Which group should I check?"}
     return {"forms":targets_for(view["jobs"], count), "search_id":view["search_id"]}
+
+
+_DRAFT = re.compile(
+    r"(?:(?:please|can you|could you|go ahead and|now|just) )*"
+    r"(?:draft|prepare|fill out)(?: (?:the |my )?(?:applications?|drafts?) for)? "
+    r"(?P<which>(?:only )?(?:the )?(?:verified (?:ones|jobs|roles|forms|applications)|"
+    r"ones you (?:verified|checked)|forms you (?:checked|verified))|"
+    r"(?:the )?(?:forms?|applications?|jobs?|roles?)? ?#?\d{1,2}(?:(?:, ?| and )#?\d{1,2})*|"
+    r"(?:them|those)(?: for (?:me|review))?)"
+    r"(?: (?:using|from) (?:my |our )?(?:previous|earlier|other|past|prior) (?:chats|conversations))?"
+    r"(?:[, ]+(?:without submitting|don['’]t submit|leave (?:them|it) open for review))?[.!?]*", re.I)
+
+
+_INVALID = "I couldn’t verify that selection. No drafts started. Verified rows are "
+_PARTIAL = "Some checks failed. Say “draft the verified ones” to use just the confirmed forms."
+MISSING = "I’m missing profile details for the selected drafts. "
+
+
+def draft_route(text):
+    """Use the actual persisted report, never client-supplied conversation text."""
+    from app.services import job_hunt, missions
+    if len(text) > 600:
+        return
+    match = _DRAFT.fullmatch(" ".join(text.split()))
+    if not match or not (sid := job_hunt._session()):
+        return
+    with closing(missions._conn()) as db:
+        # Allow a correction after a rejected selection, but never silently
+        # skip an intervening search, another topic, or a successful action.
+        row = None
+        for prior in db.execute("""SELECT id,content FROM messages WHERE session_id=? AND role='assistant'
+                               ORDER BY created_at DESC,rowid DESC LIMIT 4""", (sid,)):
+            if (prior["content"] or "").startswith((_INVALID, _PARTIAL, MISSING)):
+                continue
+            row = db.execute("""SELECT w.form_targets,w.samples,m.state,c.finished
+                FROM chat_work c JOIN web_watches w ON w.mission=c.mission
+                JOIN missions m ON m.id=c.mission
+                WHERE c.session=? AND w.form_targets IS NOT NULL AND c.reply=?""", (sid,prior["id"])).fetchone()
+            break
+    which = match["which"].lower()
+    if not row:
+        if "verified" in which or "you checked" in which:
+            return {"mode":"checked", "error":"Check the application forms in this chat first so I know which jobs you mean."}
+        return
+    if not row["finished"] or row["state"] != "done":
+        return {"mode":"checked", "error":"The form check hasn’t completed successfully. I haven’t started any drafts."}
+    targets, samples = json.loads(row["form_targets"]), json.loads(row["samples"])
+    verified = [i for i,(target,sample) in enumerate(zip(targets,samples),1)
+                if target.get("id") and target["url"] == sample.get("url") and supported(target["url"])
+                and sample.get("form")]
+    numbers = [int(n) for n in re.findall(r"\d+", which)]
+    if not verified:
+        return {"mode":"checked", "error":"Please run a new form check before preparing drafts."}
+    if numbers and (len(set(numbers)) != len(numbers) or not set(numbers) <= set(verified)):
+        return {"mode":"checked", "error":_INVALID + ", ".join(map(str,verified)) + "."}
+    if not numbers and len(verified) != len(targets) and "verified" not in which:
+        return {"mode":"checked", "error":_PARTIAL}
+    return {"mode":"checked","targets":[targets[n-1] for n in (numbers or verified)]}
+
+
+def resolve(view, targets):
+    """A new search, changed address or removed card invalidates the selection."""
+    rows = {j["id"]:j for j in (view or {}).get("jobs", []) if j.get("id")}
+    chosen = [rows[t["id"]] for t in targets if t.get("id") in rows]
+    if not chosen or targets_for(chosen,len(chosen)) != targets:
+        return []
+    return chosen
 
 
 def supported(url):
@@ -135,4 +205,6 @@ def report(spec, rows):
                 detail += " Fields marked required include " + ", ".join(plain(x) for x in form["required"]) + "."
         lines.append(f"{n}. {label}  \n{detail}")
     lines.append("A visible form doesn’t guarantee the employer is still hiring.")
+    if verified and len(rows) == len(targets) and all(t.get("id") for t in targets):
+        lines.append("To fill the confirmed forms for review, say “draft the verified ones” or specify row numbers.")
     return "\n\n".join(lines)
