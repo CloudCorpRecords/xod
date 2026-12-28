@@ -2819,7 +2819,8 @@ async def chat_endpoint(request: ChatRequest):
                 and not request.voice and not request.route and not request.source
                 and request.persona in (None, "", "ultimate_researcher")):
             from app.services import chat_work
-            follow = await chat_work.followup(session_id, chat_turn_id, last_msg.strip()) if not is_new_session else None
+            follow_events = []
+            follow = await chat_work.followup(session_id, chat_turn_id, last_msg.strip(), events=follow_events) if not is_new_session else None
             from app.services import job_inspection
             route_work = None if follow else job_inspection.route(last_msg, session_id)
             if route_work and route_work.get("error"):
@@ -2834,7 +2835,7 @@ async def chat_endpoint(request: ChatRequest):
                     except ValueError as exc:
                         follow = str(exc)
                 if follow:
-                    add_message(session_id, "assistant", follow)
+                    add_message(session_id, "assistant", follow, tool_events=follow_events)
                 yield f"data: {json.dumps({'type': 'session_info', 'session_id': session_id, 'is_new': is_new_session})}\n\n"
                 yield f"data: {json.dumps({'type': 'content', 'content': follow or chat_work.START})}\n\n"
                 if mid:

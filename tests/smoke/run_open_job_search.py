@@ -11,7 +11,7 @@ import tempfile
 
 if len(sys.argv) == 1:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        for phase in ("start", "restart"):
+        for phase in ("start", "restart", "handoff"):
             subprocess.run([sys.executable, "-B", "-X", "utf8", __file__, tmp, phase], check=True, timeout=380)
     sys.exit(0)
 
@@ -52,6 +52,26 @@ async def run():
             return response.text
         token = activity.origin.set("chat:"+sid)
         try:
+            if sys.argv[2] == "handoff":
+                # Resolve the actual chat route in a third process. Do not
+                # enqueue any tasks or supply applicant data on public sites.
+                from app.agent import jobs
+                from app.services import job_inspection
+                query = "Draft the verified ones using my earlier chats"
+                decision = jobs.route(query, [])
+                assert decision["mode"] == "checked" and decision.get("targets"), decision
+                selected = job_inspection.resolve(job_hunt.last(),decision["targets"])
+                expected = [s["url"] for s in samples() if s.get("form")]
+                assert expected and [j.get("apply_url") or j["url"] for j in selected] == expected
+                other = storage.create_session("Other search")["id"]
+                different = activity.origin.set("chat:"+other)
+                try:
+                    assert jobs.route(query,[{"role":"assistant","content":jobs.MARK},
+                                             {"role":"user","content":query}]).get("error")
+                finally:
+                    activity.origin.reset(different)
+                print("PASS third backend resolved",len(expected),"verified public URLs and rejected a different chat")
+                return
             if starting:
                 body = await ask("Find me remote software engineer jobs")
                 view = job_hunt.last()

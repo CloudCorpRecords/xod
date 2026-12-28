@@ -90,14 +90,21 @@ def draft_route(text):
         # Allow a correction after a rejected selection, but never silently
         # skip an intervening search, another topic, or a successful action.
         row = None
-        for prior in db.execute("""SELECT id,content FROM messages WHERE session_id=? AND role='assistant'
+        for prior in db.execute("""SELECT id,content,tool_events FROM messages WHERE session_id=? AND role='assistant'
                                ORDER BY created_at DESC,rowid DESC LIMIT 4""", (sid,)):
             if (prior["content"] or "").startswith((_INVALID, _PARTIAL, MISSING)):
                 continue
+            try:
+                events = json.loads(prior["tool_events"] or "[]")
+            except ValueError:
+                events = []
+            ref = next((ev.get("id") for ev in events if isinstance(ev,dict)
+                        and ev.get("type") == "work_reference"), None) if isinstance(events,list) else None
             row = db.execute("""SELECT w.form_targets,w.samples,m.state,c.finished
                 FROM chat_work c JOIN web_watches w ON w.mission=c.mission
                 JOIN missions m ON m.id=c.mission
-                WHERE c.session=? AND w.form_targets IS NOT NULL AND c.reply=?""", (sid,prior["id"])).fetchone()
+                WHERE c.session=? AND w.form_targets IS NOT NULL AND (c.reply=? OR c.mission=?)""",
+                (sid,prior["id"],ref)).fetchone()
             break
     which = match["which"].lower()
     if not row:

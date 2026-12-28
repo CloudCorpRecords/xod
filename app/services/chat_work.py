@@ -283,7 +283,7 @@ def set_hold(mid, sid, hold):
     return info["content"] if info else "On hold."
 
 
-async def followup(sid, turn, text):
+async def followup(sid, turn, text, *, events=None):
     from app.services.task_queue import task_queue
     with closing(M._conn()) as db:
         if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?(?:page checks|watch history|monitoring history|web checks)[.?! ]*", text, re.I):
@@ -322,6 +322,10 @@ async def followup(sid, turn, text):
     if not previous:
         return
     mid = previous[0]
+    if events is not None and (status or control):
+        # Keep a stable link to the requested work, even when its original
+        # assistant message is edited in place after a backend restart.
+        events.append({"type":"work_reference", "id":mid})
     if control:
         return set_hold(mid, sid, control[1].lower() in ("pause", "hold"))
     if cancel:

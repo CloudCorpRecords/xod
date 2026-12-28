@@ -15,6 +15,8 @@ async def run():
     url = "https://job-boards.greenhouse.io/company/jobs/"
     listings = [{"url":url+str(i),"company":"Example","title":"Software Engineer"} for i in range(4)]
     listings[-1]["url"] = "https://example.org/apply"
+    for n, listing in enumerate(listings,1):
+        listing["id"] = "a"*32 + f"_j{n}"
     view = {"search_id":"a"*32,"jobs":listings}
     job_hunt.save_view(view)
     storage.add_message(sid,"assistant","Results\n\n"+jobs.MARK)
@@ -61,7 +63,9 @@ async def run():
         await M.MissionRunner().drive(mid)
         assert calls == [url+"0"]
         with patch.object(M,"_spawn"):
-            await chat_work.followup(sid,"unused","resume")
+            ref = []
+            reply = await chat_work.followup(sid,"unused","resume",events=ref)
+            storage.add_message(sid,"assistant",reply,tool_events=ref)
         for _ in range(3):
             await M.MissionRunner().drive(mid)
         status = chat_work.sync(mid,sid)
@@ -72,6 +76,17 @@ async def run():
         assert not await chat_work.followup(sid,"unused","show the page checks")
         with closing(M._conn()) as db:
             assert len(json.loads(db.execute("SELECT samples FROM web_watches WHERE mission=?", (mid,)).fetchone()[0])) == 4
+    command = "draft the verified ones"
+    choice = job_inspection.draft_route(command)
+    assert [t["id"] for t in choice["targets"]] == [listings[i]["id"] for i in (0,2)]
+    other = storage.create_session()["id"]
+    storage.add_message(other,"assistant",reply,tool_events=ref)
+    token = activity.origin.set("chat:"+other)
+    assert job_inspection.draft_route(command).get("error")
+    activity.origin.reset(token)
+    storage.add_message(sid,"assistant","A new topic")
+    assert job_inspection.draft_route(command).get("error")
+    print("PASS persisted resume reference, original row numbers, unrelated chat and topic rejected")
     print("PASS stale search, concurrent workers, pause, restart, timeout, unsupported host, partial results")
 
 
