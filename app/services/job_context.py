@@ -91,12 +91,40 @@ _LABELS = {"full name": "full_name", "your name": "full_name", "email": "email",
            "linkedin profile": "linkedin", "years of experience": "years_of_experience"}
 
 
-def entries(elements, profile):
-    """Only map simple contact fields, never attestations, file uploads or submit controls."""
+_EXPERIENCE_LABEL = re.compile(
+    r"(?:(?:please )?(?:briefly )?(?:describe|summarize|outline) your )?"
+    r"relevant (?:work |professional )?experience[.?:]?", re.I)
+
+
+def draft_details(profile, goal):
+    """Quote work history only for a user-requested draft with an explicit role."""
+    extra, sources = collect(profile, goal)
+    quote = None
+    if (application(goal) and _history_instruction(goal)
+            and re.search(r"\b(?:draft|leave (?:it )?open|do not submit|don.t submit)\b", goal, re.I)
+            and _ROLE.search(goal)):
+        quote = _matching_work(goal)
+        if quote:
+            sources["relevant_experience"] = "your earlier chat"
+    return extra, sources, quote
+
+
+def entries(elements, profile, *, work_quote=None):
+    """Allow one exact experience prompt. Keep other long answers and attestations manual."""
     fields = []
     seen = set()
     for el in elements:
-        if el.get("tag") != "input" or el.get("is_disabled") or el.get("is_in_viewport") is False:
+        if el.get("is_disabled") or el.get("is_in_viewport") is False:
+            continue
+        if el.get("tag") == "textarea" and work_quote:
+            label = " ".join((el.get("label") or "").strip(" *:\n").split())
+            if _EXPERIENCE_LABEL.fullmatch(label) and isinstance(el.get("index"), int):
+                if "relevant_experience" in seen:
+                    return []
+                seen.add("relevant_experience")
+                fields.append((el, "relevant_experience", work_quote))
+            continue
+        if el.get("tag") != "input":
             continue
         kind = (el.get("type") or "text").lower()
         if kind == "password":
@@ -148,8 +176,7 @@ def _chat_requested(goal):
         r"[^.!?\n]{0,80}\b(?:chats?|conversations?|messages?)\b", goal, re.I))
 
 
-def recall_introduction(goal):
-    """An explicit history request for a draft alone, without a submission or delivery."""
+def _history_instruction(goal):
     mention = _CHAT.search(goal)
     if not mention or not _chat_requested(goal):
         return False
@@ -157,7 +184,13 @@ def recall_introduction(goal):
     if not re.search(r"\b(?:use|using|check|from|based on|search|read|look (?:in|through)|"
                      r"pull from|refer to|review)(?: (?:my|our|the|all|your|these|those)){0,3}$", prefix, re.I):
         return False
-    return bool(not re.search(r"^\s*(?:how (?:do|can|would) I|what|why|explain|show me how)\b|"
+    return True
+
+
+def recall_introduction(goal):
+    """An explicit history request for a draft alone, without a submission or delivery."""
+    return bool(_history_instruction(goal)
+                and not re.search(r"^\s*(?:how (?:do|can|would) I|what|why|explain|show me how)\b|"
                               r"\b(?:don.t|never|without|not|avoid|skip|instead|ignore)\b", goal, re.I)
                 and re.search(r"\b(?:draft|write|prepare|create|make|give)\b", goal, re.I)
                 and re.search(r"\b(?:intro(?:duction)?|bio)\b", goal, re.I)
@@ -186,13 +219,17 @@ def confirmed_experience(text):
 
 def experience_quote(goal):
     """Read locally, using only an unambiguous, role-relevant user statement."""
-    if not recall_introduction(goal):
-        return None
+    return _matching_work(goal) if recall_introduction(goal) else None
+
+
+_ROLE = re.compile(r"\bfor (?:an? |the |this )?([\w +#-]{2,68}?) (?:role|position|job|application)\b", re.I)
+
+
+def _matching_work(goal):
     data = user_memory.load()
     if not data["settings"].get("recall", True):
         return None
-    role = re.search(r"\bfor (?:an? |the |this )?([\w +#-]{2,68}?) (?:role|position|job|application)\b",
-                     goal, re.I)
+    role = _ROLE.search(goal)
     terms = set(re.findall(r"[\w+#-]{2,}", (role[1] if role else goal).casefold()))
     terms.difference_update("""
         an and as at based bio can chat chats check conversations developer draft earlier

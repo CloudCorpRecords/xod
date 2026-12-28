@@ -84,3 +84,22 @@ The test below exercises the queue and the normal chat API with disposable recor
 ~~~text
 python tests/smoke/run_job_context.py --context --mission-plan --prior-job --execute
 ~~~
+
+## Work history on application drafts
+
+For a draft on a specific URL, try “Fill out this job application for a Python developer role at [URL] using my earlier chats and leave it open for review.” This path requires a role in the request and an explicit request to use earlier chats. It uses the local work-statement matcher above. One relevant statement can fill a visible text area labelled “Describe your relevant work experience” or a recognized equivalent. The remaining questions use the usual review flow. A different label, several matching statements, or insufficient evidence leaves the experience field for review.
+
+The model reviews a list of field categories. XOD supplies the values to the page and rechecks the field mapping and sources before each write. Typing in a real application can expose those values to the site immediately, including through autosave. The tests use fictional data on a loopback page in an isolated Chrome profile. They check actual field values and verify that the page never submits.
+
+~~~text
+python tests/smoke/run_job_context.py --experience --fireworks
+python tests/smoke/run_job_context.py --experience --underkeel PATH_TO_CPU_ENGINE
+python tests/smoke/run_job_context.py --experience --conflict
+python tests/smoke/run_job_context.py --experience --late-conflict
+python tests/smoke/run_job_context.py --experience --late-profile
+python tests/smoke/run_job_context.py --experience --chat --reply
+python tests/smoke/run_job_context.py --experience --chat --reply --renumber
+python tests/smoke/run_job_context.py --experience --chat --reply --replace-work-control
+~~~
+
+The first two commands make live model decisions. Add `--chat --reply` to either command to run the chat API through two follow-up answers on the same draft. The others script that decision and run the real browser actions. An ordinary page scan preserves the pending question’s field ID. The last two commands deliberately remove that ID or replace the control with an identical clone. Both must leave the new answer out of the page and retain the earlier answers.

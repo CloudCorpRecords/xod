@@ -2612,6 +2612,14 @@ class BrowserSandboxService:
             ws_url = await self._get_active_tab_ws_url()
 
             draft_guard = kwargs.get("draft_guard")
+            # A chat question is bound to an exact DOM node and index.
+            # Re-reading that tab must not invalidate its pending answer.
+            pending = getattr(self, "application_question", None)
+            reserved = None
+            if pending and pending[5] > time.monotonic():
+                target = pending[4]
+                if target.get("tab") == self.active_tab_id and target.get("url") == self.current_url:
+                    reserved = target.get("index")
             scan_result = "results"
             if draft_guard is not None:
                 from app.services.browser_draft import DOM_STATE
@@ -2661,6 +2669,7 @@ class BrowserSandboxService:
 
                 const results = [];
                 let idx = 1;
+                const reserved = {json.dumps(reserved)};
 
                 for (const el of rawElements) {{
                     if (!isVisible(el)) continue;
@@ -2707,11 +2716,15 @@ class BrowserSandboxService:
                     let href = el.getAttribute('href');
                     if (href && href.length > 80) href = href.slice(0, 77) + '...';
 
-                    // Tag DOM node with persistent index attribute
-                    el.setAttribute('data-xod-idx', String(idx));
+                    // Keep the reserved ID only if it is already on this element.
+                    // Never restore a missing ID or transfer it to a substitute.
+                    if (idx === reserved) idx++;
+                    const pinned = reserved !== null && el.getAttribute('data-xod-idx') === String(reserved);
+                    const scanId = pinned ? reserved : idx++;
+                    if (!pinned) el.setAttribute('data-xod-idx', String(scanId));
 
                     results.push({{
-                        index: idx,
+                        index: scanId,
                         tag: tag,
                         role: role,
                         type: inputType,
@@ -2728,7 +2741,6 @@ class BrowserSandboxService:
                         h: Math.round(rect.height)
                     }});
 
-                    idx++;
                 }}
 
                 return {scan_result};
@@ -5383,12 +5395,13 @@ class BrowserSandboxService:
         profile = load_user_profile()
         from app.services import job_context
         job_extra = {}
+        job_quote = None
         job_pending = []
         job_layout = None
         job_page = None
         job_application = job_context.application(goal) and not allow_submit and not draft_turn
         if job_application:
-            job_extra, _ = await asyncio.to_thread(job_context.collect, profile, goal)
+            job_extra, _, job_quote = await asyncio.to_thread(job_context.draft_details, profile, goal)
         # AGE-115: page text this mission has actually read, kept so the
         # form-answer gate can ground values the mission itself harvested
         # from the user's own pages during this task (see _value_is_grounded).
@@ -6018,7 +6031,7 @@ class BrowserSandboxService:
             if job_page and (not job_eligible or observed_page != job_page):
                 return await finish("needs_input", "The application changed. Check the open draft before continuing.")
             if job_eligible:
-                fields = job_context.entries(elements, {**profile, **job_extra})
+                fields = job_context.entries(elements, {**profile, **job_extra}, work_quote=job_quote)
                 layout = [(el["index"], key, value) for el, key, value in fields]
                 if job_layout is not None and job_layout != layout:
                     return await finish("needs_input", "The application fields changed. Please review the draft.")
@@ -6410,6 +6423,12 @@ class BrowserSandboxService:
                 history.append("NOTE: not done, that is the bot-check page. Navigate to another site or finish.")
                 continue
 
+            # A verified application field must never bypass the fresh source
+            # check below via the generic search/password exceptions.
+            if job_menu and (action != "type" or not element or _looks_like_search_box(element)
+                             or _is_password_field(element)):
+                return await finish("needs_input", "The application field changed. Please review the current draft.")
+
             # --- Never type or pick an answer the user didn't give ------------------------
             if action in ("type", "select", "choose") and element and not _looks_like_search_box(element) \
                     and not _is_password_field(element):
@@ -6421,13 +6440,17 @@ class BrowserSandboxService:
                                   and Decimal(value) == Decimal(draft_total))
                 grounding = profile
                 if job_menu:
-                    latest, sources = await asyncio.to_thread(job_context.collect, profile, goal)
-                    mapped = [(key, expected) for el, key, expected in job_context.entries(
-                        fresh.get("elements") or [], {**profile, **latest}) if el["index"] == index]
+                    current_profile = await asyncio.to_thread(load_user_profile)
+                    latest, sources, quote = await asyncio.to_thread(job_context.draft_details, current_profile, goal)
+                    verified = job_context.entries(fresh.get("elements") or [], {**current_profile, **latest},
+                                                   work_quote=quote)
+                    if job_layout != [(el["index"], key, expected) for el, key, expected in verified]:
+                        return await finish("needs_input", "Your application details changed. Please review the current draft.")
+                    mapped = [(key, expected) for el, key, expected in verified if el["index"] == index]
                     if len(mapped) != 1 or mapped[0][1] != value or self._mission_steers:
                         return await finish("needs_input", "Your application details changed. Please review the current draft.")
                     key = mapped[0][0]
-                    grounding = {**profile, key: value}
+                    grounding = {**current_profile, key: value}
                     if key in sources:
                         mission_record.setdefault("application_sources", {})[key] = sources[key]
                 if not verified_total and not _value_is_grounded(value, question, grounding, goal, harvested="\n".join(harvested_parts)):

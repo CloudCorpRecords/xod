@@ -128,8 +128,24 @@ async def check():
     storage.add_message(second, "user", "I managed clinics at City Hall.")
     storage.add_message(second, "user", "I managed logistics at City Hall. Email the report.")
     assert J.experience_quote(goal) == fact
+    draft = "Fill out this job application for a logistics role using my other chats and leave it open."
+    extra, sources, quote = J.draft_details({}, draft)
+    assert quote == fact and sources["relevant_experience"] == "your earlier chat"
+    for unrelated in (draft.replace("logistics", "nursing"), draft.replace("using my other chats", ""),
+                      draft.replace("and leave it open", ""), draft.replace("using", "never using")):
+        assert J.draft_details({}, unrelated)[2] is None, unrelated
+    field = {"index": 8, "tag": "textarea", "label": "Briefly describe your relevant experience"}
+    assert J.entries([field], {}, work_quote=quote) == [(field, "relevant_experience", fact)]
+    assert not J.entries([field], {"relevant_experience": fact})
+    for change in (dict(label="Experience with Python?"), dict(label="Why are you leaving?"),
+                   dict(is_disabled=True), dict(is_in_viewport=False), dict(tag="input")):
+        assert not J.entries([{**field, **change}], {}, work_quote=quote)
+    assert not J.entries([field, dict(field, index=9)], {}, work_quote=quote)
+    assert not J.entries([field, dict(tag="input", type="password")], {}, work_quote=quote)
+    print("PASS explicit draft scope, matching role, exact field, duplicate and disabled controls")
     user_memory.settings({"recall": False})
     assert J.experience_quote(goal) is None
+    assert J.draft_details({}, draft)[2] is None
     user_memory.settings({"recall": True, "learn": False})
     assert J.experience_quote(goal) is None
     user_memory.settings({"learn": True})
