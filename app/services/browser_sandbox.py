@@ -594,6 +594,14 @@ def _is_password_field(element: Optional[Dict[str, Any]]) -> bool:
     return bool(element) and (element.get("type") or "").lower() == "password"
 
 
+def _signin_form(elements):
+    """A submit input's value may be absent from document.body.innerText."""
+    return any(_is_password_field(e) for e in elements) and any(
+        (e.get("tag")=="button" or e.get("role")=="button" or e.get("type") in ("submit","button"))
+        and any(re.fullmatch(r"(?:sign|log)[ -]?in",str(e.get(k) or "").strip(),re.I)
+                for k in ("label","text","value")) for e in elements)
+
+
 def _label(e: Dict[str, Any]) -> str:
     """What an element says, lowercased: its text, name, placeholder and value."""
     return f"{e.get('text', '')} {e.get('name', '')} {e.get('placeholder', '')} {e.get('value', '')}".lower()
@@ -5581,7 +5589,8 @@ class BrowserSandboxService:
             # A local note about an observed popup must not delay or fail an export.
             if status == "completed" and receipt:
                 browser_draft.forget(receipt["tab"])
-            if draft_turn or recovery.endpoint or mission_record.get("mail_results"):
+            if (draft_turn or recovery.endpoint or mission_record.get("mail_results")
+                    or mission_record.get("verified_read") or (resume_here and prev.get("signin_return"))):
                 return mission_record
             if status != "completed":
                 return mission_record
@@ -5994,7 +6003,7 @@ class BrowserSandboxService:
                         mission_record["signin_return"] = True
                     record("ask_user", True, mismatch, status="waiting")
                     return await finish("needs_input", mismatch)
-                if (_sp.looks_like_login_wall(surface_text) and
+                if ((_sp.looks_like_login_wall(surface_text) or _signin_form(elements)) and
                         (expected or mail_request or returning or not credential_vault.describe_login(self.current_url))):
                     return await request_signin(site)
                 if returning and expected and not _sp.extract_signed_in_identity(surface_text):
@@ -6053,9 +6062,17 @@ class BrowserSandboxService:
                     and not mission_record["steers"] and not mail_request and not draft_turn
                     and not allow_submit and not export_fields and not self.pending_submit
                     and not any(_is_password_field(e) for e in elements) and not queued):
-                from app.services import browser_labels
+                from app.services import browser_catalog, browser_labels
+                if browser_catalog.requested(goal):
+                    answer = await browser_catalog.read(self,goal)
+                    if not answer or self._mission_steers:
+                        return await finish("needs_input","I couldn't verify one stable price for each listing on the requested page. I left it unchanged.")
+                    mission_record["verified_read"] = "catalog"
+                    record("finish",True,"Compared listed prices twice on the requested tab.")
+                    return await finish("completed",answer)
                 label_answer = await browser_labels.read(self,goal)
                 if label_answer and not self._mission_steers:
+                    mission_record["verified_read"] = "labels"
                     record("finish",True,"Verified the requested page labels twice on the same tab.")
                     return await finish("completed",label_answer)
 
