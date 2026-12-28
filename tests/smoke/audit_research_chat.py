@@ -49,12 +49,15 @@ def audit(folder,final=False):
         used[url] = r
         candidates[url] = {norm(pair[0]) for pair in r.get("links",[])}
         output.append([n,round(r["at"]-starts,2),round(r["end"]-starts,2),url,r["parent"],bool(r.get("read_at")),
-                       r.get("score",0),r.get("provider",""),r.get("tokens",0),r.get("passage",0),r.get("next",0)])
+                       r.get("score",0),r.get("provider",""),r.get("tokens",0),r.get("passage",0),r.get("next",0),r.get("selected",0),
+                       r.get("resolved",""),round(r["end"]-r["decision_at"],2) if r.get("decision_at") else 0])
     elapsed = previous-starts
     result = dict(attempts=len(rows),loaded=sum("read_at" in r for r in rows),
                   with_keyword_overlap=sum(bool(r.get("score")) for r in rows),linked=followed,
                   hosts=len({urlsplit(r["url"]).netloc for r in rows if r.get("read_at")}),
                   calls=sum(bool(r.get("provider")) for r in rows),valid_passage_choices=sum(bool(r.get("passage")) for r in rows),
+                  saved_passages=sum(bool(r.get("passage_text")) for r in rows),
+                  model_selections_used=sum(bool(r.get("passage")) and r.get("selected")==r["passage"] for r in rows),
                   link_preferences=sum(bool(r.get("next")) for r in rows),parent_choice_matches=selected,
                   tokens=sum(r.get("tokens",0) for r in rows),elapsed=round(elapsed,2),
                   active=round(active,2),reading=round(reading,2),model_step=round(thinking,2),max_gap=round(gap,2))
@@ -66,10 +69,10 @@ def audit(folder,final=False):
         assert result["hosts"]>=2 and result["calls"]>=10
         citations = re.findall(r"\]\((https://[^)]+)\)",terminal["reply"])
         assert citations and all(url in used and used[url].get("score") for url in citations)
-        result.update(citations=len(citations),duration=round(terminal["elapsed"],2))
+        result.update(citations=len(citations),report_urls=citations,duration=round(terminal["elapsed"],2))
         with (folder/"pages.csv").open("w",encoding="utf8",newline="") as f:
             w = csv.writer(f)
-            w.writerow("step start_s end_s url discovered_on loaded keyword_overlap provider tokens passage_choice link_choice".split())
+            w.writerow("step start_s end_s url discovered_on loaded keyword_overlap provider tokens passage_choice link_choice saved_choice resolved_url model_seconds".split())
             w.writerows(output)
         (folder/"audit.json").write_text(json.dumps(result,indent=2))
         print("PASS distinct pages, parent links, three timing checks, local provider and report URLs")

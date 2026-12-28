@@ -3,6 +3,7 @@ import asyncio
 from contextlib import closing
 import json
 from pathlib import Path
+import sys
 import time
 import httpx
 
@@ -20,11 +21,13 @@ async def exercise(app,folder):
             res = await client.post("/api/chat",json={"session_id":sid,"messages":[{"role":"user","content":text}]})
             res.raise_for_status()
             return [json.loads(s[6:]) for s in res.text.splitlines() if s.startswith("data: ")]
-        events = await send(GOAL)
+        blind = "--discover" in sys.argv
+        goal = "Research Python packaging and virtual environments for 3 minutes" if blind else GOAL
+        events = await send(goal)
         mid = next(e["id"] for e in events if e["type"]=="chat_work")
         start = time.monotonic()
         count = 0
-        while time.monotonic()-start < 4000:
+        while time.monotonic()-start < (420 if blind else 4000):
             with closing(M._conn()) as db:
                 rec = db.execute("SELECT w.samples,m.started_at,m.state,m.finished_at,m.failure_reason FROM web_watches w JOIN missions m ON m.id=w.mission WHERE w.mission=?", (mid,)).fetchone()
                 rows = json.loads(rec["samples"])
@@ -41,10 +44,17 @@ async def exercise(app,folder):
                 raise RuntimeError("Operator stop")
             await asyncio.sleep(1)
         status = (await client.get(f"/api/sessions/{sid}/work/{mid}")).json()
-        result = dict(goal=GOAL,elapsed=rec["finished_at"]-rec["started_at"],count=count,
+        result = dict(goal=goal,elapsed=rec["finished_at"]-rec["started_at"],count=count,
                       state=rec["state"],failure=rec["failure_reason"],reply=status["content"])
         (path/"result.json").write_text(json.dumps(result,indent=2),encoding="utf8")
         print("Terminal",rec["state"],count,result["elapsed"],rec["failure_reason"],flush=True)
+        if blind:
+            assert rec["state"] == "done" and rows and rows[0].get("seeds")
+            hosts = {httpx.URL(row["url"]).host for row in rows if row.get("read_at")}
+            assert len(hosts) >= 2, hosts
+            assert "Research sources" in str(await send("show research sources"))
+            print("PASS no supplied sites, multiple live domains read",len(hosts),flush=True)
+            return
         assert rec["state"] == "done" and result["elapsed"]>=3600 and count>3
         assert "Research sources" in str(await send("show research sources"))
         print("PASS one prompt through normal chat, one hour, persisted evidence",flush=True)

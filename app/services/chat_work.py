@@ -295,6 +295,10 @@ async def followup(sid, turn, text, *, events=None):
         if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?research sources(?: (\d{1,3}))?[.?! ]*",text,re.I):
             from app.services import web_research
             return web_research.history(db,sid,text)
+        if len(text)<350:
+            from app.services import web_research
+            if answer := web_research.followup(db,sid,text):
+                return answer
         if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?(?:page checks|watch history|monitoring history|web checks)[.?! ]*", text, re.I):
             from app.services import web_watch
             return web_watch.history(db, sid)

@@ -27,7 +27,28 @@ async def run():
                 a+"login",a+"code.exe",a+"?tracking",a+"#header", "http://one.example/docs/",
                 "https://one.example.net/docs/","https://one.example:444/docs/","https://127.0.0.1/"):
         assert not R.allowed(spec,url), url
+    assert R.parse("Please spend the next hour researching glass recycling with sources")["research"]=="glass recycling"
+    assert R.parse("Look into glass recycling for ten minutes and summarize the findings")["duration"]==600
     print("PASS duration, intent, origin, path and action boundaries")
+    from app.services import search_providers
+    hits = [{"url":"https://example.org","title":"Recycling news"},
+            {"url":b+"glass-recycling","title":"Glass recycling"},
+            {"url":a,"title":"Glass recycling"},
+            {"url":a+"logout","title":"Glass recycling news"}]
+    with patch.object(search_providers,"search_for_chat", AsyncMock(return_value={"results":hits})):
+        assert await R.discover("glass recycling")==[b+"glass-recycling",a]
+    landing = dict(url=a+"en/",title="Glass",paragraphs=["Glass recycling"],links=[])
+    with patch.object(W,"observe",AsyncMock(return_value=landing)), patch.object(R,"choose",AsyncMock(return_value={})):
+        first = await R.read(spec,[],(1,a,"",""))
+        assert first["resolved"]==a+"en/" and first["score"]==2
+        fallback = R.report(spec,[first],"Done")
+        assert a+"en/" in fallback and "keyword ranking selected 1" in fallback
+        assert R.visited([first])=={a.rstrip("/"),a+"en"}
+        for wrong in (b,a+"../other",a+"login",a+"en/?q=x"):
+            landing["url"]=wrong
+            stopped = await R.read(spec,[],(1,a,"",""))
+            assert stopped.get("error")=="Unexpected redirect", stopped
+    print("PASS ranked discovery and bounded redirects, no cross-root substitution")
     with patch.object(llm.llm_service,"chat_completion",AsyncMock(return_value={
             "content":'{"passage":false,"next":"https://unrelated.example/"}'})):
         selection = await R.choose("glass",["a"],[("b","b")])
@@ -67,6 +88,20 @@ async def run():
         mid,t = m["id"],m["started_at"]
         await asyncio.gather(W.tick(m,lambda:t),W.tick(m,lambda:t))
         assert observed==[a]
+        other = storage.create_session()["id"]
+        assert not await chat_work.followup(other,"unused","Focus on methods")
+        assert "current sources" in await chat_work.followup(sid,"unused","Focus on https://outside.example/")
+        assert "prioritize" in await chat_work.followup(sid,"unused","Focus on methods")
+        updated = M.get_mission(mid)
+        assert updated["started_at"]==t
+        priority = updated["plan"]["web_watch"]
+        assert priority["focus"] == "methods"
+        assert R.frontier(priority,saved(mid)+[{"url":b}])[0][1] == a+"methods"
+        assert a in await chat_work.followup(sid,"unused","What did you find about recycling?")
+        assert "No saved passage" in await chat_work.followup(sid,"unused","Which sources mention robots?")
+        assert "original" in await chat_work.followup(sid,"unused","Reset research focus")
+        assert "focus" not in M.get_mission(mid)["plan"]["web_watch"]
+        print("PASS priorities persisted within chat, no extension or new host, saved passage lookup")
         await chat_work.followup(sid,"unused","pause")
         assert mid not in M._missions_needing_drive()
         assert not await W.tick(m,lambda:t+30)

@@ -24,6 +24,8 @@ def parse(text):
     raw = " ".join(text.split())
     raw = re.sub(r"^(?:(?:please|can you|could you|go ahead and) )+", "", raw,flags=re.I)
     raw = re.sub(r"\b(?:the next|next) (hour|minute)\b",r"one \1",raw,flags=re.I)
+    raw = re.sub(r"[, ]+(?:and )?(?:then )?(?:summari[sz]e (?:what you find|the findings)|"
+                 r"(?:show|give) me (?:the )?sources|with (?:citations|sources))[.?!]*$","",raw,flags=re.I)
     duration = r"(?:the next )?" + W._DURATION
     verb = r"(?:research(?:ing)?|investigat(?:e|ing)|look(?:ing)? into|explor(?:e|ing))"
     before = re.fullmatch(r"(?:spend |for )"+duration+r"[, ]+"+verb+r" (.+)",raw,re.I)
@@ -36,7 +38,15 @@ def parse(text):
         return
     urls = list(dict.fromkeys(m[0].rstrip(".,!?") for m in W._URL.finditer(body)))
     topic = W._URL.sub(" ",body)
-    topic = re.sub(r"[, ]+(?:starting (?:at|from|with)|using|from|on|across|at|via|and|[, ])+$","",topic,flags=re.I)
+    topic = " ".join(topic.split()).rstrip(" ,")
+    if len(topic)>600:
+        return
+    while True:
+        trimmed = re.sub(r" (?:starting (?:at|from|with)|using|from|on|across|at|via|and)$",
+                         "",topic,flags=re.I).rstrip(" ,")
+        if trimmed == topic:
+            break
+        topic = trimmed
     topic = " ".join(topic.strip(".,!? :").split())
     if (len(urls)>5 or not all(safe(u) for u in urls) or not 6<=len(topic)<=300
         or re.search(r"https?:|@|[\\<>]|(?:^| )[\w-]+\.[a-z]{2,}\b|\b(?:watch|monitor|every|"
@@ -93,7 +103,7 @@ async def inspect(sb,url):
         raise ValueError("Page unavailable or requires verification")
     for _ in range(10):
         data = (await sb.evaluate_js(_READ)).get("result") or {}
-        if key(data.get("url","")) != key(url):
+        if not allowed({"urls":[url]}, data.get("url","")):
             raise ValueError("Unexpected redirect")
         if data.get("paragraphs") and data.get("title"):
             if re.search(r"not found|access denied|just a moment|verify you are human|^404",data["title"],re.I):
@@ -106,24 +116,41 @@ async def inspect(sb,url):
 async def discover(topic):
     from app.services import search_providers,web_reader
     result = await search_providers.search_for_chat(topic,count=8) or await web_reader.search(topic,max_results=8)
-    urls = []
+    words = terms(topic)
+    ranked = {}
     for hit in result.get("results",[]):
         url = hit.get("url") or ""
-        if safe(url) and url not in urls:
-            urls.append(url)
-    return urls[:5]
+        if not safe(url):
+            continue
+        # A search engine may give a matching article title but only the
+        # publisher home page. Prefer direct paths and topical domains.
+        parsed = urlsplit(url)
+        address = terms(parsed.netloc+" "+parsed.path)
+        title = terms(str(hit.get("title","")))
+        snippet = terms(str(hit.get("snippet","")))
+        points = 4*len(words & address) + 2*len(words & title) + len(words & snippet)
+        if points and (parsed.path.strip("/") or words & address or len(words & title)>=2):
+            ranked.setdefault(key(url),(points,url))
+    best = sorted(ranked.values(),key=lambda item:-item[0])
+    return [url for _,url in best[:5]]
+
+
+def visited(rows):
+    return {key(r[field]) for r in rows for field in ("url","resolved") if r.get(field)}
 
 
 def frontier(spec, rows):
-    seen = {key(r["url"]) for r in rows}
+    seen = visited(rows)
     hosts = Counter(urlsplit(r["url"]).netloc for r in rows)
     words = terms(spec["research"])
+    focus = terms(spec.get("focus",""))
     pool = {}
     def offer(url,label,parent,bonus):
         k = key(url)
         if k in seen or not allowed(spec,url):
             return
-        score = len(words & terms(label+" "+urlsplit(url).path))*4 + bonus
+        tokens = terms(label+" "+urlsplit(url).path)
+        score = len(words & tokens)*4 + len(focus & tokens)*12 + bonus
         if k not in pool or score>pool[k][0]:
             pool[k] = (score,url,label,parent)
     for url in spec["urls"]:
@@ -160,12 +187,21 @@ async def read(spec, rows, candidate):
     row = {"url":url,"parent":parent,"at":time.time()}
     try:
         data = await asyncio.wait_for(W.observe(url,research=True),40)
+        landed = data.get("url",url)
+        if key(landed) != key(url):
+            if not allowed({"urls":[url]},landed) or not allowed(spec,landed):
+                raise ValueError("Unexpected redirect")
+            row["resolved"] = landed
+            if key(landed) in visited(rows):
+                raise ValueError("Redirect to an earlier page")
         row["read_at"] = time.time()
         row["title"] = data["title"]
         words = terms(spec["research"])
+        focus = terms(spec.get("focus",""))
         def score(text):
-            return len(words & terms(text))
-        seen = {key(r["url"]) for r in rows}|{key(url)}
+            tokens = terms(text)
+            return len(words & tokens) + 3*len(focus & tokens)
+        seen = visited(rows)|{key(url),key(landed)}
         links = []
         for link,label in data["links"]:
             if label and key(link) not in seen and allowed(spec,link):
@@ -182,12 +218,15 @@ async def read(spec, rows, candidate):
         options = paragraphs[:4]
         row["decision_at"] = time.time()
         try:
-            decision = await asyncio.wait_for(choose(spec["research"],options,links[:6]),90)
+            topic = spec["research"]
+            if focus:
+                topic += ". Prioritize " + spec["focus"]
+            decision = await asyncio.wait_for(choose(topic,options,links[:6]),90)
             row.update(decision)
         except Exception:
             row["fallback"] = True
         selected = row.get("passage") or 1
-        if score(options[selected-1]) < score(options[0]) - 1:
+        if score(options[0]) and score(options[selected-1]) < max(1,score(options[0])-1):
             selected = 1
         row["selected"] = selected
         row["passage_text"] = options[selected-1]
@@ -202,26 +241,34 @@ def report(spec, rows, reason):
     host = lambda r:urlsplit(r["url"]).netloc
     plain = W._plain
     heading = (f"Read {sum('read_at' in r for r in rows)} of {len(rows)} pages. "
-               f"Found relevant passages on {len(useful)} pages across {len(set(map(host,useful)))} sites.")
+               f"Found keyword matches on {len(useful)} pages across {len(set(map(host,useful)))} sites.")
     if reason:
         heading += " " + reason
+    passages = [r for r in rows if r.get("passage_text")]
+    selected = sum(bool(r.get("passage")) and r["passage"] == r.get("selected") for r in passages)
+    if passages:
+        heading += (f" Of {len(passages)} saved passages, the model selected {selected} "
+                    f"and keyword ranking selected {len(passages)-selected}.")
+    if spec.get("focus"):
+        heading += " Current focus is “" + plain(spec["focus"]) + "”."
     lines = [heading]
+    focus = terms(spec.get("focus",""))
     covered, shown = set(), Counter()
     for _ in range(8 if reason else 3):
         if not useful:
             break
         def rank(r):
             new = (terms(r["passage_text"]) & terms(spec["research"])) - covered
-            return (not shown[host(r)],len(new),r["score"],-shown[host(r)])
+            return (len(focus & terms(r["passage_text"])),not shown[host(r)],len(new),r["score"],-shown[host(r)])
         row = max(useful,key=rank)
         useful.remove(row)
         covered.update(terms(row["passage_text"]))
         shown[host(row)] += 1
         label = plain(row["title"].strip()[:98])
         excerpt = row["passage_text"]
-        lines.append(f"- [{label}]({row['url']})  \n  “{plain(excerpt)}{'…' if len(excerpt)==300 else ''}”")
+        lines.append(f"- [{label}]({row.get('resolved',row['url'])})  \n  “{plain(excerpt)}{'…' if len(excerpt)==300 else ''}”")
     if rows:
-        lines.append("Ask “show research sources” for the reading history.")
+        lines.append("Ask “show research sources” for the reading history or “what did you find about …?” to check saved passages.")
     return "\n\n".join(lines)
 
 
@@ -254,15 +301,28 @@ async def step(mission,rows,now):
     return bool(reason), report(spec,rows,reason), sum(bool(r.get("score")) for r in rows)
 
 
-def history(db,sid,text):
+def history(db,sid,text,query=None):
     saved = db.execute("""SELECT w.samples FROM web_watches w
         JOIN chat_work c ON c.mission=w.mission JOIN missions m ON m.id=w.mission
         JOIN messages a ON a.id=c.reply AND a.session_id=c.session
         WHERE c.session=? AND json_extract(m.plan_json,'$.web_watch.research') IS NOT NULL
         ORDER BY a.rowid DESC LIMIT 1""",(sid,)).fetchone()
     if not saved:
+        if query:
+            return None
         return "No research run found in this conversation."
     rows = json.loads(saved[0])
+    if query:
+        words = terms(query)
+        matches = [(len(words & terms(row.get("passage_text",""))),n,row)
+                   for n,row in enumerate(rows,1)]
+        lines = []
+        for score,n,row in sorted(matches,key=lambda m:-m[0])[:6]:
+            if not score:
+                break
+            label = W._plain(row["title"])
+            lines.append(f"- [{n}. {label}]({row.get('resolved',row['url'])})  \n  “{W._plain(row['passage_text'])}”")
+        return "\n\n".join(lines) or "No saved passage matches that topic."
     match = re.search(r"\d+",text)
     page = int(match[0]) if match else 1
     pages = max(1,(len(rows)+14)//15)
@@ -272,8 +332,43 @@ def history(db,sid,text):
     lines = [f"Research sources · page {page} of {pages}"]
     for n,row in enumerate(rows[start:start+15],start+1):
         title = W._plain(row.get("title") or urlsplit(row["url"]).netloc)
-        status = "Relevant passage" if row.get("score") else ("No match" if row.get("read_at") else "Unreadable")
-        lines.append(f"{n}. [{title}]({row['url']}) · {status}")
+        status = "Keyword match" if row.get("score") else ("No match" if row.get("read_at") else "Unreadable")
+        lines.append(f"{n}. [{title}]({row.get('resolved',row['url'])}) · {status}")
     if page<pages:
         lines.append(f"Say “show research sources {page+1}” for more.")
     return "\n\n".join(lines)
+
+
+def followup(db,sid,text):
+    lookup = re.fullmatch(r"(?:what did you find (?:out )?about|which (?:research )?sources mention) (.{2,180})[.?]?",text,re.I)
+    if lookup:
+        return history(db,sid,text,lookup[1])
+    steer = re.fullmatch(r"(?:please )?(?:focus on|prioriti[sz]e) (.{2,160})",text,re.I)
+    if not steer and not re.fullmatch(r"reset research focus[.!]?",text,re.I):
+        return
+    rows = db.execute("""SELECT m.id,m.plan_json FROM missions m JOIN chat_work c ON m.id=c.mission
+        WHERE c.session=? AND m.state='running' AND c.finished=0
+        AND json_extract(m.plan_json,'$.web_watch.research') IS NOT NULL LIMIT 2""",(sid,)).fetchall()
+    if len(rows)!=1:
+        return
+    target = steer[1].rstrip(" .!?") if steer else ""
+    if steer and (not terms(target) or re.search(r"[./\\:@]|\b(?:send|submit|login|password|click|"
+                                                r"email|buy|apply|upload|download|post|delete|secret)\b",target,re.I)):
+        return "Give me a topic to prioritize within the current sources."
+    mid,old = rows[0]
+    plan = json.loads(old)
+    spec = plan["web_watch"]
+    if target:
+        spec["focus"] = target
+    else:
+        spec.pop("focus",None)
+    with db:
+        changed = db.execute("""UPDATE missions SET plan_json=?,updated_at=?
+            WHERE id=? AND state='running' AND plan_json=? AND EXISTS
+            (SELECT 1 FROM chat_work c WHERE c.session=? AND c.mission=missions.id AND c.finished=0)""",
+            (json.dumps(plan),time.time(),mid,old,sid)).rowcount
+    if not changed:
+        return "The run changed before I could update its focus. Ask for progress."
+    if target:
+        return "I’ll prioritize “" + W._plain(target) + "” from the next page. The sources and deadline stay the same."
+    return "I’ll use the original topic again from the next page."
