@@ -1,5 +1,19 @@
 # Evidence across long tasks
 
+## Background work in desktop chat
+
+In the default text chat, try “Collect the reports, then extract the totals and verify them.” XOD recognizes common action sequences and explicit background requests. The original reply tracks progress. Ask “Any progress?” or “Stop that” in the same conversation. Reply “Answer: …” to a pending question. Stopping requests cancellation and cannot undo effects that already ran. The XOD service needs to be running for work to advance. It resumes eligible queued work on startup.
+
+In a selected project folder, try “Compare north.md and south.md. Which store has the longer return window?” with two plain text records. Two to six named files in the folder can run as parallel reads. Simple rankings of comparable facts use exact decimal arithmetic. For summaries, complete short records share one model call. Check the cited files for substantive conclusions. Passing a task check does not certify every model statement.
+
+Routing uses wording in the current turn. Requests that need earlier context, sensitive actions, attachments, voice, specialist personas and explicit per-turn cloud overrides can stay in interactive chat. Existing approval requirements still apply.
+
+### Preview checks
+
+The isolated chat test uses temporary files and SQLite. Run python tests/smoke/run_job_context.py --context --chat-work and node tests/runtime/test_chat_work.js with development dependencies installed. The restart scenario scripts the model and replaces the runner between steps. The live summary check used synthetic return policies with Underkeel on CPU and Fireworks separately. Both matched Harbor to 28 days and Linden to 14 days. This is a small fixture. It does not measure general completion rates or signed-in website reliability.
+
+## Context management
+
 For text research turns, XOD budgets the model's follow-up decision and final answer separately. With a known context length it reserves output tokens and a safety margin. The token count is an estimate based on UTF-8 bytes. Individual model tokenizers and chat templates can differ.
 
 When an answer would overflow, XOD keeps the current task, system instructions, supplied thread reference, failed checks and excerpts of file and browser reads. A source gets an opening and passages ranked by words in the request. Recent conversation pairs fit in remaining space. Exact constraints that exceed the available space cause an error. Image and attached document prompts keep their existing handling.

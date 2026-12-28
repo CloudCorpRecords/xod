@@ -3087,6 +3087,27 @@ function initThoughtReviewer(parentEl, id, rawReasoning, messageObj) {
   }
 }
 
+// A background run owns one assistant message. Refresh it without reloading
+// the thread or moving the cursor while the person writes their next turn.
+function watchChatWork(sid, id, wrapper, apply) {
+  let delay = 1200;
+  async function tick() {
+    if (currentSessionId !== sid || !wrapper.isConnected) return;
+    try {
+      const r = await fetch("/api/sessions/" + encodeURIComponent(sid) + "/work/" + encodeURIComponent(id));
+      if (r.status === 404) return;
+      if (!r.ok) throw new Error("progress unavailable");
+      const work = await r.json();
+      if (currentSessionId !== sid || !wrapper.isConnected || work.id !== id) return;
+      apply(work.content);
+      if (work.finished) return;
+      delay = work.state === "paused" ? 5000 : 2000;
+    } catch (_) { delay = Math.min(15000, delay * 2); }
+    setTimeout(tick, delay);
+  }
+  setTimeout(tick, delay);
+}
+
 function renderStoredAssistantMessage(m) {
   const container = chatRenderSink || document.getElementById("chatMessages");
   const wrapper = document.createElement("div");
@@ -3207,6 +3228,16 @@ function renderStoredAssistantMessage(m) {
     </div>
   `;
 
+  const pendingWork = (m.tool_events || []).find(t => t.type === "chat_work");
+  if (pendingWork) {
+    const history = conversationHistory[currentSessionMessages.indexOf(m)];
+    watchChatWork(currentSessionId, pendingWork.id, wrapper, text => {
+      if (text === m.content) return;
+      m.content = text;
+      if (history) history.content = text;
+      wrapper.querySelector(".prose-custom").innerHTML = marked.parse(text);
+    });
+  }
   const swarmTraceBtn = wrapper.querySelector(".btn-open-swarm-trace");
   if (swarmTraceBtn) {
     swarmTraceBtn.addEventListener("click", () => {
@@ -3644,7 +3675,15 @@ async function handleChatSubmit(e) {
     finishStreamStats(assistantBubble);
     // Record assistant's final content to conversation history
     if (assistantBubble.fullContent) {
-      conversationHistory.push({ role: "assistant", content: assistantBubble.fullContent });
+      const reply = { role: "assistant", content: assistantBubble.fullContent };
+      conversationHistory.push(reply);
+      if (assistantBubble.chatWorkId) {
+        watchChatWork(currentSessionId, assistantBubble.chatWorkId, assistantBubble.wrapper, text => {
+          if (reply.content === text) return;
+          reply.content = text;
+          assistantBubble.setContent(text);
+        });
+      }
     }
     lucide.createIcons();
   }
@@ -5331,7 +5370,9 @@ function handleResearchEvent(event, assistantBubble) {
     assistantBubble.eventsLog.push(event);
   }
 
-  if (event.type === "session_info") {
+  if (event.type === "chat_work") {
+    assistantBubble.chatWorkId = event.id;
+  } else if (event.type === "session_info") {
     currentSessionId = event.session_id;
     sidebarOnNewSession(event.session_id).finally(loadSessions);
   } else if (event.type === "swarm_plan") {

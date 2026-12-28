@@ -1697,6 +1697,9 @@ def _conn() -> sqlite3.Connection:
     # added for projects, so proving-run missions can be filtered out of
     # the Work feed into the Playground. Display-only; nothing is deleted.
     mcols = [r[1] for r in c.execute("PRAGMA table_info(missions)").fetchall()]
+    c.execute("""CREATE TABLE IF NOT EXISTS chat_work (
+        turn TEXT PRIMARY KEY, session TEXT NOT NULL, mission TEXT UNIQUE NOT NULL,
+        reply TEXT UNIQUE NOT NULL, files TEXT NOT NULL, finished INTEGER DEFAULT 0)""")
     if "workspace_json" not in mcols:
         c.execute("ALTER TABLE missions ADD COLUMN workspace_json TEXT")
     if "origin" not in mcols:
@@ -1770,6 +1773,8 @@ def _save_mission(mission_id: str, *, _if_planning: bool = False, **fields: Any)
     cols = ", ".join(f"{k} = ?" for k in fields)
     c = _conn()
     guard = " AND plan_json IS NULL AND state = 'planning'" if _if_planning else ""
+    if "state" in fields:
+        guard += " AND COALESCE(failure_reason, '') != 'Stopped from chat.'"
     changed = c.execute(f"UPDATE missions SET {cols} WHERE id = ?{guard}",
                         (*fields.values(), mission_id)).rowcount
     c.commit()
@@ -2222,7 +2227,7 @@ async def _default_ask(prompt: str) -> str:
     return reply.get("content", "") or ""
 
 
-async def decompose(goal: str, ask: Callable[[str], Any]) -> Dict[str, Any]:
+async def decompose(goal: str, ask: Callable[[str], Any], *, chat_scope=None) -> Dict[str, Any]:
     """Retry once with validation feedback. Never execute a salvaged prefix."""
     from app.services.llm import parse_llm_json
     from app.services.job_context import recall_introduction
@@ -2245,6 +2250,13 @@ async def decompose(goal: str, ask: Callable[[str], Any]) -> Dict[str, Any]:
             feedback = ("\n\nYour previous answer was rejected for these reasons:\n- "
                         + "\n- ".join(problems)[:600]
                         + "\nAnswer again with JSON only, fixing every one of them.")
+        if chat_scope:
+            folder = chat_scope[0]
+            feedback += ("\nThis is a background chat request. Keep every requested deliverable. "
+                         "Check outcomes with task tools. Do not declare run or delete effects. "
+                         "Return text in chat unless the request requires a file change.")
+            if folder:
+                feedback += "\nSelected project folder for all paths: " + json.dumps(folder)
         prompt = PLAN_PROMPT.format(goal=goal) + feedback
         if chat_only:
             prompt = _CHAT_PLAN.format(goal=goal) + feedback
@@ -2262,6 +2274,11 @@ async def decompose(goal: str, ask: Callable[[str], Any]) -> Dict[str, Any]:
             continue
         plan, problems = validate_plan(raw)
         if plan is not None:
+            if chat_scope:
+                from app.services.chat_work import validate_scope
+                problems = validate_scope(plan, goal, chat_scope[0])
+                if problems:
+                    continue
             if chat_only:
                 from app.services.job_context import introduction_source
                 plan["chat_only"] = True
@@ -3413,7 +3430,8 @@ class MissionRunner:
             from app.services import activity
             _origin = activity.origin.set(f"mission:{mission['id']}")
             try:
-                plan = await decompose(mission["goal"], self._ask)
+                from app.services import chat_work
+                plan = await chat_work.plan_for(fresh, self._ask)
             finally:
                 activity.origin.reset(_origin)
         except PlanRejected as e:
@@ -3469,7 +3487,10 @@ class MissionRunner:
         if mission["state"] == "paused":
             _save_mission(mission_id, state="running")
         while True:
-            subs = list_subtasks(mission_id)
+            active = get_mission(mission_id)
+            if not active or active["state"] != "running":
+                return
+            subs = active["subtasks"]
             current = next((s for s in subs if s["status"] not in ("done", "failed", "skipped", "blocked")), None)
             if current is None:
                 self._finish(mission_id)
@@ -4373,7 +4394,7 @@ runner = MissionRunner()
 
 
 def create_mission(goal: str, continue_on_failure: bool = False, origin: str = "user",
-                   active_workspace_path: Optional[str] = None) -> Dict[str, Any]:
+                   active_workspace_path: Optional[str] = None, *, _link=None) -> Dict[str, Any]:
     from app.services import task_workspace
     binding = task_workspace.capture(active_workspace_path)
     goal = (goal or "").strip()
@@ -4382,10 +4403,14 @@ def create_mission(goal: str, continue_on_failure: bool = False, origin: str = "
     mid = f"mission-{uuid.uuid4().hex[:10]}"
     now = time.time()
     c = _conn()
-    c.execute("INSERT INTO missions (id, goal, state, continue_on_failure, created_at, updated_at, origin, workspace_json) "
-              "VALUES (?,?,?,?,?,?,?,?)", (mid, goal, "planning", 1 if continue_on_failure else 0, now, now, origin or "user", binding))
-    c.commit()
-    c.close()
+    try:
+        with c:
+            c.execute("INSERT INTO missions (id, goal, state, continue_on_failure, created_at, updated_at, origin, workspace_json) "
+                      "VALUES (?,?,?,?,?,?,?,?)", (mid, goal, "planning", 1 if continue_on_failure else 0, now, now, origin or "user", binding))
+            if _link:
+                _link(c, mid)
+    finally:
+        c.close()
     from app.services import event_log
     event_log.emit("mission.created", actor="missions", ids={"mission_id": mid},
                    payload={"goal": goal[:300], "continue_on_failure": bool(continue_on_failure)})
@@ -4426,6 +4451,11 @@ def _spawn(mission_id: str) -> None:
             logger.exception(f"Mission {mission_id}: driver error")
         finally:
             _driving.discard(mission_id)
+            try:
+                from app.services import chat_work
+                await asyncio.to_thread(chat_work.sync, mission_id)
+            except Exception:
+                logger.exception("Chat progress sync failed")
 
     loop.create_task(_go())
 
@@ -4439,6 +4469,8 @@ async def _driver() -> None:
         try:
             for mid in _missions_needing_drive():
                 _spawn(mid)
+            from app.services import chat_work
+            await asyncio.to_thread(chat_work.recover)
         except Exception:
             logger.exception("Mission driver scan failed")
         await asyncio.sleep(2)

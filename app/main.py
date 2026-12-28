@@ -2757,6 +2757,15 @@ async def _counted(gen):
         self_edit.active_streams -= 1
 
 
+@app.get("/api/sessions/{session_id}/work/{work_id}")
+async def chat_work_progress(session_id: str, work_id: str):
+    from app.services import chat_work
+    progress = await asyncio.to_thread(chat_work.sync, work_id, session_id)
+    if not progress:
+        raise HTTPException(status_code=404, detail="Work not found in this conversation")
+    return progress
+
+
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest):
     """Streaming chat endpoint using Server-Sent Events (SSE) with persistent DB storage."""
@@ -2806,6 +2815,27 @@ async def chat_endpoint(request: ChatRequest):
                        {"type": "content", "content": response}, {"type": "done"}):
                 yield f"data: {json.dumps(ev)}\n\n"
             return
+        if (chat_turn_id and isinstance(last_msg, str) and not request.attached_document
+                and not request.voice and not request.route and not request.source
+                and request.persona in (None, "", "ultimate_researcher")):
+            from app.services import chat_work
+            follow = await chat_work.followup(session_id, chat_turn_id, last_msg.strip()) if not is_new_session else None
+            route_work = None if follow else chat_work.classify(last_msg, request.active_workspace_path)
+            if follow or route_work:
+                mid = None
+                if not follow:
+                    try:
+                        mid = chat_work.start(session_id, chat_turn_id, last_msg, request.active_workspace_path, route_work)
+                    except ValueError as exc:
+                        follow = str(exc)
+                if follow:
+                    add_message(session_id, "assistant", follow)
+                yield f"data: {json.dumps({'type': 'session_info', 'session_id': session_id, 'is_new': is_new_session})}\n\n"
+                yield f"data: {json.dumps({'type': 'content', 'content': follow or chat_work.START})}\n\n"
+                if mid:
+                    yield f"data: {json.dumps(chat_work.event(mid))}\n\n"
+                yield 'data: {"type":"done"}\n\n'
+                return
         cloud_ep = llm_routing.cloud_endpoint() if request.route == "cloud" else None
         if request.route == "cloud" and not cloud_ep:
             yield f"data: {json.dumps({'type': 'error', 'content': 'No cloud model is set up. Add an API key in Settings first.'})}\n\n"

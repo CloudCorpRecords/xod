@@ -112,7 +112,10 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--mission-plan" in sys.argv:
+            if "--chat-work" in sys.argv:
+                from chat_work import exercise as run_chat_work
+                await run_chat_work(main.app, "underkeel" if LOCAL else "fireworks" if CLOUD else None)
+            elif "--mission-plan" in sys.argv:
                 from mission_plan import exercise as mission_plan
                 await mission_plan("underkeel" if LOCAL else "fireworks" if CLOUD else None)
             elif "--web-chat" in sys.argv:
