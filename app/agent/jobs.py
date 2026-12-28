@@ -124,6 +124,8 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
         r"(?:apply (?:to|for)|(?:prepare|draft) (?:my |some )?(?:job )?applications for) (?:some )?"
         r"([a-z][a-z0-9 +#-]{2,55} (?:jobs|roles|positions)(?: (?:in|near) [a-z -]{2,35}?)?)(?: for me)?"
         + _HISTORY_SUFFIX, q, re.I)
+    if targeted and re.match(r"^(?:(?:the )?(?:top|first) |all (?:the )?(?:fully )?remote (?:jobs|roles)$)",targeted[1],re.I):
+        targeted = None
     if launch or (targeted and not re.search(r"\b(?:not|never|except|without|or|and|don't)\b", q, re.I)):
         return {"mode": "applications", "target": targeted[1] if targeted else ""}
     reply = _role_reply(q)

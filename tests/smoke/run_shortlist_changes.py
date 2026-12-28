@@ -120,6 +120,7 @@ async def run():
                     apply.assert_not_called()
                 for request,expected in [
                     ("Apply to all except Baker",["Coral","Alpine"]),
+                    ("Apply to the first two jobs",["Coral","Baker"]),
                     ("Apply to the top 2 only if they require at most 4 years",["Coral","Baker"]),
                     ("Apply to 2 if it pays at least $125k",["Baker"]),
                     ("Go ahead and apply to the top two",["Coral","Baker"])]:
