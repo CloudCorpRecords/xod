@@ -2310,6 +2310,43 @@ class BrowserSandboxService:
             await self.restart_browser(clear_profile=False)
             return await self._navigate_internal(url, inspect_only=inspect_only)
 
+    async def _load_document(self, ws, url):
+        """Retry a failed connection once, only while the same error document is open."""
+        tab = self.active_tab_id
+        claim = self.claimed_tab_id
+        response = await self._send_cdp(ws, "Page.navigate", {"url": url})
+        retry = False
+        if (response.get("errorText") in {"net::ERR_CONNECTION_REFUSED", "net::ERR_NAME_NOT_RESOLVED",
+                                          "net::ERR_INTERNET_DISCONNECTED", "net::ERR_ADDRESS_UNREACHABLE"}
+                and url.startswith(("https://", "http://")) and response.get("loaderId")
+                and not response.get("isDownload") and not self._mission_steers):
+            await asyncio.sleep(1)
+            try:
+                tree = await self._send_cdp(ws, "Page.getFrameTree", timeout=3)
+                frame = tree["frameTree"]["frame"]
+            except (KeyError, RuntimeError, TimeoutError, TypeError, websockets.exceptions.ConnectionClosed):
+                frame = {}
+            same_tab = (tab and self.active_tab_id == tab and self.claimed_tab_id == claim
+                        and (not claim or tab == claim) and not self._mission_steers
+                        and response.get("frameId") and frame.get("id") == response["frameId"])
+            if same_tab and frame.get("url") == url and frame.get("loaderId") and not frame.get("unreachableUrl"):
+                # Chrome can reload a failed page itself while the connection returns.
+                return {"frameId": frame["id"], "loaderId": frame["loaderId"]}, True
+            if (same_tab and frame.get("url") == "chrome-error://chromewebdata/"
+                    and frame.get("unreachableUrl") == url and frame.get("loaderId") == response["loaderId"]):
+                retry = True
+                response = await self._send_cdp(ws, "Page.navigate", {"url": url})
+        return response, retry
+
+    def _navigation_failed(self, reason, retried):
+        # A failed navigation cannot carry the previous document's action targets.
+        self.current_url = ""
+        self.current_title = ""
+        self.indexed_elements = []
+        self.latest_screenshot_uri = None
+        return {"success": False, "error": f"Browser navigation failed ({reason}).",
+                "retried": retried}
+
     async def _navigate_internal(self, url: str, *, inspect_only: bool = False) -> Dict[str, Any]:
         async with self._lock:
             await self.ensure_browser_running()
@@ -2352,8 +2389,10 @@ class BrowserSandboxService:
                     except Exception:
                         pass
 
-                # Navigate
-                await self._send_cdp(ws, "Page.navigate", {"url": url})
+                navigation, retried = await self._load_document(ws, url)
+                if navigation.get("isDownload") or navigation.get("errorText"):
+                    reason = "download instead of a page" if navigation.get("isDownload") else navigation["errorText"]
+                    return self._navigation_failed(reason, retried)
 
                 # Let the page load and settle: done once it has loaded and its text stops changing (SPAs render
                 # late), up to 3 s. Was a fixed 2 s wait on every page.
@@ -2370,6 +2409,11 @@ class BrowserSandboxService:
                     if st.get("s") == "complete" and steady >= 2 and n > 0:
                         break
                     await asyncio.sleep(0.12)
+
+                document = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.documentURI"})
+                uri = document.get("result", {}).get("value") or ""
+                if not uri or uri.startswith("chrome-error:"):
+                    return self._navigation_failed("no readable document", retried)
 
                 if not inspect_only:
                     # Inject stealth & network snooping hooks into current DOM
@@ -2391,7 +2435,9 @@ class BrowserSandboxService:
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
 
                 self.current_title = title_res.get("result", {}).get("value") or "Untitled"
-                self.current_url = url_res.get("result", {}).get("value") or url
+                self.current_url = url_res.get("result", {}).get("value") or ""
+                if not self.current_url or self.current_url.startswith("chrome-error:"):
+                    return self._navigation_failed("lost document", retried)
 
                 # Fast perceptual grounding scan: headings, forms, top interactive elements
                 perception_script = """
@@ -2463,6 +2509,7 @@ class BrowserSandboxService:
 
                 action_record = {
                     "action": "navigate",
+                    "retried": retried,
                     "url": self.current_url,
                     "title": self.current_title,
                     "time": time.time(),
@@ -2474,6 +2521,7 @@ class BrowserSandboxService:
 
                 return {
                     "success": True,
+                    "retried": retried,
                     "url": self.current_url,
                     "title": self.current_title,
                     "screenshot_uri": self.latest_screenshot_uri,
