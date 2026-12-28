@@ -112,7 +112,16 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--live-navigation" in sys.argv:
+            if "--continuous-shortlist" in sys.argv:
+                assert LOCAL and not CLOUD
+                from continuous_shortlist import exercise as continuous
+                await continuous(sys.argv[sys.argv.index("--continuous-shortlist")+1])
+            elif "--sample-shortlist" in sys.argv:
+                assert CLOUD or LOCAL
+                from continuous_shortlist import exercise as compare
+                await compare(sys.argv[sys.argv.index("--sample-shortlist")+1],
+                              provider="fireworks" if CLOUD else "underkeel", sample=True)
+            elif "--live-navigation" in sys.argv:
                 from live_navigation import exercise as navigate
                 await navigate("underkeel" if LOCAL else "fireworks" if CLOUD else None)
             elif "--chat-work" in sys.argv:

@@ -259,6 +259,25 @@ class SlowText(FakeRun):
 
 
 async def part_b():
+    receipt = [{"action": "click", "target": "#confirm", "once": True,
+                "expect": {"text_contains": "alpha body"}}]
+    slow = SlowText(empty_reads=2)
+    delayed = await BR.run_browser_steps(slow, receipt, owner="unit")
+    check("late receipt with exactly one click",
+          delayed["status"] == "completed" and slow.calls.count(("click", "#confirm")) == 1
+          and delayed["steps"][0]["attempts"][-1]["strategy"] == "receipt-read", delayed)
+
+    class Drift(FakeRun):
+        async def click(self, target):
+            self.active_tab_id = "b"
+            self.text["b"] = "alpha body"
+            return await super().click(target)
+
+    drift = Drift()
+    wrong = await BR.run_browser_steps(drift, receipt, owner="unit")
+    check("different tab cannot confirm a one-shot click", wrong["status"] != "completed"
+          and drift.calls.count(("click", "#confirm")) == 1, wrong)
+
     sb = FakeRun()
     steps = [
         {"action": "navigate", "url": "http://t/alpha"},

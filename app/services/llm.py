@@ -1904,7 +1904,7 @@ class LLMService:
         _apply_tools_effort(payload, info)
 
         # Numeric action menus and normal chat must keep their own formats.
-        if json_object and info["provider"] == "fireworks" and not tools:
+        if json_object and info["provider"] in {"fireworks", "underkeel"} and not tools:
             payload["response_format"] = {"type": "json_object"}
 
         # Our HTTP client keeps both directions open until the reply. On

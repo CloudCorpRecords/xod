@@ -362,6 +362,14 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         return rec
     rec["url_before"] = before.get("url")
 
+    one_shot_click = step["action"] == "click" and (
+        step.get("once") or any(word in str(step.get("target", "")).lower()
+                                for word in ("submit", "send", "pay", "purchase", "place order", "delete", "save"))
+    )
+
+    def wrong_tab(state):
+        return one_shot_click and before.get("active_tab_id") != state.get("active_tab_id")
+
     async def attempt(strategy: str) -> (bool, str, Dict[str, Any]):
         try:
             state = await page_state(sb)
@@ -370,6 +378,8 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                                     "error": f"state read failed: {type(e).__name__}: {e}"})
             return False, f"state read failed: {type(e).__name__}: {e}", before
         try:
+            if wrong_tab(state):
+                raise StepFailed("Tab changed before one-shot action")
             result = await _do_action(sb, step, state, extracts, strategy)
         except StepFailed as e:
             rec["attempts"].append({"strategy": strategy, "error": str(e)})
@@ -381,6 +391,8 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
             rec["attempts"].append({"strategy": strategy, "result": str(result)[:300]})
             return False, f"action reported failure: {str(result)[:200]}", state
         ok, detail, after = await _verify(sb, step, before, result)
+        if wrong_tab(after):
+            ok, detail = False, "Cannot verify a one-shot click on a different tab"
         rec["attempts"].append({"strategy": strategy, "verified": ok, "detail": detail})
         return ok, detail, after
 
@@ -398,6 +410,8 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
             state_now = after
             ok2 = False
         else:
+            if wrong_tab(state_now):
+                break
             ok2, detail2 = await _recheck(sb, step, before, state_now)
         if ok2:
             rec["attempts"].append({"strategy": "settle-recheck", "verified": True, "detail": detail2})
@@ -407,10 +421,27 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         # uncertain submission must not be repeated just to obtain evidence.
         if (step.get("submit_index") is not None or step.get("press_enter")
                 or step["action"] in ("press_key", "upload", "dialog", "close_tab")
-                or (step["action"] == "click" and ("error" in rec["attempts"][0]
-                    or step.get("once") or any(w in str(step.get("target", "")).lower()
-                    for w in ("submit", "send", "pay", "purchase", "place order", "delete", "save"))))):
-            detail = "Could not verify delivery. Stopped before repeating the action. " + detail
+                or one_shot_click or (step["action"] == "click" and "error" in rec["attempts"][0])):
+            # An authentication redirect or a slow receipt can outlive the
+            # initial settle delay. Only observe the originally claimed tab.
+            if (one_shot_click and before.get("active_tab_id") and step.get("expect")
+                    and rec["attempts"][0].get("verified") is False):
+                try:
+                    async with asyncio.timeout(9):
+                        for delay in (0.5, 1, 1.5, 2, 2):
+                            await asyncio.sleep(delay)
+                            observed = await page_state(sb)
+                            if observed.get("active_tab_id") != before.get("active_tab_id"):
+                                break
+                            landed, why = await _recheck(sb, step, before, observed)
+                            if landed:
+                                rec["attempts"].append({"strategy": "receipt-read", "verified": True, "detail": why})
+                                ok, detail, after = True, "verified delayed receipt", observed
+                                break
+                except Exception as exc:
+                    rec["attempts"].append({"strategy": "receipt-read", "error": type(exc).__name__})
+            if not ok:
+                detail = "Could not verify delivery. Stopped before repeating the action. " + detail
             break
         # Rung 2: re-pin the claim if the active tab drifted, then retry once.
         claimed = getattr(sb, "claimed_tab_id", None)

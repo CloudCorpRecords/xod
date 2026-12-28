@@ -23,7 +23,36 @@ async def exercise(provider):
     assert provider, "Use --fireworks or --underkeel with this live suite."
     original = llm.llm_service.chat_completion
     passed = 0
-    for start, goal, target, expected in CASES:
+    cases = CASES
+    if "--cross-site" in sys.argv:
+        cases = [
+            ("https://www.python.org/doc/",
+             "Follow the link to the Python 3 documentation, then open the tutorial. What is the title of chapter 5?",
+             ("/tutorial/", "/tutorial/datastructures.html"), ("data structures",)),
+            ("https://www.python.org/",
+             "Go to the documentation site and open the library reference. Which module handles object serialization?",
+             ("/library/", "/library/pickle.html", "/library/persistence.html"), ("pickle",)),
+        ]
+    destinations = {}
+    if "--external-docs" in sys.argv:
+        cases = [
+            ("https://pypi.org/project/requests/",
+             "Find the official documentation from this package page. Open the Quickstart and tell me which method raises an exception for a bad HTTP response.",
+             "/user/quickstart/", ("raise_for_status",)),
+            ("https://pypi.org/project/httpx/",
+             "Follow this package's documentation to its QuickStart. How do I pass query parameters to a GET request? Give me the keyword argument.",
+             "/quickstart/", ("params",)),
+        ]
+        destinations = {"https://pypi.org/project/requests/": "requests.readthedocs.io",
+                        "https://pypi.org/project/httpx/": "www.python-httpx.org"}
+    if "--case" in sys.argv:
+        index = int(sys.argv[sys.argv.index("--case") + 1])
+        assert 1 <= index <= len(cases)
+        cases = [cases[index - 1]]
+    deadline = 720 if "--extended-local" in sys.argv and provider == "underkeel" else 190
+    for start, goal, target, expected in cases:
+        print("Testing", start, provider, "deadline", deadline, flush=True)
+        destination = destinations.get(start, "docs.python.org")
         decisions = []
         async def checked(**kw):
             result = await original(**kw)
@@ -42,7 +71,7 @@ async def exercise(provider):
                     print("proposed", verb, list(item.keys()), flush=True)
                     if verb in ("navigate", "open_tab"):
                         address = urlsplit(item.get("url") or item.get("target") or "")
-                        assert address.scheme == "https" and address.netloc == "docs.python.org"
+                        assert address.scheme == "https" and address.netloc in {destination, urlsplit(start).hostname}
                     elif verb == "type":
                         element = next((e for e in browser.indexed_elements if e.get("index") == item.get("index")), None)
                         assert bs._looks_like_search_box(element) and urlsplit(browser.current_url).hostname == "docs.python.org"
@@ -68,7 +97,7 @@ async def exercise(provider):
                         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
                                                     base_url="http://127.0.0.1") as client:
                             res = await asyncio.wait_for(client.post("/api/chat", json={
-                                "messages":[{"role":"user", "content":prompt}]}), 190)
+                                "messages":[{"role":"user", "content":prompt}]}), deadline)
                     events = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
                     sid = next(e["session_id"] for e in events if e["type"]=="session_info")
                     reply = storage.get_session_messages(sid)[-1]
@@ -81,14 +110,14 @@ async def exercise(provider):
                     finally:
                         resources.release(probe["claim_id"])
                 else:
-                    rec = await asyncio.wait_for(browser.run_browser_mission(goal,start_url=start,max_steps=7), 190)
+                    rec = await asyncio.wait_for(browser.run_browser_mission(goal,start_url=start,max_steps=7), deadline)
                 url = urlsplit(browser.current_url)
                 text = str(rec.get("final_answer") or "").lower()
-                print("Observed", rec["status"], decisions, url.path, text[:160], flush=True)
-                ok = (rec["status"] == "completed" and url.hostname=="docs.python.org"
-                      and url.path.endswith(target) and set(decisions).intersection({"click","navigate","open_tab","menu"}) and all(k in text for k in expected))
+                print("Observed", rec["status"], decisions, url.hostname, url.path, text[:160], flush=True)
+                ok = (rec["status"] == "completed" and url.hostname == destination
+                      and url.path.removesuffix("index.html").endswith(target) and set(decisions).intersection({"click","navigate","open_tab","menu"}) and all(k in text for k in expected))
                 passed += int(bool(ok))
             finally:
                 await asyncio.to_thread(browser.close)
-    print(f"Verified {passed}/{len(CASES)} tasks",flush=True)
-    assert passed == len(CASES)
+    print(f"Verified {passed}/{len(cases)} tasks",flush=True)
+    assert passed == len(cases)

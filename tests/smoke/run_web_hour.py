@@ -19,7 +19,8 @@ from app.services.browser_run import run_browser_steps
 from app.services.browser_sandbox import BrowserSandboxService
 
 sites = {"news.ycombinator.com": ".titleline > a:first-child", "lobste.rs": "a.u-url"}
-state = folder / "observations.json"
+cleanup_smoke = "--cleanup-smoke" in sys.argv[2:]
+state = folder / ("cleanup.json" if cleanup_smoke else "observations.json")
 
 
 def checkpoint(data):
@@ -44,14 +45,14 @@ async def sample(sb, host, selector):
 
 
 async def main():
-    data = json.loads(state.read_text(encoding="utf8")) if state.exists() else {"start":time.time(), "rows":[]}
+    data = json.loads(state.read_text(encoding="utf8")) if not cleanup_smoke and state.exists() else {"start":time.time(), "rows":[]}
     checkpoint(data)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1",0))
         port = sock.getsockname()[1]
     sb = BrowserSandboxService(port=port, data_dir=str(folder / "profile"), session_id="hourly-read")
     try:
-        for n in range(13):
+        for n in range(1 if cleanup_smoke else 13):
             due = data["start"] + n * 300
             for host, selector in sites.items():
                 if any(r["n"] == n and r["host"] == host for r in data["rows"]):
@@ -81,7 +82,12 @@ async def main():
                 return 75
         return int(any("error" in row for row in data["rows"]))
     finally:
+        proc = sb.proc
         await asyncio.to_thread(sb.close)
+        if cleanup_smoke:
+            assert proc is not None and sb.proc is None
+            await asyncio.to_thread(proc.wait, timeout=5)
+            print("PASS owned browser process exited")
 
 
 if __name__ == "__main__":
