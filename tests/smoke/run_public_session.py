@@ -23,6 +23,9 @@ def browser(name):
         return BrowserSandboxService(port=s.getsockname()[1],data_dir=str(Path(root.name)/name),session_id=name)
 
 
+from demo_login import fill_demo
+
+
 async def run():
     signed, guest = browser("signed"), browser("guest")
     async def check(sb, steps, path, retries=1):
@@ -39,16 +42,7 @@ async def run():
     try:
         await check(signed,[dict(action="navigate",url=SITE+"/login"),
                             dict(action="assert",expect={"selector":"form#login"})],"/login")
-        # Use only the public demo instructions on this exact page. Neither the
-        # password nor the resulting session is sent to a model.
-        values = (await signed.evaluate_js("""(() => {
-          if(location.href!=='https://the-internet.herokuapp.com/login' ||
-             document.querySelector('form#login').action!=='https://the-internet.herokuapp.com/authenticate')return [];
-          return Array.from(document.querySelectorAll('.subheader em'),e=>e.innerText)
-        })()""")).get("result")
-        assert values and len(values)==2 and all(values), "Demo sign-in unavailable"
-        for selector,val in zip(("#username","#password"),values):
-            assert (await signed.type_text(selector,val)).get("success")
+        await fill_demo(signed)
         await check(signed,[dict(action="click",target="button[type=submit]",once=True,
                                   expect={"url_contains":"/secure"})],"/secure")
         await private(signed,True)
@@ -72,4 +66,5 @@ async def run():
         for sb in (signed,guest):
             await asyncio.to_thread(sb.close)
 
-asyncio.run(run())
+if __name__=="__main__":
+    asyncio.run(run())

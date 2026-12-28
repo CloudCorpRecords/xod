@@ -1,0 +1,68 @@
+"""Chat-level handoff on a public practice site. Only the fixture enters its demo values."""
+import asyncio
+import socket
+import tempfile
+from unittest.mock import patch
+import httpx
+from demo_login import fill_demo
+from app.services import browser_sandbox as bs,storage,llm
+from app.services.browser_run import run_browser_steps
+
+
+async def exercise(app):
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1",0))
+            sb=bs.BrowserSandboxService(port=s.getsockname()[1],data_dir=folder)
+        site="https://the-internet.herokuapp.com"
+        sid=storage.create_session("Practice site")["id"]
+        original=llm.llm_service.chat_completion
+        planned=[]
+        attempts=[]
+        async def checked(**kwargs):
+            attempts.append(kwargs.get("task"))
+            assert sb.current_url==site+"/secure" and sb.active_tab_id==tab
+            assert "subheader em" not in str(kwargs["messages"])
+            result=await original(**kwargs)
+            assert result["_provider"]=="underkeel"
+            planned.append(kwargs.get("task"))
+            return result
+        async def send(prompt):
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://127.0.0.1") as client:
+                response=await asyncio.wait_for(client.post("/api/chat",json={"session_id":sid,
+                    "messages":[{"role":"user","content":prompt}]}),180)
+                response.raise_for_status()
+            last=storage.get_session_messages(sid)[-1]["content"]
+            print("Chat status",(sb.latest_mission or {}).get("status"),last[:132],flush=True)
+            return last
+        tab=None
+        try:
+            with patch.object(bs,"browser_sandbox_service",sb),patch.object(bs,"load_user_profile",return_value={}), \
+                 patch.object(bs.credential_vault,"describe_login",return_value=None), \
+                 patch.object(llm.llm_service,"chat_completion",checked):
+                result=await send("Go to https://the-internet.herokuapp.com/secure and tell me the main heading on the page.")
+                assert sb.current_url==site+"/login" and "sign in" in result.lower() and not planned
+                assert sb.latest_mission.get("signin_return")
+                tab=sb.active_tab_id
+                print("PASS chat stopped at login without model inference",flush=True)
+                assert "original tab" in await send("Continue")
+                assert not attempts
+                await fill_demo(sb)
+                step=await run_browser_steps(sb,[dict(action="click",target="button[type=submit]",once=True,
+                    expect={"url_contains":"/secure"})],owner="practice",max_recoveries=0)
+                assert step["status"]=="completed" and sb.current_url==site+"/secure"
+                assert (await sb.manage_tabs("new",url="about:blank"))["success"]
+                assert tab!=sb.active_tab_id
+                started=asyncio.get_running_loop().time()
+                result=await send("I'm signed in now, continue")
+                print("Resume elapsed",round(asyncio.get_running_loop().time()-started,2),flush=True)
+                assert sb.active_tab_id==tab and sb.current_url==site+"/secure"
+                assert "secure area" in result.lower() and sb.latest_mission["status"]=="completed"
+                assert not attempts and not sb.claimed_tab_id
+                print("PASS resumed exact tab after sign-in with unrelated active tab",planned,flush=True)
+                await sb.navigate(site+"/logout")
+                await sb.navigate(site+"/secure")
+                assert sb.current_url==site+"/login"
+                print("PASS logged out and lost protected access",flush=True)
+        finally:
+            await asyncio.to_thread(sb.close)

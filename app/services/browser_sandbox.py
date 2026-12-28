@@ -5638,6 +5638,18 @@ class BrowserSandboxService:
             history.extend("Already verified: " + s["landing"] for s in restored[1])
         elif not resume_here:
             browser_draft.forget()
+        from app.services import browser_signin
+        returning = resume_here and prev.get("signin_return") and not draft_turn
+        if returning:
+            pinned = None if allow_submit or export_fields is not None else await browser_signin.restore(
+                self,mission_record,prev)
+            if not pinned:
+                if prev.get("chat_owner")==browser_draft.owner():
+                    mission_record["signin_return"] = True
+                    mission_record["goal"] = prev["goal"]
+                return await finish("needs_input",browser_signin.STOP)
+        else:
+            self._signin_return = None
         _policy_target = self.current_url if resume_here else (start_url or _guess_start_url(goal))
         if not resume_here and not _policy_target:
             return await finish("needs_input", "Which signed-in mailbox should I use? I haven't searched the public web.")
@@ -5673,7 +5685,7 @@ class BrowserSandboxService:
         # mission: it continues unpinned, as missions did before AGE-100.
         self._mission_claim_id = mission_record["mission_id"]
         try:
-            claim_res = pinned if draft_turn else await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
+            claim_res = pinned if draft_turn or returning else await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
         except Exception as e:
             claim_res = {"success": False, "error": f"{type(e).__name__}: {e}"}
         mission_record["claim"] = claim_res
@@ -5723,6 +5735,7 @@ class BrowserSandboxService:
         form_started = False
 
         async def request_signin(host):
+            host = urllib.parse.urlsplit(self.current_url or "").hostname or host
             prompt = (f"Please sign in on the open {host or 'browser'} tab and check the account. "
                       "I stopped before interacting with the sign-in page.")
             if (mail_request and not mail_phase and mission_claimed and self.claimed_tab_id
@@ -5740,6 +5753,11 @@ class BrowserSandboxService:
                 asyncio.get_running_loop().call_later(900, expire)
                 mission_record["mail_signin"] = True
                 prompt += " Return to this form in the same tab and say Continue within 15 minutes."
+            elif (not mail_request and not allow_submit and not draft_turn and export_fields is None
+                  and mission_claimed and all(s["action"]=="navigate" for s in mission_record["steps"])
+                  and browser_signin.remember(self,mission_record,target_nav_url or
+                                              (self._signin_return["target"] if returning else None))):
+                prompt += " Return to the requested page in the same tab and say Continue within 15 minutes."
             record("ask_user", True, prompt, status="waiting")
             return await finish("needs_input", prompt)
 
@@ -5852,6 +5870,9 @@ class BrowserSandboxService:
             # re-pin to the tab the mission is actually on before acting.
             if recovery.endpoint and (self._mission_steers or mission_record["steers"] or self.pending_submit):
                 return await finish("needs_input", draft_stop)
+            if returning and self.claimed_tab_id != self._signin_return["tab"]:
+                mission_record["signin_return"] = True
+                return await finish("needs_input",browser_signin.STOP)
             if draft_turn or recovery.endpoint:
                 snapshot = await browser_draft.validate(self, mission_record["goal"], receipt)
                 if not snapshot:
@@ -5869,6 +5890,9 @@ class BrowserSandboxService:
                     tabs_now = await self.manage_tabs("list")
                     live_ids = {t.get("id") for t in tabs_now.get("tabs", []) if t.get("type") == "page"}
                     if self.claimed_tab_id not in live_ids:
+                        if returning:
+                            mission_record["signin_return"] = True
+                            return await finish("needs_input",browser_signin.STOP)
                         self.release_tab_claim()
                         re_claim = await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
                         if re_claim.get("success"):
@@ -5943,16 +5967,33 @@ class BrowserSandboxService:
             if blocked:
                 return await finish("blocked", blocked)
             expected = _sp.expected_account_for(self.current_url, profile, goal)
-            if expected or mail_request:
+            if returning:
+                saved = self._signin_return
+                if (not saved or self.claimed_tab_id != saved["tab"] or self.active_tab_id != saved["tab"]
+                        or self.current_url != saved["target"]):
+                    mission_record["signin_return"] = True
+                    return await finish("needs_input",browser_signin.STOP)
+            password_page = any(_is_password_field(e) for e in elements)
+            if expected or mail_request or returning or password_page:
                 surface_text = await self._page_text_snapshot()
                 mismatch = _sp.identity_mismatch(surface_text, expected)
                 if mismatch:
+                    if returning:
+                        mission_record["signin_return"] = True
                     record("ask_user", True, mismatch, status="waiting")
                     return await finish("needs_input", mismatch)
-                if _sp.looks_like_login_wall(surface_text):
+                if (_sp.looks_like_login_wall(surface_text) and
+                        (expected or mail_request or returning or not credential_vault.describe_login(self.current_url))):
                     return await request_signin(site)
+                if returning and expected and not _sp.extract_signed_in_identity(surface_text):
+                    mission_record["signin_return"] = True
+                    return await finish("needs_input","I couldn't confirm the requested account on this tab. "
+                                        "Check the account before continuing.")
                 if not same_signed_in_form(surface_text, expected):
                     return await finish("needs_input", draft_stop)
+            if returning:
+                returning = False
+                self._signin_return = None
             page_key = (self.current_url, len(page_md))
             if page_key != last_page_key:
                 page_offset, last_page_key = 0, page_key
@@ -5995,6 +6036,16 @@ class BrowserSandboxService:
             # Think only when it helps: after a failure, or when the last steps went nowhere.
             last_failed = bool(mission_record["steps"]) and mission_record["steps"][-1]["status"] == "failed"
             last_no_change = bool(history) and history[-1].strip() == "result: no visible change"
+
+            if (mission_claimed and not walled and not page_traps and not self._mission_steers
+                    and not mission_record["steers"] and not mail_request and not draft_turn
+                    and not allow_submit and not export_fields and not self.pending_submit
+                    and not any(_is_password_field(e) for e in elements) and not queued):
+                from app.services import browser_labels
+                label_answer = await browser_labels.read(self,goal)
+                if label_answer and not self._mission_steers:
+                    record("finish",True,"Verified the requested page labels twice on the same tab.")
+                    return await finish("completed",label_answer)
 
             # --- Chained actions ("then"): the next one runs without asking the model again, as long as the
             # page is still the one they were planned for and the element is still the same one.

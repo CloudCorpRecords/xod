@@ -138,6 +138,10 @@ async def run():
                 from continuous_shortlist import exercise as compare
                 await compare(sys.argv[sys.argv.index("--sample-shortlist")+1],
                               provider="fireworks" if CLOUD else "underkeel", sample=True)
+            elif "--live-signin" in sys.argv:
+                assert LOCAL
+                from live_signin import exercise as signin
+                await signin(main.app)
             elif "--live-navigation" in sys.argv:
                 from live_navigation import exercise as navigate
                 await navigate("underkeel" if LOCAL else "fireworks" if CLOUD else None)

@@ -2955,7 +2955,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if last.get("chat_owner", "") != browser_draft.owner() or last.get("draft_recovery"):
             last = {}
         from app.services import mail_results
-        if last.get("mail_signin") and re.fullmatch(r"(?:please )?(?:continue|resume)[.!]?", query.strip(), re.I):
+        from app.services import browser_signin
+        if ((last.get("signin_return") and browser_signin.confirmation(query))
+                or (last.get("mail_signin") and re.fullmatch(r"(?:please )?(?:continue|resume)[.!]?", query.strip(), re.I))):
             return dict(goal=last["goal"], start_url="current", allow_submit=False,
                         max_steps=25, resuming=True)
         selection = mail_results.reply(query, last)
@@ -3260,6 +3262,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         # hand off to real Google Chrome instead of asking the user for passwords.
         if (
             prefer_chrome and not explicit_private and not resuming and not allow_submit
+            and not result.get("signin_return")
             and sandbox.browser_mode == "sandbox"
             and result.get("status") == "needs_input"
             and re.search(r"log\s*in|sign\s*in|password|credential", str(result.get("final_answer") or ""), re.IGNORECASE)
