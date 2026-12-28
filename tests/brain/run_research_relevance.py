@@ -25,7 +25,11 @@ assert all((r["url"] in answer)==(n<2) for n,r in enumerate(rows))
 rows.append(fixture(6,"Portable batteries with solar charging can power lights for camping trips."))
 full=R.report(spec,rows,"Done.")
 assert "No single verified excerpt" not in full and full.index(rows[-1]["url"])<full.index(rows[0]["url"])
-assert not R._connected_quotes(topic,rows[:1])
+assert len(R._connected_quotes(topic,rows[:1]))==1
+one=R.report(spec,[rows[0],rows[2]],"Done.")
+assert rows[0]["url"] in one and rows[2]["url"] not in one and "charging" in one
+none=R.report(spec,[rows[2]],"Done.")
+assert "no verified excerpt" in none and rows[2]["url"] not in none
 assert not R._connected_quotes("portable batteries and torches for camping trips with solar charging",rows)
 assert rows[2]["url"] in R.report(dict(spec,focus="camping store"),rows,"Done.")
 print("PASS split evidence, singular nouns, distant words, weak sources, full match, focus and coordination")
@@ -38,7 +42,7 @@ if len(sys.argv)>1:
     report=R.report(spec,rows,"Time budget reached.")
     def urls(text):
         return re.findall(r"\]\((https://[^)]+)\)",text)
-    assert len(urls(report))>=2 and "No single verified excerpt" in report
+    assert len(urls(report))>=1 and "No single verified excerpt" in report
     for url in urls(report):
         row=next(r for r in rows if r.get("resolved",r["url"])==url)
         assert row["review"]=="QUOTE" and row["quote"] in row["passage_text"]

@@ -636,7 +636,7 @@ def _connected_quotes(topic, rows):
                 continue
             if matched and not re.match(r"^(?:how to|guide to)\b[^.!?]{0,100}$",excerpt,re.I):
                 hits.append((row, matched, matched==len(qualifiers) and terms(topic)<=available))
-    if len({urlsplit(r["url"]).netloc for r,_,_ in hits}) < 2:
+    if not any(r.get("review")=="QUOTE" for r in rows):
         return
     return hits
 
@@ -670,7 +670,7 @@ def report(spec, rows, reason):
             heading += f" Excluded {rejected} unverified or weak matches."
         declined = sum(r.get("review")=="NO" for r in passages)
         if declined:
-            heading += f" The model questioned relevance on {declined} pages."
+            heading += f" The model questioned relevance on {declined} page{'s' if declined!=1 else ''}."
         extra = sum(len(r.get("support",[])) for r in passages if not r.get("review"))
         if extra:
             heading += f" Additional passages covering missing terms · {extra}."
@@ -693,12 +693,22 @@ def report(spec, rows, reason):
     linked = (_connected_quotes(spec["research"],useful)
               if reason and not spec.get("focus") and not spec.get("comparison") else None)
     priority = {}
-    if linked:
+    if linked is not None:
         priority = {row["url"]:(full,count) for row,count,full in linked}
         useful = [row for row,_,_ in linked]
-        if not any(full for _,_,full in linked):
-            heading = ("No single verified excerpt below connects all parts of the request. "
-                       "These sources cover parts of the question.\n\n" + heading)
+        if not linked:
+            heading = ("I found keyword matches, but no verified excerpt tied the subject "
+                       "to the requested conditions.\n\n" + heading)
+        elif not any(full for _,_,full in linked):
+            absent = terms(spec["research"])
+            for row in useful:
+                words = terms(row["quote"])
+                absent -= words | word_forms(words)
+            phrases = re.split(r"\b(?:for|with|using)\b",spec["research"].casefold())
+            gaps = [W._plain(part.strip()) for part in phrases if terms(part) & absent]
+            note = "I couldn't verify " + " or ".join(f"“{part}”" for part in gaps) + " in full." if gaps else ""
+            heading = (("No single verified excerpt connects all parts of the request. "
+                        + note).strip() + "\n\n" + heading)
     lines = [heading]
     focus = terms(spec.get("focus",""))
     topic = terms(spec["research"])
