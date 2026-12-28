@@ -7716,7 +7716,9 @@ from app.agent.jobs import PROFILE_FIELDS  # noqa: E402
 @app.get("/api/jobs/last")
 async def jobs_last():
     from app.services import job_hunt
-    return job_hunt.last() or {"jobs": []}
+    view = job_hunt.last() or {"jobs": []}
+    # The underlying candidate pool is only for revising filters in the same chat.
+    return {k:v for k,v in view.items() if k not in ("all_jobs","filters","initial_notes")}
 
 
 @app.get("/api/jobs/profile")

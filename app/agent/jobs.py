@@ -37,6 +37,17 @@ _pending: List[str] = []           # the jobs waiting for a profile ("apply to 2
 
 
 def _last_jobs_turn(messages: List[Dict[str, Any]]) -> bool:
+    # A compacted client can send only the newest question. Use the actual
+    # adjacent turn in this chat before trusting client-provided history.
+    from app.services import activity, storage
+    from contextlib import closing
+    owner, turn = activity.origin.get(), activity.chat_turn.get()
+    if turn and owner.startswith("chat:"):
+        with closing(storage.get_db_connection()) as db:
+            rows = db.execute("SELECT id, role, substr(content,-80) AS tail FROM messages "
+                              "WHERE session_id=? ORDER BY rowid DESC LIMIT 2", (owner[5:],)).fetchall()
+        return bool(len(rows)==2 and rows[0]["id"]==turn and rows[0]["role"]=="user"
+                    and rows[1]["role"]=="assistant" and rows[1]["tail"].rstrip().endswith(MARK))
     for m in reversed(messages[:-1][-4:]):
         if m.get("role") == "assistant" and isinstance(m.get("content"), str):
             return MARK in m["content"]
@@ -121,14 +132,17 @@ def route(query: str, messages: List[Dict[str, Any]]) -> Optional[Dict[str, Any]
     follow = _last_jobs_turn(messages) and job_hunt.last()
     if follow and re.search(r"\b(?:check|inspect|review|compare|look at)\b.*\b(?:forms?|applications?|still open)\b", q, re.I):
         return None
-    if follow and DO_ALL_RE.search(q) and not re.search(r"\b\d{1,3}\b", q):
+    if follow and not APPLY_RE.search(q):
+        intent = re.sub(r"^(?:(?:ok(?:ay)?|please|now|just|go ahead and)[, ]+)+","",q,flags=re.I)
+        if NARROW_RE.search(intent) or job_constraints.limits(intent):
+            if not (JOB_RE.search(intent) and INTENT_RE.search(intent) and job_hunt.understand(intent)["role"]):
+                return {"mode":"narrow"}
+    if follow and DO_ALL_RE.fullmatch(re.sub(r"^(?:(?:ok(?:ay)?|please|now|just)[, ]+)+","",q,flags=re.I).rstrip(" .!")):
         return {"mode": "do_all"}
     if follow and APPLY_RE.search(q):
         if re.search(r"^(?:what|when|why|how|where|who|which|should|could i|can i|do i|would i)\b", q, re.I):
             return None
         return {"mode": "apply"}
-    if follow and NARROW_RE.search(q) and not (JOB_RE.search(q) and INTENT_RE.search(q) and job_hunt.understand(q)["role"]):
-        return {"mode": "narrow"}
     if JOB_RE.search(q) and INTENT_RE.search(q) and not NOT_JOBS_RE.search(q):
         if job_hunt.understand(q)["role"]:
             return {"mode": "find"}
@@ -182,12 +196,15 @@ NEED = {"full_name": "your name", "email": "your email", "resume_path": "your rÃ
 # ---------------------------------------------------------------- narrowing
 
 def narrow(result: Dict[str, Any], q: str) -> Dict[str, Any]:
-    jobs = list(result.get("jobs") or [])
+    original = result.get("all_jobs",result.get("jobs")) or []
+    reset = re.fullmatch(r"(?:please )?(?:show (?:me )?all(?: (?:jobs|roles|results))?|all|everything|reset|clear (?:the )?filters?)[.!]?",q.strip(),re.I)
+    saved = {} if reset else result.get("filters",{})
+    jobs = list(original)
+    if "ids" in saved:
+        by_id = {j.get("id"):j for j in original}
+        jobs = [by_id[key] for key in saved["ids"] if key in by_id]
     low = q.lower()
-    notes = []
-    if re.search(r"\bremote\b", low):
-        jobs = [j for j in jobs if job_constraints.remote(j)]
-        notes.append("remote")
+    notes = list(saved.get("notes",result.get("initial_notes",result.get("narrowed") or [])))
     if re.search(r"\bhybrid\b", low):
         jobs = [j for j in jobs if "hybrid" in (j.get("location") or "").lower() or "hybrid" in (j.get("summary") or "").lower()[:300]]
         notes.append("hybrid")
@@ -218,22 +235,58 @@ def narrow(result: Dict[str, Any], q: str) -> Dict[str, Any]:
     if re.search(r"\b(newest|latest|recent|new ones)\b", low):
         jobs = sorted(jobs, key=lambda j: j.get("age_days") if j.get("age_days") is not None else 999)
         notes.append("newest first")
-    jobs, constraints = job_constraints.apply(jobs, q)
-    return {**result, "jobs": jobs, "narrowed": list(dict.fromkeys(notes + constraints))}
+    # Persist the rows that pass the non-numeric filters. A relaxed salary
+    # or experience limit can then restore a role without another web request.
+    jobs, other = job_constraints.apply(jobs,q,rules={})
+    notes = list(dict.fromkeys(notes + other))
+    rules = job_constraints.limits(q,saved.get("limits"))
+    filters = {"notes":notes,"limits":rules}
+    if all(j.get("id") for j in jobs):
+        filters["ids"] = [j["id"] for j in jobs]
+    jobs, constraints = job_constraints.apply(jobs,"",rules=rules)
+    return {**result, "jobs": jobs, "companies": len({j.get("company") for j in jobs}),
+            "initial_notes":result.get("initial_notes",result.get("narrowed") or []),
+            "all_jobs":original, "filters":filters, "narrowed":list(dict.fromkeys(notes + constraints))}
 
 
 def pick(result: Dict[str, Any], q: str) -> List[Dict[str, Any]]:
     """'apply to 2 and 5' / 'the OpenAI Paris one' / 'the top 3' / 'all the remote ones'."""
     jobs = result.get("jobs") or []
     low = q.lower()
-    m = re.search(r"\btop\s+(\d+)\b", low)
-    if m:
-        return jobs[: int(m.group(1))]
-    if re.search(r"\b(all|every(one| one)?|them all)\b", low) and not re.search(r"\ball (the )?\w+ ones\b", low):
+    # Amounts, dates and experience limits are not row numbers. Require
+    # the entire selection to be understood before dispatching anything.
+    selection = re.sub(r"^(?:(?:ok(?:ay)?|please|can you|could you|go ahead and)[, ]+)*"
+                       r"apply(?: to| for)?\s+","",low).strip(" .!?")
+    if " if " in selection:
+        target, _, condition = selection.partition(" if ")
+        target = target.removesuffix(" only").rstrip(" ,")
+        if not re.fullmatch(r"(?:(?:the )?(?:top|first) (?:\d+|one|two|three|four|five)|#?\d+|all)",target):
+            return []
+        chosen = pick(result,"apply to "+target)
+        return chosen if chosen and job_constraints.meets_condition(chosen,condition) else []
+    omit = re.fullmatch(r"all(?: of them| of these)? (?:except|excluding) (?:the ones at |at )?(.+)",selection)
+    if omit:
+        company = omit[1].strip()
+        if company and any(j["company"].lower()==company for j in jobs[:10]):
+            return [j for j in jobs[:10] if j["company"].lower()!=company]
+        if re.fullmatch(r"#?\d{1,2}",company) and 1<=int(company.lstrip("#"))<=min(len(jobs),10):
+            return [j for i,j in enumerate(jobs[:10],1) if i!=int(company.lstrip("#"))]
+        return []
+    if re.fullmatch(r"all (?:the )?(?:fully )?remote (?:ones|roles|jobs)",selection):
+        return [j for j in jobs[:10] if job_constraints.remote(j)]
+    top = re.fullmatch(r"(?:the )?(?:top|first) (\d{1,2}|one|two|three|four|five)(?: (?:ones|jobs|roles))?",selection)
+    if top:
+        limit = int(top[1]) if top[1].isdigit() else ["","one","two","three","four","five"].index(top[1])
+        return jobs[:limit] if 0 < limit <= min(60,len(jobs)) else []
+    if re.fullmatch(r"all(?: of them| these| of these| the jobs| the roles)?|everyone|every one|them all",selection):
         return jobs[:10]
-    nums = [int(n) for n in re.findall(r"(?:#|\b)(\d{1,3})\b", low)]
-    if nums:
-        return [jobs[n - 1] for n in nums if 0 < n <= len(jobs)]
+    if re.fullmatch(r"(?:jobs?|roles?|numbers?)? *#?\d{1,3}(?:\s*(?:,\s*(?:and )?|and |&\s*)#?\d{1,3})*",selection):
+        nums = list(map(int,re.findall(r"\d+",selection)))
+        if len(set(nums))!=len(nums) or not all(1<=n<=min(60,len(jobs)) for n in nums):
+            return []
+        return [jobs[n-1] for n in nums]
+    if re.search(r"\d|\$|\b(?:except|not|only|unless|exclude|excluding|without|skip|all|if|paying|salary)\b",selection):
+        return []
     hits = []
     for j in jobs:
         co = j["company"].lower()
@@ -316,8 +369,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
                                                                  "remote": spec.get("remote") or None}, "id": "jobs_1"}
         result = await job_hunt.hunt(query, search, on_progress)
         if mode == "applications":
+            # A draft request may include additional constraints. Do not let
+            # a later filter restore roles omitted by the original instruction.
             matches, constraints = job_constraints.apply(result["jobs"], original_request)
             if constraints:
+                result = {k:v for k,v in result.items() if k not in ("all_jobs","filters","initial_notes")}
                 result = {**result, "jobs": matches, "narrowed": constraints,
                           "companies": len({j.get("company") for j in matches})}
                 job_hunt.save_view(result)
@@ -359,10 +415,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
 
     result = job_hunt.last() or {}
     if mode == "narrow":
-        if re.search(r"\b(all|everything|show all|reset|clear (the )?filters?)\b", query, re.I) and result.get("all_jobs"):
-            result = {**result, "jobs": result["all_jobs"], "narrowed": []}
         narrowed = narrow(result, query)
-        narrowed["all_jobs"] = result.get("all_jobs") or result.get("jobs")
         job_hunt.save_view(narrowed)
         async for ev in _present(narrowed, spoken):
             yield ev
@@ -376,6 +429,11 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
     # apply
     chosen = pick(result, query)
     if not chosen:
+        if " if " in query.lower():
+            yield {"type":"content","content":"I couldn't verify that every selected role meets that condition. "
+                   "I left the list unchanged and started no applications.\n\n" + MARK}
+            yield {"type":"done"}
+            return
         yield {"type": "content", "content": "Which ones? Say the numbers from the list (\"apply to 1 and 4\"), a company (\"the OpenAI Paris one\"), "
                                              "or \"the top 3\". Or press **Apply** on a row in the card.\n\n" + MARK}
         yield {"type": "done"}

@@ -99,7 +99,7 @@ def understand(query: str) -> Dict[str, Any]:
         else:
             m = re.search(r"([a-z][a-z0-9+#/ .-]{2,60}?)\s+(?:jobs?|roles?|positions?|openings?)\b", low)
             role = m.group(1) if m else ""
-        role = re.sub(r"^(for|me|some|any|good|great|open|remote|new|the|a|an|im|i'm|i am|looking|lookign|research|find|search)\s+", "", role).strip()
+        role = re.sub(r"^(?:(?:for|me|some|any|good|great|open|remote|new|the|a|an|im|i'm|i am|looking|lookign|research|find|search)\s+)+", "", role).strip()
         role = re.sub(r"\b(?:highest[- ]paying|best[- ]paid|(?:fully |only |strictly )?remote(?:[- ]only)?|hybrid|onsite)\b", "", role)
         role = " ".join(role.split())
         role = role.title() if role else ""
@@ -406,14 +406,22 @@ async def hunt(query: str, search, on_progress=None, max_boards: int = 40) -> Di
             unique.append(j)
     resume_words = _resume_words()
     from app.services import job_constraints
-    ranked, constraints = job_constraints.apply(practice_jobs(score) + rank(unique, spec, resume_words), query)
+    # Keep the original matching candidates for numerical changes in this chat.
+    # Never restore a role excluded by the original remote requirement.
+    pool, baseline = job_constraints.apply(practice_jobs(score) + rank(unique, spec, resume_words), query, rules={})
+    rules = job_constraints.limits(query)
+    ranked, numeric = job_constraints.apply(pool, "", rules=rules)
+    constraints = baseline + numeric
     search_id = uuid.uuid4().hex
-    for i, j in enumerate(ranked):
+    for i, j in enumerate(pool):
         j["id"] = f"{search_id}_j{i + 1}"
     result = {"search_id": search_id, "spec": spec, "jobs": ranked, "others": others[:8], "boards_checked": len(boards),
               "companies": len({j['company'] for j in ranked}), "checked_at": time.time(), "used_resume": bool(resume_words)}
     if constraints:
         result["narrowed"] = constraints
+    if rules:
+        result.update(all_jobs=pool, initial_notes=baseline,
+                      filters={"limits":rules,"notes":baseline,"ids":[j["id"] for j in pool]})
     save_view(result)
     return result
 

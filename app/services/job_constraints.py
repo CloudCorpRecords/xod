@@ -29,24 +29,79 @@ def required_years(text, base=None):
     return max(values, default=None)
 
 
+_PAY = r"(?:usd\s*\$?|\$)\s*((?:\d{1,3}(?:,\d{3})+|\d{1,7})(?:\.\d{1,2})?)\s*(k?)\b"
+_MIN_PAY = re.compile(r"(?:\b(?:at least|no less than|minimum(?: of)?|salary floor(?: of)?|pay floor(?: of)?)\s+"
+                      + _PAY + r"|" + _PAY + r"\s*(?:\+|or (?:more|higher)\b))",re.I)
+_NON_ANNUAL = re.compile(r"\b(?:hour|month|week|day)(?:s|ly)?\b|\bdaily\b|/(?:hr|mo|wk)|\b(?:cad|aud|nzd|sgd|hkd|eur|gbp|inr)\b|[a-z]\$|[€£]",re.I)
+_YEAR_LIMIT = re.compile(r"\b(?:at most|no more than|up to|maximum of|max|exclude (?:roles |jobs )?requiring (?:over|more than))\s+(\d{1,2})\s*(?:years?|yrs?)\b",re.I)
+
+
+def _amount(number, scale):
+    value = float(number.replace(",", "")) * (1000 if scale else 1)
+    return value if 10000 <= value <= 100000000 else None
+
+
+def pay_floor(query):
+    matches = list(_MIN_PAY.finditer(query))
+    if len(matches)!=1 or _NON_ANNUAL.search(query):
+        return None
+    match = matches[0]
+    if re.match(r"[,.]\d",query[match.end():]):
+        return None
+    return _amount(match[1] or match[3], match[2] or match[4])
+
+
 def _annual_floor(job):
     text = str(job.get("pay") or "").lower()
     if job.get("pay_interval") and str(job["pay_interval"]).casefold() not in {"year", "yearly", "annual", "annually", "per-year"}:
         return None
-    if re.search(r"hour|month|week|day|/(?:hr|mo|wk)|\b(?:cad|aud|nzd|sgd|hkd)\b|[a-z]\$|[€£]", text):
+    if _NON_ANNUAL.search(text) or re.search(r"\b(?:up to|maximum|bonus only|equity only)\b",text):
         return None
-    match = re.search(r"(?:usd\s*\$?|\$)\s*(\d[\d,]*(?:\.\d+)?)\s*(k?)\b", text)
-    if not match:
+    # Do not treat a bonus or an on-target estimate as a guaranteed lower bound.
+    if re.search(r"\b(?:bonus|commission|ote|on[- ]target earnings|equity)\b",text):
         return None
-    number = float(match[1].replace(",", "")) * (1000 if match[2] else 1)
-    return number if number >= 10000 else None
+    amounts = []
+    for match in re.finditer(_PAY,text):
+        amount = _amount(match[1],match[2])
+        if not amount or re.match(r"[,.]\d",text[match.end():]):
+            return None
+        amounts.append(amount)
+    return min(amounts,default=None)
 
 
-def apply(jobs, query):
+def meets_condition(jobs, condition):
+    """A named group must satisfy the entire condition. Never substitute other rows."""
+    condition = condition.casefold().strip()
+    if re.fullmatch(r"(?:they(?: are|'re)|it(?: is|'s)) (?:fully )?remote",condition):
+        return all(remote(job) for job in jobs)
+    years = re.fullmatch(r"(?:they require|it requires) (.+?)(?: of experience)?",condition)
+    if years and _YEAR_LIMIT.fullmatch(years[1]) and not years[1].startswith("exclude"):
+        return len(apply(jobs,years[1])[0])==len(jobs)
+    pay = re.fullmatch(r"(?:they pay|it pays) (.+?)(?: (?:a year|annually|per year))?",condition)
+    if pay and _MIN_PAY.fullmatch(pay[1]) and pay_floor(pay[1]) is not None:
+        return len(apply(jobs,pay[1])[0])==len(jobs)
+    return False
+
+
+def limits(query, previous=None):
+    """Replace only explicitly changed numeric preferences on a saved shortlist."""
+    rules = dict(previous or {})
+    if cap := _YEAR_LIMIT.search(query):
+        rules["years"] = int(cap[1])
+    if (floor := pay_floor(query)) is not None:
+        rules["minimum"] = floor
+    if re.search(r"\b(?:highest[- ]paying|highest salary|highest pay first|best[- ]paid)\b",query,re.I):
+        rules["by_pay"] = True
+    elif re.search(r"\b(?:newest|latest|recent|new ones)\b",query,re.I):
+        rules.pop("by_pay",None)
+    return rules
+
+
+def apply(jobs, query, *, rules=None):
     low = query.casefold()
     strict = bool(re.search(r"\b(?:only remote|remote[- ]only|fully remote|strictly remote|must be remote)\b", low))
-    cap = re.search(r"\b(?:at most|no more than|up to|maximum of|max|exclude (?:roles |jobs )?requiring (?:over|more than))\s+(\d{1,2})\s*(?:years?|yrs?)\b", low)
-    order = bool(re.search(r"\b(?:highest[- ]paying|highest salary|highest pay first|best[- ]paid)\b", low))
+    if rules is None:
+        rules = limits(low)
     # "Find remote jobs" is a requirement on its own. Keep mixed and
     # explicitly optional arrangements as ranking preferences.
     wants_remote = re.search(r"\bremote\b", low) and not re.search(
@@ -56,11 +111,15 @@ def apply(jobs, query):
     if strict or wants_remote:
         jobs = [job for job in jobs if remote(job)]
         notes.append("remote")
-    if cap:
-        limit = int(cap[1])
+    if "years" in rules:
+        limit = rules["years"]
         jobs = [job for job in jobs if (years := _required(job)) is not None and years <= limit]
         notes.append(f"stated requirement up to {limit} years")
-    if order:
+    minimum = rules.get("minimum")
+    if minimum is not None:
+        jobs = [job for job in jobs if (amount := _annual_floor(job)) is not None and amount >= minimum]
+        notes.append(f"listed annual USD minimum of at least ${minimum:,.0f}")
+    if rules.get("by_pay"):
         def by_pay(item):
             job, pay = item
             years = _required(job)
