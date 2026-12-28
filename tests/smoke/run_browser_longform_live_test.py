@@ -38,6 +38,13 @@ from app import paths
 paths.DEV_ENV_PATH = TMP / "absent.env"
 
 PAGES = {
+    "/application": """<!doctype html><title>Example Engineer</title>
+      <input type=email required aria-label="Email">
+      <input required name="cards[private-key][field1]">
+      <li class="application-question">
+        <div class="application-label">Why this position? <span>*</span></div>
+        <div class="application-field required-field"><textarea name="cards[other][field2]"></textarea></div>
+      </li>""",
     "/read-only": """<!doctype html><title>Blank application</title>
       <script>window.clicked=0; document.addEventListener('click',()=>window.clicked++,true);
         window.accepted=confirm('Should a reading task accept this dialog?')</script>
@@ -210,6 +217,10 @@ async def main():
             print("inspection fixture", result, "dismiss calls", dismiss.call_count)
             ok &= bool(page.get("success") and result == [0,False] and not dismiss.call_count
                        and page.get("screenshot_uri") is None)
+        from app.services.job_inspection import inspect
+        fields = await inspect(sb, {"title":"Example Engineer","url":base+"/application"})
+        print("blank form fixture",fields)
+        ok &= fields["required"] == ["Email", "Why this position?"]
     finally:
         process = sb.proc
         try:

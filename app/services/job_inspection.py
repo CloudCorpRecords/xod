@@ -71,11 +71,21 @@ _EMAIL = 'input[type="email"],input[name="email"],input#email,input[autocomplete
 _READ = r"""(() => {
   const inputs = [...document.querySelectorAll('input,textarea,select')];
   const visible = e => e.getClientRects().length && getComputedStyle(e).visibility !== 'hidden';
+  const question = e => {
+    const labelled = (e.getAttribute('aria-labelledby') || '').split(/\s+/)
+      .map(id => document.getElementById(id)?.innerText).filter(Boolean).join(' ');
+    const group = e.closest('.application-question') || e.closest('.application-field, .form-group, fieldset');
+    const heading = group?.querySelector('.application-label, .application-question-title, legend, .field-label');
+    const label = labelled || e.getAttribute('aria-label') || heading?.innerText || e.labels?.[0]?.innerText;
+    const fallback = /^[a-zA-Z][a-zA-Z _-]{1,40}$/.test(e.name) ? e.name.replace(/[_-]/g,' ') : '';
+    const text = (label || fallback).replace(/\s+/g,' ').replace(/[\s*✱]+$/u,'').trim();
+    if (!text || /^(?:cards?\[|field\d+$)|[a-f0-9]{8}-[a-f0-9]{4}-/i.test(text)) return '';
+    return text.length > 160 ? text.slice(0,157) + '…' : text;
+  };
   const questions = inputs.filter(e => visible(e) && e.type !== 'hidden' &&
-      (e.required || e.getAttribute('aria-required') === 'true' ||
+      (e.required || e.getAttribute('aria-required') === 'true' || e.closest('.required-field') ||
        Array.from(e.labels || []).some(l => l.innerText.includes('*'))))
-    .map(e => (e.labels?.[0]?.innerText || e.getAttribute('aria-label') || e.name || '')
-      .replace(/\s+/g,' ').trim().slice(0,100)).filter(Boolean);
+    .map(question).filter(Boolean);
   return {url: location.href, heading: document.title + ' ' + document.body.innerText.slice(0,1500),
           email: [...document.querySelectorAll('EMAIL_CONTROL')].some(visible),
           upload: inputs.some(e => e.type === 'file'), count: inputs.filter(visible).length,
