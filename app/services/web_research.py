@@ -139,18 +139,57 @@ def visited(rows):
     return {key(r[field]) for r in rows for field in ("url","resolved") if r.get(field)}
 
 
+def excerpts(row):
+    if row.get("passage_text"):
+        yield row["passage_text"]
+        yield from row.get("support",[])
+
+
+def missing_terms(spec,rows):
+    missing = terms(spec["research"])
+    for row in rows:
+        for text in excerpts(row):
+            missing.difference_update(terms(text))
+    return missing
+
+
+def next_search(spec, rows, exhausted=False):
+    """Only repeat terms supplied in the initial public request, never page or steer text."""
+    searches = [i for i,row in enumerate(rows) if row.get("search")]
+    if not rows or len(searches)>=2 or len(rows)>=200:
+        return
+    if not exhausted and len(rows)-(searches[-1] if searches else 0)<3:
+        return
+    missing = missing_terms(spec,rows)
+    if not missing:
+        return
+    original = list(dict.fromkeys(re.findall(r"[a-z0-9]{3,}",spec["research"].casefold())))
+    words = terms(spec["research"])
+    context = [w for w in original if w in words and w not in missing]
+    for word in original:
+        if word not in missing:
+            continue
+        query = " ".join([f'"{word}"', *context[-4:]])
+        if not context or searches:
+            query += " " + " ".join(w for w in original if w in missing and w!=word)
+        query = query.strip()
+        if all(rows[i]["search"]["query"]!=query for i in searches):
+            return query
+
+
 def frontier(spec, rows):
     seen = visited(rows)
     hosts = Counter(urlsplit(r["url"]).netloc for r in rows)
     words = terms(spec["research"])
     focus = terms(spec.get("focus",""))
+    missing = missing_terms(spec,rows)
     pool = {}
     def offer(url,label,parent,bonus):
         k = key(url)
         if k in seen or not allowed(spec,url):
             return
         tokens = terms(label+" "+urlsplit(url).path)
-        score = len(words & tokens)*4 + len(focus & tokens)*12 + bonus
+        score = len(words & tokens)*4 + len(focus & tokens)*12 + len(missing & tokens)*6 + bonus
         if k not in pool or score>pool[k][0]:
             pool[k] = (score,url,label,parent)
     for url in spec["urls"]:
@@ -186,11 +225,11 @@ async def choose(topic, paragraphs, links):
                 tokens=(response.get("_usage") or {}).get("total_tokens",0))
 
 
-async def read(spec, rows, candidate):
+async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
     _,url,_,parent = candidate
     row = {"url":url,"parent":parent,"at":time.time()}
     try:
-        data = await asyncio.wait_for(W.observe(url,research=True),40)
+        data = await asyncio.wait_for(W.observe(url,research=True),min(40,remaining()))
         landed = data.get("url",url)
         if key(landed) != key(url):
             if not allowed({"urls":[url]},landed) or not allowed(spec,landed):
@@ -213,7 +252,7 @@ async def read(spec, rows, candidate):
                 seen.add(key(link))
         links.sort(key=lambda p:-score(p[1]+" "+urlsplit(p[0]).path))
         row["links"] = links[:18]
-        past = {r.get("passage_text") for r in rows}
+        past = {p for r in rows for p in excerpts(r)}
         paragraphs = list(dict.fromkeys(s[:300] for s in data["paragraphs"] if s[:300] not in past))
         paragraphs.sort(key=lambda p:-score(p))
         if not paragraphs:
@@ -225,7 +264,10 @@ async def read(spec, rows, candidate):
             topic = spec["research"]
             if focus:
                 topic += ". Prioritize " + spec["focus"]
-            decision = await asyncio.wait_for(choose(topic,options,links[:6]),90)
+            available = remaining()
+            if available <= 0:
+                raise TimeoutError
+            decision = await asyncio.wait_for(choose(topic,options,links[:6]),min(90,available))
             row.update(decision)
         except Exception:
             row["fallback"] = True
@@ -235,6 +277,16 @@ async def read(spec, rows, candidate):
         row["selected"] = selected
         row["passage_text"] = options[selected-1]
         row["score"] = score(row["passage_text"])
+        # Keep a small number of additional passages when the primary selection
+        # would lose the only direct evidence for a part of the request.
+        missing = missing_terms(spec,rows) - terms(row["passage_text"])
+        for text in paragraphs:
+            if not missing or len(row.get("support",[]))>=2:
+                break
+            if missing & terms(text):
+                row.setdefault("support",[]).append(text)
+                missing.difference_update(terms(text))
+        row["score"] = max(map(score,excerpts(row)))
     except Exception as exc:
         row["error"] = str(exc)[:90] if type(exc) is ValueError else "Could not read this page"
     return row
@@ -251,25 +303,36 @@ def report(spec, rows, reason):
     passages = [r for r in rows if r.get("passage_text")]
     selected = sum(bool(r.get("passage")) and r["passage"] == r.get("selected") for r in passages)
     if passages:
-        heading += (f" Of {len(passages)} saved passages, the model selected {selected} "
+        heading += (f" Of {len(passages)} primary passages, the model selected {selected} "
                     f"and keyword ranking selected {len(passages)-selected}.")
+        extra = sum(len(r.get("support",[])) for r in passages)
+        if extra:
+            heading += f" Additional passages covering missing terms · {extra}."
     if spec.get("focus"):
         heading += " Current focus is “" + plain(spec["focus"]) + "”."
+    attempts = sum(bool(r.get("search")) for r in rows)
+    if attempts:
+        heading += f" Follow-up searches for missing evidence · {attempts}."
+    missing = missing_terms(spec,rows)
+    if reason and missing:
+        heading += " No exact passage match for " + ", ".join(sorted(missing)[:8]) + "."
     lines = [heading]
     focus = terms(spec.get("focus",""))
+    topic = terms(spec["research"])
     covered, shown = set(), Counter()
     for _ in range(8 if reason else 3):
         if not useful:
             break
         def rank(r):
-            new = (terms(r["passage_text"]) & terms(spec["research"])) - covered
-            return (len(focus & terms(r["passage_text"])),not shown[host(r)],len(new),r["score"],-shown[host(r)])
-        row = max(useful,key=rank)
+            row,excerpt = r
+            tokens = terms(excerpt)
+            new = (tokens & topic) - covered
+            return (len(focus & tokens),len(new),not shown[host(row)],len(tokens & topic),-shown[host(row)])
+        row,excerpt = max(((r,p) for r in useful for p in excerpts(r)),key=rank)
         useful.remove(row)
-        covered.update(terms(row["passage_text"]))
+        covered.update(terms(excerpt))
         shown[host(row)] += 1
         label = plain(row["title"].strip()[:98])
-        excerpt = row["passage_text"]
         lines.append(f"- [{label}]({row.get('resolved',row['url'])})  \n  “{plain(excerpt)}{'…' if len(excerpt)==300 else ''}”")
     if rows:
         lines.append("Ask “show research sources” for the reading history or “what did you find about …?” to check saved passages.")
@@ -279,16 +342,42 @@ def report(spec, rows, reason):
 async def step(mission,rows,now):
     spec = dict(mission["plan"]["web_watch"])
     deadline = mission["started_at"] + spec["duration"]
-    if not spec["urls"] and rows:
-        spec["urls"] = rows[0].get("seeds",[])
+    automatic = not spec["urls"]
+    if automatic and rows:
+        spec["urls"] = list(rows[0].get("seeds",[]))
+        for previous in rows:
+            spec["urls"].extend(previous.get("search",{}).get("added",[]))
     if not spec["urls"] and not rows and now()<deadline:
         try:
-            spec["urls"] = await asyncio.wait_for(discover(spec["research"]),45)
+            spec["urls"] = await asyncio.wait_for(discover(spec["research"]),min(45,deadline-now()))
         except Exception:
             spec["urls"] = []
     choices = frontier(spec,rows)
+    search = None
+    query = next_search(spec,rows,not choices) if automatic else None
+    if query and deadline-now()>10:
+        search = {"query":query,"added":[],"at":now()}
+        try:
+            found = await asyncio.wait_for(discover(query),min(45,deadline-now()))
+        except Exception:
+            found = []
+            search["unavailable"] = True
+        seen = visited(rows) | {key(u) for u in spec["urls"]}
+        for url in found:
+            if safe(url) and key(url) not in seen:
+                search["added"].append(url)
+                seen.add(key(url))
+                if len(search["added"])==3:
+                    break
+        spec["urls"].extend(search["added"])
+        choices = frontier(spec,rows)
     if choices and now() < deadline:
-        row = await read(spec,rows,choices[0])
+        candidate = choices[0]
+        if search and search["added"]:
+            candidate = next(c for c in choices if c[1] in search["added"])
+        row = await read(spec,rows,candidate,remaining=lambda: deadline-now())
+        if search:
+            row["search"] = search
         row["end"] = now()
         if not rows:
             row["seeds"] = spec["urls"]
@@ -298,10 +387,11 @@ async def step(mission,rows,now):
         reason = "Time budget reached."
     elif len(rows)>=200:
         reason = "Reached the 200-page limit."
-    elif not rows or not frontier(spec,rows):
-        reason = "No further eligible links found."
     elif len(rows)>=6 and all("read_at" not in r for r in rows[-6:]):
         reason = "Stopped after six unreadable pages."
+    elif not rows or not frontier(spec,rows):
+        if not (automatic and (not search or choices) and deadline-now()>10 and next_search(spec,rows,True)):
+            reason = "No further eligible links found."
     return bool(reason), report(spec,rows,reason), sum(bool(r.get("score")) for r in rows)
 
 
@@ -318,14 +408,19 @@ def history(db,sid,text,query=None):
     rows = json.loads(saved[0])
     if query:
         words = terms(query)
-        matches = [(len(words & terms(row.get("passage_text",""))),n,row)
-                   for n,row in enumerate(rows,1)]
+        matches = []
+        for n,row in enumerate(rows,1):
+            passage = max(excerpts(row),key=lambda p:len(words & terms(p)),default="")
+            matches.append((len(words & terms(passage)),n,row,passage))
         lines = []
-        for score,n,row in sorted(matches,key=lambda m:-m[0])[:6]:
-            if not score:
+        best = max((item[0] for item in matches),default=0)
+        if 0 < best < len(words):
+            lines.append("Partial matches only. No single saved passage contains all those terms.")
+        for score,n,row,passage in sorted(matches,key=lambda m:-m[0])[:6]:
+            if not score or score < best:
                 break
             label = W._plain(row["title"])
-            lines.append(f"- [{n}. {label}]({row.get('resolved',row['url'])})  \n  “{W._plain(row['passage_text'])}”")
+            lines.append(f"- [{n}. {label}]({row.get('resolved',row['url'])})  \n  “{W._plain(passage)}”")
         if lines:
             return "\n\n".join(lines)
         # Never present a related title as a direct passage match.
@@ -394,5 +489,5 @@ def followup(db,sid,text):
     if not changed:
         return "The run changed before I could update its focus. Ask for progress."
     if target:
-        return "I’ll prioritize “" + W._plain(target) + "” from the next page. The sources and deadline stay the same."
+        return "I’ll prioritize “" + W._plain(target) + "” from the next page. The original search scope and deadline stay the same."
     return "I’ll use the original topic again from the next page."

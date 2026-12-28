@@ -7,10 +7,11 @@ import sys
 from urllib.parse import urlsplit
 
 
-def audit(folder,final=False):
-    rows = [json.loads(s) for s in (folder/"trace.jsonl").read_text().splitlines()]
+def audit(folder,final=False,chicago=False):
+    rows = [json.loads(s) for s in (folder/"trace.jsonl").read_text(encoding="utf8").splitlines()]
     assert rows
-    seeds = rows[0]["seeds"]
+    seeds = list(rows[0]["seeds"])
+    searches = []
     hosts = {urlsplit(url).netloc for url in seeds}
     starts = rows[0]["at"]
     used, candidates, seen, active, reading, thinking, gap, followed, selected = {},{},set(),0,0,0,0,0,0
@@ -20,6 +21,17 @@ def audit(folder,final=False):
         return url.rstrip("/")
     for n,r in enumerate(rows,1):
         url = r["url"]
+        if r.get("search"):
+            search = r["search"]
+            assert len(searches)<2 and previous<=search["at"]<=r["at"]
+            assert len(search["added"])<=3
+            if chicago:
+                assert set(re.findall("[a-z]+",search["query"])) <= {"museums","art","exhibitions","chicago"}
+            for added in search["added"]:
+                assert added not in seeds and urlsplit(added).scheme=="https"
+                seeds.append(added)
+                hosts.add(urlsplit(added).netloc)
+            searches.append(search["query"])
         parts = urlsplit(url)
         assert parts.scheme=="https" and not parts.fragment and not parts.query and parts.netloc in hosts
         assert norm(url) not in seen and r["at"]>=previous and r["end"]>=r["at"]
@@ -33,8 +45,9 @@ def audit(folder,final=False):
                 selected += norm(parent["links"][parent["next"]-1][0])==norm(url)
         else:
             assert url in seeds
-        active += r["end"]-r["at"]
-        gap = max(gap,r["at"]-previous)
+        started = r.get("search",{}).get("at",r["at"])
+        active += r["end"]-started
+        gap = max(gap,started-previous)
         previous = r["end"]
         if r.get("read_at"):
             assert r["at"]<=r["read_at"]<=r["end"]
@@ -46,6 +59,9 @@ def audit(folder,final=False):
             assert r["provider"]=="underkeel" and r["tokens"]>0
         if r.get("score"):
             assert r["passage_text"] and r.get("title")
+        if r.get("resolved"):
+            assert urlsplit(r["resolved"]).netloc == parts.netloc
+            used[r["resolved"]] = r
         used[url] = r
         candidates[url] = {norm(pair[0]) for pair in r.get("links",[])}
         output.append([n,round(r["at"]-starts,2),round(r["end"]-starts,2),url,r["parent"],bool(r.get("read_at")),
@@ -56,17 +72,26 @@ def audit(folder,final=False):
                   with_keyword_overlap=sum(bool(r.get("score")) for r in rows),linked=followed,
                   hosts=len({urlsplit(r["url"]).netloc for r in rows if r.get("read_at")}),
                   calls=sum(bool(r.get("provider")) for r in rows),valid_passage_choices=sum(bool(r.get("passage")) for r in rows),
+                  searches=searches,supporting_passages=sum(len(r.get("support",[])) for r in rows),
                   saved_passages=sum(bool(r.get("passage_text")) for r in rows),
                   model_selections_used=sum(bool(r.get("passage")) and r.get("selected")==r["passage"] for r in rows),
                   link_preferences=sum(bool(r.get("next")) for r in rows),parent_choice_matches=selected,
                   tokens=sum(r.get("tokens",0) for r in rows),elapsed=round(elapsed,2),
                   active=round(active,2),reading=round(reading,2),model_step=round(thinking,2),max_gap=round(gap,2))
     print(json.dumps(result),flush=True)
-    if final:
+    if final or chicago:
         terminal = json.loads((folder/"result.json").read_text(encoding="utf8"))
-        assert terminal["state"]=="done" and terminal["count"]==len(rows) and terminal["elapsed"]>=3600
-        assert elapsed>=3598 and active/elapsed>=.85 and gap<30 and followed>=10
-        assert result["hosts"]>=2 and result["calls"]>=10
+        assert terminal["state"]=="done" and terminal["count"]==len(rows)
+        assert result["hosts"]>=2
+        if final:
+            assert terminal["elapsed"]>=3600 and elapsed>=3598 and active/elapsed>=.85 and gap<30
+            assert followed>=10 and result["calls"]>=10
+        if chicago:
+            assert terminal["goal"]=="Research museums and art exhibitions in Chicago for 6 minutes"
+            assert 360<=terminal["elapsed"]<500 and result["calls"]>=2
+            result["direct_sources"]=[r.get("resolved",r["url"]) for r in rows
+                if any(re.search(r"\bmuseums\b",text,re.I) for text in [r.get("passage_text",""),*r.get("support",[])])]
+            assert result["direct_sources"], "No saved passage containing museums"
         citations = re.findall(r"\]\((https://[^)]+)\)",terminal["reply"])
         assert citations and all(url in used and used[url].get("score") for url in citations)
         result.update(citations=len(citations),report_urls=citations,duration=round(terminal["elapsed"],2))
@@ -75,8 +100,8 @@ def audit(folder,final=False):
             w.writerow("step start_s end_s url discovered_on loaded keyword_overlap provider tokens passage_choice link_choice saved_choice resolved_url model_seconds".split())
             w.writerows(output)
         (folder/"audit.json").write_text(json.dumps(result,indent=2))
-        print("PASS distinct pages, parent links, three timing checks, local provider and report URLs")
+        print("PASS distinct pages, parent links, timing checks, local provider and report URLs")
 
 
 if __name__=="__main__":
-    audit(Path(sys.argv[1]),"--complete" in sys.argv)
+    audit(Path(sys.argv[1]),"--complete" in sys.argv,"--chicago" in sys.argv)

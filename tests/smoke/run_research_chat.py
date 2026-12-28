@@ -1,4 +1,4 @@
-"""One user message through normal chat. The test only observes the persisted run."""
+"""One initial chat request. --chicago adds a focus change and a saved evidence lookup."""
 import asyncio
 from contextlib import closing
 import json
@@ -23,11 +23,15 @@ async def exercise(app,folder):
             return [json.loads(s[6:]) for s in res.text.splitlines() if s.startswith("data: ")]
         blind = "--discover" in sys.argv
         goal = "Research Python packaging and virtual environments for 3 minutes" if blind else GOAL
+        museum = "--chicago" in sys.argv
+        if museum:
+            blind = True
+            goal = "Research museums and art exhibitions in Chicago for 6 minutes"
         events = await send(goal)
         mid = next(e["id"] for e in events if e["type"]=="chat_work")
         start = time.monotonic()
         count = 0
-        while time.monotonic()-start < (420 if blind else 4000):
+        while time.monotonic()-start < (540 if blind else 4000):
             with closing(M._conn()) as db:
                 rec = db.execute("SELECT w.samples,m.started_at,m.state,m.finished_at,m.failure_reason FROM web_watches w JOIN missions m ON m.id=w.mission WHERE w.mission=?", (mid,)).fetchone()
                 rows = json.loads(rec["samples"])
@@ -36,6 +40,9 @@ async def exercise(app,folder):
                     for r in rows[count:]:
                         f.write(json.dumps(r)+"\n")
                         print(len(rows),round(time.monotonic()-start,2),r["url"],r.get("score"),r.get("provider"),r.get("error"),flush=True)
+                if not count and museum:
+                    assert "prioritize" in str(await send("Focus on exhibitions"))
+                    print("PASS active steering",flush=True)
                 count = len(rows)
             if rec["state"] in ("done","failed"):
                 break
@@ -52,6 +59,16 @@ async def exercise(app,folder):
             assert rec["state"] == "done" and rows and rows[0].get("seeds")
             hosts = {httpx.URL(row["url"]).host for row in rows if row.get("read_at")}
             assert len(hosts) >= 2, hosts
+            if museum:
+                import re
+                answer = str(await send("What did you find about museums?"))
+                evidence = [r for r in rows if any(re.search(r"\bmuseums\b",p,re.I)
+                            for p in [r.get("passage_text",""),*r.get("support",[])])]
+                assert evidence and "No saved passage" not in answer
+                cited = [r.get("resolved",r["url"]) for r in evidence if r.get("resolved",r["url"]) in answer]
+                assert cited and re.search(r"\bmuseums\b", answer,re.I)
+                (path/"lookup.json").write_text(json.dumps({"sources":cited},indent=2),encoding="utf8")
+                print("PASS direct museum passage and verified source",len(evidence),flush=True)
             assert "Research sources" in str(await send("show research sources"))
             print("PASS no supplied sites, multiple live domains read",len(hosts),flush=True)
             return

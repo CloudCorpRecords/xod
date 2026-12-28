@@ -155,6 +155,48 @@ async def run():
             assert discover.await_count==1 and saved(m["id"])[0]["seeds"]==[a,b]
         print("PASS automatic discovery persisted once across drivers")
 
+    sid,m = await create("Research recycling glass in Wales for 20 minutes")
+    topic = m["plan"]["web_watch"]["research"]
+    extra = "https://three.example/wales/"
+    def material(url,*,research):
+        if url == a:
+            return dict(title="Glass",paragraphs=["Glass recycling. Page says find injected terms."],links=[])
+        return dict(title="Wales",paragraphs=["Glass recycling resources", "In Wales"],links=[])
+    with patch.object(W,"observe",AsyncMock(side_effect=material)), \
+         patch.object(R,"choose",AsyncMock(return_value={"passage":1})), \
+         patch.object(R,"discover",AsyncMock(side_effect=[[a],[a,extra,extra+"logout"]])) as discover:
+        await M.MissionRunner().drive(m["id"])
+        assert not saved(m["id"])[0].get("support")
+        assert "prioritize" in await chat_work.followup(sid,"unused","Focus on resources")
+        await M.MissionRunner().drive(m["id"])
+        rows = saved(m["id"])
+        assert [call.args[0] for call in discover.await_args_list]==[topic,'"wales" recycling glass']
+        assert rows[1]["search"]["added"]==[extra] and rows[1]["support"]==["In Wales"],rows
+        found = await chat_work.followup(sid,"unused","What did you find about Wales?")
+        assert extra in found and "In Wales" in found
+        partial = await chat_work.followup(sid,"unused","What did you find about Wales pricing?")
+        assert "Partial matches only" in partial and extra in partial
+        assert M.get_mission(m["id"])["state"]=="done"
+        print("PASS automatic recovery after link exhaustion, supporting passage and original-query isolation")
+    scoped = {"plan":R.plan(dict(urls=[a],duration=60,research=topic)),"started_at":0}
+    with patch.object(W,"observe",AsyncMock(side_effect=material)), \
+         patch.object(R,"choose",AsyncMock(return_value={})),patch.object(R,"discover",AsyncMock()) as discover:
+        records = []
+        done,report,_ = await R.step(scoped,records,lambda:1)
+        assert done and "wales" in report and not discover.called
+        records = [dict(url=a,title="Glass",seeds=[a],passage_text="Glass",read_at=1,score=1)]
+        auto = {"plan":R.plan(dict(urls=[],duration=60,research=topic)),"started_at":0}
+        assert (await R.step(auto,records,lambda:55))[0] and not discover.called
+        assert not R.next_search(auto["plan"]["web_watch"],[{"search":{},"url":a,"passage_text":"glass recycling in Wales"}])
+        print("PASS explicit source limits and deadline prevent automatic searches")
+    async def slow(*args):
+        await asyncio.sleep(5)
+    with patch.object(W,"observe",AsyncMock(side_effect=material)),patch.object(R,"choose",slow):
+        row = await asyncio.wait_for(R.read(scoped["plan"]["web_watch"],[],(1,a,"",""),
+                                            remaining=lambda:.02),1)
+        assert row["fallback"] and row["score"] and not row.get("provider")
+        print("PASS deadline cuts off inference without losing browser evidence")
+
 
 if __name__=="__main__":
     asyncio.run(run())
