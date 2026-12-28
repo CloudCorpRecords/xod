@@ -174,6 +174,12 @@ async def run():
         assert len(rows)==4 and rows[2]["fallback"] and rows[2]["parent"]==a
         status=chat_work.sync(mid,sid)
         assert status["state"]=="done" and "&lt;script&gt;" in status["content"],status
+        assert "ended early" in status["content"] and "of 60 min" in status["content"]
+        finished = M.get_mission(mid)
+        finished["finished_at"] = finished["started_at"]+3600
+        assert "Research complete." in chat_work.state_text(finished)
+        assert "60m 00s of 60 min" in chat_work.state_text(finished)
+        print("PASS early evidence exhaustion is distinct from using the full hour")
         assert not await chat_work.followup(sid,"unused","show the page checks")
         history=await chat_work.followup(sid,"unused","show research sources")
         assert "Unreadable" in history and a in history

@@ -164,8 +164,16 @@ def state_text(m):
     if watch.get("research") and steps:
         prefix = {"failed":"Research stopped without enough evidence.", "done":"Research complete."}.get(
             m["state"], "On hold. The original deadline still applies." if m.get("held") else "Reading public sources.")
+        budget = watch.get("duration",0)
+        started = m.get("started_at")
+        stamp = m.get("finished_at") or m.get("updated_at")
         if watch.get("comparison"):
-            prefix += f" Comparison time limit · {watch['duration']//60} min."
+            prefix += f" Comparison time limit · {budget//60} min."
+        elif started is not None and stamp is not None and budget:
+            elapsed = max(0,int(stamp-started))
+            if m["state"]=="done" and elapsed<budget:
+                prefix = "Research ended early. The sources I read are below."
+            prefix += f" Time used · {elapsed//60}m {elapsed%60:02d}s of {budget//60} min."
         return prefix + "\n\n" + (steps[0].get("claimed") or "Looking for a starting page.")
     if watch.get("forms") and steps:
         prefix = {"failed":"Application checks stopped.", "done":"Application checks complete."}.get(
