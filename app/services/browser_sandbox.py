@@ -1059,6 +1059,33 @@ def evaluate_mission_verdict(
     return base
 
 
+class _DocumentResponses:
+    """Per-navigation CDP stream. Keep only document status and retry restrictions."""
+    def __init__(self, ws):
+        self.send = ws.send
+        self.recv = ws.recv
+        self.responses = {}
+        self.loaders = {}
+        self.target = None
+        self.attempts = 0
+
+    def observe(self, event):
+        params = event.get("params", {})
+        if params.get("type") != "Document":
+            return
+        if event.get("method") == "Network.requestWillBeSent":
+            self.loaders[params.get("frameId")] = params.get("loaderId")
+            if params.get("request", {}).get("url") == self.target:
+                self.attempts += 1
+            return
+        response = params.get("response") or {}
+        status = response.get("status")
+        if isinstance(status, (float, int)):
+            key = params.get("frameId"), params.get("loaderId")
+            delayed = any(k.lower() == "retry-after" for k in response.get("headers", {}))
+            self.responses[key] = int(status), delayed
+
+
 class BrowserSandboxService:
     # Set when a mission pauses right before an irreversible submit; cleared once handled.
     pending_submit: Optional[Dict[str, Any]] = None
@@ -1633,6 +1660,8 @@ class BrowserSandboxService:
             remaining = max(0.1, timeout - (time.time() - start_t))
             raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
             data = json.loads(raw)
+            if isinstance(ws, _DocumentResponses) and data.get("method") in ("Network.responseReceived", "Network.requestWillBeSent"):
+                ws.observe(data)
             if data.get("method") == "Page.javascriptDialogOpening":
                 dp = data.get("params") or {}
                 policy = ({"accept": False} if self.inspection_profile else
@@ -2320,10 +2349,20 @@ class BrowserSandboxService:
                                           "net::ERR_INTERNET_DISCONNECTED", "net::ERR_ADDRESS_UNREACHABLE"}
                 and url.startswith(("https://", "http://")) and response.get("loaderId")
                 and not response.get("isDownload") and not self._mission_steers):
-            await asyncio.sleep(1)
+            # Chrome schedules an automatic reload near the first second. Let it start,
+            # then check both the committed document and any still-pending request.
+            await asyncio.sleep(1.6)
             try:
-                tree = await self._send_cdp(ws, "Page.getFrameTree", timeout=3)
-                frame = tree["frameTree"]["frame"]
+                for poll in range(6):
+                    tree = await self._send_cdp(ws, "Page.getFrameTree", timeout=3)
+                    frame = tree["frameTree"]["frame"]
+                    pending = (ws.loaders.get(response.get("frameId"))
+                               if isinstance(ws, _DocumentResponses) else None)
+                    if not pending or pending == frame.get("loaderId"):
+                        break
+                    if poll == 5:
+                        return response, ws.attempts > 1
+                    await asyncio.sleep(.2)
             except (KeyError, RuntimeError, TimeoutError, TypeError, websockets.exceptions.ConnectionClosed):
                 frame = {}
             same_tab = (tab and self.active_tab_id == tab and self.claimed_tab_id == claim
@@ -2337,6 +2376,32 @@ class BrowserSandboxService:
                 retry = True
                 response = await self._send_cdp(ws, "Page.navigate", {"url": url})
         return response, retry
+
+    async def _checked_load(self, ws, url, inspect_only):
+        navigation, retried = await self._load_document(ws, url)
+        for attempt in range(2):
+            if navigation.get("isDownload") or navigation.get("errorText"):
+                return navigation, retried, None
+            tree = await self._send_cdp(ws, "Page.getFrameTree")
+            frame = tree["frameTree"]["frame"]
+            key = navigation.get("frameId"), navigation.get("loaderId")
+            status, delayed = ws.responses.get(key, (None, False))
+            if (not inspect_only or retried or attempt or delayed or status not in (502,503,504)
+                    or self._mission_steers or frame.get("url") != url
+                    or (frame.get("id"), frame.get("loaderId")) != key):
+                return navigation, retried, status
+            # Disposable research profiles only. Never replay a click, form or redirected request.
+            tab, claim = self.active_tab_id, self.claimed_tab_id
+            await asyncio.sleep(1)
+            tree = await self._send_cdp(ws, "Page.getFrameTree")
+            current = tree["frameTree"]["frame"]
+            if (not tab or tab != self.active_tab_id or self.claimed_tab_id != claim
+                    or (claim and claim != tab) or self._mission_steers or current.get("url") != url
+                    or (current.get("id"), current.get("loaderId")) != key):
+                return navigation, retried, status
+            retried = True
+            navigation = await self._send_cdp(ws, "Page.navigate", {"url": url})
+
 
     def _navigation_failed(self, reason, retried):
         # A failed navigation cannot carry the previous document's action targets.
@@ -2389,7 +2454,12 @@ class BrowserSandboxService:
                     except Exception:
                         pass
 
-                navigation, retried = await self._load_document(ws, url)
+                ws = _DocumentResponses(ws)
+                ws.target = url
+                await self._send_cdp(ws, "Network.enable")
+                navigation, retried, status = await self._checked_load(ws, url, inspect_only)
+                if inspect_only and status is not None and status >= 400:
+                    return {**self._navigation_failed(f"HTTP {status}", retried), "http_status": status}
                 if navigation.get("isDownload") or navigation.get("errorText"):
                     reason = "download instead of a page" if navigation.get("isDownload") else navigation["errorText"]
                     return self._navigation_failed(reason, retried)
@@ -2410,6 +2480,31 @@ class BrowserSandboxService:
                         break
                     await asyncio.sleep(0.12)
 
+                # Late client-side redirects can replace the document while it settles.
+                tree = await self._send_cdp(ws, "Page.getFrameTree")
+                frame = tree["frameTree"]["frame"]
+                status, _ = ws.responses.get((frame.get("id"),frame.get("loaderId")), (None,False))
+                login_redirect = False
+                if status is not None and status >= 400:
+                    # Some apps serve a 404 shell then replace the route with a sign-in page.
+                    # Only allow a manual handoff, never treat the missing resource as evidence.
+                    landed = frame.get("url") or ""
+                    if (not inspect_only and status == 404 and landed != url
+                            and urllib.parse.urlsplit(landed)[:2] == urllib.parse.urlsplit(url)[:2]):
+                        login = await self._send_cdp(ws, "Runtime.evaluate", {"expression": """
+                            Boolean(document.querySelector('input[type=password]') &&
+                              [...document.querySelectorAll('button,input[type=submit]')].some(
+                                e=>e.getClientRects().length && /^(sign|log)[ -]?in$/i.test((e.innerText||e.value||'').trim())))
+                        """})
+                        login_redirect = bool(login.get("result", {}).get("value"))
+                    if not login_redirect:
+                        return {**self._navigation_failed(f"HTTP {status}", retried), "http_status": status}
+                await self._send_cdp(ws, "Network.disable")
+                if login_redirect:
+                    self._navigation_failed("sign-in required", retried)
+                    self.current_url = landed
+                    return {"success": False, "signin_redirect": True, "http_status": status,
+                            "error": "Sign in to open the requested page.", "retried": retried}
                 document = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.documentURI"})
                 uri = document.get("result", {}).get("value") or ""
                 if not uri or uri.startswith("chrome-error:"):
@@ -2510,6 +2605,7 @@ class BrowserSandboxService:
                 action_record = {
                     "action": "navigate",
                     "retried": retried,
+                    "http_status": status,
                     "url": self.current_url,
                     "title": self.current_title,
                     "time": time.time(),
@@ -2522,6 +2618,7 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "retried": retried,
+                    "http_status": status,
                     "url": self.current_url,
                     "title": self.current_title,
                     "screenshot_uri": self.latest_screenshot_uri,
@@ -5732,6 +5829,7 @@ class BrowserSandboxService:
                                "If a page says it is signed in as someone else, stop and report it; never type credentials to fix it.")
 
         # --- Start somewhere sensible -------------------------------------------------
+        signin_redirect = False
         target_nav_url = None if resume_here else (start_url or _guess_start_url(goal))
         if resume_here:
             await self._wait_for_page_ready(timeout=4.0)
@@ -5741,10 +5839,12 @@ class BrowserSandboxService:
                 nav = await self.find_or_open_site_tab(target_nav_url, adopt_first=False)
             else:
                 nav = await self.navigate(target_nav_url)
-            if not nav.get("success"):
+            signin_redirect = nav.get("signin_redirect", False)
+            if not nav.get("success") and not signin_redirect:
                 return await finish("failed", nav.get("error") or "Could not open starting page.")
             await self._wait_for_page_ready()
-            record("navigate", bool(nav.get("success")), f"Opened starting page {target_nav_url}", target_nav_url)
+            detail = "Reached a sign-in page." if signin_redirect else f"Opened starting page {target_nav_url}"
+            record("navigate", True, detail, target_nav_url)
 
         # --- Hold one tab for the whole mission (AGE-100, the runner discipline) ------
         # The mission pins the tab it starts on, so its primitives refuse to drift
@@ -6044,6 +6144,8 @@ class BrowserSandboxService:
                     mission_record["signin_return"] = True
                     return await finish("needs_input",browser_signin.STOP)
             password_page = any(_is_password_field(e) for e in elements)
+            if signin_redirect:
+                return await request_signin(site)
             if expected or mail_request or returning or password_page:
                 surface_text = await self._page_text_snapshot()
                 mismatch = _sp.identity_mismatch(surface_text, expected)

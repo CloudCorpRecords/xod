@@ -161,6 +161,9 @@ _READ = r"""(() => {
 
 async def inspect(sb,url):
     page = await sb.navigate(url,inspect_only=True)
+    status = page.get("http_status")
+    if isinstance(status,int) and status >= 400:
+        raise ValueError(f"Page unavailable (HTTP {status})")
     if not page.get("success") or page.get("captcha_detected"):
         raise ValueError("Page unavailable or requires verification")
     for _ in range(10):

@@ -77,11 +77,13 @@ async def run():
             assert (await sb.navigate("about:blank"))["success"]
             send = sb._send_cdp
             attempts = []
+            streams = []
             restore = False
             async def observe(ws,method,*args,**kwargs):
                 nonlocal thread
                 data = await send(ws,method,*args,**kwargs)
                 if method=="Page.navigate":
+                    streams.append(ws)
                     attempts.append(data.get("errorText"))
                     if restore and len(attempts)==1:
                         site.server_activate()
@@ -92,7 +94,8 @@ async def run():
             result = await sb.navigate(url)
             print({k:result.get(k) for k in ("success","error","title","retried","url")},flush=True)
             assert not result["success"] and result["retried"]
-            assert attempts==["net::ERR_CONNECTION_REFUSED"]*2,attempts
+            assert 1<=len(attempts)<=2 and set(attempts)=={"net::ERR_CONNECTION_REFUSED"},attempts
+            assert streams[-1].attempts>=2, "no network retry observed"
             assert not sb.indexed_elements and not sb.latest_screenshot_uri
             assert sb.action_history[-1]["url"] != url
             print("PASS refused connection never reported as a loaded page")

@@ -173,6 +173,9 @@ _READ = r"""(() => {
 async def inspect(sb, target):
     url = target["url"]
     page = await sb.navigate(url, inspect_only=True)
+    status = page.get("http_status")
+    if isinstance(status,int) and status >= 400:
+        raise ValueError(f"Page unavailable (HTTP {status})")
     if not page.get("success"):
         raise ValueError("could not load the application")
     for _ in range(20):
