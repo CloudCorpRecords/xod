@@ -29,8 +29,8 @@ def classify(text, workspace=None):
     text = text.strip()
     if _SPECIAL.search(text) or re.search(r"\x60{3}|(?:^|\n)\s*(?:>|#|user:|assistant:)", text, re.I):
         return
-    from app.services import web_watch
-    if watch := web_watch.parse(text):
+    from app.services import web_watch, web_research
+    if watch := web_research.parse(text) or web_watch.parse(text):
         return {"web_watch": watch}
     # Let the interactive browser routing honor a named profile, open tab
     # or explicit URL before a general multi-step plan can swallow it.
@@ -145,7 +145,9 @@ async def plan_for(mission, ask):
                     "subtasks":[{"title":"Check application forms","instruction":"Read blank forms without filling or submitting.",
                                  "expected_effects":[]}]}
         if watch:
-            from app.services import web_watch
+            from app.services import web_watch, web_research
+            if research := web_research.parse(mission["goal"]):
+                return web_research.plan(research)
             spec = web_watch.parse(mission["goal"])
             if not spec:
                 raise ValueError("Please specify the pages, frequency and duration again.")
@@ -159,6 +161,10 @@ async def plan_for(mission, ask):
 def state_text(m):
     steps = m["subtasks"]
     watch = (m.get("plan") or {}).get("web_watch") or {}
+    if watch.get("research") and steps:
+        prefix = {"failed":"Research stopped without enough evidence.", "done":"Research complete."}.get(
+            m["state"], "On hold. The original deadline still applies." if m.get("held") else "Reading public sources.")
+        return prefix + "\n\n" + (steps[0].get("claimed") or "Looking for a starting page.")
     if watch.get("forms") and steps:
         prefix = {"failed":"Application checks stopped.", "done":"Application checks complete."}.get(
             m["state"], "On hold. Say “resume” to continue." if m.get("held") else "Checking public application forms.")
@@ -286,6 +292,9 @@ def set_hold(mid, sid, hold):
 async def followup(sid, turn, text, *, events=None):
     from app.services.task_queue import task_queue
     with closing(M._conn()) as db:
+        if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?research sources(?: (\d{1,3}))?[.?! ]*",text,re.I):
+            from app.services import web_research
+            return web_research.history(db,sid,text)
         if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?(?:page checks|watch history|monitoring history|web checks)[.?! ]*", text, re.I):
             from app.services import web_watch
             return web_watch.history(db, sid)

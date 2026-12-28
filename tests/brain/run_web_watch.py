@@ -114,4 +114,5 @@ async def main():
     print("PASS deleting the originating chat retires active watches")
 
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

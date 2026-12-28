@@ -1,0 +1,79 @@
+"""Offline audit of one real elapsed-time run. Never makes browser or model requests."""
+import csv
+import json
+from pathlib import Path
+import re
+import sys
+from urllib.parse import urlsplit
+
+
+def audit(folder,final=False):
+    rows = [json.loads(s) for s in (folder/"trace.jsonl").read_text().splitlines()]
+    assert rows
+    seeds = rows[0]["seeds"]
+    hosts = {urlsplit(url).netloc for url in seeds}
+    starts = rows[0]["at"]
+    used, candidates, seen, active, reading, thinking, gap, followed, selected = {},{},set(),0,0,0,0,0,0
+    previous = starts
+    output = []
+    def norm(url):
+        return url.rstrip("/")
+    for n,r in enumerate(rows,1):
+        url = r["url"]
+        parts = urlsplit(url)
+        assert parts.scheme=="https" and not parts.fragment and not parts.query and parts.netloc in hosts
+        assert norm(url) not in seen and r["at"]>=previous and r["end"]>=r["at"]
+        seen.add(norm(url))
+        if r["parent"]:
+            followed += 1
+            assert r["parent"] in used and norm(url) in candidates[r["parent"]]
+            parent = used[r["parent"]]
+            if parent.get("next"):
+                assert 1<=parent["next"]<=min(6,len(parent["links"]))
+                selected += norm(parent["links"][parent["next"]-1][0])==norm(url)
+        else:
+            assert url in seeds
+        active += r["end"]-r["at"]
+        gap = max(gap,r["at"]-previous)
+        previous = r["end"]
+        if r.get("read_at"):
+            assert r["at"]<=r["read_at"]<=r["end"]
+            reading += r["read_at"]-r["at"]
+        if r.get("decision_at"):
+            assert r["read_at"]<=r["decision_at"]<=r["end"]
+            thinking += r["end"]-r["decision_at"]
+        if r.get("provider"):
+            assert r["provider"]=="underkeel" and r["tokens"]>0
+        if r.get("score"):
+            assert r["passage_text"] and r.get("title")
+        used[url] = r
+        candidates[url] = {norm(pair[0]) for pair in r.get("links",[])}
+        output.append([n,round(r["at"]-starts,2),round(r["end"]-starts,2),url,r["parent"],bool(r.get("read_at")),
+                       r.get("score",0),r.get("provider",""),r.get("tokens",0),r.get("passage",0),r.get("next",0)])
+    elapsed = previous-starts
+    result = dict(attempts=len(rows),loaded=sum("read_at" in r for r in rows),
+                  with_keyword_overlap=sum(bool(r.get("score")) for r in rows),linked=followed,
+                  hosts=len({urlsplit(r["url"]).netloc for r in rows if r.get("read_at")}),
+                  calls=sum(bool(r.get("provider")) for r in rows),valid_passage_choices=sum(bool(r.get("passage")) for r in rows),
+                  link_preferences=sum(bool(r.get("next")) for r in rows),parent_choice_matches=selected,
+                  tokens=sum(r.get("tokens",0) for r in rows),elapsed=round(elapsed,2),
+                  active=round(active,2),reading=round(reading,2),model_step=round(thinking,2),max_gap=round(gap,2))
+    print(json.dumps(result),flush=True)
+    if final:
+        terminal = json.loads((folder/"result.json").read_text(encoding="utf8"))
+        assert terminal["state"]=="done" and terminal["count"]==len(rows) and terminal["elapsed"]>=3600
+        assert elapsed>=3598 and active/elapsed>=.85 and gap<30 and followed>=10
+        assert result["hosts"]>=2 and result["calls"]>=10
+        citations = re.findall(r"\]\((https://[^)]+)\)",terminal["reply"])
+        assert citations and all(url in used and used[url].get("score") for url in citations)
+        result.update(citations=len(citations),duration=round(terminal["elapsed"],2))
+        with (folder/"pages.csv").open("w",encoding="utf8",newline="") as f:
+            w = csv.writer(f)
+            w.writerow("step start_s end_s url discovered_on loaded keyword_overlap provider tokens passage_choice link_choice".split())
+            w.writerows(output)
+        (folder/"audit.json").write_text(json.dumps(result,indent=2))
+        print("PASS distinct pages, parent links, three timing checks, local provider and report URLs")
+
+
+if __name__=="__main__":
+    audit(Path(sys.argv[1]),"--complete" in sys.argv)

@@ -112,7 +112,11 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--unassisted-hour" in sys.argv:
+            if "--research-run" in sys.argv:
+                assert LOCAL
+                from run_research_chat import exercise as trial
+                await trial(main.app, sys.argv[sys.argv.index("--research-run")+1])
+            elif "--unassisted-hour" in sys.argv:
                 assert LOCAL and not CLOUD
                 from unassisted_hour import exercise as trial
                 await trial(sys.argv[sys.argv.index("--unassisted-hour")+1])
