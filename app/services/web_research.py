@@ -290,6 +290,11 @@ def next_search(spec, rows, exhausted=False):
     since = len(rows)-(searches[-1] if searches else 0)
     if not exhausted and since<3:
         return
+    if (not spec.get("focus") and _conditions(spec["research"])
+            and any(r.get("review") for r in rows)):
+        query = _connected_queries(spec["research"],rows)
+        if query or not exhausted:
+            return query
     missing = missing_terms(spec,rows)
     if missing == terms(spec["research"]) and since>=3 and all(
             r.get("review") in ("NO","THIN","INVALID","no_overlap") for r in rows[-3:]):
@@ -416,9 +421,11 @@ def review_text(topic, paragraph):
         return paragraph
     words = terms(topic)
     forms = [word_forms({w})|{w} for w in words]
+    conditions = _conditions(topic)
     def hits(text):
         tokens = terms(text)
-        return sum(bool(variants & tokens) for variants in forms)
+        linked = len(_links(conditions,text)) if conditions else 0
+        return sum(bool(variants & tokens) for variants in forms) + 3*linked
     candidates = [s for s in re.split(r"(?<=[.!?])\s+(?=[A-Z0-9])",paragraph)
                   if 32<=len(s)<=200 and s.endswith(".") and not heading_only(s)]
     best = max(candidates,key=hits,default="")
@@ -432,14 +439,16 @@ async def review_candidates(topic, paragraphs, links):
     from app.services import llm
     words = terms(topic)
     variants = word_forms(words)
-    def best(items):
+    conditions = _conditions(topic)
+    def best(items, *, passages=False):
         def score(n):
             tokens = terms(items[n-1])
-            return 2*len(tokens & words)+len(tokens & variants)
+            linked = len(_links(conditions,items[n-1])) if passages and conditions else 0
+            return 2*len(tokens & words)+len(tokens & variants)+6*linked
         index = max(range(1,len(items)+1),key=score,default=0)
         return index if index and score(index) else 0
 
-    passage = best(["" if promotion(topic,p) else p for p in paragraphs])
+    passage = best(["" if promotion(topic,p) else p for p in paragraphs],passages=True)
     # A link label is a navigation hint only. Never let it endorse an excerpt.
     hint = best([label for _,label in links])
     if not passage:
@@ -519,13 +528,15 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
         words = terms(spec["research"])
         focus = terms(spec.get("focus",""))
         config = spec.get("comparison")
+        conditions = None if config or focus else _conditions(spec["research"])
         gaps = set(compare.missing(config,rows)) if config else set()
         def score(text):
             tokens = terms(text)
             new = len(gaps & compare.matches(config,landed,text)) if gaps else 0
             if not config and promotion(spec["research"],text):
                 return 0
-            return len(words & tokens) + 3*len(focus & tokens) + 8*new
+            linked = len(_links(conditions,text)) if conditions else 0
+            return len(words & tokens) + 3*len(focus & tokens) + 8*new + 3*linked
         seen = visited(rows)|{key(url),key(landed)}
         links = []
         for link,label in data["links"]:
@@ -598,18 +609,30 @@ def supported_pages(rows,topic=""):
     return sum(bool(r.get("score")) and not r.get("fallback") and any(evidence(r,topic)) for r in rows)
 
 
-def _connected_quotes(topic, rows):
-    """For a subject with several constraints, prefer evidence linking them in one quote."""
+def _conditions(topic):
+    """Split a compound request once, without introducing text from websites."""
     parts = re.split(r"\b(?:for|with|using)\b", topic.casefold())
     if not 3 <= len(parts) <= 5 or len(terms(parts[0])) < 2:
         return
     # A single head noun is unreliable for coordinated subjects and comparisons.
-    if re.search(r"\b(?:or|and|versus|between|compare)\b|[,;/]", topic, re.I):
+    if not topic.isascii() or re.search(r"\b(?:or|and|versus|between|compare)\b|[,;/]", topic, re.I):
         return
+    parts = [" ".join(re.findall(r"[a-z0-9]+",part)) for part in parts]
     head = re.findall(r"[a-z0-9]+", parts[0])[-1]
     qualifiers = [terms(part) for part in parts[1:]]
     if len(head)<3 or not all(2<=len(q)<=5 for q in qualifiers):
         return
+    return parts, head, qualifiers
+
+
+def _links(parts, excerpt):
+    _, head, qualifiers = parts
+    words = terms(excerpt)
+    available = words | word_forms(words)
+    if head not in available:
+        return set()
+    sequence = re.findall(r"[a-z0-9]+",excerpt.casefold())
+
     def nearby(sequence, group):
         # A phrase may have a modifier or two, but terms from opposite ends
         # of a passage don't establish a relationship.
@@ -620,6 +643,48 @@ def _connected_quotes(topic, rows):
                 return True
         return False
 
+    return {i for i,q in enumerate(qualifiers) if q<=available and nearby(sequence,q)}
+
+
+def _connected_queries(topic, rows):
+    """Keep the subject in each search. Try the least supported condition first."""
+    parts = _conditions(topic)
+    if not parts:
+        return
+    phrases, head, qualifiers = parts
+    counts = Counter()
+    for r in rows:
+        if r.get("review") != "QUOTE" or r.get("fallback"):
+            continue
+        for quote in evidence(r,topic):
+            matches = _links(parts,quote)
+            available = terms(quote)
+            if len(matches)==len(qualifiers) and terms(topic)<=(available|word_forms(available)):
+                return
+            counts.update(matches)
+    ordered = sorted(range(len(qualifiers)),key=lambda i:counts[i])
+    previous = {r["search"].get("query") for r in rows if r.get("search")}
+    for i in ordered:
+        other = " ".join(phrases[j+1] for j in ordered if j!=i)
+        query = f'{phrases[0]} "{phrases[i+1]}" {other}'
+        if query not in previous:
+            return query
+    for subject in (phrases[0],head):
+        query = " ".join([subject, *(f'"{p}"' for p in phrases[1:])])
+        if query not in previous:
+            return query
+    for i in ordered:
+        query = f'{head} "{phrases[i+1]}"'
+        if query not in previous:
+            return query
+
+
+def _connected_quotes(topic, rows):
+    """Prefer evidence linking a subject to its constraints in one excerpt."""
+    parts = _conditions(topic)
+    if not parts:
+        return
+    _, _, qualifiers = parts
     hits = []
     for row in rows:
         if row.get("review") != "QUOTE" or row.get("fallback"):
@@ -627,11 +692,7 @@ def _connected_quotes(topic, rows):
         for excerpt in evidence(row, topic):
             words = terms(excerpt)
             available = words | word_forms(words)
-            if head not in available:
-                continue
-            # Count a qualifier only when all its content words occur in this excerpt.
-            sequence = re.findall(r"[a-z0-9]+",excerpt.casefold())
-            matched = sum(q<=available and nearby(sequence,q) for q in qualifiers)
+            matched = len(_links(parts,excerpt))
             if re.match(r"^(?:this|that|it|these|they|those)\b",excerpt,re.I):
                 continue
             if matched and not re.match(r"^(?:how to|guide to)\b[^.!?]{0,100}$",excerpt,re.I):
@@ -696,19 +757,27 @@ def report(spec, rows, reason):
     if linked is not None:
         priority = {row["url"]:(full,count) for row,count,full in linked}
         useful = [row for row,_,_ in linked]
+        parts = _conditions(spec["research"])
+        phrases = parts[0]
         if not linked:
-            heading = ("I found keyword matches, but no verified excerpt tied the subject "
-                       "to the requested conditions.\n\n" + heading)
+            heading = ("Partial coverage. I found keyword matches, but no verified excerpt tied the subject "
+                       "to the requested conditions.")
         elif not any(full for _,_,full in linked):
-            absent = terms(spec["research"])
+            covered_conditions = set()
+            subject = False
             for row in useful:
+                covered_conditions.update(_links(parts,row["quote"]))
                 words = terms(row["quote"])
-                absent -= words | word_forms(words)
-            phrases = re.split(r"\b(?:for|with|using)\b",spec["research"].casefold())
-            gaps = [W._plain(part.strip()) for part in phrases if terms(part) & absent]
-            note = "I couldn't verify " + " or ".join(f"“{part}”" for part in gaps) + " in full." if gaps else ""
-            heading = (("No single verified excerpt connects all parts of the request. "
-                        + note).strip() + "\n\n" + heading)
+                subject |= terms(phrases[0]) <= (words | word_forms(words))
+            gaps = ([phrases[0]] if not subject else []) + [
+                p for n,p in enumerate(phrases[1:]) if n not in covered_conditions]
+            note = ("I couldn't verify " + " or ".join(f"“{plain(part)}”" for part in gaps) + " in full."
+                    if gaps else "The sources address the conditions separately.")
+            heading = "Partial coverage. No single verified excerpt connects all parts of the request. " + note
+        else:
+            heading = "I found a passage mentioning all the requested terms together."
+    groups = {}
+    included = set()
     lines = [heading]
     focus = terms(spec.get("focus",""))
     topic = terms(spec["research"])
@@ -720,7 +789,9 @@ def report(spec, rows, reason):
             row,excerpt = r
             tokens = terms(excerpt)
             new = (tokens & topic) - covered
-            return (priority.get(row["url"], (False,0)),not weak_match(spec["research"],excerpt),row.get("review")=="QUOTE",
+            uncovered = len(_links(parts,excerpt)-included) if linked else 0
+            full, count = priority.get(row["url"],(False,0))
+            return (full,uncovered,count,not weak_match(spec["research"],excerpt),row.get("review")=="QUOTE",
                     len(focus & tokens),len(new),not shown[host(row)],
                     len(tokens & topic),-shown[host(row)])
         row,excerpt = max(((r,p) for r in useful for p in evidence(r,spec["research"])),key=rank)
@@ -734,7 +805,18 @@ def report(spec, rows, reason):
             label += " (keyword match, review unavailable)"
         elif weak_match(spec["research"],excerpt):
             label += " (limited keyword overlap)"
-        lines.append(f"- [{label}]({row.get('resolved',row['url'])})  \n  “{plain(excerpt)}{'…' if len(excerpt)==300 else ''}”")
+        destination = lines
+        if linked:
+            matched = _links(parts,excerpt)
+            included.update(matched)
+            group = " + ".join(plain(phrases[i+1]) for i in sorted(matched))
+            destination = groups.setdefault(group,[])
+        destination.append(f"- [{label}]({row.get('resolved',row['url'])})  \n  “{plain(excerpt)}{'…' if len(excerpt)==300 else ''}”")
+    for group, sources in groups.items():
+        lines.append("**" + group[0].upper() + group[1:] + "**")
+        lines.extend(sources)
+    if linked is not None:
+        lines.append(f"Read {sum('read_at' in r for r in rows)} of {len(rows)} pages. {reason}".strip())
     if rows:
         lines.append("Ask “show research sources” for the reading history or “what did you find about …?” to check saved passages.")
     return "\n\n".join(lines)
@@ -886,6 +968,12 @@ def history(db,sid,text,query=None):
     start = (page-1)*15
     topic = json.loads(saved[1])["web_watch"]["research"]
     lines = [f"Research sources · page {page} of {pages}"]
+    if page == 1:
+        verified = sum(r.get("review")=="QUOTE" and any(evidence(r,topic)) for r in rows)
+        queries = [r["search"]["query"] for r in rows if r.get("search")]
+        lines.append(f"{verified} exact quote matches across {len(rows)} page attempts.")
+        if queries:
+            lines.append("Follow-up searches · " + " · ".join(W._plain(q) for q in queries))
     for n,row in enumerate(rows[start:start+15],start+1):
         title = W._plain(row.get("title") or urlsplit(row["url"]).netloc)
         status = "Keyword match" if row.get("score") else ("No match" if row.get("read_at") else "Unreadable")

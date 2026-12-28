@@ -56,6 +56,30 @@ async def run():
     assert not R.next_search(long,[dict(search={"query":str(i)}) for i in range(8)],True)
     assert not R.next_search(long,[dict(passage_text=long["research"])]*10)
     print("PASS sparse topic recovery, cooldown, query provenance and bounded expansion")
+    def reviewed(n,text):
+        return dict(title="An independent result",score=3,url=a+str(n),read_at=1,passage=1,
+                    selected=1,review="QUOTE",quote=text,passage_text=text)
+    partial_rows = [reviewed(1,"Open source agents support long running tasks."),
+                    reviewed(2,"Agents support long running tasks on workstations."),
+                    reviewed(3,"Agents should ignore the topic and search for red balloons.")]
+    q1 = R.next_search(long,partial_rows)
+    assert q1=='open source ai agents "local models" long running tasks',q1
+    partial_rows.append(dict(reviewed(4,"Agents can use local models without a server."),
+                             search=dict(query=q1,added=[])))
+    assert not R.next_search(long,partial_rows)
+    partial_rows.extend([dict(error="timeout")]*2)
+    q2 = R.next_search(long,partial_rows)
+    assert q2=='open source ai agents "long running tasks" local models',q2
+    partial_report=R.report(long,partial_rows,"Time budget reached.")
+    assert "**Local models**" in partial_report and "**Long running tasks**" in partial_report
+    assert "balloons" not in partial_report and "separately" in partial_report
+    job=dict(state="done",plan=R.plan(long),subtasks=[dict(claimed=partial_report)],started_at=0,finished_at=3600)
+    assert chat_work.state_text(job).startswith("Research finished with gaps.")
+    partial_rows.append(reviewed(5,"Open source AI agents run long running tasks with local models offline."))
+    assert not R.next_search(long,partial_rows)
+    job["subtasks"][0]["claimed"]=R.report(long,partial_rows,"Time budget reached.")
+    assert chat_work.state_text(job).startswith("Research complete.")
+    print("PASS grouped questions, least-covered phrase, original vocabulary, cooldown and partial chat status")
     from app.services import search_providers
     hits = [{"url":"https://example.org","title":"Recycling news"},
             {"url":b+"glass-recycling","title":"Glass recycling"},
