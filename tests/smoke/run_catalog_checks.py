@@ -13,6 +13,17 @@ async def run():
     base="https://shop.example/catalog"
     goal=f"Open {base} and find the two cheapest products and add up their prices."
     assert C.requested(goal)
+    assert C.requested(f"Can you find the cheapest item across the first 3 pages on {base}?")
+    assert not C.requested(f"Find the cheapest item across the first 3 pages on {base} and buy it")
+    assert not C.requested(goal[:-1]+" across the first 11 pages")
+    two = base+"?page=2"
+    assert C._next(base,[two])==two
+    assert C._next(two,[base+"?page=3"])==base+"?page=3"
+    assert C._next(base+"?sort=asc",[base+"?sort=asc&page=2"])
+    for links in [[],[two,two],[base],[two+"#other"],[base+"?page=3"],[base+"?page=2&buy=1"],
+                  [two.replace("shop.","other.")],[two.replace("https","http")],[base+"/logout"]]:
+        assert not C._next(base,links)
+    print("PASS bounded pagination, filters, origin checks and ambiguous targets")
     for s in [" and check out"," and buy them"," but only red ones"," and save them"," and email me"]:
         assert not C.requested(goal[:-1]+s)
     assert not C.requested("Explain how to find the cheapest product")

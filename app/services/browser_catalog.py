@@ -2,6 +2,7 @@
 import asyncio
 from decimal import Decimal
 import re
+from urllib.parse import urlsplit
 
 _COUNT = r"(?:one|two|three|four|five|six|seven|eight|nine|ten|[1-9]|10)"
 _ORDER = r"(?:cheapest|least expensive|lowest[- ]priced|most expensive|priciest|highest[- ]priced)"
@@ -13,7 +14,7 @@ _REQUEST = re.compile(
     r" (?:on (?:this|the) page )?(?:are|is) (?:the )?(?P<order>"+_ORDER+r")"
     r"|(?:find|show me|list|what are|what is|what's) (?:me )?(?:the )?"
     r"(?P<count>"+_COUNT+r" )?(?P<sort>"+_ORDER+r") "+_ITEM+r")"
-    r"(?: on (?:this|the) page)?(?:,? (?:and |plus )?(?:what (?:they|it) costs?(?: together)?|"
+    r"(?: (?:across|on|from) (?:the )?first (?P<pages>"+_COUNT+r") pages| on (?:this|the) page)?(?:,? (?:and |plus )?(?:what (?:they|it) costs?(?: together)?|"
     r"give me (?:the |their )?total|(?:their |the )?(?:combined )?total(?: price)?|"
     r"how much (?:do they|does it) cost(?: together)?|add up (?:their |the )?prices))?[.?!]*",re.I)
 _PRICE = re.compile(r"([$€£])\s*((?:[1-9]\d{0,2}(?:,\d{3})+|0|[1-9]\d{0,8})(?:\.\d{2})?)")
@@ -25,6 +26,12 @@ _SNAPSHOT = r"""(() => {
       return true;
     };
     const text = e => e.innerText.trim().replace(/\s+/g,' ');
+    const label = e => {
+      const short = text(e), full = (e.querySelector('a[title]')?.title || '').trim().replace(/\s+/g,' ');
+      const prefix = short.replace(/(?:\.\.\.|…)$/,'').trim();
+      return prefix.length>=5 && prefix!==short && full.startsWith(prefix) && full.length>short.length &&
+             full.length<=160 ? full : short;
+    };
     const within = (root,sel) => [...root.querySelectorAll(sel)].filter(visible);
     const main = document.querySelector('main,[role=main]') || document.body;
     const cards = within(main,'[itemtype$="/Product"],[data-product-id],[class$="_item"],' +
@@ -54,17 +61,22 @@ _SNAPSHOT = r"""(() => {
       if (/\b(?:from|starting at|up to)\s*[$€£]|[$€£]\s*[\d.,]+\s*(?:\/|per |a month|or more|\+)|\b(?:CAD|AUD|NZD|HKD|SGD)\b/i.test(content))
         return null;
       const distinct = list => [...new Set(list.map(text).filter(Boolean))];
-      const labels = distinct(names), values = distinct(prices);
+      const labels = [...new Set(names.map(label).filter(Boolean))], values = distinct(prices);
       if (labels.length!==1 || values.length!==1 || !labels[0] || labels[0].length>160 || values[0].length>32 ||
           (text(card).match(/[$€£]/g)||[]).length!==1 || within(card,'del,s,strike').length) return null;
       rows.push([labels[0],values[0]]);
       if (rows.length>200) return null;
     }
-    return {url:location.href,rows};
+    const next = [...document.querySelectorAll('a[href]')].filter(a =>
+      a.getClientRects().length && getComputedStyle(a).visibility==='visible' &&
+      !a.closest('[hidden],[inert],[aria-hidden=true],[aria-disabled=true]') &&
+      !a.hasAttribute('download') && (a.relList.contains('next') ||
+      /^next(?: page)?[ ›»→]*$/i.test(a.getAttribute('aria-label')||text(a))));
+    return {url:location.href,rows,next:[...new Set(next.map(a=>a.href))]};
 })()"""
 
 
-def comparison(rows, n, descending):
+def comparison(rows, n, descending, pages=1, sources=None):
     from app.services.web_watch import _plain
     if not isinstance(rows,list) or not max(2,n)<=len(rows)<=200:
         return
@@ -85,37 +97,114 @@ def comparison(rows, n, descending):
     products.sort(key=lambda item:item[0],reverse=descending)
     total = sum(price for price,_ in products[:n])
     count = str(n)+" " if n>1 else ""
+    scope = "on this page" if pages==1 else f"across {pages} pages"
     result = [f"**{currency}{total:,.2f}** for the {count}{'most expensive' if descending else 'cheapest'} "
-              f"{'items' if n!=1 else 'item'} among {len(products)} listings on this page."]
-    result.extend(f"- {_plain(name)} — {currency}{price:,.2f}" for price,name in products[:n])
+              f"{'items' if n!=1 else 'item'} among {len(products)} listings {scope}."]
+    for price,name in products[:n]:
+        source = f" (page {sources[name]})" if pages>1 and sources else ""
+        result.append(f"- {_plain(name)} — {currency}{price:,.2f}{source}")
     if n<len(products) and products[n][0]==products[n-1][0]:
-        result.append("There was a tie. I used the order on the page.")
+        result.append("There was a tie. I used the order shown.")
     return "\n".join(result)
 
 
+_DIRECT = re.compile(
+    r"(?:can you |could you )?(?P<request>find|show me|list|what are|what is|what's) "
+    r"(?P<items>.+?) (?:on|at|from) (?P<url>https://\S+?)(?P<tail> (?:and |plus ).+|[?!]*)",re.I)
+
+
+def _match(goal):
+    text = " ".join(goal.split())
+    direct = _DIRECT.fullmatch(text)
+    if direct:
+        text = f"Open {direct['url']} and {direct['request']} {direct['items']}{direct['tail']}"
+    return _REQUEST.fullmatch(text)
+
+
 def requested(goal):
-    return bool(_REQUEST.fullmatch(" ".join(goal.split())))
+    return bool(_match(goal))
 
 
-async def read(browser, goal):
-    match = _REQUEST.fullmatch(" ".join(goal.split()))
-    if not match or match["url"]!=browser.current_url:
+def _number(value):
+    word = (value or "1").strip().lower()
+    return int(word) if word.isdigit() else "zero one two three four five six seven eight nine ten".split().index(word)
+
+
+def _next(url, links):
+    """Only accept a numbered continuation with unchanged origin and filters."""
+    if not isinstance(links,list) or len(links)!=1 or not isinstance(links[0],str):
         return
-    tab = browser.claimed_tab_id
-    if not tab or tab!=browser.active_tab_id:
+    target = links[0]
+    try:
+        a,b = urlsplit(url),urlsplit(target)
+    except ValueError:
         return
-    async def sample():
-        data = (await browser.evaluate_js(_SNAPSHOT)).get("result")
-        if (isinstance(data,dict) and browser.active_tab_id==browser.claimed_tab_id==tab
-                and data.get("url")==browser.current_url==match["url"]):
-            return data.get("rows")
-    rows = await sample()
-    if not rows:
+    if (a.scheme!="https" or a.scheme!=b.scheme or a.netloc!=b.netloc or a.username is not None
+            or a.fragment or b.fragment or "\\" in target):
         return
-    await asyncio.sleep(.25)
-    if rows!=await sample():
-        return
-    count = (match["n"] or match["count"] or "1").strip().lower()
-    number = int(count) if count.isdigit() else "zero one two three four five six seven eight nine ten".split().index(count)
-    order = (match["order"] or match["sort"]).lower()
-    return comparison(rows,number,order.startswith(("most","priciest","highest")))
+    if a.path==b.path:
+        parts = a.query.split("&") if a.query else []
+        indices = [i for i,q in enumerate(parts) if q.partition("=")[0]=="page"]
+        if not indices:
+            parts.append("page=2")
+        elif len(indices)==1 and re.fullmatch(r"page=[1-9]\d{0,5}",parts[indices[0]]):
+            i = indices[0]
+            parts[i] = "page="+str(int(parts[i][5:])+1)
+        else:
+            return
+        if b.query=="&".join(parts):
+            return target
+    elif a.query==b.query:
+        page = re.fullmatch(r"(.*/page[-/])([1-9]\d{0,5})(\.html|/)?",a.path)
+        if page:
+            if b.path==page[1]+str(int(page[2])+1)+(page[3] or ""):
+                return target
+        else:
+            base = a.path.removesuffix("index.html").rstrip("/")+"/"
+            if re.fullmatch(re.escape(base)+r"(?:catalogue/)?page(?:-2\.html|/2/?)",b.path):
+                return target
+
+
+class Scan:
+    """One page per step so policy, sign-in and steering checks still run."""
+    def __init__(self, browser, goal):
+        match = _match(goal)
+        self.url = match["url"]
+        self.tab = browser.claimed_tab_id
+        self.count = _number(match["n"] or match["count"])
+        self.pages = _number(match["pages"])
+        self.descending = (match["order"] or match["sort"]).lower().startswith(("most","priciest","highest"))
+        self.rows = []
+        self.done = 0
+        self.sources = {}
+
+    def pinned(self,browser):
+        return bool(self.tab and self.tab==browser.claimed_tab_id==browser.active_tab_id
+                    and self.url==browser.current_url)
+
+    async def step(self,browser):
+        async def sample():
+            if self.pinned(browser):
+                data = (await browser.evaluate_js(_SNAPSHOT)).get("result")
+                if isinstance(data,dict) and self.pinned(browser) and data.get("url")==self.url:
+                    return data
+        first = await sample()
+        if not first or not isinstance(first.get("rows"),list) or not first["rows"]:
+            return None,None
+        await asyncio.sleep(.25)
+        if first!=await sample():
+            return None,None
+        if not all(isinstance(r,list) and len(r)==2 and isinstance(r[0],str) for r in first["rows"]):
+            return None,None
+        self.sources.update({r[0]:self.done+1 for r in first["rows"]})
+        self.rows.extend(first["rows"])
+        self.done += 1
+        if self.done==self.pages:
+            return comparison(self.rows,self.count,self.descending,self.pages,self.sources),None
+        return None,_next(self.url,first.get("next"))
+
+
+async def read(browser,goal):
+    if requested(goal):
+        answer,_ = await Scan(browser,goal).step(browser)
+        return answer

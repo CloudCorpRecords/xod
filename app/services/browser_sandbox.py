@@ -5710,6 +5710,7 @@ class BrowserSandboxService:
         except Exception as e:
             claim_res = {"success": False, "error": f"{type(e).__name__}: {e}"}
         mission_record["claim"] = claim_res
+        catalog_scan = None
         mission_claimed = bool(claim_res.get("success"))
         if not mission_claimed:
             self._mission_claim_id = None
@@ -6064,9 +6065,25 @@ class BrowserSandboxService:
                     and not any(_is_password_field(e) for e in elements) and not queued):
                 from app.services import browser_catalog, browser_labels
                 if browser_catalog.requested(goal):
-                    answer = await browser_catalog.read(self,goal)
+                    if catalog_scan is None:
+                        catalog_scan = browser_catalog.Scan(self,goal)
+                    answer,next_url = await catalog_scan.step(self)
+                    if next_url and not self._mission_steers and catalog_scan.pinned(self):
+                        blocked = _sp.check_browser_allowed(next_url,self.browser_mode)
+                        if blocked:
+                            return await finish("blocked",blocked)
+                        try:
+                            nav = await self.navigate(next_url)
+                            await self._wait_for_page_ready()
+                        except Exception:
+                            return await finish("needs_input","I couldn't load the next listings page.")
+                        catalog_scan.url = next_url
+                        if not nav.get("success") or not catalog_scan.pinned(self):
+                            return await finish("needs_input","The listings moved or the tab changed. I stopped the comparison.")
+                        record("navigate",True,f"Checked page {catalog_scan.done} twice. Opened the next page.",next_url)
+                        continue
                     if not answer or self._mission_steers:
-                        return await finish("needs_input","I couldn't verify one stable price for each listing on the requested page. I left it unchanged.")
+                        return await finish("needs_input","I couldn't verify every requested page and price. I stopped without reporting a partial ranking.")
                     mission_record["verified_read"] = "catalog"
                     record("finish",True,"Compared listed prices twice on the requested tab.")
                     return await finish("completed",answer)
@@ -6075,6 +6092,9 @@ class BrowserSandboxService:
                     mission_record["verified_read"] = "labels"
                     record("finish",True,"Verified the requested page labels twice on the same tab.")
                     return await finish("completed",label_answer)
+
+            if catalog_scan is not None:
+                return await finish("needs_input","The comparison was interrupted before all pages were verified.")
 
             # --- Chained actions ("then"): the next one runs without asking the model again, as long as the
             # page is still the one they were planned for and the element is still the same one.
