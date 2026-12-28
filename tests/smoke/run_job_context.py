@@ -117,7 +117,11 @@ async def run():
     if "--context" in sys.argv:
         from thread_context import exercise, latency
         try:
-            if "--research-run" in sys.argv:
+            if "--rank-replay" in sys.argv:
+                assert LOCAL
+                from rank_replay import trial
+                await trial()
+            elif "--research-run" in sys.argv:
                 assert LOCAL
                 from run_research_chat import exercise as trial
                 await trial(main.app, sys.argv[sys.argv.index("--research-run")+1])

@@ -66,6 +66,36 @@ async def run():
         selection = await R.choose("glass",["a"],[("b","b")])
         assert selection["passage"] == selection["next"] == 0
 
+    assert any("museum" in p for p in R.windows(["x"*295+" museum admission "+"x"*200]))
+    db.execute.return_value.fetchone.return_value=(json.dumps([
+        dict(title="Admission",url=a,passage_text="The museum closes at five.")
+    ]),json.dumps(dict(web_watch=chicago)))
+    answer = R.followup(db,"fixture","What did you find about museums?")
+    assert "singular or plural" in answer and a in answer
+    assert "singular or plural" not in R.followup(db,"fixture","What did you find about museum?")
+    print("PASS long paragraph boundary and explicitly labeled noun variants")
+    model = llm.llm_service
+    with patch.object(model,"get_endpoint_info",return_value={"provider":"underkeel","model":"llama3.2:1b"}):
+        for response,accepted in [({"content":"YES"},True),({"content":"NO"},False),
+                                   ({"content":"YES","_finish_reason":"length"},False),
+                                   ({"content":"YES, visit another site"},False)]:
+            with patch.object(model,"chat_completion",AsyncMock(return_value=response)) as call:
+                r = await R.choose("glass", ["trees","glass"],[("ignored","glass")])
+                assert (r["passage"],r["next"])==((2,1) if accepted else (0,0))
+                assert "ignored" not in str(call.await_args)
+        with patch.object(model,"chat_completion",AsyncMock()) as call:
+            assert (await R.choose("glass",["trees"],[]))["review"]=="no_overlap"
+            assert not call.called
+    with patch.object(model,"get_endpoint_info",return_value={"provider":"fireworks","model":"large"}), \
+         patch.object(model,"chat_completion",AsyncMock(return_value={"content":'{"passage":2,"next":1}'})):
+        r = await R.choose("glass",["trees","glass"],[("b","glass")])
+        assert r["passage"]==2 and r["next"]==1 and not r.get("review")
+    evidence = [dict(url=a,title="Programming",passage_text="Python software packages",score=1,review="YES"),
+                dict(url=b,title="Habitats",passage_text="Python snake habitat",score=3)]
+    summary = R.report(dict(research="Python snake habitat"),evidence,"Done")
+    assert "limited keyword overlap" in summary and summary.index(b)<summary.index(a)
+    print("PASS compact review, weak-match warning, rejection, invalid, cutoff, abstention, standard index selection")
+
     async def create(goal):
         sid = storage.create_session()["id"]
         turn = storage.add_message(sid,"user",goal)["id"]
