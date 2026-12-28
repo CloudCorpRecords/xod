@@ -55,11 +55,14 @@ async def exercise(provider):
         destination = destinations.get(start, "docs.python.org")
         decisions = []
         async def checked(**kw):
+            if kw.get("task") == "browser_step":
+                print("Planning", urlsplit(browser.current_url).hostname, urlsplit(browser.current_url).path,
+                      "budget", kw.get("max_tokens"), flush=True)
             result = await original(**kw)
             assert result["_provider"] == provider
             if kw["task"] == "browser_step":
                 action = llm.parse_llm_json(result["content"], salvage=False)
-                if not action and (result.get("content") or "").strip().isdigit() and kw.get("max_tokens") == 2:
+                if not action and (result.get("content") or "").strip().removesuffix(".").removesuffix(")").isdigit() and kw.get("max_tokens") == 2:
                     print("Selected option", result["content"].strip(), flush=True)
                     decisions.append("menu")
                     return result
@@ -114,7 +117,11 @@ async def exercise(provider):
                 url = urlsplit(browser.current_url)
                 text = str(rec.get("final_answer") or "").lower()
                 print("Observed", rec["status"], decisions, url.hostname, url.path, text[:160], flush=True)
-                ok = (rec["status"] == "completed" and url.hostname == destination
+                visited = [s["action"] for s in rec["steps"][1:] if s.get("status") == "success"
+                           and s.get("action") in ("navigate", "click", "open_tab", "switch_tab")
+                           and urlsplit(s.get("url") or "").hostname == destination]
+                print("Verified navigation steps", visited, flush=True)
+                ok = (rec["status"] == "completed" and visited and url.hostname == destination
                       and url.path.removesuffix("index.html").endswith(target) and set(decisions).intersection({"click","navigate","open_tab","menu"}) and all(k in text for k in expected))
                 passed += int(bool(ok))
             finally:

@@ -6248,6 +6248,9 @@ class BrowserSandboxService:
                     mission_record["escalations"] += 1
                     continue
             if not plan.get("action"):
+                if document_menu and llm_failures:
+                    dataset_recorder.label(step_example, -1, "no verified document option")
+                    return await finish("needs_input", "I couldn't verify a matching documentation link or passage on this page.")
                 dataset_recorder.label(step_example, -1, "no usable action")
                 llm_failures += 1
                 logger.warning(f"Browser mission: unusable model reply ({llm_failures}/3)")
@@ -6722,6 +6725,10 @@ class BrowserSandboxService:
             # primitive that reported success but did not land is a failed step.
             landed, landing_detail, landing_kind = await self._mission_step_landing(
                 action, plan, index, step_res, url_before, len(tabs_before))
+            if (document_menu and action == "navigate" and not landed and step_res.get("success")
+                    and observed_page[0] == self.active_tab_id
+                    and await document_choices.redirected_index(self, goal, plan.get("url"), self.current_url)):
+                landed, landing_detail, landing_kind = True, "Verified versioned documentation index", "read-back"
             recovered_step = False
             # Re-resolving a failed draft entry would discard the original DOM checks.
             if draft_guard is not None and (not step_res.get("success") or not landed):
