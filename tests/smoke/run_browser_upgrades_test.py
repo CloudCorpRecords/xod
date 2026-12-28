@@ -132,6 +132,25 @@ async def part_b_verdict_gate():
         str(v_ok),
     )
 
+    start_url = "https://packages.example/product"
+    task = {"goal": "Find the official documentation from this package page. Open the Quickstart.",
+            "steps": [{"action": "navigate", "status": "success", "url": start_url},
+                      {"action": "type", "status": "success", "url": "https://packages.example/search?q=docs"}]}
+    blocked = evaluate_mission_verdict(task, task["steps"][-1]["url"])
+    check("B5 typing into search cannot prove a requested visit",
+          blocked["reason"] == "missing_destination", str(blocked))
+    task["steps"].append({"action": "click", "status": "success", "url": start_url})
+    same = evaluate_mission_verdict(task, start_url)
+    check("B6 a click without a changed route is insufficient", not same["passed"], str(same))
+    task["steps"].append({"action":"open_tab", "status":"success", "url":"https://docs.example/start"})
+    back = evaluate_mission_verdict(task, start_url)
+    check("B7 returning to the start preserves the verified visit", back["passed"], str(back))
+
+    direct = evaluate_mission_verdict({"goal": "Open the documentation at https://docs.example/start",
+                                       "steps": [task["steps"][-1] | {"action": "navigate"}]},
+                                      "https://docs.example/start")
+    check("B8 direct URL requests need no extra link", direct["passed"], str(direct))
+
     # End-to-end mission check: fake model claims finish after failed type -> must downgrade to failed!
     from app.services import llm as llm_mod
     sb = BrowserSandboxService()

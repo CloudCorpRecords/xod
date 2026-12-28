@@ -1022,6 +1022,32 @@ def evaluate_mission_verdict(
             "reason": "blank_destination_no_work",
             "detail": "Browser remained on about:blank with zero verified actions or extracted notes.",
         }
+    # A successful search or a click on the starting page does not show
+    # that a requested link was followed. Keep evidence from earlier tabs
+    # when a task returns to its starting page.
+    goal = str(mission_record.get("goal") or "")
+    needs_link = re.search(
+        r"\bfollow\s+(?:(?:the|this|its|a)\s+)?(?:official\s+)?(?:link|documentation|docs)\b"
+        r"|\b(?:documentation|docs|guide|tutorial)\s+from\s+(?:this|the)\s+(?:\w+\s+)?page\b",
+        goal, re.I)
+    if needs_link and succeeded and succeeded[0].get("action") == "navigate":
+        def route(url):
+            try:
+                parsed = urllib.parse.urlsplit(url or "")
+            except ValueError:
+                return None
+            if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                return None
+            return parsed.hostname, parsed.path.rstrip("/"), parsed.fragment
+
+        start = route(succeeded[0].get("url"))
+        navigation = {"navigate", "open_tab", "switch_tab", "click", "press_key"}
+        visits = [route(s.get("url")) for s in succeeded[1:] if s.get("action") in navigation]
+        if len(succeeded) > 1 and succeeded[-1].get("action") in navigation:
+            visits.append(route(current_url))  # delayed redirect
+        if start and not any(v and v != start for v in visits):
+            return {**base, "passed": False, "reason": "missing_destination",
+                    "detail": "I could not verify a second page for the requested link."}
     return base
 
 
@@ -5511,7 +5537,10 @@ class BrowserSandboxService:
                 mission_record["verdict"] = verdict
                 if not verdict.get("passed"):
                     status = "failed"
-                    answer = f"Verdict gate blocked 'completed': {verdict.get('detail')} (Original claim: {answer})"
+                    if verdict.get("reason") == "missing_destination":
+                        answer = verdict["detail"]
+                    else:
+                        answer = f"Verdict gate blocked 'completed': {verdict.get('detail')} (Original claim: {answer})"
             else:
                 mission_record["verdict"] = evaluate_mission_verdict(mission_record, self.current_url, self.current_title)
             dataset_recorder.set_group_outcome(mission_record["mission_id"], "browser_step", status)
