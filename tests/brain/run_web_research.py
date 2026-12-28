@@ -49,6 +49,18 @@ async def run():
             stopped = await R.read(spec,[],(1,a,"",""))
             assert stopped.get("error")=="Unexpected redirect", stopped
     print("PASS ranked discovery and bounded redirects, no cross-root substitution")
+    chicago = dict(urls=[a,b],research="museums and art exhibitions in Chicago",focus="exhibitions")
+    pages = [dict(url=a,title="Exhibitions at the Art Institute of Chicago",passage_text="Art on display",
+                  links=[[a+"exhibitions","Exhibitions"]]),dict(url=b,links=[[b+"sports","Chicago sports"]]),
+             dict(url=a+"other")]
+    assert R.frontier(chicago,pages)[0][1] == a+"exhibitions"
+    from unittest.mock import Mock
+    db = Mock()
+    db.execute.return_value.fetchone.return_value=(json.dumps(pages),json.dumps(dict(web_watch=chicago)))
+    answer = R.followup(db,"fixture","What did you find about museums?")
+    assert "No saved passage" in answer and "Related pages" in answer and a in answer
+    assert "Related pages" not in R.followup(db,"fixture","What did you find about planets?")
+    print("PASS related titles distinguished from direct evidence and focus beats host diversity")
     with patch.object(llm.llm_service,"chat_completion",AsyncMock(return_value={
             "content":'{"passage":false,"next":"https://unrelated.example/"}'})):
         selection = await R.choose("glass",["a"],[("b","b")])

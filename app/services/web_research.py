@@ -158,7 +158,11 @@ def frontier(spec, rows):
     for r in rows:
         for i,(url,label) in enumerate(r.get("links",[]),1):
             offer(url,label,r["url"],3 if i==r.get("next") else 0)
-    return sorted(pool.values(),key=lambda p:(hosts[urlsplit(p[1]).netloc],-p[0]))
+    def priority(item):
+        score,url,label,parent = item
+        focused = bool(focus & terms(label+" "+urlsplit(url).path))
+        return (bool(parent),not focused,score<4,hosts[urlsplit(url).netloc],-score)
+    return sorted(pool.values(),key=priority)
 
 
 async def choose(topic, paragraphs, links):
@@ -302,7 +306,7 @@ async def step(mission,rows,now):
 
 
 def history(db,sid,text,query=None):
-    saved = db.execute("""SELECT w.samples FROM web_watches w
+    saved = db.execute("""SELECT w.samples,m.plan_json FROM web_watches w
         JOIN chat_work c ON c.mission=w.mission JOIN missions m ON m.id=w.mission
         JOIN messages a ON a.id=c.reply AND a.session_id=c.session
         WHERE c.session=? AND json_extract(m.plan_json,'$.web_watch.research') IS NOT NULL
@@ -322,7 +326,27 @@ def history(db,sid,text,query=None):
                 break
             label = W._plain(row["title"])
             lines.append(f"- [{n}. {label}]({row.get('resolved',row['url'])})  \n  “{W._plain(row['passage_text'])}”")
-        return "\n\n".join(lines) or "No saved passage matches that topic."
+        if lines:
+            return "\n\n".join(lines)
+        # Never present a related title as a direct passage match.
+        spec = json.loads(saved[1])["web_watch"]
+        topic = terms(spec["research"])
+        focus = terms(spec.get("focus",""))
+        related = []
+        for n,row in enumerate(rows,1):
+            if not row.get("passage_text") or not row.get("title"):
+                continue
+            title = terms(row["title"])
+            overlap = len(topic & title)
+            if words & title or (words & topic and overlap>=2):
+                rank = (len(words & title),len(focus & title),overlap,row.get("score",0))
+                related.append((rank,n,row))
+        lines = ["No saved passage matches that topic."]
+        if related:
+            lines.append("Related pages I read, based on their titles")
+            for _,n,row in sorted(related,key=lambda item:item[0],reverse=True)[:3]:
+                lines.append(f"- [{n}. {W._plain(row['title'])}]({row.get('resolved',row['url'])})")
+        return "\n".join(lines)
     match = re.search(r"\d+",text)
     page = int(match[0]) if match else 1
     pages = max(1,(len(rows)+14)//15)
