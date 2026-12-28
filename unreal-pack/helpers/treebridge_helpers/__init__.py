@@ -5,7 +5,7 @@ TreeWorld proving ground (registry entries B1/B2 in TOOLS-REGISTRY.md). Every he
 reads back and asserts: the dominant agent failure mode in this stack is silent
 success, so a helper that cannot verify its work raises instead of returning a shrug.
 
-SYNC STATUS: the originals (Razer, C:\\Users\\cloud\\tree-ue\\) were diffed against
+SYNC STATUS: the originals (Razer, %USERPROFILE%\\tree-ue\\) were diffed against
 this package in Pass 14 (docs/SYNC-GAPS.md G3) and the material differences are
 corrected as of pack 0.1.1: run_py/capture argument shapes match the originals,
 the transport layer mirrors mcp.py's never-raises envelope contract (the pack's

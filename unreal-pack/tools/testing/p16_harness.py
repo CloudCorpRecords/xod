@@ -1,5 +1,5 @@
 import sys, json, time, os, subprocess, traceback
-sys.path.insert(0, r'C:\Users\cloud\tree-ue')
+sys.path.insert(0, os.path.join(os.path.expanduser("~"), r"tree-ue"))
 _RAW_ARGV = list(sys.argv)
 sys.argv = sys.argv[:1]
 import mcp
@@ -7,10 +7,10 @@ CYCLE = _RAW_ARGV[1] if len(_RAW_ARGV) > 1 else 'cycle?'
 mcp.init()
 import p9_lib as P
 
-LOGDIR = r'C:\Users\cloud\tree-ue\testlog'
+LOGDIR = os.path.join(os.path.expanduser("~"), r"tree-ue\testlog")
 os.makedirs(LOGDIR, exist_ok=True)
 LOGF = os.path.join(LOGDIR, 'p16_log.jsonl')
-EDITOR_LOG = r'C:\Users\cloud\Documents\Unreal Projects\TreeWorld\Saved\Logs\TreeWorld.log'
+EDITOR_LOG = os.path.join(os.path.expanduser("~"), r"Documents\Unreal Projects\TreeWorld\Saved\Logs\TreeWorld.log")
 T0 = time.time()
 
 def log(kind, **kw):
@@ -191,7 +191,7 @@ try:
     log('check', check='npc_walker_moves', verdict='PASS' if (moved and moved > 30) else 'FAIL',
         evidence={'moved_cm_max': moved, 'walkers': nwalk})
     # (b) save/load round-trip on slot 2
-    sav_path = r'C:\Users\cloud\Documents\Unreal Projects\TreeWorld\Saved\SaveGames\TreeSlot2.sav'
+    sav_path = os.path.join(os.path.expanduser("~"), r"Documents\Unreal Projects\TreeWorld\Saved\SaveGames\TreeSlot2.sav")
     before = os.path.getmtime(sav_path) if os.path.exists(sav_path) else 0
     r = probe(PRE + '''
     out['loc_before'] = str(pawn.get_actor_location())

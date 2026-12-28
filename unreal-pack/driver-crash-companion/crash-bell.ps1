@@ -5,14 +5,14 @@
 # bell.log, and exits. Deciding what to do stays with Tree at a step boundary.
 $ErrorActionPreference = 'SilentlyContinue'
 
-$root = 'C:\Users\cloud\tree-ue\crash-reports'
+$root = (Join-Path $HOME 'tree-ue\crash-reports')
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $dir = Join-Path $root $stamp
 $suffix = 1
 while (Test-Path $dir) { $suffix++; $dir = Join-Path $root ($stamp + '-' + $suffix) }
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 
-$proj = 'C:\Users\cloud\Documents\Unreal Projects\TreeWorld'
+$proj = (Join-Path $HOME 'Documents\Unreal Projects\TreeWorld')
 $L = New-Object System.Collections.Generic.List[string]
 $L.Add('TreeCrashBell report')
 $L.Add('timestamp_local: ' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz'))

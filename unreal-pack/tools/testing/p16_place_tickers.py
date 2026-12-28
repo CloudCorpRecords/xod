@@ -1,5 +1,6 @@
+import os
 import sys, json
-sys.path.insert(0, r'C:\Users\cloud\tree-ue')
+sys.path.insert(0, os.path.join(os.path.expanduser("~"), r"tree-ue"))
 sys.argv = sys.argv[:1]
 import mcp
 mcp.init()

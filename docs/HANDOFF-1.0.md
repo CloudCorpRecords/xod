@@ -258,7 +258,7 @@ the whole device flow against a local stand-in for GitHub.
 
    The test Xods use separate data. The installed app's port 8000 and its data folder must never be used for tests.
    - **Mac:** `~/Documents/xod-family-run/start-mac.sh`, on port 8216, with Agent Mail on 8798 and the beacon on 8796.
-   - **Razer:** `C:\Users\cloud\xod-family-run`. Start it in the logged-in session through a scheduled task, because
+   - **Razer:** `%USERPROFILE%\xod-family-run`. Start it in the logged-in session through a scheduled task, because
      a process started over plain ssh fails in Credential Manager with error 1312.
    - **The QR page:** `~/Documents/xod-family-run/make_qr.sh`, which uses `GET /api/phone/pair-offer`.
 4. **The S25's old pairing is stale.** It points at the fleet test Xod (`xod-fleet-test@…:8797`), which ignores it

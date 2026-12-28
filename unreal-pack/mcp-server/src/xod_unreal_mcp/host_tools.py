@@ -41,9 +41,9 @@ import time
 
 IS_WINDOWS = platform.system() == "Windows"
 
-DEFAULT_PROJECT = r"C:\Users\cloud\Documents\Unreal Projects\TreeWorld\TreeWorld.uproject"
+DEFAULT_PROJECT = os.path.join(os.path.expanduser("~"), r"Documents\Unreal Projects\TreeWorld\TreeWorld.uproject")
 DEFAULT_EDITOR_EXE = r"C:\UE\UE_5.9\Engine\Binaries\Win64\UnrealEditor.exe"
-DEFAULT_SHOT_DIR = r"C:\Users\cloud\tree-ue\shots\recovery"
+DEFAULT_SHOT_DIR = os.path.join(os.path.expanduser("~"), r"tree-ue\shots\recovery")
 
 
 def _not_windows(tool: str) -> dict:

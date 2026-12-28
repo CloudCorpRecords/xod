@@ -34,7 +34,7 @@ print(compile_log_scan("C:/path/to/project/Saved/Logs/TreeWorld.log"))
 ## Sync status
 
 The original `p9_lib.py` / `mcp.py` live on the proving-ground machine
-(`C:\Users\cloud\tree-ue\`). The game lane diffed them against this package
+(`%USERPROFILE%\tree-ue\`). The game lane diffed them against this package
 in Pass 14 (`../docs/SYNC-GAPS.md` G3) and the material differences —
 `run_py`/`capture` argument shapes, the `rpc` envelope contract, SSE
 handling — are corrected as of pack 0.1.1. Pieces with no original

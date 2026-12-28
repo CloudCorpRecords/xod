@@ -3286,7 +3286,7 @@ TOOL_DEFINITIONS = [
                     "path": {"type": "string", "description": "For read_file: file path on the remote device."},
                     "user": {"type": "string", "description": "Optional SSH username (remembered automatically once saved)."},
                     "port": {"type": "integer", "description": "Optional SSH port (e.g. 2222 for Steam Deck)."},
-                    "jump_host": {"type": "string", "description": "Optional SSH jump host (e.g. 'cloud@razer') for multi-hop routes."},
+                    "jump_host": {"type": "string", "description": "Optional SSH jump host (e.g. 'user@jump.example') for multi-hop routes."},
                     "fallback_host": {"type": "string", "description": "For save: optional fallback IP/host if primary route fails."},
                     "note": {"type": "string", "description": "For save: short note about what this device is (e.g. 'Windows gaming/dev laptop')."},
                     "host": {"type": "string", "description": "For save: optional IP or hostname override (prefer hostname over raw IP when host keys are pinned)."},

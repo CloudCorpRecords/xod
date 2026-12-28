@@ -1,6 +1,6 @@
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>TreeCrashBell: on a GPU driver fault (nvlddmkm Event 153) or an UnrealEditor Application Error 1000, snapshot crash evidence to C:\Users\cloud\tree-ue\crash-reports and exit. Evidence only - never clicks, kills, relaunches, or shows a window.</Description>
+    <Description>TreeCrashBell: on a GPU driver fault (nvlddmkm Event 153) or an UnrealEditor Application Error 1000, snapshot crash evidence to %USERPROFILE%\tree-ue\crash-reports and exit. Evidence only - never clicks, kills, relaunches, or shows a window.</Description>
     <URI>\TreeCrashBell</URI>
   </RegistrationInfo>
   <Triggers>
@@ -15,7 +15,7 @@
   </Triggers>
   <Principals>
     <Principal id="Author">
-      <UserId>cloud</UserId>
+      <UserId>ACCOUNT_PLACEHOLDER</UserId>
       <LogonType>InteractiveToken</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
@@ -36,8 +36,8 @@
   <Actions Context="Author">
     <Exec>
       <Command>C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe</Command>
-      <Arguments>-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File "C:\Users\cloud\tree-ue\crash-bell.ps1"</Arguments>
-      <WorkingDirectory>C:\Users\cloud\tree-ue</WorkingDirectory>
+      <Arguments>-WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass -File "%USERPROFILE%\tree-ue\crash-bell.ps1"</Arguments>
+      <WorkingDirectory>%USERPROFILE%\tree-ue</WorkingDirectory>
     </Exec>
   </Actions>
 </Task>

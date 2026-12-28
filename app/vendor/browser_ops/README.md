@@ -66,7 +66,7 @@ browser-ops/
   screenshots/         screenshots the wrapper downloads land here
 ```
 
-Deployed on the Razer at `C:\Users\cloud\browser-ops\`:
+Deployed on the Razer at `%USERPROFILE%\browser-ops\`:
 
 ```
 browser_ops.py   the engine, run with the device's python
@@ -145,7 +145,7 @@ fresh PNG the script writes and reports its path and size. Install the
 task once per device:
 
 ```powershell
-$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument '-NoProfile -ExecutionPolicy Bypass -File C:\Users\cloud\browser-ops\desktop_shot.ps1'
+$a = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -ExecutionPolicy Bypass -File "{0}\browser-ops\desktop_shot.ps1"' -f $HOME)
 $p = New-ScheduledTaskPrincipal -UserId '<device user>' -LogonType Interactive -RunLevel Limited
 Register-ScheduledTask -TaskName 'BrowserOpsDesktopShot' -Action $a -Principal $p -Force
 ```

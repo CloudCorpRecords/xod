@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.105
+
+- **Long-running research in chat.** Ask Xod to spend an hour researching a topic. It follows public links, saves progress, and shows supporting excerpts. It flags questions the sources could not answer.
+- **Browser tasks.** Resume a supported task after signing in on the original tab. Compare prices across numbered pages and see where each result came from. Xod now checks for missing pages and handles temporary connection failures.
+- **Job searches.** Refine salary, experience and remote-work preferences across follow-ups. Xod checks the current shortlist before preparing a draft and pauses on ambiguous choices.
+- **Windows updates.** Setup can take several minutes. Let it finish before opening Xod again. Starting with the next update from this build, Xod checks the installed version and can reopen even when a background helper is still running.
+
 ## 1.1.104
 
 - **Fleet dispatch: run read-only jobs across several workers at once** (`app/services/orchestrator.py`, `app/services/workers.py`, `app/agent/worker.py`):

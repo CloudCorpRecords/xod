@@ -42,7 +42,7 @@ check("inbox_rename_not_claimed", operator.route(
 check("url_inbox_not_claimed", operator.route(
     "Open my webmail inbox at http://127.0.0.1:8931/inbox in the browser") is None)
 check("windows_path_not_claimed", operator.route(
-    "edit C:\\Users\\cloud\\docs\\plan.txt and rename it") is None)
+    "edit C:\\Users\\Example\\docs\\plan.txt and rename it") is None)
 
 # Genuine apps jobs: still claimed.
 check("reminder_claimed", operator.route("check off milk on my reminders") is not None)

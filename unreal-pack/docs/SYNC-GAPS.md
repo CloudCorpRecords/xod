@@ -12,7 +12,7 @@ G5, G6, G7 were closed upstream by the game lane in Pass 14.**
 |---|---|---|---|
 | G1 | **TreeBridge C++ source is not in this repo.** `plugin/TreeBridge/` contains only SYNC-NEEDED.md. The MCP server's two implemented verbs call the plugin in the editor; without the synced source, consumers cannot build the plugin. | Razer: `<TreeWorld>/Plugins/TreeBridge/` | Game lane (owns the Razer) — copy per plugin/TreeBridge/SYNC-NEEDED.md checklist — **RESOLVED: source copied Pass 14 (game lane) and committed with pack v0.1.1; see verification + resolution sections below** |
 | G2 | **Verb 1's exact Python symbol is unconfirmed.** The MCP server calls `unreal.TreeBridgeLibrary.safe_add_variable` (constant `TB_ADD_VARIABLE_FN` in server.py). Verb 2's symbol (`add_component_to_blueprint`) is recorded verbatim in registry A2; verb 1's is not recorded anywhere in the registry/spec text. | Plugin source (G1) / a one-line probe in a live editor | Game lane, with G1 — **RESOLVED: symbol is `add_variable_to_blueprint` (Pass 14 probe); server.py corrected in pack v0.1.1** |
-| G3 | **Helper library is a clean-room rebuild.** `helpers/treebridge_helpers/` is rebuilt from registry-recorded behavior (B1/B2/D1/D8/D10/L6). The originals (`p9_lib.py`, `mcp.py`) may differ in details — e.g. the exact argument key the build's Python-execution tool expects, and the CaptureEditorImage argument shape. Snippets are marked with their registry provenance; none are claimed live-verified in this lane. | Razer: `C:\Users\cloud\tree-ue\p9_lib.py`, `mcp.py` | Game lane — diff + correct; corrections flow through the iteration protocol — **RESOLVED: diffed Pass 14 (material differences in the verification section below); pack helpers corrected in v0.1.1, see resolution section** |
+| G3 | **Helper library is a clean-room rebuild.** `helpers/treebridge_helpers/` is rebuilt from registry-recorded behavior (B1/B2/D1/D8/D10/L6). The originals (`p9_lib.py`, `mcp.py`) may differ in details — e.g. the exact argument key the build's Python-execution tool expects, and the CaptureEditorImage argument shape. Snippets are marked with their registry provenance; none are claimed live-verified in this lane. | Razer: `%USERPROFILE%\tree-ue\p9_lib.py`, `mcp.py` | Game lane — diff + correct; corrections flow through the iteration protocol — **RESOLVED: diffed Pass 14 (material differences in the verification section below); pack helpers corrected in v0.1.1, see resolution section** |
 | G4 | **No live-editor test was possible in this lane.** The MCP server starts, lists 20 tools, and honors the ok-contract (tests/smoke_mcp.py, run 2026-12-13). Editor-backed tools were exercised only to the `editor_unreachable` path. First live run against a real editor + plugin is a proving-ground task. | A machine running UE 5.9 + TreeBridge | Game lane / first consumer — **RESOLVED Pass 19 (2026-12-14): live end-to-end against the TreeWorld editor; three helper bugs found and fixed in v0.1.2 — see the Pass 19 section at the bottom** |
 | G5 | **Spec/registry drift in BRIDGE-PLUGIN-SPEC.md.** The spec (v0.1, Pass 9) still marks SafeAddVariable `[SPIKE]` and its spike record says AddComponent was "not attempted"; the registry records both PROVEN (A1 Pass 9; A2 Pass 11). The pack follows the registry (the newer record). The spec should be revved to v0.2 by its owner. | `~/workspace/unreal-agent-fork/BRIDGE-PLUGIN-SPEC.md` | Game lane (spec owner) — **DONE Pass 14: spec is now v0.2, both verbs PROVEN** |
 | G6 | **Registry A3 is stale in one line.** A3's proof field says "the verbs themselves are unbuilt except A1" — A2 was built and proven in Pass 11 (its own entry says so). A3 also lists build order "AddComponent next", already done. Flagged for the game lane; the pack does not silently edit the upstream registry. | TOOLS-REGISTRY.md entry A3 | Game lane — **FIXED Pass 14** |
@@ -28,7 +28,7 @@ proof paths, and the L4→L6 supersession are all internally consistent).
 ## Game-lane verification — Pass 14, 2026-12-13 (this section is game-lane verified)
 
 **G1 — CLOSED.** Source copied 2026-12-13 from
-`C:\Users\cloud\Documents\Unreal Projects\TreeWorld\Plugins\TreeBridge\`
+`%USERPROFILE%\Documents\Unreal Projects\TreeWorld\Plugins\TreeBridge\`
 into `plugin/TreeBridge/` (uplugin + Build.cs + Public/Private source +
 Config/FilterPlugin.ini; `Binaries/` and `Intermediate/` excluded per the
 checklist). Two `.bak-pass11` backup files that sit beside the live source
@@ -68,7 +68,7 @@ adjust both verbs' result handling for the new tuple contract —
 verb 1: `(ok, report)`; verb 2: `(ok, constructs_in_spawn, report)`.
 
 **G3 — DIFFED. Material differences between the pack's clean-room helpers
-and the real `p9_lib.py` / `mcp.py` (Razer, `C:\Users\cloud\tree-ue\`):**
+and the real `p9_lib.py` / `mcp.py` (Razer, `%USERPROFILE%\tree-ue\`):**
 
 1. **`run_py` argument shape — pack is wrong.** The pack's
    `Editor.run_py` calls the discovered tool with `{"code": code}`. The

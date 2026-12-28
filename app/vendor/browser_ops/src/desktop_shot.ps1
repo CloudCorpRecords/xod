@@ -4,7 +4,7 @@
 # in session 0, where CopyFromScreen fails with "The handle is invalid";
 # this script exists to be executed by that task instead.
 $ErrorActionPreference = 'Stop'
-$dir = 'C:\Users\cloud\browser-ops\screenshots'
+$dir = (Join-Path $HOME 'browser-ops\screenshots')
 if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing

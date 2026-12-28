@@ -17,7 +17,7 @@ Registry: **L93** (canonical evidence + proof).
 One hidden run of `crash-bell.ps1`
 (`powershell.exe -WindowStyle Hidden -NoProfile -ExecutionPolicy Bypass`):
 
-- creates `C:\Users\cloud\tree-ue\crash-reports\<yyyyMMdd-HHmmss>\`
+- creates `$HOME\tree-ue\crash-reports\<yyyyMMdd-HHmmss>\`
 - writes `report.txt`: timestamp, last `nvlddmkm` Event 153 time, last
   UnrealEditor Application Error 1000 time, newest `*.nv-gpudmp` under the
   project's `Saved\Logs`, newest folder under `Saved\Crashes`, UnrealEditor
@@ -51,11 +51,13 @@ Task settings that matter: principal = the interactive user
 
 ```powershell
 # 1. Place the script
-Copy-Item crash-bell.ps1 C:\Users\cloud\tree-ue\crash-bell.ps1
-New-Item -ItemType Directory -Force C:\Users\cloud\tree-ue\crash-reports
+Copy-Item crash-bell.ps1 $HOME\tree-ue\crash-bell.ps1
+New-Item -ItemType Directory -Force $HOME\tree-ue\crash-reports
 
 # 2. Register the task from the shipped XML (edit paths/user if needed)
 $xml = Get-Content .\TreeCrashBell.xml -Raw
+$account = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+$xml = $xml.Replace('ACCOUNT_PLACEHOLDER', [Security.SecurityElement]::Escape($account))
 Register-ScheduledTask -Xml $xml -TaskName TreeCrashBell -Force
 
 # 3. Proof WITHOUT faking a GPU crash: temporarily add a third EventTrigger
