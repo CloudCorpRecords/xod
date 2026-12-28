@@ -1,4 +1,4 @@
-"""Filming Director v1 — TreeWorld (Rene's suggestion, 2026-12-14 22:43 PT:
+"""Filming Director v1 — TreeWorld (the maintainer's suggestion, 2026-12-14 22:43 PT:
 "you can actually update the code so that way you can make the filming even
 easier for yourself since you can already kind of detect where everything is
 around you").

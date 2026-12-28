@@ -60,7 +60,7 @@ game lane proves / fixes / breaks something in a pass
 
 - **Game lane (TreeWorld passes):** owns the registry. Proves things, breaks
   things, writes entries in the same stage. Does not edit this repo.
-- **Pack maintainer (this repo; Rene + Tree to start):** runs syncs, keeps
+- **Pack maintainer (this repo; the maintainer + Tree to start):** runs syncs, keeps
   tools/recipes faithful to the registry, owns versioning and releases.
 - **Xod (and any consuming agent):** consumes the track (XOD-INTEGRATION.md)
   and files gap reports back — a gap report is an input to step 1, not a

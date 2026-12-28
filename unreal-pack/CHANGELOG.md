@@ -387,7 +387,7 @@ and signature counts.
 ## [0.2.0] — 2026-12-14
 
 Pass 27: the on-demand recovery toolset + the Filming Director. NO background
-watchdogs anywhere in this release (Rene's standing order, 2026-12-14) —
+watchdogs anywhere in this release (the maintainer's standing order, 2026-12-14) —
 every tool runs when called, once.
 
 ### Added — host recovery tools (registry L71–L76), MCP server

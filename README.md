@@ -46,13 +46,13 @@
 
 ---
 
-## Replicate Rene's setup: The LUNAR Stack
+## Replicate the maintainer's setup: The LUNAR Stack
 
 **L**ocal machine · **U**nattended work · **N**etworked tools · **A**uto-approved · **R**emote from your phone
 
 *Set it up in 10 minutes. Talk to your agent from your phone. It works on your Mac while you're not there.*
 
-This is the exact setup Rene uses to run his socials, research, posting, and builds from his phone. Your agent (Muse, Muse, or any other) does the thinking and the work. Xod reviews its permission cards, approves the tasks, and gives it real hands. No more agent sitting idle waiting for you to click "Allow."
+This is the exact setup the maintainer uses to run his socials, research, posting, and builds from his phone. Your agent (Muse, Muse, or any other) does the thinking and the work. Xod reviews its permission cards, approves the tasks, and gives it real hands. No more agent sitting idle waiting for you to click "Allow."
 
 ### You need
 

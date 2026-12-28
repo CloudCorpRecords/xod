@@ -22,7 +22,7 @@ Xod (agent) ──MCP (stdio)──► xod-unreal-mcp ──MCP (loopback HTTP)�
   pack's public contract (`treebridge_*`, `verify_*`, `census_actors`,
   `scan_compile_log`, `describe_editor_toolsets`).
 - The pack is **agent-agnostic**: the same server serves Muse, or any
-  other MCP client, unchanged. That is deliberate (Rene's open-control
+  other MCP client, unchanged. That is deliberate (the maintainer's open-control
   stance: other harnesses may drive the same supported surface). Nothing in
   the tool contract is Xod-specific; Xod-specific behavior lives in Xod.
 
@@ -80,7 +80,7 @@ around it. A gap report is a registry-shaped note: what was attempted, what
 happened (exact error/output), the project/build context, and the workaround
 used if any. Gap reports land with the game lane / pack maintainers and
 enter the iteration loop at step 1 (registry first). This is the mechanism
-Rene specified for Xod generally — a gap in the tool becomes an update to
+the maintainer specified for Xod generally — a gap in the tool becomes an update to
 the tool — applied to this pack concretely.
 
 ## What Xod changes later (not in this lane)

@@ -52,7 +52,7 @@ if (Test-Path $nvsmi) {
 } else { $L.Add('gpu: nvidia-smi not found at System32 path') }
 
 # Desktop screenshot (virtual screen). Runs in the interactive session, so
-# this captures the real desktop exactly as Rene would see it.
+# this captures the real desktop exactly as the maintainer would see it.
 $shotNote = 'screenshot: FAILED'
 try {
     Add-Type -AssemblyName System.Windows.Forms

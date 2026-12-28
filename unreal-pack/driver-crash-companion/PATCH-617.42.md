@@ -1,5 +1,5 @@
 # NVIDIA 617.42 / UE 5.9 GPU-crash record — TreeWorld on the Razer Blade 17
-### Evidence record and ranked options. Compiled 2026-12-15 (pass 33). Nothing in the "Rene's word only" section has been done or will be done without his explicit say-so.
+### Evidence record and ranked options. Compiled 2026-12-15 (pass 33). Nothing in the "the maintainer's word only" section has been done or will be done without his explicit say-so.
 
 ## The machine and the fault
 - Razer Blade 17, RTX 3080 Ti Laptop (16 GB VRAM), driver **617.42**, UE 5.9.0 (CL-61469031), project TreeWorld.
@@ -32,10 +32,10 @@ Counter-evidence that matters: one editor (pid 142924) ran **passes 27–30 — 
 3. **Avoid stacking a second GPU tenant during filming/rendering** — the RB5 lane's qemu bursts coincide with two Dec 15 disk/GPU pressure windows; no fault is attributed to it, and the rule is coordination, not blame: heavy renders and VM builds don't overlap.
 4. **Keep the Crash Bell + checkpoint discipline as the standing answer** — detection in seconds, recovery in ~15 min, zero work loss in the last two recoveries.
 
-## Rene's word only (named, not done)
-- **Driver change.** The standing recommendation is to STAY on 617.42: the newer 621.47 WHQL has public reports of causing UE5 crashes, and 617.42's fault is intermittent rather than constant. If Rene wants a change anyway, it is his install, his reboot.
-- **TDR registry change** (raising `TdrDelay`/`TdrDdiDelay` so a hung device resets instead of removing): a plausible fit for DEVICE_HUNG — and a registry edit + reboot, so it is Rene's call, with the honest caveat that a longer TDR window can also turn a recoverable hang into a longer freeze.
+## the maintainer's word only (named, not done)
+- **Driver change.** The standing recommendation is to STAY on 617.42: the newer 621.47 WHQL has public reports of causing UE5 crashes, and 617.42's fault is intermittent rather than constant. If the maintainer wants a change anyway, it is his install, his reboot.
+- **TDR registry change** (raising `TdrDelay`/`TdrDdiDelay` so a hung device resets instead of removing): a plausible fit for DEVICE_HUNG — and a registry edit + reboot, so it is the maintainer's call, with the honest caveat that a longer TDR window can also turn a recoverable hang into a longer freeze.
 - **Rebooting the Razer** for any of the above: his call, always — lanes never reboot the machine.
 
 ## Bottom line
-Eight faults in five days, all the same signature, none at high VRAM, none during the heaviest work, two recoveries with zero work loss since the tooling landed. The evidence says: intermittent driver/device fault, mitigated operationally, not fixable from inside the project. The remaining levers all sit behind Rene's explicit word.
+Eight faults in five days, all the same signature, none at high VRAM, none during the heaviest work, two recoveries with zero work loss since the tooling landed. The evidence says: intermittent driver/device fault, mitigated operationally, not fixable from inside the project. The remaining levers all sit behind the maintainer's explicit word.

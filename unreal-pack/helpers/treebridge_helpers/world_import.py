@@ -1,6 +1,6 @@
 """External-world import pipeline — stage tools (pass 38, CDMX proof case).
 
-Rene's workflow thesis (2026-12-16): build worlds ELSEWHERE (web games,
+the maintainer's workflow thesis (2026-12-16): build worlds ELSEWHERE (web games,
 external tools, generated content), bring them into Unreal, set them up,
 deploy. This module is the repeatable front of that pipeline; the registry
 entry is the recipe. Stages:

@@ -1,6 +1,6 @@
 # TreeCrashBell — a bell, not a watchdog
 
-**The distinction (Rene, 2026-12-15):** a watchdog is a resident process that
+**The distinction (the maintainer, 2026-12-15):** a watchdog is a resident process that
 polls, decides, and acts — it costs memory forever and takes the user's
 machine into its own hands. A bell does none of that. It is a Windows Task
 Scheduler task whose trigger is the crash event itself. Between crashes,

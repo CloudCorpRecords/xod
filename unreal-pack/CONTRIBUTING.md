@@ -41,7 +41,7 @@ Concretely:
    registry, it doesn't ship.
 2. **PR against this repo.** Code + registry entry + proof artifacts (or
    links to them) in one PR where possible.
-3. **Review.** Maintainers (Rene + Tree to start) review for: evidence
+3. **Review.** Maintainers (the maintainer + Tree to start) review for: evidence
    quality, the ok-contract (results carry read-backs; errors are
    structured), and honesty of status labels. Review may ask for a stronger
    read-back — that's the gate working, not gatekeeping.
