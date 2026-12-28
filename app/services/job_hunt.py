@@ -98,7 +98,8 @@ def understand(query: str) -> Dict[str, Any]:
             m = re.search(r"([a-z][a-z0-9+#/ .-]{2,60}?)\s+(?:jobs?|roles?|positions?|openings?)\b", low)
             role = m.group(1) if m else ""
         role = re.sub(r"^(for|me|some|any|good|great|open|remote|new|the|a|an|im|i'm|i am|looking|lookign|research|find|search)\s+", "", role).strip()
-        role = re.sub(r"\b(remote|hybrid|onsite)\b", "", role).strip()
+        role = re.sub(r"\b(?:highest[- ]paying|best[- ]paid|(?:fully |only |strictly )?remote(?:[- ]only)?|hybrid|onsite)\b", "", role)
+        role = " ".join(role.split())
         role = role.title() if role else ""
     loc = ""
     m = re.search(r"\b(?:in|near|around|based in)\s+([A-Z][A-Za-z .,'-]{2,40}?)(?:$|[.?!,]| and | or | for | with | that | who | remote)", q)
@@ -230,6 +231,14 @@ def _clean(html: str, n: int = 700) -> str:
     return re.sub(r"\s+", " ", t).strip()[:n]
 
 
+def _description(value):
+    from app.services.job_constraints import required_years
+    # Requirements often follow several paragraphs about the employer.
+    # Store the extracted minimum without growing the model's context.
+    text = _clean(re.sub(r"</(?:li|p|div)>|\n", ". ", value, flags=re.I), 60000)
+    return {"summary": _clean(value), "required_years": required_years(text)}
+
+
 async def fetch_board(client: httpx.AsyncClient, provider: str, slug: str) -> List[Dict[str, Any]]:
     try:
         if provider == "ashby":
@@ -249,7 +258,7 @@ async def fetch_board(client: httpx.AsyncClient, provider: str, slug: str) -> Li
                             "workplace": "Remote" if wt == "remote" else "Hybrid" if wt == "hybrid" else "On-site" if wt in ("onsite", "on-site") else "",
                             "department": j.get("department") or j.get("team") or "", "url": j.get("jobUrl") or f"https://jobs.ashbyhq.com/{slug}/{j.get('id')}",
                             "apply_url": j.get("applyUrl") or j.get("jobUrl") or "", "age_days": _iso_days(j.get("publishedAt")), "pay": comp,
-                            "summary": _clean(j.get("descriptionPlain") or j.get("descriptionHtml") or ""), "employment": j.get("employmentType") or ""})
+                            **_description(j.get("descriptionPlain") or j.get("descriptionHtml") or ""), "employment": j.get("employmentType") or ""})
             return out
         if provider == "greenhouse":
             r = await client.get(f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true")
@@ -265,7 +274,7 @@ async def fetch_board(client: httpx.AsyncClient, provider: str, slug: str) -> Li
                             "location": loc, "remote": bool(REMOTE_RE.search(loc)),
                             "department": ((j.get("departments") or [{}])[0] or {}).get("name", ""), "url": j.get("absolute_url", ""),
                             "apply_url": j.get("absolute_url", ""), "age_days": _iso_days(j.get("first_published") or j.get("updated_at")),
-                            "pay": "", "summary": _clean(_h.unescape(j.get("content") or ""))})
+                            "pay": "", **_description(_h.unescape(j.get("content") or ""))})
             return out
         if provider == "lever":
             r = await client.get(f"https://api.lever.co/v0/postings/{slug}?mode=json")
@@ -281,8 +290,8 @@ async def fetch_board(client: httpx.AsyncClient, provider: str, slug: str) -> Li
                             "remote": wt == "remote" or (not wt and bool(REMOTE_RE.search(cats.get("location") or ""))),
                             "workplace": "Remote" if wt == "remote" else "Hybrid" if wt == "hybrid" else "On-site" if wt == "onsite" else "",
                             "department": cats.get("team") or cats.get("department") or "", "url": j.get("hostedUrl", ""),
-                            "apply_url": j.get("applyUrl") or j.get("hostedUrl", ""), "age_days": _iso_days(j.get("createdAt")), "pay": pay,
-                            "summary": _clean(j.get("descriptionPlain") or j.get("description") or ""), "employment": cats.get("commitment") or ""})
+                            "apply_url": j.get("applyUrl") or j.get("hostedUrl", ""), "age_days": _iso_days(j.get("createdAt")), "pay": pay, "pay_interval": sr.get("interval"),
+                            **_description(j.get("descriptionPlain") or j.get("description") or ""), "employment": cats.get("commitment") or ""})
             return out
     except Exception as e:
         logger.debug(f"board {provider}/{slug}: {e}")
@@ -385,13 +394,15 @@ async def hunt(query: str, search, on_progress=None, max_boards: int = 40) -> Di
             seen.add(k)
             unique.append(j)
     resume_words = _resume_words()
-    ranked = practice_jobs(score) + rank(unique, spec, resume_words)
+    from app.services import job_constraints
+    ranked, constraints = job_constraints.apply(practice_jobs(score) + rank(unique, spec, resume_words), query)
     for i, j in enumerate(ranked):
         j["id"] = f"j{i + 1}"
     result = {"spec": spec, "jobs": ranked, "others": others[:8], "boards_checked": len(boards),
               "companies": len({j['company'] for j in ranked}), "checked_at": time.time(), "used_resume": bool(resume_words)}
-    LAST_FILE.parent.mkdir(parents=True, exist_ok=True)
-    LAST_FILE.write_text(json.dumps(result))
+    if constraints:
+        result["narrowed"] = constraints
+    save_view(result)
     return result
 
 

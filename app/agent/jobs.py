@@ -14,7 +14,7 @@ import logging
 import re
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
-from app.services import job_hunt
+from app.services import job_hunt, job_constraints
 
 logger = logging.getLogger("xod.jobs")
 
@@ -179,7 +179,7 @@ def narrow(result: Dict[str, Any], q: str) -> Dict[str, Any]:
     low = q.lower()
     notes = []
     if re.search(r"\bremote\b", low):
-        jobs = [j for j in jobs if j.get("remote") or "remote" in (j.get("location") or "").lower()]
+        jobs = [j for j in jobs if job_constraints.remote(j)]
         notes.append("remote")
     if re.search(r"\bhybrid\b", low):
         jobs = [j for j in jobs if "hybrid" in (j.get("location") or "").lower() or "hybrid" in (j.get("summary") or "").lower()[:300]]
@@ -211,7 +211,8 @@ def narrow(result: Dict[str, Any], q: str) -> Dict[str, Any]:
     if re.search(r"\b(newest|latest|recent|new ones)\b", low):
         jobs = sorted(jobs, key=lambda j: j.get("age_days") if j.get("age_days") is not None else 999)
         notes.append("newest first")
-    return {**result, "jobs": jobs, "narrowed": notes}
+    jobs, constraints = job_constraints.apply(jobs, q)
+    return {**result, "jobs": jobs, "narrowed": list(dict.fromkeys(notes + constraints))}
 
 
 def pick(result: Dict[str, Any], q: str) -> List[Dict[str, Any]]:
@@ -294,6 +295,15 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
         yield {"type": "tool_call", "name": "job_boards", "args": {"role": spec["role"], "location": spec.get("location") or None,
                                                                  "remote": spec.get("remote") or None}, "id": "jobs_1"}
         result = await job_hunt.hunt(query, search, on_progress)
+        if mode == "applications":
+            matches, constraints = job_constraints.apply(result["jobs"], original_request)
+            if constraints:
+                result = {**result, "jobs": matches, "narrowed": constraints,
+                          "companies": len({j.get("company") for j in matches})}
+                job_hunt.save_view(result)
+        if result.get("narrowed"):
+            yield {"type": "content", "content": "Filters applied — " + ", ".join(result["narrowed"]) +
+                   ". I excluded listings without enough evidence.\n\n"}
         yield {"type": "plan_step", "step_id": 1, "status": "completed"}
         yield {"type": "plan_step", "step_id": 2, "status": "completed"}
         yield {"type": "tool_result", "name": "job_boards", "id": "jobs_1",
@@ -308,7 +318,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             for row in result["jobs"]:
                 link = row.get("apply_url") or row.get("url") or ""
                 if (not link.startswith("https://") or link in seen or row.get("practice") or score(row.get("title")) < .85
-                        or (spec.get("remote") and not row.get("remote"))
+                        or (spec.get("remote") and not job_constraints.remote(row))
                         or (spec.get("location") and not re.search(
                             rf"(?<!\w){re.escape(spec['location'])}(?!\w)", row.get("location") or "", re.I))
                         or (spec.get("seniority") and spec["seniority"] not in row["title"].lower())):
@@ -333,8 +343,7 @@ async def stream(query: str, messages: List[Dict[str, Any]], decision: Dict[str,
             result = {**result, "jobs": result["all_jobs"], "narrowed": []}
         narrowed = narrow(result, query)
         narrowed["all_jobs"] = result.get("all_jobs") or result.get("jobs")
-        if narrowed["jobs"]:
-            job_hunt.save_view(narrowed)
+        job_hunt.save_view(narrowed)
         async for ev in _present(narrowed, spoken):
             yield ev
         return
