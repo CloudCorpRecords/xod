@@ -27,6 +27,13 @@ async def exercise(app,folder):
         if museum:
             blind = True
             goal = "Research museums and art exhibitions in Chicago for 6 minutes"
+        if "--open-hour" in sys.argv:
+            assert not blind
+            goal = "Spend an hour researching open source AI agents for long running tasks with local models"
+        comparison = "--compare-live" in sys.argv
+        if comparison:
+            assert not blind
+            goal = "Can you compare Playwright and Selenium on screenshots and timeouts online?"
         events = await send(goal)
         mid = next(e["id"] for e in events if e["type"]=="chat_work")
         start = time.monotonic()
@@ -55,6 +62,18 @@ async def exercise(app,folder):
                       state=rec["state"],failure=rec["failure_reason"],reply=status["content"])
         (path/"result.json").write_text(json.dumps(result,indent=2),encoding="utf8")
         print("Terminal",rec["state"],count,result["elapsed"],rec["failure_reason"],flush=True)
+        if comparison:
+            from app.services import research_comparison as C, web_research as R
+            config = R.parse(goal)["comparison"]
+            cells = C.matrix(config,rows)
+            print("Compared",list(cells),flush=True)
+            assert rec["state"]=="done" and len(cells)==4
+            for _,_,link,excerpt in cells.values():
+                assert "]("+link+")" in result["reply"]
+                assert "“"+R.W._plain(excerpt)+"”" in result["reply"]
+            assert "Research sources" in str(await send("show research sources"))
+            print("PASS four comparison cells with saved passage and URL in chat",flush=True)
+            return
         if blind:
             assert rec["state"] == "done" and rows and rows[0].get("seeds")
             hosts = {httpx.URL(row["url"]).host for row in rows if row.get("read_at")}

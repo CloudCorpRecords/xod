@@ -236,9 +236,15 @@ async def tick(mission, now=time.time):
             return False
         status = ("done" if usable else "failed") if last else "working"
         verdict = ("verified" if verified == len(rows) else "unverifiable") if usable else "failed"
+        evidence = f"{verified} of {len(rows)} page reads verified."
+        if spec.get("comparison"):
+            from app.services import research_comparison
+            gaps = research_comparison.missing(spec["comparison"],rows)
+            verdict = ("unverifiable" if gaps else "verified") if usable else "failed"
+            evidence = f"{verified} of 2 options have evidence. {len(gaps)} matches missing."
         db.execute("""UPDATE mission_subtasks SET status=?, claimed=?, evidence=?, verified_status=?,
                    started_at=COALESCE(started_at,?), finished_at=? WHERE mission_id=?""",
-                   (status, report, json.dumps([f"{verified} of {len(rows)} page reads verified."]),
+                   (status, report, json.dumps([evidence]),
                     verdict if last else None, stamp, finished if last else None, mid))
         db.execute("UPDATE missions SET updated_at=? WHERE id=?", (finished, mid))
     return last

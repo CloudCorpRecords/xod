@@ -164,6 +164,8 @@ def state_text(m):
     if watch.get("research") and steps:
         prefix = {"failed":"Research stopped without enough evidence.", "done":"Research complete."}.get(
             m["state"], "On hold. The original deadline still applies." if m.get("held") else "Reading public sources.")
+        if watch.get("comparison"):
+            prefix += f" Comparison time limit · {watch['duration']//60} min."
         return prefix + "\n\n" + (steps[0].get("claimed") or "Looking for a starting page.")
     if watch.get("forms") and steps:
         prefix = {"failed":"Application checks stopped.", "done":"Application checks complete."}.get(

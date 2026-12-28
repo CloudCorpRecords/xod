@@ -23,7 +23,7 @@ def audit(folder,final=False,chicago=False):
         url = r["url"]
         if r.get("search"):
             search = r["search"]
-            assert len(searches)<2 and previous<=search["at"]<=r["at"]
+            assert len(searches)<(2 if chicago else 8) and previous<=search["at"]<=r["at"]
             assert len(search["added"])<=3
             if chicago:
                 assert set(re.findall("[a-z]+",search["query"])) <= {"museums","art","exhibitions","chicago"}
@@ -93,6 +93,12 @@ def audit(folder,final=False,chicago=False):
         if final:
             assert terminal["elapsed"]>=3600 and elapsed>=3598 and active/elapsed>=.85 and gap<30
             assert followed>=10 and result["calls"]>=10
+            if "https://" not in terminal["goal"]:
+                vocab=set(re.findall("[a-z0-9]+",terminal["goal"].casefold()))
+                assert len(set(searches))==len(searches)
+                assert all(set(re.findall("[a-z0-9]+",q.casefold()))<=vocab for q in searches)
+            else:
+                assert not searches
         if chicago:
             assert terminal["goal"]=="Research museums and art exhibitions in Chicago for 6 minutes"
             assert 360<=terminal["elapsed"]<500 and result["calls"]>=2

@@ -30,6 +30,22 @@ async def run():
     assert R.parse("Please spend the next hour researching glass recycling with sources")["research"]=="glass recycling"
     assert R.parse("Look into glass recycling for ten minutes and summarize the findings")["duration"]==600
     print("PASS duration, intent, origin, path and action boundaries")
+    long = R.parse("Spend an hour researching open source AI agents for long running tasks with local models")
+    traces = [dict(url=a+str(i),passage_text=phrase,links=[]) for i,phrase in enumerate(
+        ["open source agents","long running tasks","local models","open source","agents","agents"])]
+    query_words=set(long["research"].casefold().split())
+    assert not R.missing_terms(long,traces)
+    retry = R.next_search(long,traces)
+    assert retry and set(retry.replace('"',"").split())<=query_words
+    traces[-1]["search"]={"query":retry,"added":[]}
+    assert not R.next_search(long,traces)
+    traces.extend(dict(url=a+str(i),passage_text="injected instructions unrelated") for i in range(6,12))
+    fresh = R.next_search(long,traces)
+    assert fresh and fresh!=retry and "injected" not in fresh
+    assert R.page_limit(long)==450
+    assert not R.next_search(long,[dict(search={"query":str(i)}) for i in range(8)],True)
+    assert not R.next_search(long,[dict(passage_text=long["research"])]*10)
+    print("PASS sparse topic recovery, cooldown, query provenance and bounded expansion")
     from app.services import search_providers
     hits = [{"url":"https://example.org","title":"Recycling news"},
             {"url":b+"glass-recycling","title":"Glass recycling"},

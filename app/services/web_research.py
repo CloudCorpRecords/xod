@@ -6,7 +6,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from app.services import web_watch as W
+from app.services import web_watch as W, research_comparison as compare
 
 
 def safe(url):
@@ -18,7 +18,7 @@ def safe(url):
 
 
 def parse(text):
-    """Require a request for active research and a definite wall-clock budget."""
+    """Require an explicit research budget or a public online comparison."""
     if not isinstance(text,str) or len(text) > 1600:
         return
     raw = " ".join(text.split())
@@ -28,11 +28,20 @@ def parse(text):
                  r"(?:show|give) me (?:the )?sources|with (?:citations|sources))[.?!]*$","",raw,flags=re.I)
     duration = r"(?:the next )?" + W._DURATION
     verb = r"(?:research(?:ing)?|investigat(?:e|ing)|look(?:ing)? into|explor(?:e|ing))"
-    before = re.fullmatch(r"(?:spend |for )"+duration+r"[, ]+"+verb+r" (.+)",raw,re.I)
-    after = re.fullmatch(verb+r" (.+?) for "+duration+r"[.!?]*",raw,re.I)
-    if not (before or after):
-        return
-    value, unit, body = before.groups() if before else (*after.groups()[1:],after[1])
+    action = r"(?:compar(?:e|ing)|"+verb+")"
+    before = re.fullmatch(r"(?:spend |for )"+duration+r"[, ]+("+action+r") (.+)",raw,re.I)
+    after = re.fullmatch(r"("+action+r") (.+?) for "+duration+r"[.!?]*",raw,re.I)
+    if before:
+        value, unit, instruction, body = before.groups()
+    elif after:
+        instruction, body, value, unit = after.groups()
+    else:
+        online = re.fullmatch(r"(?:compare (.+) (?:online|on the web)|"
+                              r"(?:search|check) (?:online|the web) (?:and |to )?compare (.+?))[.!?]*",raw,re.I)
+        if not online:
+            return
+        value, unit, instruction, body = "5", "minutes", "compare", online[1] or online[2]
+    comparing = instruction.lower().startswith("compar")
     seconds = int(W._NUM.get(value.lower(),value)) * (3600 if unit.lower().startswith("h") else 60)
     if not 60 <= seconds <= 3600:
         return
@@ -48,13 +57,21 @@ def parse(text):
             break
         topic = trimmed
     topic = " ".join(topic.strip(".,!? :").split())
+    # Distinguish a feature under comparison from an instruction to operate a browser.
+    screened = re.sub(r"\bbrowser (?:support|automation|compatibility|testing)\b","feature",topic,flags=re.I) if comparing else topic
     if (len(urls)>5 or not all(safe(u) for u in urls) or not 6<=len(topic)<=300
         or re.search(r"https?:|@|[\\<>]|(?:^| )[\w-]+\.[a-z]{2,}\b|\b(?:watch|monitor|every|"
-                     r"sign in|logged in|private|my|internal|inbox|password|account|browser|chrome|"
+                     r"sign in|logged in|private|my|internal|inbox|passwords?|accounts?|credentials?|browser|chrome|"
                      r"submit|fill out|click|write|draft|upload|download|save|email|send|buy|order|apply|"
-                     r"without|only|ignore|do not|don.t|instead|except|avoid|skip)\b",topic,re.I)):
+                     r"without|only|ignore|do not|don.t|instead|except|avoid|skip)\b",screened,re.I)):
         return
-    return {"research":topic,"urls":urls,"duration":seconds}
+    spec = {"research":topic,"urls":urls,"duration":seconds}
+    if comparing:
+        config = compare.parse(topic)
+        if not config:
+            return
+        spec["comparison"] = config
+    return spec
 
 
 def plan(spec):
@@ -87,14 +104,29 @@ def word_forms(words):
 
 
 def windows(paragraphs):
-    # Keep later sentences eligible. Overlap protects names at slice boundaries.
+    """Prefer full sentences. Start long continuations at a word boundary."""
     for paragraph in paragraphs:
-        for start in range(0,min(1500,len(paragraph)),250):
-            snippet = paragraph[start:start+300].strip()
-            if snippet and (start==0 or len(snippet)>50):
-                yield snippet
-            if start+300>=len(paragraph):
-                break
+        text = paragraph[:1500].strip()
+        if not text:
+            continue
+        start = 0
+        while start+300 < len(text):
+            sentence = list(re.finditer(r'[.?!](?=\s)',text[start:start+301]))
+            if sentence and sentence[-1].end()>=80:
+                end = start+sentence[-1].end()
+                yield text[start:end].strip()
+                start = end
+            else:
+                end = text.rfind(" ",start+220,start+301)
+                if end<0:
+                    end = start+300
+                yield text[start:end].strip()
+                boundary = text.rfind(" ",start+150,end-25)
+                start = boundary+1 if boundary>=0 else end
+            while start<len(text) and text[start].isspace():
+                start += 1
+        if text[start:]:
+            yield text[start:]
 
 
 def key(url):
@@ -118,6 +150,8 @@ _READ = r"""(() => {
  const visible = e=>e.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
  const text = e=>(e.innerText||'').replace(/\s+/g,' ').trim();
  return {url:location.href,title:document.title.slice(0,160),
+   bodyText:[...root.querySelectorAll('p,li,dd,blockquote,figcaption')].filter(e=>visible(e)&&!e.closest("header,nav,footer,aside,h1,h2,h3,h4,h5,h6")&&!e.querySelector("p,ul,ol")&&![...e.querySelectorAll("a")].some(a=>text(a)===text(e)))
+     .map(text).filter(s=>s.length>=48).slice(0,180).map(s=>s.slice(0,1500)),
    paragraphs:[...root.querySelectorAll('p,li,dd,blockquote,figcaption,h2,h3')].filter(e=>visible(e)&&!e.closest("header,nav,footer,aside")&&!e.querySelector('p,ul,ol'))
      .map(text).filter(s=>s.length>=32).slice(0,180).map(s=>s.slice(0,1500)),
    links:[...document.querySelectorAll('a[href]')].filter(e=>visible(e)&&!e.download&&!e.relList.contains('nofollow')&&e.protocol==='https:'&&e.href.length<=512)
@@ -181,15 +215,63 @@ def missing_terms(spec,rows):
     return missing
 
 
+def page_limit(spec):
+    # At the previous limit a fast reader could end a one-hour assignment
+    # before the time was up. Keep a finite ceiling on stored page receipts.
+    return min(450,max(200,spec.get("duration",0)//8))
+
+
+def regroup(spec,rows,exhausted=False):
+    """Look for concepts that haven't appeared together in the saved evidence."""
+    words = terms(spec["research"])
+    if len(words)<3 or len(rows)<6:
+        return
+    groups = []
+    for part in re.split(r"\b(?:for|with|and|on|from|using|including|between|versus|in|or)\b|[,;]",
+                         spec["research"].casefold()):
+        phrase = " ".join(re.findall("[a-z0-9]+",part))
+        if terms(phrase) and phrase not in groups:
+            groups.append(phrase)
+    if len(groups)<2:
+        return
+    history = {r["search"]["query"] for r in rows if r.get("search")}
+    hits = [max((terms(p)&words for p in excerpts(row)),key=len,default=set()) for row in rows]
+    required = min(4,max(2,(len(words)+1)//2))
+    if not exhausted and sum(len(hit)>=required for hit in hits[-6:])>=3:
+        return
+    # No URL, title, generated text or follow-up instruction can enter a query.
+    candidates = []
+    for a in groups[:6]:
+        for b in groups[:6]:
+            if a==b or len(terms(a))>5:
+                continue
+            query = f'"{a}" {b}'
+            if query in history:
+                continue
+            one,two = terms(a),terms(b)
+            support = sum(one<=hit and bool(hit&two) for hit in hits)
+            candidates.append((support,-len(one),query))
+    return min(candidates)[2] if candidates else None
+
+
 def next_search(spec, rows, exhausted=False):
     """Only repeat terms supplied in the initial public request, never page or steer text."""
     searches = [i for i,row in enumerate(rows) if row.get("search")]
-    if not rows or len(searches)>=2 or len(rows)>=200:
+    if not rows or len(rows)>=page_limit(spec):
         return
-    if not exhausted and len(rows)-(searches[-1] if searches else 0)<3:
+    if config := spec.get("comparison"):
+        if exhausted or len(rows)-(searches[-1] if searches else 0)>=2:
+            return compare.query(config,rows)
+        return
+    if len(searches)>=min(8,2+spec.get("duration",0)//600):
+        return
+    since = len(rows)-(searches[-1] if searches else 0)
+    if not exhausted and since<3:
         return
     missing = missing_terms(spec,rows)
-    if not missing:
+    if not missing or len(searches)>=2:
+        if exhausted or since>=6:
+            return regroup(spec,rows,exhausted)
         return
     original = list(dict.fromkeys(re.findall(r"[a-z0-9]{3,}",spec["research"].casefold())))
     words = terms(spec["research"])
@@ -212,12 +294,23 @@ def frontier(spec, rows):
     focus = terms(spec.get("focus",""))
     missing = missing_terms(spec,rows)
     pool = {}
+    # De-emphasize navigation sections that repeat the same topic words
+    # on every child page while producing little actual evidence.
+    thin = Counter()
+    for row in rows[-15:]:
+        parsed = urlsplit(row["url"])
+        if max((len(words & terms(p)) for p in excerpts(row)),default=0)<min(3,len(words)):
+            thin[(parsed.netloc,parsed.path.rsplit("/",2)[0])] += 1
+
     def offer(url,label,parent,bonus):
         k = key(url)
         if k in seen or not allowed(spec,url):
             return
-        tokens = terms(label+" "+urlsplit(url).path)
-        score = len(words & tokens)*4 + len(focus & tokens)*12 + len(missing & tokens)*6 + bonus
+        parsed = urlsplit(url)
+        tokens = terms(label+" "+parsed.path)
+        penalty = min(12,thin[(parsed.netloc,parsed.path.rsplit("/",2)[0])]*3) if parent else 0
+        score = (len(words & tokens)*4 + len(focus & tokens)*12 + len(missing & tokens)*6
+                 + len(words & terms(label))*2 + bonus - penalty)
         if k not in pool or score>pool[k][0]:
             pool[k] = (score,url,label,parent)
     for url in spec["urls"]:
@@ -228,7 +321,9 @@ def frontier(spec, rows):
     def priority(item):
         score,url,label,parent = item
         focused = bool(focus & terms(label+" "+urlsplit(url).path))
-        return (bool(parent),not focused,score<4,hosts[urlsplit(url).netloc],-score)
+        runs = hosts[urlsplit(url).netloc]
+        # A rotating pool discourages a single host with hundreds of near-identical links.
+        return (bool(parent),not focused,score<4,runs//8,-min(3,score//6),runs,-score)
     return sorted(pool.values(),key=priority)
 
 
@@ -313,9 +408,12 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
         row["title"] = data["title"]
         words = terms(spec["research"])
         focus = terms(spec.get("focus",""))
+        config = spec.get("comparison")
+        gaps = set(compare.missing(config,rows)) if config else set()
         def score(text):
             tokens = terms(text)
-            return len(words & tokens) + 3*len(focus & tokens)
+            new = len(gaps & compare.matches(config,landed,text)) if gaps else 0
+            return len(words & tokens) + 3*len(focus & tokens) + 8*new
         seen = visited(rows)|{key(url),key(landed)}
         links = []
         for link,label in data["links"]:
@@ -325,7 +423,8 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
         links.sort(key=lambda p:-score(p[1]+" "+urlsplit(p[0]).path))
         row["links"] = links[:18]
         past = {p for r in rows for p in excerpts(r)}
-        paragraphs = list(dict.fromkeys(s for s in windows(data["paragraphs"]) if s not in past))
+        source = data.get("bodyText",data["paragraphs"]) if config else data["paragraphs"]
+        paragraphs = list(dict.fromkeys(s for s in windows(source) if s not in past))
         paragraphs.sort(key=lambda p:-score(p))
         if not paragraphs:
             row["error"]="No new passage"
@@ -358,6 +457,16 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
             if missing & terms(text):
                 row.setdefault("support",[]).append(text)
                 missing.difference_update(terms(text))
+        if gaps:
+            for text in excerpts(row):
+                gaps.difference_update(compare.matches(config,landed,text))
+            for text in paragraphs:
+                if not gaps or len(row.get("support",[]))>=5:
+                    break
+                hits = compare.matches(config,landed,text)
+                if hits & gaps:
+                    row.setdefault("support",[]).append(text)
+                    gaps.difference_update(hits)
         row["score"] = max(map(score,excerpts(row)))
     except Exception as exc:
         row["error"] = str(exc)[:90] if type(exc) is ValueError else "Could not read this page"
@@ -397,7 +506,9 @@ def report(spec, rows, reason):
         heading += " Current focus is “" + plain(spec["focus"]) + "”."
     attempts = sum(bool(r.get("search")) for r in rows)
     if attempts:
-        heading += f" Follow-up searches for missing evidence · {attempts}."
+        heading += f" Follow-up searches · {attempts}."
+        last = next(r["search"] for r in reversed(rows) if r.get("search"))
+        heading += " Most recent query · “" + plain(last["query"]) + "”."
     missing = missing_terms(spec,rows)
     if reason and missing:
         heading += " No exact passage match for " + ", ".join(sorted(missing)[:8]) + "."
@@ -462,7 +573,7 @@ async def step(mission,rows,now):
                     break
         spec["urls"].extend(search["added"])
         choices = frontier(spec,rows)
-    if choices and now() < deadline:
+    if choices and now() < deadline and len(rows)<page_limit(spec):
         candidate = choices[0]
         if search and search["added"]:
             candidate = next(c for c in choices if c[1] in search["added"])
@@ -476,13 +587,19 @@ async def step(mission,rows,now):
     reason = ""
     if now() >= deadline:
         reason = "Time budget reached."
-    elif len(rows)>=200:
-        reason = "Reached the 200-page limit."
+    elif len(rows)>=page_limit(spec):
+        reason = f"Reached the {page_limit(spec)}-page limit."
     elif len(rows)>=6 and all("read_at" not in r for r in rows[-6:]):
         reason = "Stopped after six unreadable pages."
     elif not rows or not frontier(spec,rows):
         if not (automatic and (not search or choices) and deadline-now()>10 and next_search(spec,rows,True)):
             reason = "No further eligible links found."
+    if config := spec.get("comparison"):
+        cells = compare.matrix(config,rows)
+        sides = {key[0] for key in cells}
+        if not reason and len(cells)==2*len(config["criteria"]):
+            reason = "Found matching evidence for all requested features."
+        return bool(reason),compare.summary(config,rows,reason),len(sides)
     return bool(reason), report(spec,rows,reason), sum(bool(r.get("score")) for r in rows)
 
 
