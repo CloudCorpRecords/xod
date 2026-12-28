@@ -260,7 +260,7 @@ def next_search(spec, rows, exhausted=False):
     if not rows or len(rows)>=page_limit(spec):
         return
     if config := spec.get("comparison"):
-        if exhausted or len(rows)-(searches[-1] if searches else 0)>=2:
+        if exhausted or rows[-1].get("error") or len(rows)-(searches[-1] if searches else 0)>=2:
             return compare.query(config,rows)
         return
     if len(searches)>=min(8,2+spec.get("duration",0)//600):
@@ -294,6 +294,8 @@ def frontier(spec, rows):
     focus = terms(spec.get("focus",""))
     missing = missing_terms(spec,rows)
     pool = {}
+    config = spec.get("comparison")
+    gaps = compare.missing(config,rows) if config else []
     # De-emphasize navigation sections that repeat the same topic words
     # on every child page while producing little actual evidence.
     thin = Counter()
@@ -323,7 +325,8 @@ def frontier(spec, rows):
         focused = bool(focus & terms(label+" "+urlsplit(url).path))
         runs = hosts[urlsplit(url).netloc]
         # A rotating pool discourages a single host with hundreds of near-identical links.
-        return (bool(parent),not focused,score<4,runs//8,-min(3,score//6),runs,-score)
+        direct = compare.priority(gaps,url,label) if gaps else 0
+        return (not focused,-direct,bool(parent),score<4,runs//8,-min(3,score//6),runs,-score)
     return sorted(pool.values(),key=priority)
 
 
@@ -420,7 +423,8 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
             if label and key(link) not in seen and allowed(spec,link):
                 links.append([link,label])
                 seen.add(key(link))
-        links.sort(key=lambda p:-score(p[1]+" "+urlsplit(p[0]).path))
+        links.sort(key=lambda p: (-(compare.priority(gaps,p[0],p[1]) if gaps else 0),
+                                  -score(p[1]+" "+urlsplit(p[0]).path)))
         row["links"] = links[:18]
         past = {p for r in rows for p in excerpts(r)}
         source = data.get("bodyText",data["paragraphs"]) if config else data["paragraphs"]
@@ -549,7 +553,9 @@ async def step(mission,rows,now):
         spec["urls"] = list(rows[0].get("seeds",[]))
         for previous in rows:
             spec["urls"].extend(previous.get("search",{}).get("added",[]))
+    discovery_at = None
     if not spec["urls"] and not rows and now()<deadline:
+        discovery_at = now()
         try:
             spec["urls"] = await asyncio.wait_for(discover(spec["research"]),min(45,deadline-now()))
         except Exception:
@@ -575,7 +581,7 @@ async def step(mission,rows,now):
         choices = frontier(spec,rows)
     if choices and now() < deadline and len(rows)<page_limit(spec):
         candidate = choices[0]
-        if search and search["added"]:
+        if search and search["added"] and not spec.get("comparison"):
             candidate = next(c for c in choices if c[1] in search["added"])
         row = await read(spec,rows,candidate,remaining=lambda: deadline-now())
         if search:
@@ -583,6 +589,8 @@ async def step(mission,rows,now):
         row["end"] = now()
         if not rows:
             row["seeds"] = spec["urls"]
+            if discovery_at is not None:
+                row["discovery_at"] = discovery_at
         rows.append(row)
     reason = ""
     if now() >= deadline:

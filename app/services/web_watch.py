@@ -131,7 +131,7 @@ def plan(spec):
 
 
 def _plain(text):
-    return re.sub(r"([\\\[\]*_#~\x60])", r"\\\1", html.escape(text))
+    return re.sub(r"([\\\[\]*_#~\x60])", r"\\\1", html.escape(text,quote=False))
 
 
 def summary(spec, rows):

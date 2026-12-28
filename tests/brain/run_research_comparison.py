@@ -34,7 +34,22 @@ async def run():
     assert C.matches(config,a,"Pears need cool storage to stay fresh for the entire winter.")=={("Pears","storage")}
     assert not C.matches(config,a,"A complete guide to storage for Apples and other delicious autumn fruit")
     assert not C.matches(config,a,"Apples storage.")
+    assert W._plain("It's <a>")=="It's &lt;a&gt;"
     print("PASS no attribution by path, substring, headings or mixed names")
+    tools = C.parse("Playwright and Selenium on screenshots and timeouts")
+    sample = "Selenium provides a screenshot of the current browser window in PNG format."
+    item = dict(url=a,passage_text=sample,score=1)
+    assert C.matches(tools,a,sample)=={("Selenium","screenshots")}
+    assert "singular or plural" in C.summary(tools,[item],"")
+    pending = [("Selenium","screenshots")]
+    assert C.priority(pending,"https://www.selenium.dev/documentation","Docs")>C.priority(pending,"https://blog.example/","")
+    assert C.priority(pending,"https://www.selenium.dev/docs/screenshot","")>C.priority(pending,"https://www.selenium.dev/documentation","Docs")
+    tools["criteria"]=["screenshots"]
+    failed = [{"url":url,"error":"No readable text","search":{"query":f'"{name}" screenshots'}}
+              for url,name in zip([a,b],tools["items"])]
+    assert R.next_search({"comparison":tools},failed)=='Playwright "screenshots"'
+    assert not C.query(tools,failed*3)
+    print("PASS alternate wording, retry after a blocked result and ranking by unresolved criteria")
 
     async def start(goal):
         sid = storage.create_session()["id"]

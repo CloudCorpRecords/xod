@@ -13,7 +13,8 @@ def audit(folder,final=False,chicago=False):
     seeds = list(rows[0]["seeds"])
     searches = []
     hosts = {urlsplit(url).netloc for url in seeds}
-    starts = rows[0]["at"]
+    starts = rows[0].get("discovery_at",rows[0]["at"])
+    assert starts<=rows[0]["at"]
     used, candidates, seen, active, reading, thinking, gap, followed, selected = {},{},set(),0,0,0,0,0,0
     previous = starts
     output = []
@@ -45,7 +46,7 @@ def audit(folder,final=False,chicago=False):
                 selected += norm(parent["links"][parent["next"]-1][0])==norm(url)
         else:
             assert url in seeds
-        started = r.get("search",{}).get("at",r["at"])
+        started = r.get("search",{}).get("at",starts if n==1 else r["at"])
         active += r["end"]-started
         gap = max(gap,started-previous)
         previous = r["end"]

@@ -31,10 +31,40 @@ def _mentions(item,text):
     return bool(re.search(r"(?<!\w)"+re.escape(item)+r"(?!\w)",text,re.I))
 
 
-def _criterion(label,text):
+def _variants(token):
+    forms = {token}
+    if len(token)>=4 and token.isalpha() and not token.endswith(("ss","us","is","ics")):
+        if token.endswith("ies"):
+            forms.add(token[:-3]+"y")
+        elif token.endswith("s"):
+            forms.add(token[:-1])
+        elif token.endswith("y") and token[-2] not in "aeiou":
+            forms.add(token[:-1]+"ies")
+        else:
+            forms.add(token+"s")
+    return forms
+
+
+def _criterion(label,text,exact=False):
     tokens = set(re.findall(r"[\w]+",text.casefold()))
     wanted = set(re.findall(r"[\w]+",label.casefold()))-{"the","of","for","in","to","a"}
-    return bool(wanted) and wanted<=tokens
+    return bool(wanted) and (wanted<=tokens if exact else all(_variants(w)&tokens for w in wanted))
+
+
+def priority(gaps,url,label):
+    """Prefer direct paths for unresolved features over generic publisher home pages."""
+    parsed = urlsplit(url)
+    destination = parsed.netloc+" "+parsed.path+" "+label
+    docs = re.search(r"\b(?:docs?|documentation|reference|api|guide|manual)\b",destination,re.I)
+    value = 0
+    for name,feature in gaps:
+        named = _mentions(name,destination)
+        specific = _criterion(feature,destination)
+        score = 10*named + 25*specific + 40*(named and specific) + 8*bool(docs and named)
+        if not parsed.path.strip("/"):
+            score -= 5
+        value = max(value,score)
+    return value
 
 
 def substantial(text):
@@ -84,12 +114,16 @@ def missing(config,rows):
 
 def query(config,rows):
     searches = [r["search"]["query"] for r in rows if r.get("search")]
-    if len(searches)>=min(6,len(config["criteria"])*2):
+    if len(searches)>=min(10,len(config["criteria"])*6):
         return
-    for name,label in missing(config,rows):
-        target = f'"{name}" {label}'
-        if target not in searches:
-            return target
+    gaps = missing(config,rows)
+    for attempt in range(3):
+        for name,label in gaps:
+            variants = sorted(_variants(label.casefold())-{label.casefold()})
+            targets = [f'"{name}" {label}',f'{name} "{label}"',
+                       f'"{name}" "{variants[0] if variants else label}"']
+            if targets[attempt] not in searches:
+                return targets[attempt]
 
 
 def summary(config,rows,reason):
@@ -106,6 +140,8 @@ def summary(config,rows,reason):
             rank,n,url,excerpt = hit
             host = urlsplit(url).hostname
             via = " · matched by site name" if not rank[1] else ""
+            if not _criterion(label,excerpt,exact=True):
+                via += " · singular or plural wording"
             if not rank[0]:
                 via += " · uncertain relevance"
             sections.append(f"{prefix} · [{n}. {host}]({url}){via}  \n  “{_plain(excerpt)}”")
