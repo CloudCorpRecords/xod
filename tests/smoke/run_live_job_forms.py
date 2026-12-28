@@ -39,20 +39,23 @@ async def listing(client, board, host):
         activity.origin.reset(token)
 
 
+EMAIL = 'input[type="email"],input[name="email"],input#email,input[autocomplete="email"]'
+
+
 async def inspect(sb, job, host):
     url = job.get("apply_url") or job["url"]
     print("Opening", host, job["title"], url, flush=True)
     rec = await asyncio.wait_for(run_browser_steps(sb, [
         {"action": "navigate", "url": url},
-        {"action": "wait", "target": 'input[type="email"],input[name="email"]'},
+        {"action": "wait", "target": EMAIL},
     ], owner="live-readonly", max_recoveries=1), 65)
     assert urlsplit(rec["final_url"]).netloc == host
     data = (await sb.evaluate_js("""(() => ({
         title: document.title, text: document.body.innerText.slice(0,1500),
         visible: [...document.querySelectorAll('input,textarea,select')].filter(e=>e.getClientRects().length).length,
         resume: !!document.querySelector('input[type=file]'),
-        email: !!document.querySelector('input[type=email],input[name=email]')
-    }))()""")).get("result")
+        email: [...document.querySelectorAll('EMAIL_CONTROL')].some(e=>e.getClientRects().length)
+    }))()""".replace("EMAIL_CONTROL", EMAIL))).get("result")
     assert data, rec["status"]
     combined = " ".join((data.pop("text")+" "+data["title"]).lower().split())
     print("readback", data, rec["status"], flush=True)

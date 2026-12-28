@@ -38,6 +38,9 @@ from app import paths
 paths.DEV_ENV_PATH = TMP / "absent.env"
 
 PAGES = {
+    "/verify": """<!doctype html><title>Verification fixture</title>
+      <script>window.clicks=0; document.addEventListener('click',()=>window.clicks++,true)</script>
+      <button class="g-recaptcha" style="width:180px;height:90px">Test verification</button>""",
     "/home": """<!doctype html><title>Test Home</title>
       <h1>Longform Test Home</h1>
       <input id="q" type="text" placeholder="Search the test site">
@@ -76,6 +79,17 @@ PAGES = {
 
 
 class Handler(BaseHTTPRequestHandler):
+    def handle_one_request(self):
+        # Chrome can abandon a speculative connection on exit before sending
+        # a request line. Keep errors from actual HTTP requests visible.
+        self.raw_requestline = b""
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if self.raw_requestline:
+                raise
+            self.close_connection = True
+
     def do_GET(self):
         path = self.path.split("?")[0]
         body = PAGES.get(path)
@@ -108,7 +122,12 @@ async def main():
     base = f"http://127.0.0.1:{port}"
     print(f"test site on {base}, data dir {TMP}")
 
-    from app.services.browser_sandbox import browser_sandbox_service as sb
+    import socket
+    from app.services.browser_sandbox import BrowserSandboxService
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sb = BrowserSandboxService(port=sock.getsockname()[1], data_dir=str(TMP/"chrome"),
+                                   session_id="longform-fixture")
     from app.services.browser_run import run_browser_steps
     sb.headless = True
     ok = True
@@ -172,12 +191,24 @@ async def main():
         ], owner="longform-live-3")
         ok &= report("run 3 tab juggling", run3)
         ok &= not any("Marker" in (t.get("title") or "") for t in run3["final_tabs"])
+        from unittest.mock import AsyncMock, patch
+        with patch.object(sb, "handle_captcha_internal", AsyncMock()) as attempt:
+            page = await sb.navigate(base + "/verify")
+            clicks = (await sb.evaluate_js("window.clicks")).get("result")
+            untouched = (page.get("captcha_detected") and not page.get("captcha_resolved")
+                         and attempt.call_count == 0 and clicks == 0)
+            print("verification fixture", page.get("captcha_type"), "attempts", attempt.call_count, "clicks", clicks)
+            ok &= bool(untouched)
     finally:
+        process = sb.proc
         try:
-            sb.close()
-        except Exception:
-            pass
-        server.shutdown()
+            await asyncio.to_thread(sb.close)
+            if process is not None:
+                await asyncio.to_thread(process.wait, timeout=5)
+                print("PASS isolated Chrome process exited")
+        finally:
+            server.shutdown()
+            server.server_close()
     print("\nLIVE SUITE:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
