@@ -11,6 +11,9 @@
 (() => {
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   const desk = window.xodDesktop && window.xodDesktop.updates;
+  const setupHint = desk && /^Win/i.test(window.navigator?.platform || "")
+    ? " On Windows, restarting to update can take several minutes. Let Setup finish before opening Xod again."
+    : "";
   let st = null;
   let pol = null;   // { policy, automatic, last_updated } from /api/update
 
@@ -209,7 +212,7 @@
     } else if (s === "ready") {
       statusHtml = `
         <div class="flex items-center gap-2 text-emerald-300 font-medium"><i data-lucide="sparkles" class="size-3.5 shrink-0"></i><span>Xod ${latest} is ready to install</span></div>
-        <div class="mt-1 text-[11px] text-zinc-400">Downloaded & verified. Restart Xod to apply now, or it will install automatically when you quit.</div>`;
+        <div class="mt-1 text-[11px] text-zinc-400">Downloaded & verified. Restart Xod to apply now, or it will install automatically when you quit.${setupHint}</div>`;
       primaryBtn = `<button data-xv="install" class="w-full mt-2.5 px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black font-semibold text-[12px] transition-colors">Restart &amp; Update to ${latest}</button>`;
     } else if (s === "installing") {
       statusHtml = `<div class="flex items-center gap-2 text-amber-300"><i data-lucide="loader-2" class="size-3.5 animate-spin shrink-0"></i><span>Restarting into Xod ${latest}…</span></div>`;
@@ -281,7 +284,7 @@
         </div>
         <div class="flex-1 min-w-0">
           <div class="text-[13px] font-semibold text-zinc-100">Xod ${latest} is ready</div>
-          <p class="mt-0.5 text-[12px] text-zinc-400 leading-snug">Update downloaded &amp; verified. Restart Xod to apply it now.${notes}</p>
+          <p class="mt-0.5 text-[12px] text-zinc-400 leading-snug">Update downloaded &amp; verified. Restart Xod to apply it now.${setupHint}${notes}</p>
           <div class="mt-3 flex items-center gap-2">
             <button data-xv="install" class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-black text-[12px] font-semibold transition-colors">Restart to update</button>
             <button data-xv="later-toast" class="px-2.5 py-1.5 rounded-lg text-[12px] text-zinc-400 hover:text-white hover:bg-white/5 transition-colors">Later</button>

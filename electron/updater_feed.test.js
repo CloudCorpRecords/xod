@@ -84,3 +84,46 @@ test("buildWinInstallScript stops lingering installDir processes, waits for inst
   );
   assert.match(silentScript, /sh\.Run\('"' \+ installer \+ '" \/S', 0, true\)/);
 });
+
+test("Windows checks the installed file and only counts Xod.exe as relaunched", () => {
+  const vm = require("node:vm");
+  function simulate({ version = "1.1.104.0", background = "python.exe", relaunch = true, rc = 0, missing = false } = {}) {
+    const dir = "C:\\Programs\\Xod";
+    const script = updater.buildWinInstallScript(dir, "setup.exe", relaunch, "update.log", "1.1.104");
+    const calls = [], notices = [], log = [];
+    const fso = {
+      FileExists: p => p === "setup.exe" || !missing,
+      GetFileVersion: () => version,
+      GetParentFolderName: () => "",
+      OpenTextFile: () => ({ WriteLine: s => log.push(s), Close() {} })
+    };
+    const shell = { Run(cmd) { calls.push(cmd); return rc; }, Popup(msg) { notices.push(msg); } };
+    const context = {
+      ActiveXObject: function(name) { return name === "WScript.Shell" ? shell : fso; },
+      GetObject: () => ({ ExecQuery() { return calls.length ? [{ExecutablePath: path.win32.join(dir, background)}] : []; } }),
+      Enumerator: function(items) {
+        let i = 0;
+        this.atEnd = () => i >= items.length;
+        this.moveNext = () => i++;
+        this.item = () => items[i];
+      },
+      WScript: { Sleep() {}, Quit(code) { throw new Error("exit " + code); } }
+    };
+    let exit = "";
+    try { vm.runInNewContext(script, context, { timeout: 1000 }); }
+    catch (e) { exit = e.message; }
+    assert.ok(log.some(line => line.includes("installer exited")));
+    return { calls, notices, exit };
+  }
+  const ok = simulate();
+  assert.equal(ok.exit, "");
+  assert.deepEqual(ok.calls, ['"setup.exe"', '"C:\\Programs\\Xod\\Xod.exe"']);
+  assert.equal(simulate({ background: "XOD.EXE" }).calls.length, 1);
+  for (const [opts, code] of [[{ rc: 1 },4], [{ missing: true },5], [{ version: "1.1.103.0" },6]]) {
+    const failed = simulate(opts);
+    assert.equal(failed.exit, "exit " + code);
+    assert.equal(failed.calls.length, 1);
+    assert.equal(failed.notices.length, 1);
+    assert.equal(simulate({ ...opts, relaunch: false }).notices.length, 0);
+  }
+});

@@ -245,7 +245,7 @@ async function stage(release, onProgress) {
   return staged;
 }
 
-function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
+function buildWinInstallScript(installDir, installerPath, relaunch, logPath, version) {
   // Windows Script Host (wscript.exe //E:JScript) runs in the GUI subsystem:
   // unlike powershell.exe, it NEVER dies silently under Node's DETACHED_PROCESS
   // + stdio:"ignore" flags, needs no console window, survives Xod.exe exiting,
@@ -253,7 +253,7 @@ function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
   const dirLower = String(installDir || "").replace(/\\+$/, "").toLowerCase();
   const dirPrefix = dirLower ? dirLower + "\\" : "";
   const exePath = String(installerPath || "");
-  const xodExe = path.join(String(installDir || ""), "Xod.exe");
+  const xodExe = path.win32.join(String(installDir || ""), "Xod.exe");
   const args = relaunch ? "" : " /S";
   const winStyle = relaunch ? 1 : 0; // 1 = show one-click NSIS progress bar; 0 = silent on quit
   return [
@@ -265,11 +265,17 @@ function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
     `var installer = ${JSON.stringify(exePath)};`,
     `var xodExe = ${JSON.stringify(xodExe)};`,
     `var relaunch = ${relaunch ? "true" : "false"};`,
+    "var expected = " + JSON.stringify(String(version || "").replace(/^v/i, "").split("-")[0]) + ";",
     "function ensureParent(p) {",
     "  try { var d = fso.GetParentFolderName(p); if (d && !fso.FolderExists(d)) fso.CreateFolder(d); } catch (e) {}",
     "}",
     "function log(msg) {",
     "  try { ensureParent(logFile); var ts = fso.OpenTextFile(logFile, 8, true); ts.WriteLine(new Date().toUTCString() + \" \" + msg); ts.Close(); } catch (e) {}",
+    "}",
+    "function fail(message, code) {",
+    '  log("ERROR: " + message);',
+    '  if (relaunch) { try { sh.Popup(message + "\\r\\nSee " + logFile, 60, "Xod update", 48); } catch (e) {} }',
+    "  WScript.Quit(code);",
     "}",
     "function listBusy() {",
     "  var out = [];",
@@ -285,8 +291,7 @@ function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
     "}",
     'log("starting windows update: " + installer + (relaunch ? " (relaunch)" : " (silent)"));',
     "if (!fso.FileExists(installer)) {",
-    '  log("ERROR: installer file missing: " + installer);',
-    "  WScript.Quit(2);",
+    '  fail("The downloaded Xod installer is missing.", 2);',
     "}",
     "var busy = [];",
     "for (var i = 0; i < 30; i++) {",
@@ -306,18 +311,30 @@ function buildWinInstallScript(installDir, installerPath, relaunch, logPath) {
     "    WScript.Sleep(250);",
     "  }",
     "}",
+    'log("launching installer for version " + expected);',
     "var rc = -1;",
     "try {",
     `  rc = sh.Run('"' + installer + '"${args}', ${winStyle}, true);`,
     "} catch (err) {",
-    '  log("installer launch error: " + err.message);',
-    "  WScript.Quit(3);",
+    '  fail("Could not start Xod Setup. " + err.message, 3);',
     "}",
     'log("installer exited with code " + rc);',
-    "if (relaunch && rc === 0) {",
+    'if (rc !== 0) fail("Xod Setup stopped with exit code " + rc + ".", 4);',
+    'if (!fso.FileExists(xodExe)) fail("Setup finished but Xod.exe is missing.", 5);',
+    'var installed = "";',
+    'try { installed = fso.GetFileVersion(xodExe); } catch (e) {}',
+    'if (expected && installed.split(".").slice(0, 3).join(".") !== expected) {',
+    '  fail("Expected Xod " + expected + " but found " + (installed || "an unknown version") + ".", 6);',
+    '}',
+    'log("installed Xod " + installed + " at " + xodExe);',
+    "if (relaunch) {",
     "  WScript.Sleep(3000);",
     "  var running = listBusy();",
-    "  if (running.length === 0 && fso.FileExists(xodExe)) {",
+    "  var hasXod = false;",
+    "  for (var n = 0; n < running.length; n++) {",
+    "    if (String(running[n].ExecutablePath).toLowerCase() === xodExe.toLowerCase()) hasXod = true;",
+    "  }",
+    "  if (!hasXod) {",
     '    log("installer did not relaunch Xod; starting " + xodExe);',
     "    sh.Run('\"' + xodExe + '\"', 1, false);",
     "  }",
@@ -355,7 +372,7 @@ function swap(relaunch) {
     fs.mkdirSync(baseDir, { recursive: true });
     const logPath = path.join(baseDir, "updater-install.log");
     const scriptPath = path.join(baseDir, "apply-update.js");
-    const script = buildWinInstallScript(installDir, ready.appPath, relaunch, logPath);
+    const script = buildWinInstallScript(installDir, ready.appPath, relaunch, logPath, ready.version);
     fs.writeFileSync(scriptPath, script, "utf8");
     const wscript = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "wscript.exe");
     const child = spawn(
