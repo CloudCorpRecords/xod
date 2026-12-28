@@ -1,5 +1,4 @@
 """CPU retrieval benchmark. No websites or personal data."""
-import json
 from unittest.mock import patch
 
 
@@ -28,15 +27,25 @@ async def trial():
             j = (i+2)%4
             links.insert(j,label)
             result = await R.choose(topic,paragraphs,list(enumerate(links)))
-            score = [result["passage"]==i+1,result["next"]==j+1]
-            print("Expected",i+1,j+1,"selected",result["passage"],result["next"],flush=True)
+            assert result["next"]==0
+            if result["passage"]:
+                assert result["quote"] in passage
+            score = [result["passage"]==i+1,result["link_hint"]==j+1]
+            print("Expected",i+1,j+1,"selected",result["passage"],result["link_hint"],flush=True)
             scores.append(score)
         for topic,wrong in [
                 ("Python snake habitat","Install a Python interpreter and update your software packages."),
                 ("Chicago museums","Chicago weather forecast and baseball results for the weekend.")]:
             r = await R.choose(topic,[wrong],[])
             assert R.weak_match(topic,wrong)
-            print("Distractor review",topic,r.get("review"),"limited keyword overlap",flush=True)
+            assert not r.get("passage") and not r.get("quote")
+        for topic,wrong in [
+                ("Python virtual environments","Python virtual environments | Home | Support | Contact | Log in"),
+                ("Portland bicycle routes","Portland bicycle routes: Click here for more details."),
+                ("train fares between London and York","There is a new train service between London and York. See our fares page to learn more.")]:
+            r = await R.choose(topic,[wrong],[("ignored",topic)])
+            assert r["link_hint"]==1 and not r["next"] and not r.get("passage") and not r.get("quote")
+            print("Distractor review",topic,r.get("review"),flush=True)
     totals = [sum(v) for v in zip(*scores)]
-    print("Correct out of four",totals,flush=True)
+    print("Correct quotes and keyword link hints out of four",totals,flush=True)
     assert min(totals)>=3,totals

@@ -58,6 +58,11 @@ def audit(folder,final=False,chicago=False):
             thinking += r["end"]-r["decision_at"]
         if r.get("provider"):
             assert r["provider"]=="underkeel" and r["tokens"]>0
+        if r.get("review")=="QUOTE":
+            assert r["quote"] and r["quote"] in r["passage_text"]
+            assert r["selected"]==r["passage"] and not r["next"]
+        elif r.get("review") in ("INVALID","THIN","NO","no_overlap"):
+            assert not r.get("quote") and not r.get("passage")
         if r.get("score"):
             assert r["passage_text"] and r.get("title")
         if r.get("resolved"):
@@ -73,12 +78,16 @@ def audit(folder,final=False,chicago=False):
     result = dict(attempts=len(rows),loaded=sum("read_at" in r for r in rows),
                   with_keyword_overlap=sum(bool(r.get("score")) for r in rows),linked=followed,
                   hosts=len({urlsplit(r["url"]).netloc for r in rows if r.get("read_at")}),
-                  calls=sum(bool(r.get("provider")) for r in rows),valid_passage_choices=sum(bool(r.get("passage")) and not r.get("review") for r in rows),
+                  calls=sum(r.get("review_attempts",1) for r in rows if r.get("provider")),valid_passage_choices=sum(bool(r.get("passage")) and not r.get("review") for r in rows),
                   searches=searches,supporting_passages=sum(len(r.get("support",[])) for r in rows),
                   saved_passages=sum(bool(r.get("passage_text")) for r in rows),
                   model_selections_used=sum(bool(r.get("passage")) and not r.get("review")
                                             and r.get("selected")==r["passage"] for r in rows),
-                  reviews=sum(r.get("review") in ("YES","NO","INVALID") for r in rows),
+                  reviews=sum(r.get("review") in ("YES","NO","INVALID","THIN","QUOTE") for r in rows),
+                  matched_quotes=sum(r.get("review")=="QUOTE" for r in rows),
+                  insufficient=sum(r.get("review")=="THIN" for r in rows),
+                  declined=sum(r.get("review")=="NO" for r in rows),
+                  invalid=sum(r.get("review")=="INVALID" for r in rows),
                   endorsed=sum(r.get("review")=="YES" and bool(r.get("passage"))
                                and r["passage"]==r.get("selected") for r in rows),
                   link_preferences=sum(bool(r.get("next")) and not r.get("review") for r in rows),

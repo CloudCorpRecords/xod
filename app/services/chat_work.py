@@ -164,6 +164,8 @@ def state_text(m):
     if watch.get("research") and steps:
         prefix = {"failed":"Research stopped without enough evidence.", "done":"Research complete."}.get(
             m["state"], "On hold. The original deadline still applies." if m.get("held") else "Reading public sources.")
+        if m["state"]=="done" and (steps[0].get("claimed") or "").startswith("Partial coverage. "):
+            prefix = "Research finished with gaps."
         budget = watch.get("duration",0)
         started = m.get("started_at")
         stamp = m.get("finished_at") or m.get("updated_at")

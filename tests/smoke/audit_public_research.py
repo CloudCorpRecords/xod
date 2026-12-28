@@ -17,12 +17,14 @@ def plain(text):
     return html.unescape(re.sub(r"\\([\\\[\]*_#~\x60])",r"\1",text))
 
 
-def evaluate(folder):
+def evaluate(folder, *, short=False):
     rows = [json.loads(s) for s in (folder/"trace.jsonl").read_text(encoding="utf8").splitlines()]
     result = json.loads((folder/"result.json").read_text(encoding="utf8"))
     assert result["count"]==len(rows) and result["state"] in ("done","failed")
     spec = R.parse(result["goal"])
-    assert spec and not spec["urls"] and spec["duration"]==3600
+    assert spec and not spec["urls"] and spec["duration"]==(180 if short else 3600)
+    if short:
+        assert result["state"]=="done" and result["elapsed"]>=180
     # Reuse the sequence, allowed parent, provider and timing checks. The separate
     # --complete mode also requires a full hour between the first and last receipts.
     audit(folder)
@@ -46,7 +48,15 @@ def evaluate(folder):
             assert R.allowed({"urls":[row["url"]]},row["resolved"])
         url = row.get("resolved",row["url"])
         excerpts = list(R.excerpts(row))
-        matches[url]=excerpts
+        # Independently reconstruct the permitted quotes, without using
+        # the product's own filtering function as the expected result.
+        if row.get("review")=="QUOTE":
+            assert row["quote"] in row["passage_text"]
+            matches[url]=[row["quote"]]
+        elif row.get("review") in ("THIN","INVALID","NO","no_overlap"):
+            matches[url]=[]
+        else:
+            matches[url]=excerpts
         evidence = max((len(terms & R.terms(t)) for t in excerpts),default=0)
         at=row.get("search",{}).get("at",started if n==1 else row["at"])
         assert last<=at<=row["at"]<=row["end"]
@@ -65,7 +75,10 @@ def evaluate(folder):
     duration = result["elapsed"]
     active=sum(i["elapsed"] for i in intervals)
     assert active<=duration+1
-    calls=sum(bool(row.get("provider")) for row in rows)
+    calls=sum(row.get("review_attempts",1) for row in rows if row.get("provider"))
+    if short:
+        sources = {r.get("resolved",r["url"]) for r in rows if r.get("review")=="QUOTE"}
+        assert len(sources.intersection(citations))>=2, "Need two cited model extractions"
     hosts={urlsplit(i["url"]).netloc for i in intervals if i["loaded"]}
     summary=dict(goal=result["goal"],state=result["state"],duration=round(duration,2),
         recorded_span=round(last-started,2),active=round(active,2),
@@ -83,4 +96,5 @@ def evaluate(folder):
 
 if __name__=="__main__":
     for path in sys.argv[1:]:
-        evaluate(Path(path))
+        if path!="--short":
+            evaluate(Path(path),short="--short" in sys.argv)

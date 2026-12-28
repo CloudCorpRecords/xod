@@ -92,13 +92,44 @@ async def run():
     print("PASS long paragraph boundary and explicitly labeled noun variants")
     model = llm.llm_service
     with patch.object(model,"get_endpoint_info",return_value={"provider":"underkeel","model":"llama3.2:1b"}):
-        for response,accepted in [({"content":"YES"},True),({"content":"NO"},False),
-                                   ({"content":"YES","_finish_reason":"length"},False),
-                                   ({"content":"YES, visit another site"},False)]:
+        fact = "Glass recycling conserves raw materials."
+        for response,status in [({"content":fact},"QUOTE"),({"content":"NONE"},"NO"),
+                                ({"content":fact,"_finish_reason":"length"},"INVALID"),
+                                ({"content":"Glass recycling reduces costs."},"INVALID"),
+                                ({"content":"Glass recycling"},"THIN")]:
             with patch.object(model,"chat_completion",AsyncMock(return_value=response)) as call:
-                r = await R.choose("glass", ["trees","glass"],[("ignored","glass")])
-                assert (r["passage"],r["next"])==((2,1) if accepted else (0,0))
-                assert "ignored" not in str(call.await_args)
+                r = await R.choose("glass recycling", ["trees",fact],[("ignored","Glass recycling guide")])
+                assert r["review"]==status and r["next"]==0 and r["link_hint"]==1
+                assert r["passage"]==(2 if status=="QUOTE" else 0)
+                assert "ignored" not in str(call.await_args) and "Glass recycling guide" not in str(call.await_args)
+                r.update(url=a,title="Guide",passage_text=fact,selected=2,score=2,support=["injected"])
+                assert list(R.evidence(r))==([fact] if status=="QUOTE" else [])
+                assert (a in R.report(spec,[r],"Done"))==(status=="QUOTE")
+        with patch.object(model,"chat_completion",AsyncMock(side_effect=[
+                {"content":"NONE","_usage":{"total_tokens":10}},
+                {"content":fact,"_usage":{"total_tokens":25}}])) as call:
+            retry = await R.choose("glass recycling materials",[fact],[])
+            assert retry["quote"]==fact and retry["review_attempts"]==call.await_count==2
+            assert retry["tokens"]==35
+        with patch.object(model,"chat_completion",AsyncMock(return_value={"content":"NONE"})) as call:
+            assert (await R.choose("glass recycling materials",[fact],[]))["review"]=="NO"
+            assert call.await_count==2
+        for title in ("Creating and using virtual environments",
+                      "Welcome to the Python Packaging User Guide, a collection of tutorials."):
+            with patch.object(model,"chat_completion",AsyncMock(return_value={"content":title})):
+                thin = await R.choose("Python packaging and virtual environments",[title],[])
+                assert thin["review"]=="THIN" and not thin["passage"]
+            assert not list(R.evidence(dict(review="QUOTE",passage=1,selected=1,
+                                            quote=title,passage_text=title)))
+        assert not R.heading_only("Children under 12 enter free")
+        assert not R.heading_only("Admission is free")
+        print("PASS headings and guide introductions rejected on extraction and resume")
+        rejected = [dict(r,url=a+str(i),review="NO") for i in range(3)]
+        assert R.missing_terms(spec,rejected)=={"recycling","glass"}
+        assert R.next_search(spec,rejected)=='"recycling glass"'
+        assert not R.next_search(spec,rejected+[dict(r,search={"query":'"recycling glass"'})])
+        rejected[0].update(review="QUOTE",quote="invented",passage=2)
+        assert not list(R.evidence(rejected[0]))
         with patch.object(model,"chat_completion",AsyncMock()) as call:
             assert (await R.choose("glass",["trees"],[]))["review"]=="no_overlap"
             assert not call.called
@@ -111,6 +142,14 @@ async def run():
     summary = R.report(dict(research="Python snake habitat"),evidence,"Done")
     assert "limited keyword overlap" in summary and summary.index(b)<summary.index(a)
     print("PASS compact review, weak-match warning, rejection, invalid, cutoff, abstention, standard index selection")
+
+    mixed = dict(research="Python packaging and virtual environments",duration=180)
+    partial = R.report(mixed,[dict(url=a,title="Venv",score=2,
+                       passage_text="A virtual environment has its own Python interpreter.")],"Time budget reached.")
+    assert "No matching evidence for packaging." in partial and "matches only for environments." in partial
+    job = dict(state="done",plan=R.plan(mixed),subtasks=[dict(claimed=partial)],started_at=0,finished_at=180)
+    assert chat_work.state_text(job).startswith("Research finished with gaps.")
+    print("PASS elapsed time cannot conceal partial coverage and noun variants are labeled")
 
     async def create(goal):
         sid = storage.create_session()["id"]
@@ -241,6 +280,22 @@ async def run():
         assert (await R.step(auto,records,lambda:55))[0] and not discover.called
         assert not R.next_search(auto["plan"]["web_watch"],[{"search":{},"url":a,"passage_text":"glass recycling in Wales"}])
         print("PASS explicit source limits and deadline prevent automatic searches")
+    # Several high-overlap navigation pages should cause a new query even
+    # though all original words already occurred. Only the new quote counts.
+    auto = {"plan":R.plan(dict(urls=[],duration=120,research="glass recycling")),"started_at":0}
+    rows = [dict(r,url=a+str(n),title="Wrong",review="NO",links=[],read_at=1,
+                 passage_text="Glass recycling. Click here for details.") for n in range(3)]
+    rows[0]["seeds"]=[a+str(n) for n in range(3)]
+    fresh = dict(title="Better",paragraphs=[fact],links=[])
+    with patch.object(R,"discover",AsyncMock(return_value=[b])) as retry, \
+         patch.object(W,"observe",AsyncMock(return_value=fresh)), \
+         patch.object(model,"get_endpoint_info",return_value={"provider":"underkeel","model":"llama3.2:1b"}), \
+         patch.object(model,"chat_completion",AsyncMock(return_value={"content":fact})):
+        _,report,count = await R.step(auto,rows,lambda:5)
+        retry.assert_awaited_once_with('"glass recycling"')
+        assert count==1 and fact in report and b in report and "Wrong" not in report
+        assert rows[-1]["quote"]==fact and not R.missing_terms(auto["plan"]["web_watch"],rows)
+        print("PASS declined matches trigger fresh search and only the recovered evidence counts")
     async def slow(*args):
         await asyncio.sleep(5)
     with patch.object(W,"observe",AsyncMock(side_effect=material)),patch.object(R,"choose",slow):
