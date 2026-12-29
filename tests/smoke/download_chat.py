@@ -41,6 +41,8 @@ async def exercise(app):
         cases = ("parallel", "collision", "ambiguous", "missing")
     if "--long-download" in sys.argv:
         cases = ("slow", "stalled")
+    if "--redirect-download" in sys.argv:
+        cases = ("redirect", "substituted") if attached else ("redirect",)
     if "--download-case" in sys.argv:
         case = sys.argv[sys.argv.index("--download-case")+1]
         assert case in cases
@@ -49,6 +51,7 @@ async def exercise(app):
         print("Start", case, time.strftime("%H:%M:%S"), flush=True)
         requests = []
         visits = []
+        hops = []
         competing = threading.Event()
         stop = threading.Event()
         started = []
@@ -61,10 +64,19 @@ async def exercise(app):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html")
                     self.end_headers()
+                    if case in ("redirect", "substituted"):
+                        extra = b' onclick="event.preventDefault();location.href=\'/other\'"' if case == "substituted" else b""
+                        self.wfile.write(b'<h1>Reports</h1><a href="/link"' + extra + b'>Download quarterly sales CSV</a>')
+                        return
                     self.wfile.write(b"""<h1>Reports</h1>
                     <a href="/export" download="sales-quarter.csv"
                     onclick="document.querySelector('p').textContent='Download started'">Download quarterly sales CSV</a>
                     <p>Ready</p>""")
+                elif self.path in ("/link", "/other", "/delivery"):
+                    hops.append(self.path)
+                    self.send_response(307 if self.path == "/delivery" else 302)
+                    self.send_header("Location", f"http://localhost:{httpd.server_port}/export" if self.path == "/delivery" else "/delivery")
+                    self.end_headers()
                 elif self.path == "/export":
                     requests.append(self.path)
                     started.append(time.monotonic())
@@ -157,6 +169,13 @@ async def exercise(app):
                         assert sorted(f.read_bytes() for f in dest.iterdir()) == sorted([DATA,b"x"*len(DATA)])
                         assert rec["status"]=="incomplete" and "couldn't verify" in reply.lower()
                         continue
+                if case in ("redirect", "substituted"):
+                    print("Redirects", hops, flush=True)
+                    assert hops == ["/link" if case=="redirect" else "/other", "/delivery"]
+                    if case == "substituted":
+                        assert (dest/NAME).read_bytes() == DATA
+                        assert rec["status"]=="incomplete" and "couldn't verify" in reply.lower()
+                        continue
                 if case == "stalled":
                     assert rec["status"]=="incomplete" and "couldn't verify" in reply.lower()
                     assert not (dest/NAME).exists() and 19 <= elapsed < 50
@@ -171,8 +190,8 @@ async def exercise(app):
                     assert len(set(progress)) >= 3
                 if case in ("collision", "wrong", "missing"):
                     assert (dest/NAME).read_bytes() == b"old"
-                assert len(list(dest.iterdir())) == (2 if case == "collision" or (attached and case != "slow") else 1)
-                if case in ("real", "collision", "parallel", "slow"):
+                assert len(list(dest.iterdir())) == (2 if case == "collision" or (attached and case not in ("slow", "redirect")) else 1)
+                if case in ("real", "collision", "parallel", "slow", "redirect"):
                     target = dest / ("sales-quarter (1).csv" if case == "collision" else NAME)
                     assert rec["status"]=="completed" and target.read_bytes()==payload
                     assert str(target) in reply and f"{len(payload)} bytes" in reply

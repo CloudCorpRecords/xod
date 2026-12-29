@@ -43,9 +43,11 @@ def control(element, label, ext):
     return bool(re.search(r"\b(?:download|export)\b", label, re.I) or href.endswith("." + ext))
 
 
-async def receive(ws, frame, href, domain="Browser", *, browser, bound, pending=None):
+async def receive(ws, frame, href, *, browser, bound, pending=None):
     """Extend the idle deadline only for new bytes belonging to this download."""
     guid = name = None
+    request_id = None
+    expected = urllib.parse.urldefrag(href).url
     loop = asyncio.get_running_loop()
     idle = loop.time() + IDLE_SECONDS
     received = 0
@@ -60,14 +62,28 @@ async def receive(ws, frame, href, domain="Browser", *, browser, bound, pending=
             continue
         event = json.loads(raw)
         data = event.get("params", {})
-        if event.get("method") == f"{domain}.downloadWillBegin" and data.get("frameId") == frame:
-            if guid or (href and data.get("url") != href):
+        # A normal link may redirect through a delivery service. Only follow
+        # consecutive HTTP redirects on the clicked frame's document request.
+        if (not guid and href and event.get("method") == "Network.requestWillBeSent"
+                and data.get("frameId") == frame and data.get("type") == "Document"):
+            url = (data.get("request") or {}).get("url", "")
+            previous = data.get("redirectResponse")
+            if not request_id and not previous and url == expected:
+                request_id = data.get("requestId")
+            elif (request_id and data.get("requestId") == request_id and previous
+                  and previous.get("url") == expected and previous.get("status") in (301, 302, 303, 307, 308)
+                  and url.startswith(("https://", "http://"))):
+                expected = url
+            else:
+                return None
+        if event.get("method") == "Page.downloadWillBegin" and data.get("frameId") == frame:
+            if guid or (href and urllib.parse.urldefrag(data.get("url", "")).url != expected):
                 return None
             guid, name = data["guid"], data["suggestedFilename"]
             if pending is not None and re.fullmatch(r"[a-fA-F0-9-]{36}", guid):
                 pending.append(guid)
             idle = loop.time() + IDLE_SECONDS
-        if (guid and event.get("method") == f"{domain}.downloadProgress" and data.get("guid") == guid):
+        if (guid and event.get("method") == "Page.downloadProgress" and data.get("guid") == guid):
             count = data.get("receivedBytes", 0)
             if data.get("state") != "inProgress":
                 if data.get("state") == "completed" and count > 0:
@@ -163,11 +179,10 @@ async def attached_click(browser, index, ext, href, page, frame):
                 and not browser._mission_steers)
 
     before = await asyncio.to_thread(lambda: {p.name for p in root.iterdir()})
-    await browser._send_cdp(page, "Page.enable")
     if not bound():
         return None
     await browser.interact_by_index(index=index, action="click")
-    receipt = await receive(page, frame, href, "Page", browser=browser, bound=bound)
+    receipt = await receive(page, frame, href, browser=browser, bound=bound)
     if not receipt or not bound():
         return None
     _, name, size = receipt
@@ -198,63 +213,71 @@ async def click(browser, index, element, ext, workspace):
         async with websockets.connect(page_socket, open_timeout=3, close_timeout=.3) as page:
             tree = await browser._send_cdp(page, "Page.getFrameTree")
             frame = tree["frameTree"]["frame"]["id"]
+            if frame != tab or browser.active_port() != port:
+                return None
+            await browser._send_cdp(page, "Page.enable")
+            if href:
+                await browser._send_cdp(page, "Network.enable")
             if attached:
-                if frame != tab or browser.active_port() != port:
-                    return None
                 return await attached_click(browser, index, ext, href, page, frame)
-        root = Path(workspace or browser.active_workspace_path or downloads_folder())
-        if not root.is_absolute() or not root.is_dir():
-            return None
-        root = root.resolve(strict=True)
-        if frame != tab or not bound():
-            return None
-        version = json.loads(await browser._devtools(f"http://127.0.0.1:{port}/json/version", 2))
-        with staging_folder(root) as (staging, owned):
-            async with websockets.connect(version["webSocketDebuggerUrl"], open_timeout=3, close_timeout=.3) as ws:
-                await browser._send_cdp(ws, "Browser.setDownloadBehavior", {
-                    "behavior": "allowAndName", "downloadPath": str(staging), "eventsEnabled": True})
-                pending = []
-                receipt = None
-                try:
-                    if not bound():
-                        return None
-                    await browser.interact_by_index(index=index, action="click")
-                    receipt = await receive(ws, frame, href, browser=browser, bound=bound, pending=pending)
-                finally:
-                    # Cancel only our own unfinished sandbox transfer. Attached
-                    # personal downloads are never cancelled or redirected.
-                    try:
-                        if pending:
-                            source = staging / pending[0]
-                            owned.extend((source, source.with_suffix(".crdownload")))
-                            if not receipt:
-                                await browser._send_cdp(ws, "Browser.cancelDownload", {"guid":pending[0]}, timeout=3)
-                    finally:
-                        await browser._send_cdp(ws, "Browser.setDownloadBehavior",
-                                                {"behavior":"default", "eventsEnabled":False}, timeout=3)
-            if not receipt or not bound():
-                return None
-            guid, name, size = receipt
-            if not re.fullmatch(r"[a-fA-F0-9-]{36}", guid):
-                return None
-            source = staging / guid
-            if (not re.fullmatch(r"[\w][\w .()-]{0,175}\." + ext, name, re.I)
-                    or re.match(r"(?:CON|PRN|AUX|NUL|COM\d|LPT\d)\.", name, re.I)):
-                return None
-            if source.is_symlink() or not source.is_file() or source.stat().st_size != size:
-                return None
-            # Hard-link publication is atomic and never replaces an existing file.
-            for i in range(100):
-                target = root / (name if not i else f"{Path(name).stem} ({i}).{ext}")
-                try:
-                    os.link(source, target)
-                except FileExistsError:
-                    continue
-                if source.samefile(target) and target.stat().st_size == size:
-                    return f"Downloaded {target} ({int(size)} bytes)."
-                return None
+            return await sandbox_click(browser, index, ext, href, page, frame, workspace, bound)
     except FolderUnavailable:
         raise
     except Exception as exc:
         logging.getLogger(__name__).warning("Download verification failed (%s)", type(exc).__name__)
     return None
+
+
+async def sandbox_click(browser, index, ext, href, page, frame, workspace, bound):
+    port = browser.active_port()
+    root = Path(workspace or browser.active_workspace_path or downloads_folder())
+    if not root.is_absolute() or not root.is_dir():
+        return None
+    root = root.resolve(strict=True)
+    if not bound():
+        return None
+    version = json.loads(await browser._devtools(f"http://127.0.0.1:{port}/json/version", 2))
+    with staging_folder(root) as (staging, owned):
+        async with websockets.connect(version["webSocketDebuggerUrl"], open_timeout=3, close_timeout=.3) as ws:
+            await browser._send_cdp(ws, "Browser.setDownloadBehavior", {
+                "behavior": "allowAndName", "downloadPath": str(staging), "eventsEnabled": False})
+            pending = []
+            receipt = None
+            try:
+                if not bound():
+                    return None
+                await browser.interact_by_index(index=index, action="click")
+                receipt = await receive(page, frame, href, browser=browser, bound=bound, pending=pending)
+            finally:
+                # Cancel only our own unfinished sandbox transfer. Attached
+                # personal downloads are never cancelled or redirected.
+                try:
+                    if pending:
+                        source = staging / pending[0]
+                        owned.extend((source, source.with_suffix(".crdownload")))
+                        if not receipt:
+                            await browser._send_cdp(ws, "Browser.cancelDownload", {"guid":pending[0]}, timeout=3)
+                finally:
+                    await browser._send_cdp(ws, "Browser.setDownloadBehavior",
+                                            {"behavior":"default", "eventsEnabled":False}, timeout=3)
+        if not receipt or not bound():
+            return None
+        guid, name, size = receipt
+        if not re.fullmatch(r"[a-fA-F0-9-]{36}", guid):
+            return None
+        source = staging / guid
+        if (not re.fullmatch(r"[\w][\w .()-]{0,175}\." + ext, name, re.I)
+                or re.match(r"(?:CON|PRN|AUX|NUL|COM\d|LPT\d)\.", name, re.I)):
+            return None
+        if source.is_symlink() or not source.is_file() or source.stat().st_size != size:
+            return None
+        # Hard-link publication is atomic and never replaces an existing file.
+        for i in range(100):
+            target = root / (name if not i else f"{Path(name).stem} ({i}).{ext}")
+            try:
+                os.link(source, target)
+            except FileExistsError:
+                continue
+            if source.samefile(target) and target.stat().st_size == size:
+                return f"Downloaded {target} ({int(size)} bytes)."
+            return None

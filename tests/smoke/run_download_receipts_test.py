@@ -40,17 +40,17 @@ async def transfers():
     begin = ("downloadWillBegin", dict(frameId="tab",guid="mine",suggestedFilename="report.csv"))
     def progress(n, key="mine", state="inProgress"):
         return ("downloadProgress", dict(guid=key,state=state,receivedBytes=n,totalBytes=100))
-    async def run(events):
+    async def run(events, href=""):
         clock = SimpleNamespace(now=0)
         clock.time = lambda: clock.now
         stream = iter(events)
         async def recv():
             method, data = next(stream)
-            clock.now += 6
-            return json.dumps({"method":"Page."+method, "params":data})
+            clock.now += 1 if href else 6
+            return json.dumps({"method":method if "." in method else "Page."+method, "params":data})
         fake = SimpleNamespace(get_running_loop=lambda:clock, wait_for=asyncio.wait_for, TimeoutError=asyncio.TimeoutError)
         with patch.object(dl, "asyncio", fake):
-            return await dl.receive(SimpleNamespace(recv=recv), "tab", "", "Page",
+            return await dl.receive(SimpleNamespace(recv=recv), "tab", href,
                                     browser=browser, bound=lambda:True)
 
     done = progress(100, state="completed")
@@ -60,6 +60,22 @@ async def transfers():
     assert await run([begin, *(progress(i,"other") for i in range(10)), done]) is None
     assert await run([begin, progress(20,state="canceled")]) is None
     assert await run([begin, begin, done]) is None
+    origin, via, final = "https://reports.test/export", "https://reports.test/next", "https://cdn.test/file"
+    def request(url, previous=None, key="a", frame="tab", status=302):
+        data = dict(requestId=key, frameId=frame, type="Document", request={"url":url})
+        if previous:
+            data["redirectResponse"] = {"url":previous, "status":status}
+        return "Network.requestWillBeSent", data
+
+    redirected = (begin[0], dict(begin[1],url=final))
+    steps = [request(origin), request(via, origin), request(final, via, status=307), redirected, done]
+    assert await run(steps, origin+"#section") == ("mine","report.csv",100)
+    for broken in (request(final,via,key="b"), request(final,via,frame="different"),
+                   request(final,origin), request(final,via,status=200), request(final)):
+        assert await run(steps[:2]+[broken, redirected, done],origin) is None
+    assert await run([redirected,done],origin) is None
+    assert await run([redirected,done],final) == ("mine","report.csv",100)
+    print("PASS redirect chain, request identity, frame, status and missing evidence")
     print("PASS advancing bytes, unchanged counters, unrelated traffic, cancellation and ambiguity")
 
 
