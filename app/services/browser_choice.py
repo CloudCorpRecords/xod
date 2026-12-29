@@ -92,11 +92,13 @@ async def account_matches(sb, port, tab, expected, *, referrer=None):
 async def visible_account(sb, port, tab, *, referrer=None):
     """Return the marker, empty string when absent, or None for conflicting or unreadable evidence."""
     import websockets
+    from websockets.exceptions import WebSocketException
     if not tab.get("id") or not tab.get("url"):
         return None
     script = r"""
     ((address) => {
-        if (location.href !== address || document.readyState === 'loading') return false;
+        if (location.href !== address) return false;
+        if (document.readyState === 'loading') return null;
         const ids = new Set();
         for (const el of document.querySelectorAll(
             'header,nav,[role=banner],header [aria-label],nav [aria-label],[role=banner] [aria-label]')) {
@@ -117,21 +119,35 @@ async def visible_account(sb, port, tab, *, referrer=None):
         return ids.size === 1 ? [...ids][0] : ids.size === 0 ? "" : false;
     })
     """ + "(" + json.dumps(tab["url"]) + ")"
-    try:
-        async with asyncio.timeout(3):
-            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
-                                          open_timeout=2, close_timeout=.5) as ws:
-                tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
-                world = await sb._send_cdp(ws, "Page.createIsolatedWorld", {
-                    "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-account-check"}, timeout=2)
-                if referrer is not None:
-                    script = "document.referrer === " + json.dumps(referrer) + " && " + script
-                result = await sb._send_cdp(ws, "Runtime.evaluate", {
-                    "contextId": world["executionContextId"], "expression": script, "returnByValue": True}, timeout=2)
-                value = result["result"]["value"]
-                return value if isinstance(value, str) else None
-    except Exception:
-        return None
+    # Retry a transient CDP failure or a loading document once. A conflicting
+    # identity, wrong URL or referrer is final, even if a later read might differ.
+    loader = None
+    for attempt in range(2):
+        try:
+            async with asyncio.timeout(3):
+                async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
+                                              open_timeout=2, close_timeout=.5) as ws:
+                    tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
+                    current = tree["frameTree"]["frame"].get("loaderId")
+                    if loader is not None and current != loader:
+                        return None
+                    loader = current
+                    world = await sb._send_cdp(ws, "Page.createIsolatedWorld", {
+                        "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-account-check"}, timeout=2)
+                    if referrer is not None:
+                        script = "document.referrer === " + json.dumps(referrer) + " && " + script
+                    result = await sb._send_cdp(ws, "Runtime.evaluate", {
+                        "contextId": world["executionContextId"], "expression": script, "returnByValue": True}, timeout=2)
+                    value = result["result"]["value"]
+                    if value is not None:
+                        return value if isinstance(value, str) else None
+        except (OSError, TimeoutError, WebSocketException):
+            pass
+        except Exception:
+            return None
+        if attempt == 0:
+            await asyncio.sleep(.15)
+    return None
 
 
 class AccountReadError(ValueError):

@@ -1163,7 +1163,32 @@ async def live():
         server.server_close()
 
 
+async def account_read_recovery():
+    from unittest.mock import AsyncMock, MagicMock
+    frame = {"frameTree": {"frame": {"id": "f", "loaderId": "one"}}}
+    other = {"frameTree": {"frame": {"id": "f", "loaderId": "two"}}}
+    world = {"executionContextId": 1}
+    empty = {"result": {"value": ""}}
+    pending = {"result": {"value": None}}
+    conflict = {"result": {"value": False}}
+    for replies, expected in [
+        ([frame, world, pending, frame, world, empty], ""),
+        ([TimeoutError(), frame, world, empty], ""),
+        ([frame, world, conflict], None),
+        ([frame, world, pending, other], None),
+        ([TimeoutError(), TimeoutError()], None),
+    ]:
+        sb = MagicMock()
+        sb._send_cdp = AsyncMock(side_effect=replies)
+        with patch("websockets.connect") as connect:
+            assert await bc.visible_account(sb, 1234, page("https://test.invalid")) == expected
+            assert sb._send_cdp.await_count == len(replies)
+            assert connect.call_count == (1 if len(replies) == 3 else 2)
+    print("PASS transient account reads retry once, conflicts and replaced documents stop")
+
+
 async def main():
+    await account_read_recovery()
     await checks()
     if "--live" in sys.argv:
         await live()
