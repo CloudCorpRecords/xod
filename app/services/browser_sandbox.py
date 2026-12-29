@@ -934,6 +934,56 @@ def browser_idle_minutes() -> int:
         return default
 
 
+# Retain the actual node in a closure owned by this short-lived CDP connection.
+# No page globals, copied DOM attributes, or coordinates alone establish identity.
+_INPUT_BINDING = r"""
+let check, expectedValue;
+function bindTarget(el, frames = []) {
+    const identity = () => [el.id, el.name, el.type, el.href, el.form?.action,
+        el.getAttribute('aria-label'), el.isContentEditable ? null : el.textContent];
+    const prior = identity();
+    const url = location.href;
+    check = (mode, x, y) => {
+        if (!el.isConnected || location.href !== url || el.disabled ||
+            el.getAttribute('aria-disabled') === 'true' ||
+            identity().some((v,i) => v !== prior[i])) return false;
+        let doc = document;
+        const deepest = () => {
+            let root = doc, node;
+            while (root) {
+                const next = mode === 'click' ? root.elementFromPoint(x,y) : root.activeElement;
+                if (!next || next === node) break;
+                node = next;
+                root = node.shadowRoot;
+            }
+            return node;
+        };
+        for (const frame of frames) {
+            if (deepest() !== frame || !frame.contentDocument) return false;
+            const rect = frame.getBoundingClientRect();
+            const style = doc.defaultView.getComputedStyle(frame);
+            x -= rect.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0);
+            y -= rect.top + frame.clientTop + (parseFloat(style.paddingTop) || 0);
+            doc = frame.contentDocument;
+        }
+        const actual = deepest();
+        if (mode === 'click')
+            return !!actual && (actual === el || el.contains(actual) ||
+                Array.from(el.labels || []).some(label => label.contains(actual)));
+        if (actual !== el) return false;
+        if (mode === 'enter' && expectedValue !== undefined &&
+            (el.isContentEditable ? el.innerText : el.value) !== expectedValue) return false;
+        if (mode === 'editor') {
+            const selection = doc.getSelection();
+            if (!selection || !el.contains(selection.anchorNode) || !el.contains(selection.focusNode)) return false;
+        }
+        if (mode === 'read') return {text: el.isContentEditable ? el.innerText : el.value};
+        return true;
+    };
+}
+"""
+
+
 _JS_DEEP_QUERY_HELPERS = """
 const __xodIsVisible = (el, win) => {
     if (!el || !el.getBoundingClientRect) return false;
@@ -3097,6 +3147,44 @@ class BrowserSandboxService:
                     "text_map": "\n".join(text_map_lines)
                 }
 
+    async def _input_preview(self, ws):
+        # Background Chrome may never paint a hidden tab. A missing preview
+        # is not a failed click. Observe the DOM for the actual outcome.
+        self.latest_screenshot_uri = None
+        if background_chrome.get() is None:
+            try:
+                preview = await self._send_cdp(ws, "Page.captureScreenshot",
+                                               {"format": "jpeg", "quality": 75}, timeout=2.0)
+                if preview.get("data"):
+                    self.latest_screenshot_uri = "data:image/jpeg;base64," + preview["data"]
+            except (TimeoutError, OSError, RuntimeError, websockets.exceptions.ConnectionClosed):
+                logger.debug("Interaction preview unavailable", exc_info=True)
+
+    async def _bound_input(self, ws, script):
+        # Runtime drops remote references when this action's socket closes.
+        expr = "(() => {" + _INPUT_BINDING + "const data = " + script.strip() + "; return {data,check};})()"
+        remote = await self._send_cdp(ws, "Runtime.evaluate", {"expression": expr})
+        ref = remote.get("result", {}).get("objectId")
+        if not ref:
+            return {"error": "Could not bind the browser control. Observe again."}, None
+        res = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+            "objectId": ref, "functionDeclaration": "function(){return this.data}", "returnByValue": True})
+        return res.get("result", {}).get("value") or {}, ref
+
+    async def _check_input(self, ws, ref, mode, x=0, y=0):
+        try:
+            res = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+                "objectId": ref, "functionDeclaration": "function(...args){return this.check(...args)}",
+                "arguments": [{"value": arg} for arg in (mode, x, y)], "returnByValue": True})
+            return res.get("result", {}).get("value", False)
+        except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+            return False  # navigation can destroy the original execution context
+
+    @staticmethod
+    def _target_changed():
+        return {"success": False, "retryable": False,
+                "error": "The page, control or focus changed. Inspect the page before continuing."}
+
     async def interact_by_index(
         self,
         index: Optional[Any] = None,
@@ -3120,7 +3208,7 @@ class BrowserSandboxService:
 
             idx_str = str(index).strip() if (index is not None and str(index).strip().isdigit()) else ""
             act_str = (action or "click").lower()
-            focus = "el.focus(); if (clear) el.value = '';"
+            focus = "el.focus(); if (document.activeElement !== el) return {found:false, error:'Field lost focus'};"
             if draft_guard is not None:
                 from app.services.browser_draft import guard_script
                 if (not draft_guard.get("state") or not idx_str or act_str != "type" or press_enter
@@ -3175,6 +3263,7 @@ class BrowserSandboxService:
 
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
                 const rect = el.getBoundingClientRect();
+                bindTarget(el);
 
                 // Exactly one click per action: a real mouse click (done from Python via CDP)
                 // when the element is visible and on top, otherwise a single JS click here.
@@ -3201,12 +3290,16 @@ class BrowserSandboxService:
                     if (isInput || isTextarea) {{
                         const proto = isInput ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
                         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                        if (setter) setter.call(el, val);
-                        else el.value = val;
+                        const next = clear ? val : el.value + val;
+                        expectedValue = next;
+                        if (setter) setter.call(el, next);
+                        else el.value = next;
                     }} else if (el.isContentEditable) {{
-                        el.innerText = val;
+                        expectedValue = clear ? val : el.innerText + val;
+                        el.innerText = expectedValue;
                     }} else {{
-                        el.value = val;
+                        expectedValue = clear ? val : el.value + val;
+                        el.value = expectedValue;
                     }}
 
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
@@ -3250,11 +3343,12 @@ class BrowserSandboxService:
                     script = mail_results.click_script(mail_state, idx_str)
                 snap_before = await self._snapshot_page(ws)
 
-                res = await self._send_cdp(ws, "Runtime.evaluate", {
-                    "expression": script,
-                    "returnByValue": True
-                })
-                val = res.get("result", {}).get("value") or {}
+                if mail_state is not None:
+                    # Mail dispatch and validation already happen atomically and may navigate immediately.
+                    res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": script, "returnByValue": True})
+                    val, ref = res.get("result", {}).get("value") or {}, None
+                else:
+                    val, ref = await self._bound_input(ws, script)
                 if not val.get("found"):
                     return {"success": False, "error": val.get("error", "Element not found")}
 
@@ -3262,10 +3356,14 @@ class BrowserSandboxService:
                 y = val.get("y", 0)
 
                 # Dispatch true CDP mouse events at coordinates
-                if x > 0 and y > 0:
+                if val.get("needs_mouse_click") and (x <= 0 or y <= 0):
+                    return self._target_changed()
+                if x > 0 and y > 0 and (val.get("needs_mouse_click") or act_str == "hover"):
                     try:
                         await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                         if act_str in ("click", "check", "uncheck") and val.get("needs_mouse_click"):
+                            if not await self._check_input(ws, ref, "click", x, y):
+                                return self._target_changed()
                             await self._send_cdp(ws, "Input.dispatchMouseEvent", {
                                 "type": "mousePressed", "button": "left", "clickCount": 1, "x": x, "y": y
                             })
@@ -3279,6 +3377,8 @@ class BrowserSandboxService:
                         logger.warning(f"CDP mouse dispatch warning: {cdp_err}")
 
                 if act_str == "type" and press_enter:
+                    if not await self._check_input(ws, ref, "enter"):
+                        return self._target_changed()
                     try:
                         await self._send_cdp(ws, "Input.dispatchKeyEvent", {
                             "type": "keyDown", "windowsVirtualKeyCode": 13, "unmodifiedText": "\r", "text": "\r", "key": "Enter", "code": "Enter"
@@ -3290,24 +3390,14 @@ class BrowserSandboxService:
                         return {"success": False, "outcome": "UNKNOWN",
                                 "error": "Enter dispatch uncertain. Check the page before retrying."}
 
-                await asyncio.sleep(1.2)
+                await asyncio.sleep(0.2 if act_str == "type" and not press_enter else 1.2)
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
                 self.current_title = title_res.get("result", {}).get("value") or self.current_title
                 self.current_url = url_res.get("result", {}).get("value") or self.current_url
 
-                # Background Chrome may never paint a hidden tab. A missing preview
-                # is not a failed click. Observe the DOM for the actual outcome.
-                self.latest_screenshot_uri = None
-                if background_chrome.get() is None:
-                    try:
-                        preview = await self._send_cdp(ws, "Page.captureScreenshot",
-                                                       {"format": "jpeg", "quality": 75}, timeout=2.0)
-                        if preview.get("data"):
-                            self.latest_screenshot_uri = "data:image/jpeg;base64," + preview["data"]
-                    except (TimeoutError, OSError, RuntimeError, websockets.exceptions.ConnectionClosed):
-                        logger.debug("Interaction preview unavailable", exc_info=True)
+                await self._input_preview(ws)
 
                 action_record = {
                     "action": f"interact_{act_str}",
@@ -3987,6 +4077,7 @@ class BrowserSandboxService:
 
                 const el = hit.el;
                 const pt = __xodViewportPoint(hit);
+                bindTarget(el, hit.frames);
 
                 return {{
                     found: true,
@@ -4007,64 +4098,25 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Page.enable")
                 snap_before = await self._snapshot_page(ws)
 
-                res = await self._send_cdp(ws, "Runtime.evaluate", {
-                    "expression": find_script,
-                    "returnByValue": True
-                })
-                val = res.get("result", {}).get("value") or {}
+                val, ref = await self._bound_input(ws, find_script)
                 if not val.get("found"):
                     return {"success": False, "error": val.get("error", "Target element not found")}
 
                 x = val.get("x", 0)
                 y = val.get("y", 0)
 
-                # Dispatch true CDP Mouse Events at exact coordinates
-                mouse_clicked = False
-                if x > 0 and y > 0:
-                    try:
+                if x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y):
+                    return {"success": False, "error": "Control is covered or outside the viewport."}
+                await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
+                if not await self._check_input(ws, ref, "click", x, y):
+                    return self._target_changed()
+                try:
+                    for event in ("mousePressed", "mouseReleased"):
                         await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                            "type": "mouseMoved",
-                            "x": x,
-                            "y": y
-                        })
-                        await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                            "type": "mousePressed",
-                            "button": "left",
-                            "clickCount": 1,
-                            "x": x,
-                            "y": y
-                        })
-                        await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                            "type": "mouseReleased",
-                            "button": "left",
-                            "clickCount": 1,
-                            "x": x,
-                            "y": y
-                        })
-                        mouse_clicked = True
-                    except Exception as cdp_err:
-                        logger.warning(f"CDP mouse dispatch warning: {cdp_err}")
-
-                # JS click only when the mouse click didn't happen; doing both
-                # double-submits forms. Reinforce with DOM focus & click fallback in page
-                reinforce_script = f"""
-                (() => {{
-                    try {{
-                        const target = {json.dumps(selector_or_text)}.trim();
-                        let el = document.querySelector(target);
-                        if (!el) {{
-                            const candidates = Array.from(document.querySelectorAll('button, a, input, [role="button"], span, div'));
-                            el = candidates.find(c => ((c.innerText||c.textContent||'').trim().toLowerCase().includes(target.toLowerCase())));
-                        }}
-                        if (el) {{
-                            el.focus();
-                            el.click();
-                        }}
-                    }} catch (e) {{}}
-                }})()
-                """
-                if not mouse_clicked:
-                    await self._send_cdp(ws, "Runtime.evaluate", {"expression": reinforce_script})
+                            "type": event, "button": "left", "clickCount": 1, "x": x, "y": y})
+                except Exception:
+                    return {"success": False, "outcome": "UNKNOWN",
+                            "error": "Click dispatch uncertain. Check the page before retrying."}
 
                 # Wait for any navigation or SPA render update
                 await asyncio.sleep(1.5)
@@ -4074,11 +4126,7 @@ class BrowserSandboxService:
                 self.current_title = title_res.get("result", {}).get("value") or self.current_title
                 self.current_url = url_res.get("result", {}).get("value") or self.current_url
 
-                # Fresh screenshot
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                await self._input_preview(ws)
 
                 action_record = {
                     "action": "click",
@@ -4161,7 +4209,7 @@ class BrowserSandboxService:
                     const q = sel.toLowerCase();
                     const inputSel = 'input:not([type="hidden"]), textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="combobox"], [role="searchbox"]';
                     let fallback = null;
-                    hit = __xodWalkRoots((root, win, ox, oy) => {{
+                    hit = __xodWalkRoots((root, win, frames) => {{
                         let inputs = [];
                         try {{ inputs = Array.from(root.querySelectorAll(inputSel)); }} catch (e) {{ return null; }}
                         for (const inp of inputs) {{
@@ -4175,8 +4223,8 @@ class BrowserSandboxService:
                                 __xodLabelText(inp, root),
                             ].map(s => s.toLowerCase());
                             if (fields.some(f => f && f.includes(q))) {{
-                                if (__xodIsVisible(inp, win)) return {{ el: inp, win, ox, oy, root }};
-                                if (!fallback) fallback = {{ el: inp, win, ox, oy, root }};
+                                if (__xodIsVisible(inp, win)) return {{ el: inp, win, frames, root }};
+                                if (!fallback) fallback = {{ el: inp, win, frames, root }};
                             }}
                         }}
                         return null;
@@ -4191,45 +4239,26 @@ class BrowserSandboxService:
                 const el = hit.el;
                 const ownerWin = hit.win || window;
                 el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                bindTarget(el, hit.frames);
                 el.focus();
+                if (!check('focus')) return {{found:false, error:'Field lost focus'}};
 
                 const isInput = el.tagName === 'INPUT';
                 const isTextarea = el.tagName === 'TEXTAREA';
                 const isCE = Boolean(el.isContentEditable || el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '');
                 const nextVal = clear ? val : ((isCE ? (el.innerText || '') : (el.value || '')) + val);
-                const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-                const cx = rect ? Math.round((hit.ox || 0) + rect.left + rect.width / 2) : null;
-                const cy = rect ? Math.round((hit.oy || 0) + rect.top + rect.height / 2) : null;
-
                 if (isCE) {{
-                    // Rich SPA composers (Facebook Lexical, X Draft.js, LinkedIn Quill, Threads, Notion)
-                    // ignore direct innerText assignment. Focus & select here; Python will send real
-                    // CDP Input.insertText so editor state updates natively and enables Post/Send.
-                    if (clear) {{
-                        try {{
-                            const selObj = ownerWin.getSelection && ownerWin.getSelection();
-                            if (selObj) {{
-                                const range = (ownerWin.document || document).createRange();
-                                range.selectNodeContents(el);
-                                selObj.removeAllRanges();
-                                selObj.addRange(range);
-                            }}
-                        }} catch (e) {{}}
-                    }}
-                    return {{
-                        found: true,
-                        strategy: strategy,
-                        tagName: el.tagName,
-                        isContentEditable: true,
-                        needsCdpInsert: true,
-                        clearFirst: clear,
-                        cx: cx,
-                        cy: cy,
-                        valueLength: val.length,
-                        entered: enter
-                    }};
+                    const selection = ownerWin.getSelection();
+                    const range = ownerWin.document.createRange();
+                    range.selectNodeContents(el);
+                    if (!clear) range.collapse(false);
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    return {{found:true, strategy, tagName:el.tagName, isContentEditable:true,
+                            needsCdpInsert:true, valueLength:val.length, entered:enter}};
                 }}
 
+                expectedValue = nextVal;
                 // React 16+ prototype setter bypass (using the element's own window so iframes work too)
                 if (isInput || isTextarea) {{
                     const proto = isInput ? ownerWin.HTMLInputElement?.prototype : ownerWin.HTMLTextAreaElement?.prototype;
@@ -4270,77 +4299,31 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Page.enable")
                 snap_before = await self._snapshot_page(ws)
 
-                res = await self._send_cdp(ws, "Runtime.evaluate", {
-                    "expression": script,
-                    "returnByValue": True
-                })
-                result_val = res.get("result", {}).get("value") or {}
+                result_val, ref = await self._bound_input(ws, script)
                 if not result_val.get("found"):
                     return {"success": False, "error": result_val.get("error", "Input not found")}
 
-                # Rich contenteditable composers (Facebook/Lexical, X/Draft.js, LinkedIn/Quill, Threads):
-                # click center to activate editor caret, clear via Backspace if requested, then send
-                # real CDP Input.insertText and read back to verify editor state accepted the text.
                 if result_val.get("needsCdpInsert"):
-                    cx, cy = result_val.get("cx"), result_val.get("cy")
-                    if cx is not None and cy is not None and cx > 0 and cy > 0:
-                        try:
-                            for mtype in ("mouseMoved", "mousePressed", "mouseReleased"):
-                                await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                                    "type": mtype, "x": float(cx), "y": float(cy),
-                                    "button": "left", "clickCount": 1
-                                })
-                            await asyncio.sleep(0.1)
-                        except Exception:
-                            pass
-                    if result_val.get("clearFirst"):
-                        try:
-                            # Select all in the focused contenteditable and delete via real Backspace
-                            await self._send_cdp(ws, "Runtime.evaluate", {
-                                "expression": """(() => {
-                                    const el = document.activeElement;
-                                    if (el && el.isContentEditable) {
-                                        const r = document.createRange();
-                                        r.selectNodeContents(el);
-                                        const s = window.getSelection();
-                                        s.removeAllRanges();
-                                        s.addRange(r);
-                                    }
-                                })()"""
-                            })
-                            for ktype in ("rawKeyDown", "keyUp"):
-                                await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                                    "type": ktype, "windowsVirtualKeyCode": 8,
-                                    "key": "Backspace", "code": "Backspace"
-                                })
-                            await asyncio.sleep(0.05)
-                        except Exception:
-                            pass
-                    if text:
+                    if not await self._check_input(ws, ref, "editor"):
+                        return self._target_changed()
+                    # Replace the selected range directly. No blind click, Backspace or second insertion.
+                    try:
                         await self._send_cdp(ws, "Input.insertText", {"text": text})
-                        await asyncio.sleep(0.15)
-                    # Read back to verify the editor accepted the inserted text; fallback to execCommand if empty
-                    rb_res = await self._send_cdp(ws, "Runtime.evaluate", {
-                        "expression": f"""(() => {{
-                            const el = document.activeElement;
-                            const cur = (el && (el.innerText || el.textContent) || '').trim();
-                            if (!cur && {json.dumps(bool(text))} && el && el.isContentEditable) {{
-                                try {{ document.execCommand('insertText', false, {json.dumps(text)}); }} catch (e) {{}}
-                                const after = (el.innerText || el.textContent || '').trim();
-                                if (!after) {{
-                                    el.innerText = {json.dumps(text)};
-                                    el.dispatchEvent(new InputEvent('input', {{ bubbles: true, inputType: 'insertText', data: {json.dumps(text)} }}));
-                                }}
-                            }}
-                            return ((el && (el.innerText || el.textContent)) || '').trim();
-                        }})()""",
-                        "returnByValue": True
-                    })
-                    result_val["readBack"] = (rb_res.get("result", {}).get("value") or "")
-                    result_val["verified"] = (not text) or (text[:20].strip() in result_val["readBack"])
+                    except Exception:
+                        return {"success": False, "outcome": "UNKNOWN",
+                                "error": "Text insertion uncertain. Inspect the editor before retrying."}
+                    read = await self._check_input(ws, ref, "read")
+                    if not isinstance(read, dict):
+                        return self._target_changed()
+                    result_val["readBack"] = read.get("text", "")
+                    result_val["verified"] = (text in result_val["readBack"] if text else
+                                              not clear_first or not result_val["readBack"].strip())
+                    if not result_val["verified"]:
+                        return {"success": False, "retryable": False, "error": "Editor did not confirm the text."}
 
-                # If enter was requested, also dispatch CDP key events for maximum compatibility
                 if press_enter:
+                    if not await self._check_input(ws, ref, "enter"):
+                        return self._target_changed()
                     try:
                         await self._send_cdp(ws, "Input.dispatchKeyEvent", {
                             "type": "rawKeyDown",
@@ -4357,19 +4340,17 @@ class BrowserSandboxService:
                             "code": "Enter"
                         })
                     except Exception:
-                        pass
+                        return {"success": False, "outcome": "UNKNOWN",
+                                "error": "Enter dispatch uncertain. Check the page before retrying."}
 
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(1.5 if press_enter else 0.2)
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
                 self.current_title = title_res.get("result", {}).get("value") or self.current_title
                 self.current_url = url_res.get("result", {}).get("value") or self.current_url
 
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                await self._input_preview(ws)
 
                 action_record = {
                     "action": "type",
@@ -7191,6 +7172,11 @@ class BrowserSandboxService:
                     await self._wait_for_page_ready()
             except Exception as e:
                 step_res = {"success": False, "error": str(e) or type(e).__name__}
+
+            if step_res.get("outcome") == "UNKNOWN" or step_res.get("retryable") is False:
+                detail = step_res.get("error") or "Check the current page before continuing."
+                record(action, False, detail, index)
+                return await finish("needs_input", detail)
 
             # Other people and workers can open tabs during this click.
             if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:

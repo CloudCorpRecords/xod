@@ -253,6 +253,91 @@ async def live():
             missing = await sb.interact_by_index(index=button["index"], action="click")
             assert not missing["success"] and "Observe" in missing["error"], missing
             print("PASS real Chrome rejects duplicated and missing targets before dispatch")
+            async def js(expression):
+                return (await sb.evaluate_js(expression)).get("result")
+
+            await js("""(() => {
+                document.body.innerHTML = '<input id="trap"><input id="search"><div id="editor" contenteditable>old</div>'
+                    + '<button id="send">Continue</button><button id="swap">Preview</button>'
+                    + '<iframe srcdoc="<input id=nested>"></iframe><div id="host"></div>';
+                host.attachShadow({mode:"open"}).innerHTML = '<button id="deep">Deep</button>';
+                window.eventsSeen = [];
+                document.addEventListener("keydown", e => eventsSeen.push(e.target.id + ":" + e.key));
+                document.addEventListener("click", e => eventsSeen.push(e.composedPath()[0].id));
+                document.querySelector("#search").oninput = () => trap.focus();
+                swap.onmousemove = function(){ this.replaceWith(this.cloneNode(true)); };
+            })()""")
+            for by_number in (False, True):
+                controls = (await sb.observe())["elements"]
+                idx = next(e["index"] for e in controls if e["text"] == "Preview")
+                await js("document.querySelector('#swap').onmousemove = function(){this.replaceWith(this.cloneNode(true))}")
+                if by_number:
+                    result = await sb.interact_by_index(index=idx, action="click")
+                else:
+                    result = await sb.click("#swap")
+                assert result.get("retryable") is False, str(result)[:160]
+                if by_number:
+                    result = await sb.interact_by_index(selector="#search", action="type", text="query", press_enter=True)
+                else:
+                    result = await sb.type_text("#search", "query", press_enter=True)
+                assert result.get("retryable") is False, str(result)[:160]
+                assert await js("eventsSeen") == []
+            print("PASS hover replacement and redirected Enter send zero events to substitute controls")
+            await js("document.querySelector('#search').oninput = function(){this.value='changed'}")
+            for method in (sb.type_text, lambda sel, text, **kw: sb.interact_by_index(
+                    selector=sel, action="type", text=text, **kw)):
+                result = await method("#search", "test", press_enter=True)
+                assert result.get("retryable") is False and await js("eventsSeen") == []
+            print("PASS altered field value blocks Enter on both action paths")
+            await js("document.querySelector('#search').oninput = null")
+            assert (await sb.type_text("#search", "test", press_enter=True))["success"]
+            assert (await sb.type_text("#editor", "new"))["success"]
+            assert (await sb.type_text("#editor", " content", clear_first=False))["success"]
+            assert await js("editor.innerText") == "new content"
+            assert (await sb.type_text("#nested", "frame", press_enter=True))["success"]
+            assert await js("document.querySelector('iframe').contentDocument.querySelector('input').value") == "frame"
+            assert (await sb.click("#deep"))["success"]
+            assert await js("eventsSeen") == ["search:Enter", "deep"]
+            print("PASS normal Enter, rich editor replace and append, same-origin frame and shadow DOM")
+            original_cdp = sb._send_cdp
+            async def lose_receipt(ws, method, params=None, **kwargs):
+                data = await original_cdp(ws, method, params, **kwargs)
+                if method == "Input.dispatchMouseEvent" and params["type"] == "mouseReleased":
+                    raise TimeoutError("receipt lost after dispatch")
+                return data
+            with patch.object(sb, "_send_cdp", lose_receipt):
+                from app.services.browser_run import run_browser_steps
+                uncertain = await run_browser_steps(sb, [{"action":"click", "target":"button#send"}])
+            assert uncertain["status"] == "incomplete" and uncertain["steps"][0]["retryable"] is False, str(uncertain)[:360]
+            received = await js("eventsSeen")
+            assert received == ["search:Enter", "deep", "send"], (received, str(uncertain)[:360])
+            print("PASS lost click receipt never triggers a second dispatch")
+            assert (await sb.manage_tabs("switch", target_id=first["tab_id"]))["success"]
+            await js("item.focus();item.value='foreground draft'")
+            token = bc.background.set("Continue in background")
+            try:
+                assert (await sb.claim_tab(second["tab_id"]))["success"]
+                assert await js("document.visibilityState") == "hidden"
+                async def no_preview(ws, method, params=None, **kwargs):
+                    assert method != "Page.captureScreenshot", "Background action waited for a screenshot"
+                    return await original_cdp(ws, method, params, **kwargs)
+                with patch.object(sb, "_send_cdp", no_preview):
+                    assert (await sb.type_text("#search", "background", press_enter=True))["success"]
+                    assert (await sb.click("#send"))["success"]
+                    assert sb.latest_screenshot_uri is None
+                assert await js("document.visibilityState") == "hidden"
+                assert await js("eventsSeen.slice(-2)") == ["search:Enter", "send"]
+            finally:
+                sb.release_tab_claim()
+                bc.background.reset(token)
+            token = bc.background.set("Inspect without activating")
+            try:
+                assert (await sb.manage_tabs("switch", target_id=first["tab_id"]))["success"]
+                assert await js("[document.visibilityState,document.activeElement.id,item.value]") == [
+                    "visible","item","foreground draft"]
+            finally:
+                bc.background.reset(token)
+            print("PASS background typing, Enter and click preserve foreground tab, focus and draft")
             bad = await run({"action": "assert", "expect": {"title_contains": "missing"}},
                             {"action": "scroll"})
             assert not bad["success"] and len(bad["steps"]) == 1 and bad["next_tool"] == "browser_observe", bad

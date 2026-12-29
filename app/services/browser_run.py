@@ -388,6 +388,8 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
             rec["attempts"].append({"strategy": strategy, "error": f"{type(e).__name__}: {e}"})
             return False, str(e), state
         if not _ok(result):
+            if isinstance(result, dict) and (result.get("outcome") == "UNKNOWN" or result.get("retryable") is False):
+                rec["retryable"] = False
             rec["attempts"].append({"strategy": strategy, "result": str(result)[:300]})
             return False, f"action reported failure: {str(result)[:200]}", state
         ok, detail, after = await _verify(sb, step, before, result)
@@ -398,7 +400,7 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
 
     ok, detail, after = await attempt("primary")
     rungs = 0
-    while not ok and rungs < max_recoveries:
+    while not ok and rungs < max_recoveries and rec.get("retryable", True):
         rungs += 1
         # Rung 1: settle and re-verify only. The action may have landed late.
         await asyncio.sleep(0.8)
