@@ -5123,7 +5123,7 @@ class BrowserSandboxService:
         self.claim_owner = None
         return {"success": True, "action": "release", "released_tab_id": was}
 
-    async def _new_tab_document(self, tab_id, timeout=12):
+    async def _new_tab_document(self, tab_id, timeout=None):
         """Read the created target directly. Chrome initially exposes an empty document."""
         port = self.active_port()
         claim = (self.claimed_tab_id, self.claim_owner)
@@ -5133,7 +5133,8 @@ class BrowserSandboxService:
                     and claim == (self.claimed_tab_id, self.claim_owner))
 
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(12 if timeout is None else timeout) as deadline:
+                extended = False
                 while selected():
                     try:
                         pages = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
@@ -5154,6 +5155,12 @@ class BrowserSandboxService:
                                     return None
                                 if state.get("ready") and state.get("url") not in ("", "about:blank", None):
                                     break
+                                # A live renderer may be waiting for a slow response.
+                                # Grant one bounded grace period only to this same tab,
+                                # never to a missing target or an unresponsive connection.
+                                if not extended and timeout is None and state.get("url"):
+                                    deadline.reschedule(deadline.when() + 23)
+                                    extended = True
                                 await asyncio.sleep(.1)
                             else:
                                 return None

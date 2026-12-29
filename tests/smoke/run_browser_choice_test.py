@@ -405,11 +405,11 @@ async def live():
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
-            if self.path == "/delayed":
+            if self.path in ("/delayed", "/busy"):
                 import time
                 self.wfile.write(b'<html><head><title>Working</title></head><body>')
                 self.wfile.flush()
-                time.sleep(2)
+                time.sleep(15 if self.path == "/busy" else 2)
                 self.wfile.write(b'<input id="ready"><script>document.title="Ready"</script></body></html>')
                 return
             self.wfile.write(b'<title>Test</title><main><input id="item"><button id="go" '
@@ -662,6 +662,25 @@ async def live():
                 finally:
                     bc.background.reset(token)
                 print("PASS duplicate, conflicting, hidden and body labels, accessible marker, no new tabs")
+                return
+            if "--busy" in sys.argv:
+                first = await sb.find_or_open_site_tab(url + "/keep", False)
+                assert first["success"], first
+                await sb.evaluate_js("item.value='unsaved'")
+                before = {t["id"]: t["url"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"] == "page"}
+                token = bc.background.set("Work in background")
+                try:
+                    result = await sb.find_or_open_site_tab(url + "/busy", False)
+                    assert result["success"], result
+                    after = {t["id"]: t["url"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"] == "page"}
+                    assert after == {**before, result["tab_id"]: url + "/busy"} and result["tab_id"] not in before, (before, after)
+                    assert result["title"] == "Ready" and result["url"] == url + "/busy"
+                    assert (await sb.evaluate_js("!!document.querySelector('#ready')"))["result"]
+                finally:
+                    bc.background.reset(token)
+                assert (await sb.manage_tabs("switch", target_id=first["tab_id"]))["success"]
+                assert (await sb.evaluate_js("item.value"))["result"] == "unsaved"
+                print("PASS one slow background document, confirmed target and preserved draft")
                 return
             if "--loading-only" in sys.argv:
                 for background in (False, True):
