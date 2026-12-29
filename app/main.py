@@ -98,7 +98,12 @@ async def local_only_guard(request, call_next):
     response = await call_next(request)
     try:   # the activity timer (services/liveness.py): a request came through and was processed
         from app.services import liveness
-        liveness.touch("request", request.url.path)
+        # The ledger is advisory. Coalesce requests while one disk write is
+        # outstanding; a slow drive must not hold up the HTTP response.
+        pending = getattr(request.app.state, "activity_write", None)
+        if pending is None or pending.done():
+            request.app.state.activity_write = asyncio.create_task(
+                asyncio.to_thread(liveness.touch, "request", request.url.path))
     except Exception:
         pass
     for k, v in _SECURITY_HEADERS.items():
@@ -523,6 +528,10 @@ class TaskAnswerRequest(BaseModel):
 
 @app.get("/api/tasks")
 async def list_tasks():
+    return await asyncio.to_thread(_task_snapshot)
+
+
+def _task_snapshot():
     from app.services.task_queue import task_queue
     from app.services import orchestrator
     tasks = task_queue.list()
@@ -538,7 +547,7 @@ async def list_tasks():
 async def task_counts():
     """How many tasks are waiting, working, queued… (the desktop app's tray shows it)."""
     from app.services.task_queue import task_queue
-    return task_queue.counts()
+    return await asyncio.to_thread(task_queue.counts)
 
 
 @app.get("/api/tasks/{task_id}")

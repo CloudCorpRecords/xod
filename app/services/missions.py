@@ -4516,7 +4516,9 @@ async def _driver() -> None:
     lives only in memory."""
     while True:
         try:
-            for mid in _missions_needing_drive():
+            # Opening SQLite, checking schema and probing abandoned read leases
+            # can block on disk. Keep scheduling itself on the event loop.
+            for mid in await asyncio.to_thread(_missions_needing_drive):
                 _spawn(mid)
             from app.services import chat_work
             await asyncio.to_thread(chat_work.recover)

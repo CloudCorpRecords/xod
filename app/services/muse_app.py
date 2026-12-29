@@ -1796,7 +1796,7 @@ async def _watch() -> None:
                 await asyncio.to_thread(power.sync_crew)
             except Exception:
                 pass
-            if enabled():
+            if await asyncio.to_thread(enabled):
                 pid = await asyncio.to_thread(_muse_pid)
                 _sync_observer(pid)
                 now_active = await asyncio.to_thread(_check_active)

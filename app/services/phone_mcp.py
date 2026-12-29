@@ -464,7 +464,7 @@ async def bridge_once() -> int:
     pushed = _pushed()
     n = 0
     from app.services.task_queue import task_queue
-    for t in task_queue.list(limit=50):
+    for t in await asyncio.to_thread(task_queue.list,limit=50):
         if t.get("status") != "waiting":
             continue
         kind = t.get("waiting_kind") or "approval"
@@ -485,7 +485,7 @@ async def bridge_once() -> int:
             task_queue.answer(t["id"], str(ans["answer"]))
     try:
         from app.services import crew
-        for j in crew.jobs(active_only=True):
+        for j in await asyncio.to_thread(crew.jobs,active_only=True):
             for a in j.get("approvals") or []:
                 key = f"crew:{j['id']}:{a['id']}"
                 if key in pushed:

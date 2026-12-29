@@ -2731,7 +2731,7 @@ async def _watch() -> None:
     while True:
         try:
             from app.services import muse_app as _core
-            if _core.enabled() and _core.active():
+            if await asyncio.to_thread(lambda: _core.enabled() and _core.active()):
                 tick += 1
                 if tick % 5 == 1:      # finding the app and (re)attaching the observer: every ~5s, not every tick
                     _sync_observer(await asyncio.to_thread(_grokbot_pid))

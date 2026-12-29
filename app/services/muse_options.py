@@ -670,7 +670,7 @@ async def _watch() -> None:
     _state["loop"] = asyncio.get_running_loop()
     while True:
         try:
-            if _core.enabled() and _core.active() and _pacer.due() and not _shed():
+            if await asyncio.to_thread(lambda: _core.enabled() and _core.active()) and _pacer.due() and not _shed():
                 _pacer.mark()
                 await asyncio.to_thread(scan)
                 _state["error"] = None

@@ -1,4 +1,5 @@
 """Normal chat to durable execution, scoped to a stored conversation."""
+import asyncio
 import json
 from pathlib import Path
 import re
@@ -301,16 +302,25 @@ def set_hold(mid, sid, hold):
     return info["content"] if info else "On hold."
 
 
-async def followup(sid, turn, text, *, events=None):
-    from app.services.task_queue import task_queue
+def _research_reply(sid, text):
+    # Open and close the connection on the worker that reads the saved
+    # passages. A full hour of samples can be several megabytes.
+    from app.services import web_research
     with closing(M._conn()) as db:
         if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?research sources(?: (\d{1,3}))?[.?! ]*",text,re.I):
-            from app.services import web_research
             return web_research.history(db,sid,text)
         if len(text)<350:
-            from app.services import web_research
             if answer := web_research.followup(db,sid,text):
                 return answer
+
+
+async def followup(sid, turn, text, *, events=None):
+    from app.services.task_queue import task_queue
+    if len(text)<350 and re.match(
+            r"^(?:show|list|what did|which|(?:please )?(?:recheck|verify|focus on|prioriti[sz]e)|reset research)\b",text,re.I):
+        if answer := await asyncio.to_thread(_research_reply,sid,text):
+            return answer
+    with closing(M._conn()) as db:
         if re.fullmatch(r"(?:show|list)(?: me)? (?:the )?(?:page checks|watch history|monitoring history|web checks)[.?! ]*", text, re.I):
             from app.services import web_watch
             return web_watch.history(db, sid)

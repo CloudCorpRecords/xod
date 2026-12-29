@@ -911,7 +911,7 @@ async def _loop() -> None:
             # this computer's own post office is up (restarting it silently when
             # it isn't); only a genuinely failed recovery becomes "paused".
             await ensure_home_post()
-            if status()["set_up"]:
+            if (await asyncio.to_thread(status))["set_up"]:
                 res = await check()
                 failures = 0 if res.get("success") else failures + 1
                 await retry_outbox()
