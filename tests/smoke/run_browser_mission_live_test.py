@@ -112,7 +112,11 @@ async def main():
         return {"content": json.dumps(plan), "_provider": "fake", "_example_id": ""}
     llm_mod.llm_service.chat_completion = brain
 
-    sb = BrowserSandboxService()
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        sb = BrowserSandboxService(port=sock.getsockname()[1], data_dir=str(TMP/"chrome"), session_id="mission-fixture")
+    sb.headless = True
     try:
         rec = await asyncio.wait_for(
             sb.run_browser_mission(
@@ -121,10 +125,10 @@ async def main():
             timeout=240)
     finally:
         try:
-            await sb.stop_browser()
-        except Exception:
-            pass
-        server.shutdown()
+            await asyncio.to_thread(sb.close)
+        finally:
+            server.shutdown()
+            server.server_close()
 
     steps = rec.get("steps", [])
     by_action = {}

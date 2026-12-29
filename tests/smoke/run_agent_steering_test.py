@@ -51,7 +51,11 @@ async def part_a_live_steering():
     saw_needs_steer = False
 
     sb.ensure_browser_running = lambda: asyncio.sleep(0, result=True)
-    sb.claim_tab = lambda tab_id=None, owner="mission": asyncio.sleep(0, result={"success": True, "claimed_tab_id": "t1"})
+    # Drive real claim bookkeeping against a single simulated page.
+    async def page_list(url, *args, **kwargs):
+        assert url.endswith("/json")
+        return json.dumps([dict(id="t1", type="page", title=sb.current_title, url=sb.current_url)])
+    sb._devtools = page_list
     sb.navigate = lambda url: asyncio.sleep(0, result={"success": True, "url": url, "title": "Facebook"})
     sb.observe = lambda **k: asyncio.sleep(0, result={"success": True, "elements": sb.indexed_elements})
     sb.extract_clean_markdown = lambda **k: asyncio.sleep(0, result={"success": True, "markdown": page_text[0]})

@@ -177,7 +177,11 @@ async def part_b_verdict_gate():
         return {"success": True, "markdown": "Form page"}
 
     sb.ensure_browser_running = lambda: asyncio.sleep(0, result=True)
-    sb.claim_tab = lambda tab_id=None, owner="mission": asyncio.sleep(0, result={"success": True, "claimed_tab_id": "t1"})
+    # Drive real claim bookkeeping against a single simulated page.
+    async def page_list(url, *args, **kwargs):
+        assert url.endswith("/json")
+        return json.dumps([dict(id="t1", type="page", title=sb.current_title, url=sb.current_url)])
+    sb._devtools = page_list
     sb.navigate = no_op
     sb.observe = fake_observe
     sb.interact_by_index = fake_interact

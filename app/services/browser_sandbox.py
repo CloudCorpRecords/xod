@@ -768,19 +768,30 @@ def _looks_like_list_entry_box(element: Optional[Dict[str, Any]]) -> bool:
     ))
 
 
+# Exclude URL paths and browser-supplied filenames. Preserve quoted spaces,
+# drive letters and native separators from the user's actual request.
+_UPLOAD_PATH = re.compile(
+    r"""(?<![\w:/\\])(?:(?P<quote>["'])(?P<quoted>(?:[A-Za-z]:[\\/]|~[\\/]|/)[^\r\n]+?)(?P=quote)"""
+    r"""|(?P<bare>(?:[A-Za-z]:[\\/]|~[\\/]|/(?!/))[^\s"'<>|,;]+))"""
+)
+
+
 def _extract_explicit_file_path(plan: Dict[str, Any], goal: str) -> Optional[str]:
-    """Returns an existing local file path explicitly provided in plan or goal (E13/W21),
-    so generic upload forms use the handed file instead of hijacking into upload_resume."""
+    """A model can choose among named files, never substitute a different file."""
+    named = {}
+    for match in _UPLOAD_PATH.finditer(goal or ""):
+        raw = match["quoted"] or match["bare"].rstrip(".,;:)]}")
+        path = os.path.expanduser(raw)
+        if not path.startswith(("//", "\\\\")) and os.path.isabs(path):
+            named[os.path.normcase(os.path.normpath(path))] = path
+    if len(named) == 1:
+        value = next(iter(named.values()))
+        return value if os.path.isfile(value) else None
     for key in ("file_path", "path", "text"):
         raw = str(plan.get(key) or "").strip().strip("'\"")
-        if raw and ("/" in raw or "\\" in raw or raw.startswith("~")):
-            expanded = os.path.expanduser(raw)
-            if os.path.isfile(expanded):
-                return expanded
-    for m in re.finditer(r"(?:~|/[A-Za-z0-9._-]+)(?:/[A-Za-z0-9._+-]+)+", goal or ""):
-        cand = os.path.expanduser(m.group(0).rstrip(".,;:)\"'"))
-        if os.path.isfile(cand):
-            return cand
+        value = named.get(os.path.normcase(os.path.normpath(os.path.expanduser(raw))))
+        if value and os.path.isfile(value):
+            return value
     return None
 
 
@@ -1779,17 +1790,17 @@ class BrowserSandboxService:
                 if t.get("id") == self.active_tab_id and t.get("webSocketDebuggerUrl"):
                     return t["webSocketDebuggerUrl"]
 
-        if self.browser_mode == "user_chrome" and self.active_tab_id:
-            raise RuntimeError("Selected desktop tab disappeared. Select the intended tab again.")
-        tabs = [t for t in tabs if t.get("id") not in self.reader_tabs]
-        for t in tabs:
-            if t.get("type") == "page" and t.get("webSocketDebuggerUrl"):
-                self.active_tab_id = t.get("id")
-                return t["webSocketDebuggerUrl"]
+            raise RuntimeError("The selected tab disappeared. Select the intended tab again.")
 
-        if tabs and tabs[0].get("webSocketDebuggerUrl"):
-            self.active_tab_id = tabs[0].get("id")
-            return tabs[0]["webSocketDebuggerUrl"]
+        pages = [t for t in tabs if t.get("type") == "page" and t.get("id")
+                 and t["id"] not in self.reader_tabs and t.get("webSocketDebuggerUrl")]
+        if len(pages) > 1:
+            raise RuntimeError("Several browser tabs are open. Select the intended page first.")
+        if pages:
+            self.active_tab_id = pages[0]["id"]
+            return pages[0]["webSocketDebuggerUrl"]
+        if self.browser_mode == "user_chrome":
+            raise RuntimeError("No usable desktop tab is available.")
 
         # If no active page found, spawn a fresh blank tab via CDP HTTP API
         try:
@@ -4998,7 +5009,11 @@ class BrowserSandboxService:
         await self.ensure_browser_running()
         tabs = json.loads(await self._devtools(f"http://127.0.0.1:{self.active_port()}/json", 2.0))
         pages = [t for t in tabs if t.get("type") == "page" and t.get("id") not in self.reader_tabs]
+        if self.claimed_tab_id and self.claim_owner != owner:
+            return {"success": False, "error": "Another task is using this browser."}
         if tab_id is None:
+            if not self.active_tab_id and len(pages) > 1:
+                return {"success": False, "error": "Select the intended tab before continuing."}
             tab_id = self.active_tab_id or (pages[0].get("id") if pages else None)
         match = next((t for t in pages if t.get("id") == tab_id), None)
         if match is None:
@@ -5042,18 +5057,15 @@ class BrowserSandboxService:
                 tabs_all = json.loads(await self._devtools(endpoint, 2.0))
                 pages = [t for t in tabs_all if t.get("type") == "page" and t.get("id") not in self.reader_tabs]
                 if target_index is not None:
-                    if 0 <= int(target_index) < len(pages):
-                        target_id = pages[int(target_index)].get("id")
-                elif target_url_contains:
-                    q = target_url_contains.lower()
-                    hit = next((t for t in pages if q in (t.get("url") or "").lower()), None)
-                    target_id = hit.get("id") if hit else None
-                elif target_title_contains:
-                    q = target_title_contains.lower()
-                    hit = next((t for t in pages if q in (t.get("title") or "").lower()), None)
-                    target_id = hit.get("id") if hit else None
-                if not target_id:
-                    return {"success": False, "error": "No matching tab found for filter."}
+                    pages = pages[int(target_index):int(target_index)+1] if int(target_index) >= 0 else []
+                if target_url_contains:
+                    pages = [t for t in pages if target_url_contains.lower() in (t.get("url") or "").lower()]
+                if target_title_contains:
+                    pages = [t for t in pages if target_title_contains.lower() in (t.get("title") or "").lower()]
+                if len(pages) != 1:
+                    return {"success": False, "error": "Multiple tabs match. Select a specific tab." if pages
+                            else "No matching tab found for filter."}
+                target_id = pages[0]["id"]
             if action == "list":
                 tabs = json.loads(await self._devtools(endpoint, 2.0))
                 formatted = [
@@ -5390,13 +5402,13 @@ class BrowserSandboxService:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
 
-            valid_files = []
+            valid_files, expected = [], []
             for fp in file_paths:
                 resolved = os.path.abspath(fp)
-                if os.path.exists(resolved):
-                    valid_files.append(resolved)
-                else:
-                    return {"success": False, "error": f"File does not exist: {fp}"}
+                if not os.path.isfile(resolved):
+                    return {"success": False, "error": "The selected file is missing or is not a regular file."}
+                valid_files.append(resolved)
+                expected.append([os.path.basename(resolved), os.path.getsize(resolved)])
 
             if not valid_files:
                 return {"success": False, "error": "No valid file paths provided"}
@@ -5407,12 +5419,18 @@ class BrowserSandboxService:
 
                 if selector_or_index is not None and str(selector_or_index).isdigit():
                     idx = int(selector_or_index)
-                    eval_expr = f'document.querySelector(\'[data-xod-idx="{idx}"]\') || document.querySelector(\'input[type="file"]\')'
-                elif selector_or_index:
-                    sel = json.dumps(str(selector_or_index))
-                    eval_expr = f'document.querySelector({sel}) || document.querySelector(\'input[type="file"]\')'
+                    selector = f'[data-xod-idx="{idx}"]'
                 else:
-                    eval_expr = 'document.querySelector(\'input[type="file"]\')'
+                    selector = str(selector_or_index or 'input[type="file"]')
+                eval_expr = f"""
+                (() => {{
+                    const hits = document.querySelectorAll({json.dumps(selector)});
+                    if (hits.length !== 1) return null;
+                    const el = hits[0];
+                    return el.matches('input[type=file]:enabled') && (el.multiple || {len(valid_files)} === 1)
+                        ? el : null;
+                }})()
+                """.strip()
 
                 res = await self._send_cdp(ws, "Runtime.evaluate", {
                     "expression": eval_expr,
@@ -5424,23 +5442,22 @@ class BrowserSandboxService:
                 if not obj_id or remote_obj.get("subtype") == "null":
                     return {"success": False, "error": "Could not find file input element on page"}
 
-                await self._send_cdp(ws, "DOM.setFileInputFiles", {
-                    "files": valid_files,
-                    "objectId": obj_id
-                })
-
-                dispatch_expr = f"""
-                (() => {{
-                    const el = {eval_expr};
-                    if (el) {{
-                        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-                        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-                        return true;
-                    }}
-                    return false;
-                }})()
-                """
-                await self._send_cdp(ws, "Runtime.evaluate", {"expression": dispatch_expr})
+                # Chrome fires input/change itself. Dispatch once and read the
+                # FileList from the very same node, even if the page re-rendered.
+                try:
+                    await self._send_cdp(ws, "DOM.setFileInputFiles", {
+                        "files": valid_files, "objectId": obj_id})
+                    result = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+                        "objectId": obj_id, "returnByValue": True,
+                        "functionDeclaration": """function() {
+                            return this.isConnected && Array.from(this.files, f => [f.name, f.size]);
+                        }"""})
+                    verified = result.get("result", {}).get("value") == expected
+                except Exception:
+                    verified = False
+                if not verified:
+                    return {"success": False, "outcome": "UNKNOWN",
+                            "error": "Could not verify the attachment. Inspect the form before retrying."}
 
                 return {
                     "success": True,
@@ -5612,9 +5629,11 @@ class BrowserSandboxService:
                 # finish() releases the mission's tab claim (AGE-100) on every
                 # normal exit; this covers an exception escaping the loop.
                 if getattr(self, "_mission_claim_id", None):
+                    original_owner = f"mission:{self._mission_claim_id}"
                     self._mission_claim_id = None
                     try:
-                        self.release_tab_claim()
+                        if self.claim_owner == original_owner:
+                            self.release_tab_claim()
                     except Exception:
                         pass
 
@@ -5802,7 +5821,8 @@ class BrowserSandboxService:
             if getattr(self, "_mission_claim_id", None) == mission_record["mission_id"]:
                 self._mission_claim_id = None
                 try:
-                    self.release_tab_claim()
+                    if self.claim_owner == f"mission:{mission_record['mission_id']}":
+                        self.release_tab_claim()
                 except Exception:
                     pass
             if status == "completed":
@@ -5905,6 +5925,8 @@ class BrowserSandboxService:
         # in the sandbox browser) stops the mission here with a precise
         # report, before anything is navigated or typed.
         from app.services import surface_policy as _sp
+        if self.claimed_tab_id:
+            return await finish("needs_input", "Another task is using this browser. I left its tab alone.")
         if draft_turn:
             if (not resume_here or allow_submit or not receipt or receipt["turn"] != draft_turn
                     or receipt["goal"] != goal or receipt["mode"] != self.browser_mode
@@ -5966,12 +5988,7 @@ class BrowserSandboxService:
             detail = "Reached a sign-in page." if signin_redirect else f"Opened starting page {target_nav_url}"
             record("navigate", True, detail, target_nav_url)
 
-        # --- Hold one tab for the whole mission (AGE-100, the runner discipline) ------
-        # The mission pins the tab it starts on, so its primitives refuse to drift
-        # onto another tab silently. Tab actions and followed links move the claim
-        # through manage_tabs; a browser restart clears it and the step loop
-        # re-pins it. finish() releases it. A failed claim never blocks the
-        # mission: it continues unpinned, as missions did before AGE-100.
+        # A browser task may act only on a pinned tab.
         self._mission_claim_id = mission_record["mission_id"]
         try:
             claim_res = pinned if draft_turn or returning else await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
@@ -5982,9 +5999,7 @@ class BrowserSandboxService:
         mission_claimed = bool(claim_res.get("success"))
         if not mission_claimed:
             self._mission_claim_id = None
-            if background_chrome.get() is not None:
-                return await finish("needs_input","I could not pin the requested Chrome tab. No other tab was used.")
-            history.append(f"(note) could not pin a tab for this task ({claim_res.get('error') or 'unknown'}); continuing unpinned.")
+            return await finish("needs_input", "I could not pin the requested browser tab. Please select it again.")
 
         # The file step belongs to the chat, never to the browser model.
         # Keep the original turn intact for interrupted-draft fingerprints.
@@ -6138,6 +6153,8 @@ class BrowserSandboxService:
         self._steer_event = asyncio.Event()
         mission_record["steers"] = []
         consecutive_stuck = 0
+        expected_tab = self.claimed_tab_id
+        tab_lost = "I lost the working tab. Select the intended page and ask me to continue."
         while len(mission_record["steps"]) < max_steps:
             # Live mid-mission user steering (Replit/Muse style): drain any queued steer
             # instructions and inject them at the top of the current step immediately.
@@ -6177,31 +6194,24 @@ class BrowserSandboxService:
                 if not snapshot:
                     return await finish("needs_input", draft_stop)
                 remaining = snapshot[2]
-            elif mission_claimed and self.claimed_tab_id is None:
-                if background_chrome.get() is not None:
-                    return await finish("needs_input","The background tab is gone. I stopped instead of switching tabs.")
+            elif mission_claimed:
+                if not expected_tab or self.claimed_tab_id not in (None, expected_tab):
+                    return await finish("needs_input", tab_lost)
                 try:
-                    re_claim = await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
-                except Exception:
-                    re_claim = {}
-                if re_claim.get("success"):
-                    history.append("(note) the browser restarted or its tab closed; re-pinned this task to the current tab.")
-            elif mission_claimed and self.claimed_tab_id is not None:
-                try:
+                    if self.claimed_tab_id is None:
+                        re_claim = await self.claim_tab(tab_id=expected_tab, owner=f"mission:{mission_record['mission_id']}")
+                        if not re_claim.get("success") or self.claimed_tab_id != expected_tab:
+                            return await finish("needs_input", tab_lost)
+                        history.append("(note) re-pinned the original working tab.")
                     tabs_now = await self.manage_tabs("list")
                     live_ids = {t.get("id") for t in tabs_now.get("tabs", []) if t.get("type") == "page"}
-                    if self.claimed_tab_id not in live_ids:
-                        if background_chrome.get() is not None:
-                            return await finish("needs_input","The background tab closed. I left other tabs alone.")
-                        if returning:
-                            mission_record["signin_return"] = True
-                            return await finish("needs_input",browser_signin.STOP)
-                        self.release_tab_claim()
-                        re_claim = await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
-                        if re_claim.get("success"):
-                            history.append("(note) the pinned tab closed; re-pinned this task to the current tab.")
                 except Exception:
-                    pass
+                    return await finish("needs_input", tab_lost)
+                if expected_tab not in live_ids:
+                    if returning:
+                        mission_record["signin_return"] = True
+                        return await finish("needs_input", browser_signin.STOP)
+                    return await finish("needs_input", tab_lost)
             # --- Bot checks: hand off to the human, never try to defeat them ---------
             try:
                 captcha = await self.detect_captcha()
@@ -6959,6 +6969,8 @@ class BrowserSandboxService:
                 if explicit_file:
                     action = plan["action"] = "upload"
                     plan["file_path"] = explicit_file
+                elif _UPLOAD_PATH.search(goal):
+                    return await finish("needs_input", "I could not identify the named file. Check the path and quote it if it contains spaces.")
                 elif re.search(r"resume|résumé|\bcv\b|curriculum", _label(element) + " " + str(element.get("label") or "") + " " + str(plan.get("text", "")) + " " + goal[:300], re.I):
                     action = plan["action"] = "upload_resume"
 
@@ -7026,7 +7038,23 @@ class BrowserSandboxService:
                     return await finish("needs_input", ask)
 
             # --- Do the action ----------------------------------------------------------
-            tabs_before = await self._page_tab_ids()
+            tab_state = await self.manage_tabs("list")
+            live_pages = [t for t in tab_state.get("tabs", []) if t.get("type") == "page"]
+            tabs_before = [t.get("id") for t in live_pages]
+            if (self.claimed_tab_id != expected_tab or expected_tab not in tabs_before
+                    or observed_page != (self.active_tab_id, self.current_url)
+                    or self.claim_owner != f"mission:{mission_record['mission_id']}"):
+                return await finish("needs_input", tab_lost)
+            if not any(t.get("id") == expected_tab and t.get("url") == observed_page[1] for t in live_pages):
+                queued.clear()
+                fresh_url = next(t.get("url") or "" for t in live_pages if t.get("id") == expected_tab)
+                if (batch or mail_step or draft_turn or returning_to_form or not fresh_url
+                        or urllib.parse.urlsplit(fresh_url).netloc != urllib.parse.urlsplit(observed_page[1] or "").netloc):
+                    return await finish("needs_input", "The page changed while I was deciding. Please check the working tab.")
+                history.append("The page changed before the action. I skipped that action and will look again.")
+                self.current_url = fresh_url
+                record(action, False, "Page changed before dispatch. No input sent.")
+                continue
             origin_tab = self.active_tab_id
             url_before = self.current_url
             text_before = await self._page_text_snapshot()
@@ -7141,7 +7169,7 @@ class BrowserSandboxService:
                         step_res = {"success": False, "error": "No existing local file path provided for upload."}
                 elif action == "upload_resume":
                     explicit_file = _extract_explicit_file_path(plan, goal)
-                    resume = explicit_file or profile.get("resume_path")
+                    resume = explicit_file or (None if _UPLOAD_PATH.search(goal) else profile.get("resume_path"))
                     if resume and os.path.exists(os.path.expanduser(resume)):
                         step_res = await self.upload_file([os.path.expanduser(resume)], selector_or_index=index)
                     else:
@@ -7185,6 +7213,10 @@ class BrowserSandboxService:
                 detail = step_res.get("error") or "Check the current page before continuing."
                 record(action, False, detail, index)
                 return await finish("needs_input", detail)
+
+            if action in ("open_tab", "switch_tab", "close_tab") and step_res.get("success"):
+                expected_tab = self.claimed_tab_id
+                queued.clear()
 
             # Other people and workers can open tabs during this click.
             if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:
@@ -7236,6 +7268,7 @@ class BrowserSandboxService:
                         reason = pause_tabs(current) if len(current) > 1 else changed_tab
                         record(action, False, reason, index)
                         return await finish("needs_input", reason)
+                    expected_tab = popup["id"]
                     self.current_url = current[0]["url"]
                     blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
                     if blocked:
@@ -7651,8 +7684,15 @@ class BrowserSandboxService:
             return {"success": False, "error": "can't close the only tab"}
         out = await self.manage_tabs("close", target_id=target["id"])
         remaining = [t for t in tabs if t["id"] != target["id"]]
-        if remaining and not self.active_tab_id:
-            await self.manage_tabs("switch", target_id=remaining[-1]["id"])
+        if out.get("success") and not self.active_tab_id:
+            # Only a known opener is a reliable return destination.
+            parent = next((t for t in remaining if t.get("id") == target.get("openerId")), None)
+            if not parent:
+                return {"success": False, "retryable": False,
+                        "error": "Tab closed. Select the tab to continue in."}
+            restored = await self.claim_tab(parent["id"], owner=f"mission:{self._mission_claim_id}")
+            if not restored.get("success"):
+                return {"success": False, "retryable": False, "error": "Tab closed. The remaining tab changed."}
         return out
 
     async def _mission_step_landing(self, action: str, plan: Dict[str, Any], index: Any,

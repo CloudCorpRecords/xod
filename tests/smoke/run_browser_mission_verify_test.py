@@ -307,6 +307,36 @@ async def scenario_e():
           any("re-pinned" in h for h in rec.get("log", [])), str(rec.get("log", []))[-200:])
 
 
+async def scenario_lost_tab():
+    for mode in ("vanished", "cleared", "busy"):
+        sb, log = make_service([plan("type", index=1, text="hello"),
+                                plan("type", index=1, text="secret")], FakePage())
+        old = sb.interact_by_index
+        async def replace(**kw):
+            result = await old(**kw)
+            sb.active_tab_id = "other"
+            if mode == "cleared":
+                sb.claimed_tab_id = None
+            return result
+        sb.interact_by_index = replace
+        original_claim = sb.claim_tab
+        async def claim(tab_id=None, owner="run"):
+            if mode == "busy" or sb.active_tab_id == "other":
+                if mode == "cleared":
+                    assert tab_id=="tab1"
+                return {"success":False,"error":"missing"}
+            return await original_claim(tab_id, owner)
+        sb.claim_tab = claim
+        original_tabs = sb.manage_tabs
+        async def tabs(*args, **kw):
+            if sb.active_tab_id == "other":
+                return {"success":True,"tabs":[{"id":"other","type":"page","url":"http://t.local/form"}]}
+            return await original_tabs(*args, **kw)
+        sb.manage_tabs = tabs
+        rec = await sb.run_browser_mission("Search for hello then secret.", start_url="http://t.local/form")
+        check("No input into another tab after " + mode, rec["status"]=="needs_input"
+              and len(log["interacts"]) == (0 if mode=="busy" else 1), str(rec["status"]))
+
 async def scenario_public_form():
     from app.services.browser_sandbox import _public_form_excerpt, _contact_requirements
     example = "indicates a required field\nFirst Name*\nEmail*\nPhone\nYou must complete a second form.*"
@@ -334,6 +364,7 @@ async def main():
     await scenario_c()
     await scenario_d()
     await scenario_e()
+    await scenario_lost_tab()
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
     return 1 if failed else 0

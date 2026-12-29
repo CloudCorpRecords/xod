@@ -70,7 +70,19 @@ def make_service(tab_ids=("t1", "t2", "t3")):
 
 async def part_a():
     sb, tabs = make_service()
+    ambiguous = await sb.manage_tabs("close", target_title_contains="Tab")
+    check("Ambiguous title leaves all three tabs open", not ambiguous["success"] and len(tabs)==3)
+    for old_id in (None, "closed"):
+        sb.active_tab_id = old_id
+        try:
+            await sb._get_active_tab_ws_url()
+        except RuntimeError:
+            check("Direct actions refuse ambiguous or vanished tabs", sb.active_tab_id == old_id)
+        else:
+            check("Direct actions refuse ambiguous or vanished tabs", False)
     r = await sb.claim_tab(tab_id="t2", owner="unit")
+    conflict = await sb.claim_tab(tab_id="t3", owner="other")
+    check("Competing claim cannot steal a tab", not conflict["success"] and sb.claimed_tab_id == "t2")
     check("A1 claim pins the requested tab", r.get("success") and sb.claimed_tab_id == "t2", str(r))
     sb.active_tab_id = "t1"  # something else moved the active pointer
     ws = await sb._get_active_tab_ws_url()
@@ -259,6 +271,62 @@ class SlowText(FakeRun):
 
 
 async def part_b():
+    for action in ("switch_tab","close_tab"):
+        sb = FakeRun()
+        ambiguous = await BR.run_browser_steps(sb, [{"action": action, "tab":{"url_contains":"http://t/"}}])
+        check(action + " refuses duplicate matches", ambiguous["status"] == "incomplete"
+              and sb.active_tab_id == "a" and len(sb.tabs) == 2)
+
+    class ChangedTab(FakeRun):
+        reads = 0
+        async def manage_tabs(self, action="list", **kw):
+            if action == "list":
+                self.reads += 1
+                if self.reads == 2:
+                    self.tabs[1]["url"] = "http://t/replaced"
+            return await super().manage_tabs(action, **kw)
+
+    sb = ChangedTab()
+    changed = await BR.run_browser_steps(sb, [{"action":"close_tab","tab":{"index":1}}])
+    check("Never close a tab repurposed after selection", changed["status"] == "incomplete" and len(sb.tabs)==2)
+    sb = FakeRun()
+    await sb.claim_tab("b", "existing")
+    conflict = await BR.run_browser_steps(sb, [{"action":"click","target":"#go"}])
+    check("Busy browser claim survives another runner", conflict["status"]=="failed" and
+          sb.claimed_tab_id=="b" and not sb.calls)
+    class WrongClose(FakeRun):
+        async def manage_tabs(self, action="list", **kw):
+            if action == "close":
+                self.tabs.pop(0)
+                return {"success": True}
+            return await super().manage_tabs(action, **kw)
+    wrong_close = await BR.run_browser_steps(WrongClose(), [{"action":"close_tab","tab":{"id":"b"}}],
+                                             max_recoveries=0)
+    check("Unrelated tab count decrease cannot confirm close", wrong_close["status"]=="incomplete")
+
+    class RedirectedReceipt(FakeRun):
+        async def type_text(self, selector, text, **kw):
+            result = await super().type_text(selector, text, **kw)
+            self.active_tab_id = self.claimed_tab_id = "b"
+            self.fields["b"][selector] = text
+            return result
+    sb = RedirectedReceipt()
+    wrong_read = await BR.run_browser_steps(sb, [{"action":"type","selector":"#q","text":"duplicate"}])
+    check("Identical read-back on another tab cannot verify a write",
+          wrong_read["status"] == "incomplete" and len(sb.calls) == 1, str(wrong_read)[:300])
+
+    class LostDuringRead(FakeRun):
+        reads = 0
+        async def manage_tabs(self, action="list", **kw):
+            self.reads += 1
+            if self.reads == 2:
+                self.claimed_tab_id = None
+                self.active_tab_id = "b"
+            return await super().manage_tabs(action, **kw)
+    sb = LostDuringRead()
+    lost = await BR.run_browser_steps(sb, [{"action":"type","selector":"#q","text":"private"}])
+    check("Lost claim during state read prevents redirected typing", lost["status"]=="incomplete" and not sb.calls)
+
     receipt = [{"action": "click", "target": "#confirm", "once": True,
                 "expect": {"text_contains": "alpha body"}}]
     slow = SlowText(empty_reads=2)

@@ -344,6 +344,54 @@ async def live():
             assert not sb.claimed_tab_id
             assert (await sb.find_or_open_site_tab(url + "/keep", False))["tab_id"] == first["tab_id"]
             print("PASS real Chrome tab reuse, form entry, click, receipt, failed check, stop, release and original tab")
+            duplicate = await sb.manage_tabs("close", target_title_contains="Test")
+            assert not duplicate["success"] and "Multiple" in duplicate["error"], duplicate
+            untouched = (await sb.manage_tabs("list"))["tabs"]
+            assert {t["id"] for t in untouched} >= {first["tab_id"],second["tab_id"]}
+            assert (await sb.manage_tabs("switch", target_id=second["tab_id"]))["success"]
+            original_list = sb.manage_tabs
+            reads = []
+            async def external_close(action="list", **kw):
+                if action == "list":
+                    reads.append(1)
+                    if len(reads) == 2:
+                        # Model a real external close during planning, without notifying the runner.
+                        await sb._devtools(f"http://127.0.0.1:{port}/json/close/{second['tab_id']}", 2)
+                        for _ in range(30):
+                            if all(t["id"] != second["tab_id"] for t in (await original_list("list"))["tabs"]):
+                                break
+                            await asyncio.sleep(.05)
+                        else:
+                            raise AssertionError("fixture failed to close the selected tab")
+                        sb.release_tab_claim()
+                        sb.active_tab_id = first["tab_id"]
+                return await original_list(action, **kw)
+            with patch.object(sb,"manage_tabs",external_close):
+                stopped = await run_browser_steps(sb, [{"action":"type", "selector":"#item", "text":"misdirected"}])
+            assert stopped["status"] == "incomplete" and stopped["steps"][0].get("retryable") is False, stopped
+            assert await js("item.value") == "foreground draft"
+            assert all(t["id"] != second["tab_id"] for t in (await original_list("list"))["tabs"])
+            print("PASS duplicate tab title and external close leave the unrelated Chrome draft untouched")
+            await js("""(() => {
+                document.body.innerHTML = '<input id="resume" type="file"><input id="cover" type="file">';
+                window.changes = [];
+                document.addEventListener('change', e => changes.push(e.target.id));
+            })()""")
+            sample = Path(root) / "cover letter.txt"
+            sample.write_text("local attachment", encoding="utf8")
+            from app.services.browser_sandbox import _extract_explicit_file_path
+            path = _extract_explicit_file_path({"path":"wrong.txt"}, f'Attach "{sample}" to the form.')
+            assert path == str(sample)
+            assert not _extract_explicit_file_path({"path":path}, "Attach my document")
+            for selector in ("#missing", 500, "input[type=file]", None):
+                assert not (await sb.upload_file([path], selector))["success"]
+            assert await js("[resume.files.length, cover.files.length, changes]") == [0, 0, []]
+            assert (await sb.upload_file([path], "#cover"))["success"]
+            assert await js("[resume.files.length, cover.files[0].name, changes]") == [0, sample.name, ["cover"]]
+            await js("cover.value='';cover.onchange=function(){this.value=''}")
+            uncertain = await sb.upload_file([path], "#cover")
+            assert not uncertain["success"] and uncertain.get("outcome") == "UNKNOWN"
+            print("PASS Windows attachment path, exact file field, one change event and rejected attachment")
     finally:
         sb.close()
         server.shutdown()
