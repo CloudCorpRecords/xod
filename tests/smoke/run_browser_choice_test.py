@@ -24,6 +24,33 @@ def page(url, key="a"):
 async def checks():
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
+    from app.services import browser_draft
+    sb = BrowserSandboxService()
+    sb.browser_mode, sb.cdp_port, sb.active_tab_id = "user_chrome", 4321, "a"
+    sb.attached_identity = dict(browser_instance="original")
+    sb.latest_mission = dict(mission_id="m", chat_owner="mine", account_return=True, goal="rename")
+    saved = dict(mission="m", instance="original", target=(4321,"a",("https","a.test"),"me@example.test"),
+                 url="https://a.test/item", context="original context", until=float("inf"), write_attempted=False)
+    async def run(*args, **kwargs):
+        assert bc.background.get()=="original context"
+        assert kwargs["account_target"]==saved["target"] and kwargs["return_url"]==saved["url"]
+        return dict(status="completed")
+    with patch.object(browser_draft,"owner",return_value="mine") as owner, patch.object(sb,"_probe_devtools",return_value="ready") as probe, \
+            patch.object(bc,"account_matches",return_value=True), patch.object(sb,"_run_browser_mission_unlocked",run):
+        async def resume(**change):
+            sb._account_pause = {**saved, **change}
+            return (await sb.run_browser_mission("rename",start_url="current",account_return="m"))["status"]
+        for item in [dict(mission="stale"),dict(instance="other"),dict(until=0),dict(write_attempted=True)]:
+            assert await resume(**item)=="needs_input"
+        owner.return_value="other"
+        assert await resume()=="needs_input"
+        owner.return_value="mine"
+        probe.return_value="replaced"
+        assert await resume()=="needs_input"
+        probe.return_value="ready"
+        assert await resume()=="completed" and bc.background.get() is None
+        assert sb._account_pause is None
+    print("PASS account pause checks chat, expiry, instance, previous writes and background restoration")
     from app.services.browser_sandbox import _receipt_requested, _receipt_ids, _lookup_receipt
     from app.services.browser_sandbox import _save_signal, _save_button
     assert all(_save_button(label) for label in ("Save", "Save draft", "SAVE AS DRAFT", "Save changes"))

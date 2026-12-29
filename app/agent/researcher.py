@@ -2956,6 +2956,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if receipt:
                 return dict(goal=receipt["goal"], start_url="current", allow_submit=False,
                             signin_receipt=receipt["token"], max_steps=25, resuming=True)
+        if last.get("account_return") and browser_signin.confirmation(query):
+            return dict(goal=last["goal"], start_url="current", allow_submit=False,
+                        account_return=last["mission_id"], max_steps=25, resuming=True)
         if ((last.get("signin_return") and browser_signin.confirmation(query))
                 or (last.get("mail_signin") and re.fullmatch(r"(?:please )?(?:continue|resume)[.!]?", query.strip(), re.I))):
             return dict(goal=last["goal"], start_url="current", allow_submit=False,
@@ -3058,7 +3061,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         messages: Optional[List[Dict[str, Any]]] = None, draft_turn: Optional[str] = None,
         workspace: Optional[str] = None, user_request: Optional[str] = None,
         mail_choice: Optional[Dict[str, Any]] = None, approval: Optional[Dict[str, Any]] = None,
-        signin_receipt: Optional[str] = None,
+        signin_receipt: Optional[str] = None, account_return: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
@@ -3230,6 +3233,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             task = asyncio.create_task(sandbox.run_browser_mission(
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
                 **({"account_target": account_target} if account_target else {}),
+                **({"account_return": account_return} if account_return else {}),
                 **({"signin_receipt": signin_receipt} if signin_receipt else {}),
                 **({"approval": approval} if approval else {}),
                 **({"draft_turn": draft_turn} if draft_turn else {}),

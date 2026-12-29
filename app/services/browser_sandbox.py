@@ -5664,13 +5664,39 @@ class BrowserSandboxService:
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
         signin_receipt: Optional[str] = None,
-        account_target=None,
+        account_target=None, account_return=None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
             self._mission_lock = asyncio.Lock()
         async with self._mission_lock:
             previous = self.latest_mission
+            saved = getattr(self, "_account_pause", None)
+            if account_return or (not account_target and (previous or {}).get("account_return")
+                                  and start_url == "current" and goal.split("\n")[0] == previous["goal"].split("\n")[0]):
+                from app.services import browser_draft, browser_choice
+                stop = dict(status="needs_input", steps=[], final_answer=(
+                    "I couldn't verify the original Chrome tab, page and account. Return to the same "
+                    "page and account and say Continue within 15 minutes of the pause. "
+                    "If the pause expired, repeat the request."))
+                if (not previous or not saved or not account_return or account_return != previous.get("mission_id")
+                        or account_return != saved["mission"] or start_url != "current"
+                        or not browser_draft.owner() or previous.get("chat_owner") != browser_draft.owner()
+                        or goal != previous["goal"] or allow_submit or draft_turn or export_fields is not None
+                        or time.monotonic() >= saved["until"] or self.browser_mode != "user_chrome"
+                        or not saved["instance"] or (self.attached_identity or {}).get("browser_instance") != saved["instance"]):
+                    return stop
+                if saved["write_attempted"]:
+                    return dict(status="needs_input", steps=[], final_answer=(
+                        "A save may have gone through before the pause. Check the account and the saved "
+                        "result on the original page. I did not repeat the action."))
+                account_target = saved["target"]
+                port, tab, _, address = account_target
+                if (port != self.active_port() or self.active_tab_id != tab
+                        or await asyncio.to_thread(self._probe_devtools, 2.5) != "ready"
+                        or not await browser_choice.account_matches(self, port, {"id":tab,"url":saved["url"]}, address)):
+                    return stop
+            self._account_pause = None
             if signin_receipt:
                 from app.services import browser_signin
                 try:
@@ -5682,9 +5708,13 @@ class BrowserSandboxService:
                 if not ok:
                     return dict(status="needs_input",signin_return=True,steps=[],final_answer=browser_signin.STOP)
             self.application_question = None
+            # A new chat turn runs in a new task. Restore background operation
+            # before touching the page, including optional screenshot capture.
+            token = background_chrome.set(saved["context"] or "") if account_return else None
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
+                    **({"return_url": saved["url"]} if account_return else {}),
                     **({"account_target": account_target} if account_target else {}),
                     **({"approval": approval} if approval else {}),
                     **({"draft_turn": draft_turn} if draft_turn else {}),
@@ -5697,6 +5727,8 @@ class BrowserSandboxService:
                         "Browser task stopped. Check the page for actions already in progress."))
                 raise
             finally:
+                if token is not None:
+                    background_chrome.reset(token)
                 # finish() releases the mission's tab claim (AGE-100) on every
                 # normal exit; this covers an exception escaping the loop.
                 if getattr(self, "_mission_claim_id", None):
@@ -5722,7 +5754,7 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
-        account_target=None,
+        account_target=None, return_url=None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5882,6 +5914,9 @@ class BrowserSandboxService:
                 f"{step['status'].upper()} ({reasoning[:140]}) | now on: {self.current_title} ({self.current_url})"
             )
 
+        from app.services import browser_choice
+        account_write_attempted = False
+
         async def finish(status: str, answer: str) -> Dict[str, Any]:
             if export_fields is not None and status == "completed" and not allow_submit:
                 try:
@@ -5937,6 +5972,20 @@ class BrowserSandboxService:
             dataset_recorder.set_group_outcome(mission_record["mission_id"], "browser_step", status)
             if status == "completed" and mission_record.get("draft_backup"):
                 answer += " The cloud connection failed, so I verified the draft with your local model."
+            if account_target and status in {"blocked","failed","incomplete","needs_input"}:
+                mission_record["account_return"] = True
+                if answer == browser_choice.ACCOUNT_STOP and not account_write_attempted:
+                    answer += " Return to this page in the same tab and say Continue within 15 minutes."
+                self._account_pause = dict(mission=mission_record["mission_id"], target=account_target,
+                    instance=(self.attached_identity or {}).get("browser_instance"),
+                    url=return_url or self.current_url, context=background_chrome.get(),
+                    write_attempted=account_write_attempted, until=time.monotonic()+900)
+
+                def expire_pause(key=mission_record["mission_id"]):
+                    if (self._account_pause or {}).get("mission") == key:
+                        self._account_pause = None
+
+                asyncio.get_running_loop().call_later(900, expire_pause)
             mission_record["status"] = status
             mission_record["final_answer"] = answer
             mission_record["elapsed_sec"] = round(time.time() - start_time, 2)
@@ -6075,6 +6124,9 @@ class BrowserSandboxService:
 
         from app.services.browser_choice import account_matches, account_child, account_destination, ACCOUNT_STOP
         account_instruction = goal
+        if return_url and self.current_url != return_url:
+            return await finish("needs_input", ACCOUNT_STOP)
+        return_url = None
 
         async def same_account():
             port, tab_id, origin, address = account_target
@@ -7271,6 +7323,8 @@ class BrowserSandboxService:
                 return await finish("needs_input", ACCOUNT_STOP)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
+                if account_target and watch_write:
+                    account_write_attempted = True
                 if action == "click" and approved_now and approval:
                     if not await browser_approval.consume(self, approval, browser_draft.owner()):
                         return await finish("needs_input", browser_approval.STOP)
