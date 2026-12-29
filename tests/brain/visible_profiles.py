@@ -32,9 +32,9 @@ class Profile:
                 if r.get("id")==1:
                     return r["result"]
 
-    def prepare(self, url):
+    def prepare(self, url, start=None):
         original = self.tabs()[0]["id"]
-        result = self.call("Page.navigate",url=url+"/start")
+        result = self.call("Page.navigate",url=start or url+"/start")
         assert not result.get("errorText"),result
         for _ in range(80):
             tabs = self.tabs()
@@ -55,7 +55,7 @@ def profile(exe, port):
                                      ignore_cleanup_errors=True) as root:
         proc=subprocess.Popen([exe,"--user-data-dir="+root,"--guest","--disable-sync","--no-first-run",
             "--disable-background-networking","--no-default-browser-check","--disable-background-mode",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
             "--remote-debugging-address=127.0.0.1",f"--remote-debugging-port={port}",
             "--window-size=630,470","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         try:

@@ -173,6 +173,21 @@ async def checks():
                                 ["src"], "src", "")) == 2
     child = dict(page("https://forms.example.org/review","child"), openerId="src")
     binding = (9222, "src", ("https", "forms.example.org"), "riley@example.test")
+    editor = "https://editor.example.org/drafts/17"
+    request = "Use the project dashboard. Follow Edit project to https://editor.example.org."
+    assert bc.account_destination(request, editor, editor) == ("https","editor.example.org")
+    assert bc.account_child(binding, "src", dict(child,url=editor), editor, request)
+    assert not bc.account_child(binding, "src", dict(child,url=editor), editor)
+    assert not bc.account_destination(request, editor, editor+"/redirect")
+    assert bc.account_destination("Open the editor on editor.example.org.", editor, editor)
+    assert not bc.account_destination("Do not open "+editor, editor, editor)
+    assert not bc.account_destination("Follow the link but do not go to "+editor, editor, editor)
+    assert not bc.account_destination("Open "+editor+"8", editor, editor)
+    assert not bc.account_destination("Open "+editor+"?n=1", editor, editor)
+    assert not bc.account_destination("Open http://editor.example.org", "http://editor.example.org", "http://editor.example.org")
+    for wrong in ("https://editor.example.org.invalid", "https://editor.example.org@other.test",
+                  "https://editor.example.org:8443", "http://editor.example.org"):
+        assert not bc.account_destination(request, wrong, wrong)
     assert bc.account_child(binding, "src", child, link)
     assert bc.account_child(binding, "src", good, link)
     assert not bc.account_child(binding, "src", good, link+"-other")

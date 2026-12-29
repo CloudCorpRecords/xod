@@ -79,7 +79,31 @@ class AccountReadError(ValueError):
     """A candidate could not be ruled out during account selection."""
 
 
-def account_child(binding, clicked_tab, page, link):
+def account_destination(goal, link, actual):
+    """An explicit destination in the original instruction can authorize one direct link."""
+    if not link or link != actual or link.endswith("..."):
+        return None
+    try:
+        target = urlsplit(destination(actual)[0])
+        if target.scheme != "https" and target.hostname not in {"localhost", "127.0.0.1", "::1"}:
+            return None
+        instruction = (r"(?:^|[.!?]\s+|\bthen\s+)(?:please\s+)?(?:follow|open|go to|continue to|edit on|use)"
+                       r"(?:\s+([^.!?\n]{1,90}?)\s+(?:to|at|on|in))?\s+"
+                       r"((?:https?://|[a-z0-9-]+(?:\.[a-z0-9-]+)+(?=[:/?#\s.,;!)]|$))[^\s<>]*)")
+        for match in re.finditer(instruction, goal, re.I):
+            if re.search(r"\b(?:not|never|except|avoid|don't|don’t|without)\b", match[1] or "", re.I):
+                continue
+            requested = urlsplit(destination(match[2].rstrip(".,;!)"))[0])
+            if ((requested.scheme, requested.netloc) == (target.scheme, target.netloc)
+                    and ((requested.path in ("", "/") and not requested.query and not requested.fragment)
+                         or requested == target)):
+                return target.scheme, target.netloc
+    except ValueError:
+        pass
+    return None
+
+
+def account_child(binding, clicked_tab, page, link, goal=""):
     """Filter candidates before verifying the account and any missing opener via referrer."""
     _, parent, origin, _ = binding
     parsed = urlsplit(page.get("url") or "")
@@ -87,7 +111,8 @@ def account_child(binding, clicked_tab, page, link):
     return bool(parent and parent == clicked_tab
                 and (opener == parent or (not opener and link and link == page.get("url")))
                 and page.get("id") and page["id"] != parent
-                and (parsed.scheme, parsed.netloc) == origin)
+                and ((parsed.scheme, parsed.netloc) == origin
+                     or account_destination(goal, link, page.get("url"))))
 
 
 async def account_tabs(sb, port, candidates, account, *, mode=None):

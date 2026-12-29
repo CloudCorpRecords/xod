@@ -6073,7 +6073,8 @@ class BrowserSandboxService:
             self._mission_claim_id = None
             return await finish("needs_input", "I could not pin the requested browser tab. Please select it again.")
 
-        from app.services.browser_choice import account_matches, ACCOUNT_STOP
+        from app.services.browser_choice import account_matches, account_child, account_destination, ACCOUNT_STOP
+        account_instruction = goal
 
         async def same_account():
             port, tab_id, origin, address = account_target
@@ -6082,6 +6083,21 @@ class BrowserSandboxService:
                     or (parsed.scheme, parsed.netloc) != origin):
                 return False
             return await account_matches(self, port, {"id": tab_id, "url": self.current_url}, address)
+
+        async def cross_site_binding(page, link, previous_url):
+            port, _, origin, address = account_target
+            previous = urllib.parse.urlsplit(previous_url)
+            if (previous.scheme, previous.netloc) != origin:
+                return None
+            new_origin = account_destination(account_instruction, link, page["url"])
+            if (not new_origin or self.active_port() != port or self.claimed_tab_id != page["id"]
+                    or self.active_tab_id != page["id"] or _sp.check_browser_allowed(page["url"], self.browser_mode)):
+                return None
+            # Chrome normally reduces the cross-site referrer to the sending origin.
+            source = f"{origin[0]}://{origin[1]}/"
+            if not await account_matches(self, port, page, address, referrer=source):
+                return None
+            return port, page["id"], new_origin, address
 
         # The file step belongs to the chat, never to the browser model.
         # Keep the original turn intact for interrupted-draft fingerprints.
@@ -7375,6 +7391,17 @@ class BrowserSandboxService:
                 matches = await self._popup_candidates(tabs_before, origin_tab, link)
                 ambiguous = "I found multiple matching tabs. I stopped without repeating the click or entering anything in those tabs."
                 changed_tab = "The linked tab changed or disappeared. I stopped before repeating the click."
+                site_stop = ("I couldn't verify the destination for this account. I stopped before entering anything "
+                             "there. Please check the open page and specify the intended editor URL.")
+                if account_target and link:
+                    requested = urllib.parse.urlsplit(link)
+                    cross_link = requested.scheme in ("http", "https") and (
+                        requested.scheme, requested.netloc) != account_target[2]
+                    if cross_link and (not account_destination(account_instruction, link, link)
+                                       or (not matches and self.current_url == url_before)
+                                       or (matches and any(page.get("url") != link for page in matches))):
+                        record(action, False, site_stop, index)
+                        return await finish("needs_input", site_stop)
                 def pause_tabs(candidates):
                     if (mail_request and not mail_phase and mission_claimed and text_before
                             and browser_draft.owner() and re.search(r"\bdraft\b", goal, re.I)
@@ -7405,8 +7432,7 @@ class BrowserSandboxService:
                     if blocked:
                         return await finish("blocked", blocked)
                     if account_target:
-                        from app.services.browser_choice import account_child
-                        if (not account_child(account_target, origin_tab, popup, link)
+                        if (not account_child(account_target, origin_tab, popup, link, account_instruction)
                                 or not await same_account()):
                             record(action, False, ACCOUNT_STOP, index)
                             return await finish("needs_input", ACCOUNT_STOP)
@@ -7432,16 +7458,35 @@ class BrowserSandboxService:
                         return await finish("blocked", blocked)
                     if account_target:
                         port, _, origin, address = account_target
-                        if (not account_child(account_target, origin_tab, current[0], link)
-                                or self.active_port() != port
-                                or not await account_matches(self, port, current[0], address,
-                                    referrer=None if current[0].get("openerId") else url_before.split("#", 1)[0])):
+                        parsed = urllib.parse.urlsplit(self.current_url)
+                        new_binding = None
+                        if account_child(account_target, origin_tab, current[0], link, account_instruction):
+                            if (parsed.scheme, parsed.netloc) != origin:
+                                new_binding = await cross_site_binding(current[0], link, url_before)
+                            elif self.active_port() == port and await account_matches(
+                                    self, port, current[0], address,
+                                    referrer=None if current[0].get("openerId") else url_before.split("#", 1)[0]):
+                                new_binding = (port, expected_tab, origin, address)
+                        if not new_binding:
                             record(action, False, ACCOUNT_STOP, index)
                             return await finish("needs_input", ACCOUNT_STOP)
-                        account_target = (port, expected_tab, origin, address)
+                        account_target = new_binding
                         queued.clear()
                     popup_sites.add(credential_vault.site_key(url_before))
                     history.append(f"NOTE: that click opened a new tab; now on it ({self.current_title}).")
+
+                elif account_target and origin_tab == account_target[1] and self.current_url != url_before:
+                    parsed = urllib.parse.urlsplit(self.current_url)
+                    if (parsed.scheme, parsed.netloc) != account_target[2]:
+                        if self.current_url != link:
+                            record(action, False, site_stop, index)
+                            return await finish("needs_input", site_stop)
+                        new_binding = await cross_site_binding({"id": origin_tab, "url": self.current_url}, link, url_before)
+                        if not new_binding:
+                            record(action, False, ACCOUNT_STOP, index)
+                            return await finish("needs_input", ACCOUNT_STOP)
+                        account_target = new_binding
+                        queued.clear()
 
             # --- Verified step execution (AGE-100): a step counts only when it landed ----
             # The scripted runner's discipline (browser_run), applied to model-chosen

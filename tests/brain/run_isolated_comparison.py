@@ -101,8 +101,8 @@ async def run():
                 stack.enter_context(patch.object(desktop_task,"run",side_effect=AssertionError("desktop access")))
                 if real:
                     from visible_profiles import pair
-                    from account_pages import run_accounts
-                    assert set(sys.argv[2:-1]) <= {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
+                    from account_pages import CROSS_SITE, run_accounts
+                    assert set(sys.argv[2:-1]) <= CROSS_SITE | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
                     profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port))
                     os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
                     allowed = {profile.port for profile in profiles.values()}
