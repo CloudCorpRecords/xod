@@ -261,20 +261,10 @@ async def _do_action(sb, step: Dict[str, Any], state: Dict[str, Any],
         if strategy == "alternate":
             target = (step.get("target") or "").strip()
             if target.startswith(("#", ".", "[")):
-                # Same element, different dispatch: the indexed path grounds by selector and
-                # fires the element's own click, which reaches buttons a coordinate click
-                # cannot (covered by an overlay, off-viewport, hit-test blocked).
                 return await sb.interact_by_index(selector=target, action="click")
-            observed = await sb.observe()
-            elements = []
-            if isinstance(observed, dict):
-                elements = observed.get("elements") or observed.get("indexed_elements") or []
-            low = target.lower()
-            hit = next((e for e in elements
-                        if low and low in str(e.get("text") or e.get("label") or "").lower()), None)
-            if hit is None:
-                raise StepFailed(f"indexed map has no element matching {step.get('target')!r}")
-            return await sb.interact_by_index(index=hit.get("index"), action="click")
+            # Resolve the whole page, including frames and shadow roots. A
+            # truncated numbered list can hide a second equally good match.
+            return await sb.interact_by_index(text_target=target, action="click")
         return await sb.click(step["target"])
     if action == "type":
         if strategy == "alternate":

@@ -1097,6 +1097,12 @@ function bindTarget(el, frames = []) {
             el.getAttribute('aria-disabled') === 'true' ||
             identity().some((v,i) => v !== prior[i])) return false;
         let doc = document;
+        if (mode === 'retained') {
+            if (frames.some(frame => !frame.isConnected) ||
+                el.ownerDocument !== (frames.length ? frames.at(-1).contentDocument : document)) return false;
+            return expectedValue !== undefined &&
+                (el.isContentEditable ? el.innerText : el.value) === expectedValue;
+        }
         const deepest = () => {
             let root = doc, node;
             while (root) {
@@ -1261,6 +1267,71 @@ const __xodLabelText = (inp, root) => {
     return '';
 };
 """
+
+# Direct and recovery actions use the same uniqueness rules. Read-only queries
+# can still use __xodQuerySelector to inspect the first match.
+_JS_ACTION_TARGETS = _JS_DEEP_QUERY_HELPERS + _JS_OBSERVED_FIELDS + """
+function resolveAction(query, typing, textOnly = false) {
+    const target = query.trim(), q = target.toLowerCase();
+    const blocked = error => ({found:false, blocked:true, error});
+    if (!q) return blocked('Provide a non-empty target.');
+    const inputs = 'input:not([type=hidden]),textarea,[contenteditable],[role=textbox],[role=combobox],[role=searchbox]';
+    const controls = 'button,a,input[type=submit],input[type=button],input[type=checkbox],input[type=radio],'
+        + '[role=button],[role=link],[role=tab],[role=menuitem],label,summary';
+    const norm = text => String(text || '').trim().toLowerCase();
+    function collect(selector, rank, strategy) {
+        let best = 0;
+        const hits = new Map();
+        __xodWalkRoots((root, win, frames) => {
+            if (frames.some(f => !__xodIsVisible(f, f.ownerDocument.defaultView))) return null;
+            let nodes;
+            try { nodes = root.querySelectorAll(selector); } catch { return null; }
+            for (const node of nodes) {
+                const score = rank(node, root);
+                if (!score || score < best || !__xodIsVisible(node, win) ||
+                    !node.checkVisibility({opacityProperty:true,visibilityProperty:true})) continue;
+                if (score > best) { hits.clear(); best = score; }
+                const el = strategy === 'text' ? node.closest(controls) || node : node;
+                hits.set(el, {el, win, frames, root, strategy});
+            }
+            return null;
+        });
+        if (strategy === 'text') {
+            // Ignore matching wrappers when their child is the actual target.
+            for (const el of hits.keys()) {
+                for (let a = el.parentElement; a; a = a.parentElement) hits.delete(a);
+            }
+        }
+        if (hits.size > 1) return blocked('Multiple visible controls match. Choose a more specific target.');
+        return hits.values().next().value;
+    }
+    if (!textOnly) {
+        const css = collect(target, el => !typing || el.matches(inputs) ? 1 : 0, 'css_selector');
+        if (css) return css;
+    }
+    const score = strings => {
+        const values = strings.map(norm);
+        return values.includes(q) ? 2 : values.some(v => v.includes(q)) ? 1 : 0;
+    };
+    if (typing) return collect(inputs, (el, root) => score([el.placeholder, el.name, el.id,
+        el.getAttribute('aria-label'), el.getAttribute('data-testid'), el.title, __xodLabelText(el, root)]),
+        'semantic_match');
+    if (!textOnly) {
+        const esc = __xodCssEscape(target);
+        const attr = collect('[data-testid="'+esc+'"],[aria-label="'+esc+'"],[name="'+esc+'"],[id="'+esc+'"]',
+            () => 1, 'attribute_match');
+        if (attr) return attr;
+    }
+    const hit = collect(controls+',span,div,h1,h2,h3,li,td', el => {
+        const label = norm(el.innerText || el.textContent || el.value);
+        return label === q ? 2 : label.length < 80 && label.includes(q) ? 1 : 0;
+    }, 'text');
+    if (hit?.el) hit.strategy = norm(hit.el.innerText || hit.el.textContent || hit.el.value) === q
+        ? 'exact_text' : 'substring_text';
+    return hit;
+}
+"""
+
 
 
 def evaluate_mission_verdict(
@@ -3400,6 +3471,11 @@ class BrowserSandboxService:
         return {"success": False, "retryable": False,
                 "error": "The page, control or focus changed. Inspect the page before continuing."}
 
+    @staticmethod
+    def _entry_unconfirmed():
+        return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                "error": "I sent the text but couldn't verify it stayed in the field. Check the page before retrying."}
+
     async def interact_by_index(
         self,
         index: Optional[Any] = None,
@@ -3423,7 +3499,7 @@ class BrowserSandboxService:
 
             idx_str = str(index).strip() if (index is not None and str(index).strip().isdigit()) else ""
             act_str = (action or "click").lower()
-            focus = "el.focus(); if (document.activeElement !== el) return {found:false, error:'Field lost focus'};"
+            focus = "el.focus(); if (!check('focus')) return {found:false, blocked:true, error:'Field lost focus'};"
             if draft_guard is not None:
                 from app.services.browser_draft import guard_script
                 if (not draft_guard.get("state") or not idx_str or act_str != "type" or press_enter
@@ -3442,46 +3518,27 @@ class BrowserSandboxService:
                 const enter = {json.dumps(press_enter)};
                 const clear = {json.dumps(clear_first)};
 
-                function findElement() {{
-                    // 1. By Set-of-Marks index
-                    if (targetIdx) {{
-                        const hits = document.querySelectorAll('[data-xod-idx="' + targetIdx + '"]');
-                        return hits.length === 1 ? hits[0] : null;
-                    }}
-
-                    // 2. By Selector
-                    if (targetSel) {{
-                        try {{
-                            let el = document.querySelector(targetSel);
-                            if (el) return el;
-                        }} catch(e) {{}}
-                    }}
-
-                    // 3. By Text content
-                    if (targetTxt) {{
-                        const candidates = Array.from(document.querySelectorAll('button, a, input, [role="button"], summary, span, div, li'));
-                        let el = candidates.find(c => (c.innerText || c.textContent || '').trim().toLowerCase() === targetTxt);
-                        if (!el) {{
-                            el = candidates.find(c => (c.innerText || c.textContent || '').trim().toLowerCase().includes(targetTxt));
-                        }}
-                        if (el) return el;
-                    }}
-
-                    return null;
-                }}
-
-                const el = findElement();
+                {_JS_ACTION_TARGETS}
+                const resolveDirect = () => resolveAction(targetSel || targetTxt, act === 'type', !targetSel);
+                const direct = targetIdx ? null : resolveDirect();
+                if (direct?.blocked) return direct;
+                const hits = targetIdx ? document.querySelectorAll('[data-xod-idx="' + targetIdx + '"]') : [];
+                const el = targetIdx ? (hits.length === 1 ? hits[0] : null) : direct?.el;
                 if (!el) {{
                     if (targetIdx) return {{ found: false, error: 'Missing or ambiguous control. Observe the page again.' }};
                     return {{ found: false, error: 'Target element not found by index [' + targetIdx + '], selector, or text.' }};
                 }}
 
-                {_JS_OBSERVED_FIELDS}
+                const initial = !targetIdx && fieldState(el, null);
+                if (!targetIdx && act === 'type' && (el.readOnly || el.matches(':disabled,[aria-disabled=true]')))
+                    return {{found:false, blocked:true, error:'Field is read-only or disabled.'}};
                 const scanToken = {json.dumps(self._scan_token())};
                 const guarded = targetIdx && (['type','select','check','uncheck'].includes(act) ||
                     (act === 'click' && el.matches('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch],[role=radio]')));
                 const matches = guarded && document[fieldKey]?.get(el);
-                const observedFieldChanged = () => targetIdx && (!el.isConnected ||
+                const observedFieldChanged = () => !targetIdx
+                    ? initial !== fieldState(el, null) || resolveDirect()?.el !== el
+                    : (!el.isConnected ||
                     el.getAttribute('data-xod-idx') !== targetIdx || !sameControl(scanToken, el, targetIdx) ||
                     (guarded && !matches?.(el, targetIdx)));
                 const stale = {{found:false, stale:true}};
@@ -3490,8 +3547,9 @@ class BrowserSandboxService:
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
                 const rect = act === 'click' ? clickRect(el) : el.getBoundingClientRect();
                 if (!rect) return {{found:false, error:'No visible part of the control is clickable.'}};
-                bindTarget(el);
-                if (targetIdx && ['click','check','uncheck'].includes(act)) {{
+                const directPoint = direct && __xodViewportPoint(direct, act === 'click');
+                bindTarget(el, direct?.frames || []);
+                if (['click','check','uncheck'].includes(act)) {{
                     const originalCheck = check;
                     check = (...args) => !observedFieldChanged() && originalCheck(...args);
                 }}
@@ -3506,7 +3564,7 @@ class BrowserSandboxService:
                         const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
                         const top = (rect.width > 0 && rect.height > 0) ? document.elementFromPoint(cx, cy) : null;
                         const reachable = top && (top === el || el.contains(top) || top.contains(el) || (el.labels && Array.from(el.labels).some(l => l.contains(top))));
-                        if (reachable) {{
+                        if (direct || reachable) {{
                             needsMouseClick = true;
                         }} else {{
                             el.focus();
@@ -3518,10 +3576,11 @@ class BrowserSandboxService:
                     {focus}
                     if (observedFieldChanged()) return stale;
 
-                    const isInput = el instanceof HTMLInputElement;
-                    const isTextarea = el instanceof HTMLTextAreaElement;
+                    const ownerWin = el.ownerDocument.defaultView;
+                    const isInput = el instanceof ownerWin.HTMLInputElement;
+                    const isTextarea = el instanceof ownerWin.HTMLTextAreaElement;
                     if (isInput || isTextarea) {{
-                        const proto = isInput ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
+                        const proto = isInput ? ownerWin.HTMLInputElement.prototype : ownerWin.HTMLTextAreaElement.prototype;
                         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
                         const next = clear ? val : el.value + val;
                         expectedValue = next;
@@ -3560,8 +3619,8 @@ class BrowserSandboxService:
                         : (el.innerText || el.textContent || el.value || '').trim().slice(0, 50),
                     action: act,
                     needs_mouse_click: needsMouseClick,
-                    x: Math.round(rect.left + rect.width / 2),
-                    y: Math.round(rect.top + rect.height / 2)
+                    x: directPoint?.x ?? Math.round(rect.left + rect.width / 2),
+                    y: directPoint?.y ?? Math.round(rect.top + rect.height / 2)
                 }};
             }})()
             """
@@ -3587,7 +3646,7 @@ class BrowserSandboxService:
                             "error": "The control changed after I read the page. I stopped before acting on it."}
                 if not val.get("found"):
                     return {"success": False, "error": val.get("error", "Element not found"),
-                            **({"retryable": False} if idx_str else {})}
+                            **({"retryable": False} if idx_str or val.get("blocked") else {})}
 
                 x = val.get("x", 0)
                 y = val.get("y", 0)
@@ -3622,6 +3681,8 @@ class BrowserSandboxService:
                                 "error": "Enter dispatch uncertain. Check the page before retrying."}
 
                 await asyncio.sleep(0.2 if act_str == "type" and not press_enter else 1.2)
+                if act_str == "type" and not press_enter and not await self._check_input(ws, ref, "retained"):
+                    return self._entry_unconfirmed()
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
@@ -4190,54 +4251,11 @@ class BrowserSandboxService:
 
             find_script = f"""
             (() => {{
-                {_JS_DEEP_QUERY_HELPERS}
+                {_JS_ACTION_TARGETS}
                 const target = {json.dumps(selector_or_text)}.trim();
-                let hit = null;
-                let strategy = 'none';
-
-                // Strategy 1: Full CSS / attribute selector (piercing Shadow DOM and same-origin iframes)
-                hit = __xodQuerySelector(target);
-                if (hit) strategy = 'css_selector';
-
-                // Strategy 2: ARIA or Data attributes (escaped safely)
-                if (!hit) {{
-                    const esc = __xodCssEscape(target);
-                    hit = __xodQuerySelector(`[data-testid="${{esc}}"], [aria-label="${{esc}}"], [name="${{esc}}"], [id="${{esc}}"]`);
-                    if (hit) strategy = 'attribute_match';
-                }}
-
-                // Strategy 3: Clickable text matching across document, Shadow DOM, and iframes
-                if (!hit) {{
-                    const targetLower = target.toLowerCase();
-                    const selList = 'button, a, input[type="submit"], input[type="button"], input[type="checkbox"], input[type="radio"], [role="button"], [role="link"], [role="tab"], [role="menuitem"], label, summary, span, div, h1, h2, h3, li, td';
-                    // Exact text match first (preferring visible)
-                    hit = __xodWalkRoots((root, win, frames) => {{
-                        let cands = [];
-                        try {{ cands = Array.from(root.querySelectorAll(selList)); }} catch (e) {{ return null; }}
-                        for (const c of cands) {{
-                            if (!__xodIsVisible(c, win)) continue;
-                            const txt = (c.innerText || c.textContent || c.value || '').trim().toLowerCase();
-                            if (txt === targetLower) return {{ el: c, win, frames, root }};
-                        }}
-                        return null;
-                    }});
-                    if (hit) strategy = 'exact_text';
-
-                    // Substring text match if exact text failed
-                    if (!hit) {{
-                        hit = __xodWalkRoots((root, win, frames) => {{
-                            let cands = [];
-                            try {{ cands = Array.from(root.querySelectorAll(selList)); }} catch (e) {{ return null; }}
-                            for (const c of cands) {{
-                                if (!__xodIsVisible(c, win)) continue;
-                                const txt = (c.innerText || c.textContent || c.value || '').trim().toLowerCase();
-                                if (txt && txt.length < 80 && txt.includes(targetLower)) return {{ el: c, win, frames, root }};
-                            }}
-                            return null;
-                        }});
-                        if (hit) strategy = 'substring_text';
-                    }}
-                }}
+                const hit = resolveAction(target, false);
+                if (hit?.blocked) return hit;
+                const strategy = hit?.strategy;
 
                 if (!hit || !hit.el) {{
                     return {{ found: false, error: 'Element not found for selector/text: ' + target }};
@@ -4247,6 +4265,8 @@ class BrowserSandboxService:
                 const pt = __xodViewportPoint(hit, true);
                 if (!pt) return {{found:false, error:'No visible part of the control is clickable.'}};
                 bindTarget(el, hit.frames);
+                const originalCheck = check;
+                check = (...args) => resolveAction(target, false)?.el === el && originalCheck(...args);
 
                 return {{
                     found: true,
@@ -4269,7 +4289,8 @@ class BrowserSandboxService:
 
                 val, ref = await self._bound_input(ws, find_script)
                 if not val.get("found"):
-                    return {"success": False, "error": val.get("error", "Target element not found")}
+                    return {"success": False, "error": val.get("error", "Target element not found"),
+                            **({"retryable": False} if val.get("blocked") else {})}
 
                 x = val.get("x", 0)
                 y = val.get("y", 0)
@@ -4358,62 +4379,35 @@ class BrowserSandboxService:
 
             script = f"""
             (() => {{
-                {_JS_DEEP_QUERY_HELPERS}
+                {_JS_ACTION_TARGETS}
                 const sel = {json.dumps(selector)}.trim();
                 const val = {json.dumps(text)};
                 const enter = {json.dumps(press_enter)};
                 const clear = {json.dumps(clear_first)};
-                let hit = null;
-                let strategy = 'none';
-
-                // Strategy 1: Full CSS / attribute selector across document, Shadow DOM, and same-origin iframes
-                hit = __xodQuerySelector(sel);
-                if (hit) strategy = 'css_selector';
-
-                // Strategy 2: Semantic input fallback (placeholder, name, id, aria-label, data-testid, title, label)
-                if (!hit) {{
-                    const q = sel.toLowerCase();
-                    const inputSel = 'input:not([type="hidden"]), textarea, [contenteditable="true"], [contenteditable=""], [role="textbox"], [role="combobox"], [role="searchbox"]';
-                    let fallback = null;
-                    hit = __xodWalkRoots((root, win, frames) => {{
-                        let inputs = [];
-                        try {{ inputs = Array.from(root.querySelectorAll(inputSel)); }} catch (e) {{ return null; }}
-                        for (const inp of inputs) {{
-                            const fields = [
-                                inp.placeholder || '',
-                                inp.name || '',
-                                inp.id || '',
-                                inp.getAttribute('aria-label') || '',
-                                inp.getAttribute('data-testid') || '',
-                                inp.getAttribute('title') || '',
-                                __xodLabelText(inp, root),
-                            ].map(s => s.toLowerCase());
-                            if (fields.some(f => f && f.includes(q))) {{
-                                if (__xodIsVisible(inp, win)) return {{ el: inp, win, frames, root }};
-                                if (!fallback) fallback = {{ el: inp, win, frames, root }};
-                            }}
-                        }}
-                        return null;
-                    }}) || fallback;
-                    if (hit) strategy = 'semantic_match';
-                }}
-
+                const hit = resolveAction(sel, true);
+                if (hit?.blocked) return hit;
+                const strategy = hit?.strategy;
                 if (!hit || !hit.el) {{
                     return {{ found: false, error: 'Input field not found for: ' + sel }};
                 }}
 
                 const el = hit.el;
                 const ownerWin = hit.win || window;
+                const initial = fieldState(el, null);
+                if (el.readOnly || el.matches(':disabled,[aria-disabled=true]'))
+                    return {{found:false, blocked:true, error:'Field is read-only or disabled.'}};
                 el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
                 bindTarget(el, hit.frames);
                 el.focus();
-                if (!check('focus')) return {{found:false, error:'Field lost focus'}};
+                if (!check('focus') || initial !== fieldState(el, null) || resolveAction(sel, true)?.el !== el)
+                    return {{found:false, blocked:true, error:'Field changed during focus. Inspect it before continuing.'}};
 
                 const isInput = el.tagName === 'INPUT';
                 const isTextarea = el.tagName === 'TEXTAREA';
                 const isCE = Boolean(el.isContentEditable || el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '');
                 const nextVal = clear ? val : ((isCE ? (el.innerText || '') : (el.value || '')) + val);
                 if (isCE) {{
+                    expectedValue = nextVal;
                     const selection = ownerWin.getSelection();
                     const range = ownerWin.document.createRange();
                     range.selectNodeContents(el);
@@ -4467,7 +4461,8 @@ class BrowserSandboxService:
 
                 result_val, ref = await self._bound_input(ws, script)
                 if not result_val.get("found"):
-                    return {"success": False, "error": result_val.get("error", "Input not found")}
+                    return {"success": False, "error": result_val.get("error", "Input not found"),
+                            **({"retryable": False} if result_val.get("blocked") else {})}
 
                 if result_val.get("needsCdpInsert"):
                     if not await self._check_input(ws, ref, "editor"):
@@ -4510,6 +4505,10 @@ class BrowserSandboxService:
                                 "error": "Enter dispatch uncertain. Check the page before retrying."}
 
                 await asyncio.sleep(1.5 if press_enter else 0.2)
+                if not press_enter:
+                    if not await self._check_input(ws, ref, "retained"):
+                        return self._entry_unconfirmed()
+                    result_val["verified"] = True
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})

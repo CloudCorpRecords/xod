@@ -432,6 +432,95 @@ async def live():
               patch("app.services.browser_sandbox.browser_sandbox_service", sb)):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--selectors" in sys.argv:
+                page = await sb.find_or_open_site_tab(url + "/work", False)
+                assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                async def setup(html):
+                    await js("document.body.innerHTML="+json.dumps(html)+";window.actions=[];"
+                             "document.oninput=e=>actions.push('input');document.onclick=e=>actions.push('click');true")
+
+                token = bc.background.set("Check one exact field")
+                try:
+                    for alt in (False, True):
+                        async def enter(sel):
+                            if alt:
+                                return await sb.interact_by_index(selector=sel, action="type", text="new")
+                            return await sb.type_text(sel, "new")
+
+                        async def click(sel):
+                            if alt:
+                                return await sb.interact_by_index(selector=sel, action="click")
+                            return await sb.click(sel)
+
+                        for label, html, op, target in [
+                            ("duplicate inputs", '<input name=city><input name=city>', enter, '[name=city]'),
+                            ("duplicate buttons", '<button>Save</button><button>Save</button>', click, 'button'),
+                            ("shadow duplicate", '<input id=town><div id=host></div>', enter, '#town'),
+                            ("frame duplicate", '<input id=town><iframe id=frame></iframe>', enter, '#town'),
+                            ("blank", '<input>', enter, '   '),
+                        ]:
+                            await setup(html)
+                            if label == "shadow duplicate":
+                                await js("host.attachShadow({mode:'open'}).innerHTML='<input id=town>';true")
+                            if label == "frame duplicate":
+                                await js("frame.contentDocument.body.innerHTML='<input id=town>';true")
+                            result = await op(target)
+                            assert await js("actions") == [], (label,alt,await js("actions"))
+                            assert not result["success"] and result.get("retryable") is False, (label,alt)
+                        print("PASS duplicate, shadow, frame and blank targets blocked",alt)
+                        await setup('<input id=town onfocus="this.value=123">')
+                        result = await enter("#town")
+                        assert not result["success"] and not result["retryable"]
+                        assert await js("[town.value,actions]") == ["123",[]]
+                        await setup('<input id=town onfocus="this.after(this.cloneNode())">')
+                        result = await enter("#town")
+                        assert not result["success"] and not result["retryable"] and await js("actions") == []
+                        print("PASS focus-time value and selector changes preserved",alt)
+                        await setup('<input hidden name=city><input id=town name=city>')
+                        assert (await enter("[name=city]"))["success"]
+                        assert await js("[town.value,actions]") == ["new",["input"]]
+                        print("PASS one visible target selected",alt)
+                        await setup('<div id=host></div><iframe id=frame></iframe>')
+                        await js("""host.attachShadow({mode:'open'}).innerHTML='<input id=inner>';
+                            frame.contentDocument.body.innerHTML='<input id=nested><button id=inside>Save</button>';
+                            frame.contentDocument.querySelector('button').onclick=e=>actions.push(e.isTrusted);true""")
+                        for selector in ("#inner","#nested"):
+                            assert (await enter(selector))["success"], (alt,selector)
+                        assert await js("[host.shadowRoot.querySelector('input').value,frame.contentDocument.querySelector('input').value]") == ["new","new"]
+                        assert (await click("#inside"))["success"] and await js("actions") == [True]
+                        print("PASS shadow and frame entry with one trusted frame click",alt)
+                        await setup('<input id=town oninput="setTimeout(()=>this.value=123,30)">')
+                        result = await enter("#town")
+                        assert not result["success"] and result.get("retryable") is False
+                        assert await js("[town.value,actions]") == ["123",["input"]]
+                        print("PASS delayed reset never reported as successful entry",alt)
+                    await setup('<input placeholder="Billing city"><input id=town placeholder="City">')
+                    assert (await sb.type_text("City","new"))["success"]
+                    assert await js("town.value") == "new"
+                    await setup('<button><span>Save</span></button><button>Save copy</button>')
+                    assert (await sb.click("Save"))["success"] and await js("actions") == ["click"]
+                    print("PASS exact field and nested button win over partial matches")
+                    await setup('<button>Save</button><button>Save</button>')
+                    for op in (sb.click("Save"),sb.interact_by_index(text_target="Save",action="click")):
+                        result = await op
+                        assert not result["success"] and not result["retryable"] and await js("actions") == []
+                    print("PASS duplicate text actions blocked")
+                    from app.services.browser_run import _do_action
+                    recovery = await _do_action(sb, {"action":"click", "target":"Save"}, {}, {}, "alternate")
+                    assert not recovery["success"] and not recovery["retryable"] and await js("actions") == []
+                    await setup('<button>Save copy</button><button id=save>Save</button>')
+                    await js("document.onclick=e=>actions.push(e.target.id);true")
+                    recovery = await _do_action(sb, {"action":"click", "target":"Save"}, {}, {}, "alternate")
+                    assert recovery["success"] and await js("actions") == ["save"]
+                    print("PASS browser-run recovery resolves a unique exact target and rejects ties")
+                finally:
+                    bc.background.reset(token)
+                    sb.release_tab_claim()
+                return
             if "--scan-race" in sys.argv:
                 page = await sb.find_or_open_site_tab(url + "/work", False)
                 assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]
