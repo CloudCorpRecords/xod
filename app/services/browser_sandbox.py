@@ -1900,6 +1900,7 @@ class BrowserSandboxService:
                     if prompt_text is not None:
                         params["promptText"] = str(prompt_text)
                     await self._send_cdp(ws, "Page.handleJavaScriptDialog", params, timeout=3.0)
+                    self._next_dialog_policy = None
                     return {"success": True, "handled": True, "accept": bool(accept), "last_dialog": self.last_dialog}
         except Exception as e:
             return {"success": True, "handled": False, "armed": True, "detail": str(e), "last_dialog": self.last_dialog}
@@ -1923,7 +1924,7 @@ class BrowserSandboxService:
             if data.get("method") == "Page.javascriptDialogOpening":
                 dp = data.get("params") or {}
                 policy = ({"accept": False} if self.inspection_profile else
-                          self._next_dialog_policy or {"accept": True, "prompt_text": None})
+                          self._next_dialog_policy or {"accept": dp.get("type") == "alert"})
                 self._next_dialog_policy = None
                 self.last_dialog = {
                     "type": dp.get("type"),
@@ -2045,15 +2046,7 @@ class BrowserSandboxService:
             }
 
     async def unstuck(self, reload_if_blank: bool = True) -> Dict[str, Any]:
-        """
-        Multi-phase autonomous browser self-healing engine:
-        1. Halts hanging page loads and infinite network spinners via Page.stopLoading & window.stop().
-        2. Closes unhandled JavaScript alert/confirm dialogs via Page.handleJavaScriptDialog.
-        3. Dispatches Escape key sequences to exit focus-traps and popups.
-        4. Deep-strips blocking modal backdrops, full-screen glass panes, and unfreezes body scroll.
-        5. Checks for dead or crashed tabs and restores a healthy active tab.
-        6. Recovers blank / error pages if requested.
-        """
+        """Inspect the active page and recover a notice or blank browser page without disturbing drafts."""
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
@@ -2063,83 +2056,25 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Page.enable")
                 await self._send_cdp(ws, "Runtime.enable")
 
-                # Phase 1: Halt hanging page loads and infinite spinners
-                try:
-                    await self._send_cdp(ws, "Page.stopLoading")
-                    await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.stop()"})
-                    recovery_log.append("Halted hanging background network scripts (window.stop)")
-                except Exception as e:
-                    logger.debug(f"stopLoading error: {e}")
-
-                # Phase 2: Dismiss modal dialogs & alerts
-                try:
-                    await self._send_cdp(ws, "Page.handleJavaScriptDialog", {"accept": True})
-                    recovery_log.append("Dismissed unhandled JavaScript alert/confirm dialog")
-                except Exception:
-                    pass
-
-                # Phase 3: Dispatch Escape key sequences to break focus traps
-                try:
-                    for _ in range(2):
-                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "rawKeyDown",
-                            "windowsVirtualKeyCode": 27,
-                            "code": "Escape",
-                            "key": "Escape"
-                        })
-                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "keyUp",
-                            "windowsVirtualKeyCode": 27,
-                            "code": "Escape",
-                            "key": "Escape"
-                        })
-                        await asyncio.sleep(0.05)
-                    recovery_log.append("Dispatched Escape key sequence to break modal focus traps")
-                except Exception:
-                    pass
-
-                # Phase 4: Deep Overlay & Backdrop Vaporizer
-                overlay_res = await self._dismiss_overlays_internal(ws)
-                if overlay_res.get("dismissed_count", 0) > 0:
-                    recovery_log.append(f"Vaporized {overlay_res['dismissed_count']} modal backdrops / cookie banners")
-
-                # Phase 5: Reset scroll, pointer-events, and unblur active element
-                unfreeze_script = """
-                (() => {
-                    let unblocked = 0;
-                    document.body.style.overflow = 'auto';
-                    document.documentElement.style.overflow = 'auto';
-                    document.body.style.pointerEvents = 'auto';
-                    document.documentElement.style.pointerEvents = 'auto';
-                    if (document.activeElement && document.activeElement !== document.body) {
-                        try { document.activeElement.blur(); unblocked++; } catch(e) {}
-                    }
-                    window.scrollBy(0, 1);
-                    window.scrollBy(0, -1);
-                    return { unblocked: unblocked };
-                })()
-                """
-                try:
-                    await self._send_cdp(ws, "Runtime.evaluate", {"expression": unfreeze_script})
-                    recovery_log.append("Restored page scrolling and cleared trapped element focus")
-                except Exception:
-                    pass
-
-                # Phase 6: Recover blank or crashed page
+                overlay = await self._dismiss_overlays_internal(ws)
+                if overlay.get("dismissed_count"):
+                    recovery_log.append("Closed a visible notice")
                 t_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 u_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
                 self.current_title = t_res.get("result", {}).get("value") or self.current_title
                 self.current_url = u_res.get("result", {}).get("value") or self.current_url
 
-                if reload_if_blank and (self.current_url in ("about:blank", "chrome-error://chromewebdata/") or not self.current_title):
-                    try:
+                if reload_if_blank:
+                    blank = await self._send_cdp(ws, "Runtime.evaluate", {"expression": """
+                        document.documentURI === 'chrome-error://chromewebdata/' ||
+                        (location.href === 'about:blank' && document.body?.childElementCount === 0 &&
+                         !document.body.textContent.trim() && !document.body.isContentEditable)
+                    """})
+                    if blank.get("result", {}).get("value") is True:
                         await self._send_cdp(ws, "Page.reload", {"ignoreCache": True})
                         await asyncio.sleep(1.5)
-                        recovery_log.append("Reloaded blank/crashed page with fresh cache bypass")
-                    except Exception:
-                        pass
+                        recovery_log.append("Reloaded a blank or failed browser page")
 
-                # Phase 7: Fresh snapshot
                 ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
                 b64 = ss_res.get("data", "")
                 if b64:
@@ -2147,12 +2082,12 @@ class BrowserSandboxService:
 
                 return {
                     "success": True,
-                    "unstuck": True,
+                    "unstuck": bool(recovery_log),
                     "current_url": self.current_url,
                     "current_title": self.current_title,
                     "recovery_actions": recovery_log,
                     "screenshot_uri": self.latest_screenshot_uri,
-                    "message": f"Successfully unstuck browser! Executed {len(recovery_log)} recovery phases."
+                    "message": ". ".join(recovery_log) or "Page preserved. Inspect the current controls before continuing."
                 }
 
     async def _dispatch_human_mouse_move_and_click(self, ws, target_x: float, target_y: float) -> None:
@@ -2481,11 +2416,7 @@ class BrowserSandboxService:
                 return await self.handle_captcha_internal(ws, auto_click=auto_click, wait_sec=wait_sec)
 
     async def dismiss_overlays(self) -> Dict[str, Any]:
-        """
-        Intelligently detects and dismisses cookie consent banners, GDPR notices,
-        newsletter subscription popups, modal backdrops, and unfreezes body scroll.
-        Traverses Shadow DOM and iframes.
-        """
+        """Close one visible notice without accepting terms or removing page elements."""
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
@@ -2494,93 +2425,65 @@ class BrowserSandboxService:
                 return await self._dismiss_overlays_internal(ws)
 
     async def _dismiss_overlays_internal(self, ws) -> Dict[str, Any]:
-        script = """
+        # Navigation calls this without a model decision. Never use partial matches,
+        # generic dialog controls, links, form submission or synthetic DOM removal.
+        script = r"""
         (() => {
-            let dismissedCount = 0;
-            const details = [];
-
-            const positiveWords = [
-                'accept all', 'accept cookies', 'allow all', 'allow cookies',
-                'agree to all', 'i accept', 'i agree', 'got it', 'accept',
-                'agree', 'consent', 'allow', 'continue', 'dismiss', 'close',
-                'no thanks', 'decline', 'reject all', '✕', '×'
-            ];
-
-            const containerSelectors = [
-                '[id*="cookie" i]', '[class*="cookie" i]',
-                '[id*="consent" i]', '[class*="consent" i]',
-                '[id*="banner" i]', '[class*="banner" i]',
-                '[id*="modal" i]', '[class*="modal" i]',
-                '[id*="popup" i]', '[class*="popup" i]',
-                '[id*="overlay" i]', '[class*="overlay" i]',
-                '[aria-modal="true"]', '[role="dialog"]', '[role="alertdialog"]'
-            ];
-
-            function scanAndClick(root) {
-                if (!root) return;
-                const containers = Array.from(root.querySelectorAll(containerSelectors.join(',')));
-                for (const cont of containers) {
-                    const buttons = Array.from(cont.querySelectorAll('button, a, [role="button"], input[type="button"], input[type="submit"]'));
-                    for (const btn of buttons) {
-                        const txt = (btn.innerText || btn.textContent || btn.value || btn.getAttribute('aria-label') || '').trim().toLowerCase();
-                        if (positiveWords.some(pw => txt === pw || txt.includes(pw))) {
-                            try { btn.click(); dismissedCount++; details.push(txt.slice(0, 30)); } catch(e) {}
-                            break;
-                        }
-                    }
+            const norm = text => (text || '').trim().replace(/\s+/g, ' ').toLowerCase();
+            const close = /^(?:close(?: (?:dialog|popup|banner|notice|cookie banner))?|dismiss(?: (?:banner|notice))?|✕|×|✖|x)$/;
+            const notice = /\b(?:cookies?|cookie preferences|newsletter|email updates|mailing list|subscribe to our)\b/i;
+            const dismiss = /^(?:no,? thanks|not now|maybe later)$/;
+            const roots = [document];
+            const candidates = [];
+            for (const root of roots) {
+                for (const node of root.querySelectorAll('*')) {
+                    if (node.shadowRoot) roots.push(node.shadowRoot);
                 }
-
-                if (dismissedCount === 0) {
-                    const allButtons = Array.from(root.querySelectorAll('button, [role="button"]'));
-                    for (const btn of allButtons) {
-                        const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
-                        if (['accept all', 'accept cookies', 'allow all', 'accept', 'agree', 'got it', 'i agree'].includes(txt)) {
-                            try { btn.click(); dismissedCount++; details.push(txt.slice(0, 30)); } catch(e) {}
-                            break;
-                        }
+                for (const el of root.querySelectorAll('button,[role="button"],input[type="button"]')) {
+                    if (el.closest('a,[inert],[aria-hidden=true],[aria-disabled=true],nav,[role=navigation]')
+                        || el.matches(':disabled') || (el.form && el.type !== 'button')
+                        || !el.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
+                    const text = norm(el.innerText || el.value);
+                    const aria = norm(el.getAttribute('aria-label'));
+                    const labels = [text, aria].filter(Boolean);
+                    if (!labels.length || !labels.every(label => close.test(label) || dismiss.test(label))) continue;
+                    const box = el.closest('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true],'
+                        + '[class*=cookie i],[id*=cookie i],[class*=newsletter i],[id*=newsletter i],'
+                        + '[class*=banner i],[class*=popup i],[class*=modal i],[class*=overlay i]');
+                    if (!box || box === el || !notice.test(box.innerText)
+                        || box.querySelector('input[type=password],input[type=file],textarea,[contenteditable=true]')) continue;
+                    if (labels.some(label => dismiss.test(label)) && !/newsletter|mailing list|email updates/i.test(box.innerText)) continue;
+                    let floating = box.matches('dialog:modal');
+                    for (let node = box; node && !floating; node = node.parentElement || node.getRootNode().host) {
+                        floating = ['fixed','sticky'].includes(getComputedStyle(node).position);
                     }
-                }
-
-                // Check shadow roots
-                const allNodes = Array.from(root.querySelectorAll('*'));
-                for (const node of allNodes) {
-                    if (node.shadowRoot) scanAndClick(node.shadowRoot);
+                    if (!floating) continue;
+                    const r = el.getBoundingClientRect();
+                    const x = r.left + r.width/2, y = r.top + r.height/2;
+                    if (!r.width || !r.height || x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) continue;
+                    let hit = document.elementFromPoint(x,y);
+                    while (hit && hit.shadowRoot) {
+                        const deeper = hit.shadowRoot.elementFromPoint(x,y);
+                        if (!deeper || deeper === hit) break;
+                        hit = deeper;
+                    }
+                    if (hit && el.contains(hit)) candidates.push({el,box,label:aria || text});
                 }
             }
-
-            scanAndClick(document);
-
-            // Clean blocking full-screen backdrops
-            const backdrops = Array.from(document.querySelectorAll('div, section, aside')).filter(el => {
-                const style = window.getComputedStyle(el);
-                if (style.position === 'fixed' || style.position === 'absolute') {
-                    const z = parseInt(style.zIndex, 10);
-                    if (z >= 999) {
-                        const rect = el.getBoundingClientRect();
-                        return (rect.width >= window.innerWidth * 0.9 && rect.height >= window.innerHeight * 0.9);
-                    }
-                }
-                return false;
-            });
-
-            for (const bd of backdrops) {
-                if (bd.querySelector('[class*="cookie" i], [class*="consent" i], [class*="modal" i]') || (bd.id && bd.id.includes('overlay'))) {
-                    try { bd.remove(); dismissedCount++; details.push('full_screen_backdrop'); } catch(e) {}
-                }
-            }
-
-            try {
-                document.body.style.overflow = 'auto';
-                document.documentElement.style.overflow = 'auto';
-            } catch(e) {}
-
-            return { dismissed_count: dismissedCount, details: details };
+            if (candidates.length !== 1) return null;
+            const {el,box,label} = candidates[0];
+            el.click();
+            return {label, dismissed: !box.isConnected || !box.checkVisibility({visibilityProperty:true,opacityProperty:true})};
         })()
         """
         try:
             res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": script, "returnByValue": True})
-            val = res.get("result", {}).get("value") or {}
-            return {"success": True, "dismissed_count": val.get("dismissed_count", 0), "details": val.get("details", [])}
+            if res.get("exceptionDetails"):
+                return {"success": False, "dismissed_count": 0, "details": []}
+            result = res.get("result", {}).get("value")
+            dismissed = bool(result and result.get("dismissed"))
+            return {"success": not result or dismissed, "dismissed_count": int(dismissed),
+                    "details": [result["label"]] if dismissed else []}
         except Exception:
             return {"success": False, "dismissed_count": 0, "details": []}
 

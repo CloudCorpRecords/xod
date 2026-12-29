@@ -61,6 +61,13 @@ async def exercise(provider):
         destinations={board:"job-boards.greenhouse.io"}
         cases=[(board, "Find the AI Safety and Security fellowship and check its application form. What contact details are required and what else do I need to complete to be considered? Only read the listing, don't enter anything or submit.",
                 "/anthropic/jobs/5183044008", ("first name","last name","email","constellation"))]
+    if "--parks" in sys.argv:
+        cases = []
+        for slug, park in (("yell", "Yellowstone"), ("yose", "Yosemite")):
+            start = f"https://www.nps.gov/{slug}/index.htm"
+            destinations[start] = "www.nps.gov"
+            cases.append((start, f"We're two US residents driving to {park} in a private car. Check the fees page. How much is a standard vehicle pass, how many days does it last and does my passenger pay separately? Just look it up.",
+                          f"/{slug}/planyourvisit/fees.htm", ("35",)))
     if "--case" in sys.argv:
         index = int(sys.argv[sys.argv.index("--case") + 1])
         assert 1 <= index <= len(cases)
@@ -77,6 +84,12 @@ async def exercise(provider):
             text = re.sub(r"\b(six|6)[ -]months?\b", "6 month", text.replace("12,000","12000"))
             if target=="/jobs/8239/" and not re.search(r"\b(?:3|three)\s*\+?\s*(?:years?|yrs?)\b",text):
                 return False
+        if "--parks" in sys.argv:
+            text = text.replace("**", "").replace("–", "-")
+            return bool(re.search(r"(?:\$\s*35\b|\b35\s*(?:dollars|usd))",text)
+                        and re.search(r"\b(?:seven|7)[ -](?:consecutive )?days?\b",text)
+                        and re.search(r"(?:includes?|covers?|admits?)\b.{0,80}(?:everyone|both|passengers|occupants|all people)|"
+                                      r"(?:no (?:extra|additional|separate)|does(?:n't| not) (?:have to )?pay)",text))
         return all(k in text for k in expected)
 
     for start, goal, target, expected in cases:
@@ -85,6 +98,9 @@ async def exercise(provider):
         decisions = []
         async def checked(**kw):
             if kw.get("task") == "browser_step":
+                if "--parks" in sys.argv and not decisions:
+                    assert browser.current_url == start, f"Unrequested navigation before planning: {browser.current_url}"
+                    print("Verified start", start, flush=True)
                 print("Planning", urlsplit(browser.current_url).hostname, urlsplit(browser.current_url).path,
                       "budget", kw.get("max_tokens"), flush=True)
             result = await original(**kw)
@@ -143,6 +159,8 @@ async def exercise(provider):
                         assert set(usage)=={"accounts/fireworks/models/"+comparison["fireworks_model"]}
                     sid = next(e["session_id"] for e in events if e["type"]=="session_info")
                     reply = storage.get_session_messages(sid)[-1]
+                    if "--parks" in sys.argv:
+                        print("Saved reply", json.dumps(reply["content"].split("<details>")[0][:900]), flush=True)
                     assert reply["role"] == "assistant" and matches(reply["content"]), reply["content"][:600]
                     rec = browser.latest_mission
                     from app.services import resources

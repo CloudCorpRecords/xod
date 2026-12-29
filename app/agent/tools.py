@@ -1779,7 +1779,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "browser_dismiss_overlays",
-            "description": "Intelligently detects and dismisses blocking cookie consent banners, GDPR notices, newsletter modals, and overlay backdrops. Unfreezes body scroll.",
+            "description": "Close a visibly dismissible cookie or newsletter notice. Inspect the page again if a choice is needed.",
             "parameters": {
                 "type": "object",
                 "properties": {}
@@ -2054,7 +2054,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "browser_unstuck",
-            "description": "Autonomous browser self-healing routine: aborts hanging page loads and infinite spinners (window.stop), dismisses unhandled JavaScript dialogs and alerts, dispatches Escape key sequences, strips blocking modal backdrops/glass-panes, restores body scroll, and activates a healthy tab.",
+            "description": "Inspect the current tab, close a dismissible notice or reload a blank or failed browser page. Preserves active forms.",
             "parameters": {
                 "type": "object",
                 "properties": {

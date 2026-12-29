@@ -578,7 +578,7 @@ You have direct non-intrusive access to control this computer in the background:
 - `computer_reveal_finder`: Reveal files or directories in Finder.
 - `browser_navigate`: Navigate to any URL live via Chrome CDP. Automatically returns top interactive elements with Set-of-Marks numeric tags (`[1]`, `[2]`), detected forms, headings, text snippet, and screenshot. You can act on numeric indices immediately!
 - `browser_smart_inspect`: Instant multimodal inspection returning Set-of-Marks tags, forms, headings, text, and screenshot in a single call.
-- `browser_dismiss_overlays`: Intelligently dismiss cookie banners, GDPR consent notices, newsletter modals, and blocking overlays.
+- `browser_dismiss_overlays`: Close a visibly dismissible cookie or newsletter notice. Inspect the page again if a choice is needed.
 - `remote_device`: Access and operate on any of the user's other devices over Tailscale or SSH (`list`, `run`, `launch_gui`, `inspect`, `read_file`, `save`). Uses multiplexed SSH, hostname-first host keys, custom ports/jump hosts, route failover, and Windows interactive scheduled tasks (`launch_gui`) so remote desktop apps stay alive after SSH exits.
 
 [VERIFICATION & SAFETY DISCIPLINE]
@@ -3750,7 +3750,7 @@ TOOL ECOSYSTEM:
    - browser_run_mission: Autonomous closed-loop mission on a goal. Args: {{"goal": "...", "start_url": "..."}}
    - browser_run_parallel: Run 2+ independent browser jobs concurrently across separate Chrome instances. Args: {{"jobs": [...]}}
    - browser_steer_mission: Send a live steering instruction to a running/stuck mission. Args: {{"instruction": "..."}}
-   - browser_unstuck: Autonomous self-healing to unfreeze hung pages, abort spinners, close dialogs & backdrops.
+   - browser_unstuck: Inspect the current tab, close a dismissible notice or reload a blank or failed browser page. Preserves active forms.
    - browser_restart: Force-restart sandbox browser (never kills adopted user Chrome). Args: {{"clear_profile": false}}
 
 5. Local Media Studio:

@@ -253,6 +253,68 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--overlays-only" in sys.argv:
+                await sb.find_or_open_site_tab(url + "/overlay", False)
+                async def inspect(expression):
+                    return (await sb.evaluate_js(expression))["result"]
+
+                await inspect("""(() => {
+                    document.body.style.overflow = 'hidden';
+                    document.body.innerHTML = `
+                        <nav role="dialog"><a href="#wrong">Allowed Food Storage Containers</a>
+                        <button>Directions when the road is closed</button></nav>
+                        <button>Accept</button>
+                        <div id="work-overlay" style="position:fixed;inset:0;z-index:9999">
+                            <button>Continue</button><button>Close account</button>
+                        </div>
+                        <div class="cookie-banner" hidden><button>Reject all</button></div>`;
+                    window.clicked = [];
+                    document.addEventListener('click', e => clicked.push(e.composedPath()[0].textContent));
+                })()""")
+                result = await sb.dismiss_overlays()
+                assert await inspect("[clicked, location.hash, !!document.querySelector('#work-overlay'), document.body.style.overflow]") == [[], "", True, "hidden"], result
+                await inspect("""(() => {
+                    document.querySelector('#work-overlay').remove();
+                    document.body.insertAdjacentHTML('beforeend', `
+                        <section class="cookie-banner" style="position:fixed;bottom:0;background:white">
+                        We use cookies. <button>Accept all</button><button>Reject all</button>
+                        <button onclick="this.parentElement.remove()">Close</button></section>`);
+                })()""")
+                assert (await sb.dismiss_overlays())["dismissed_count"] == 1
+                assert await inspect("clicked") == ["Close"]
+                await inspect("""(() => {
+                    const shadow = document.body.appendChild(document.createElement('div')).attachShadow({mode:'open'});
+                    shadow.innerHTML = `<aside role="dialog" style="position:fixed;top:0;background:white">
+                        Subscribe to our newsletter <button>Continue</button>
+                        <button onclick="this.parentElement.remove()">No thanks</button></aside>`;
+                })()""")
+                assert (await sb.dismiss_overlays())["dismissed_count"] == 1
+                assert await inspect("clicked") == ["Close","No thanks"]
+                assert (await sb.dismiss_overlays())["dismissed_count"] == 0
+                print("PASS overlay handling preserves navigation, work dialogs and scrolling, closes visible notices only")
+                await inspect("""(() => {
+                    document.title = '';
+                    document.body.innerHTML = '<input id="draft"><button id="confirm">Check</button>';
+                    draft.focus();
+                    draft.value='in progress';
+                    window.events = [];
+                    draft.onblur = () => events.push("blur");
+                    document.onkeydown = e => events.push(e.key);
+                    document.querySelector('#confirm').onclick=()=>events.push(window.confirm('Confirm change?'));
+                })()""")
+                result = await sb.unstuck()
+                assert not result["unstuck"] and await inspect(
+                    "[draft.value, document.activeElement.id, events, document.body.style.overflow]"
+                ) == ["in progress","draft",[],"hidden"], result.get("message")
+                await sb.click("#confirm")
+                assert await inspect("events.at(-1)") is False
+                sb.set_next_dialog(accept=True)
+                await sb.click("#confirm")
+                assert await inspect("events.at(-1)") is True
+                await sb.click("#confirm")
+                assert await inspect("events.at(-1)") is False
+                print("PASS recovery preserves untitled drafts and focus, explicit confirmation applies once")
+                return
             if "--replay-only" in sys.argv:
                 from app.services.llm import llm_service
                 await sb.find_or_open_site_tab(url + "/edit", False)

@@ -50,7 +50,7 @@ Before calling ANY tool, deliberate and reason internally:
 - Browser Capabilities & Superpowers:
   1. `browser_navigate`: Navigates to any URL and auto-returns an integrated perceptual bundle (top interactive elements with Set-of-Marks indices `[1]`, `[2]`, forms, headings, text snippet, and screenshot). You can immediately act on index numbers!
   2. `browser_smart_inspect`: Single-shot multimodal inspection giving complete DOM interactive hierarchy, forms, headings, text, and screenshot.
-  3. `browser_dismiss_overlays`: Auto-detects and removes GDPR banners, cookie consent dialogs, newsletter popups, and blocking z-index overlays.
+  3. `browser_dismiss_overlays`: Close a visibly dismissible cookie or newsletter notice. Inspect the page again if a choice is needed.
   4. `browser_interact`: Deterministic interaction by numeric Set-of-Marks `index`, CSS `selector`, or `text_target` (clicks, typing, hovering, checking).
   5. `browser_fill_form`: Provide a fields array with a string value and an observed label, placeholder, name, index or selector per field. For an authorized submission include both submit_index and expect for a new visible confirmation. Never repeat a click because a receipt is delayed.
   6. `browser_press_key`: Presses keys like 'Enter', 'Escape', 'Tab', 'ArrowDown' on elements or document.
