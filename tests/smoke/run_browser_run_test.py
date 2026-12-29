@@ -335,6 +335,35 @@ async def part_b():
           delayed["status"] == "completed" and slow.calls.count(("click", "#confirm")) == 1
           and delayed["steps"][0]["attempts"][-1]["strategy"] == "receipt-read", delayed)
 
+    class FormReceipt(FakeRun):
+        def __init__(self, fault):
+            super().__init__()
+            self.fault = fault
+            self.reads = 0
+
+        async def fill_form(self, fields, submit_index=None, *, receipt=None):
+            self.calls.append(("fill", submit_index))
+            return {"success": True, "filled_summary": {"submitted": True}}
+
+        async def evaluate_js(self, expression):
+            self.reads += 1
+            if self.fault == "transient" and self.reads == 1:
+                raise TimeoutError("navigation")
+            if self.fault == "tab":
+                self.active_tab_id = "b"
+            if self.fault == "owner":
+                self.claim_owner = "another run"
+            return {"success": True, "result": True}
+
+    submit = [{"action":"fill", "fields":[{"selector":"#q","value":"sample"}],
+               "submit_index":1, "expect":{"text_contains":"saved"}}]
+    for fault in ("transient", "tab", "owner"):
+        form = FormReceipt(fault)
+        result = await BR.run_browser_steps(form, submit, owner="unit")
+        check("Single submit with receipt read fault " + fault,
+              result["status"] == ("completed" if fault == "transient" else "incomplete")
+              and form.calls == [("fill", 1)] and form.reads == (2 if fault == "transient" else 1), result)
+
     class Drift(FakeRun):
         async def click(self, target):
             self.active_tab_id = "b"

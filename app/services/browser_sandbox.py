@@ -1005,6 +1005,26 @@ function bindTarget(el, frames = []) {
 """
 
 
+# Evaluate the same condition before edits, after validation and while waiting.
+# A hidden confirmation template is not evidence that a submission arrived.
+_JS_FORM_RECEIPT = """
+const __xodReceipt = (expect) => {
+    const visible = selector => {
+        document.querySelector(selector); // Reject malformed CSS before any dispatch.
+        const hit = __xodQuerySelector(selector);
+        return hit && __xodIsVisible(hit.el, hit.win) ? hit.el : null;
+    };
+    const target = expect.selector ? visible(expect.selector) : null;
+    const value = expect.value_equals;
+    const field = value ? visible(value.selector) : null;
+    return Boolean((!expect.selector || target)
+        && (!value || (field && (field.value ?? field.innerText) === value.value))
+        && (!expect.url_contains || location.href.includes(expect.url_contains))
+        && (!expect.title_contains || document.title.includes(expect.title_contains))
+        && (!expect.text_contains || document.body.innerText.includes(expect.text_contains)));
+};
+"""
+
 _JS_DEEP_QUERY_HELPERS = """
 const __xodIsVisible = (el, win) => {
     if (!el || !el.getBoundingClientRect) return false;
@@ -3439,7 +3459,8 @@ class BrowserSandboxService:
                     "screenshot_uri": self.latest_screenshot_uri
                 }
 
-    async def fill_form(self, fields: List[Dict[str, Any]], submit_index: Optional[Any] = None) -> Dict[str, Any]:
+    async def fill_form(self, fields: List[Dict[str, Any]], submit_index: Optional[Any] = None,
+                        *, receipt=None) -> Dict[str, Any]:
         """
         Batch multi-field form filler. Fills multiple inputs, textareas, dropdowns, and checkboxes
         matching by index, selector, name, id, label, or placeholder in a single round-trip,
@@ -3451,10 +3472,12 @@ class BrowserSandboxService:
 
             fill_params = {
                 "fields": fields,
-                "submitTarget": submit_index
+                "submitTarget": submit_index,
+                "receipt": receipt,
             }
-            fill_script = """
-            (async (params) => {
+            fill_script = "(async (params) => {" + (_JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT if receipt else "") + """
+                if (params.receipt && __xodReceipt(params.receipt))
+                    return {verified:false, submitted:false, reason:'Receipt already present before filling'};
                 const fields = params.fields || [];
                 const submitTarget = params.submitTarget;
                 const filled = [];
@@ -3639,6 +3662,8 @@ class BrowserSandboxService:
                             if (verified && usable(button) && findSubmit() === button
                                 && checks.every(c => (c.el.form || c.el.closest('form')) === form)
                                 && !(form && form.matches(':invalid'))) {
+                                if (params.receipt && __xodReceipt(params.receipt))
+                                    return {verified, submitted:false, reason:'Receipt appeared before submit', filled};
                                 button.click();
                                 submitted = true;
                             }
@@ -3658,7 +3683,7 @@ class BrowserSandboxService:
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
                 await self._send_cdp(ws, "Runtime.enable")
                 await self._send_cdp(ws, "Page.enable")
-                snap_before = await self._snapshot_page(ws)
+                snap_before = None if receipt else await self._snapshot_page(ws)
 
                 res = await self._send_cdp(ws, "Runtime.evaluate", {
                     "expression": fill_script,
@@ -3667,6 +3692,13 @@ class BrowserSandboxService:
                 })
                 val = res.get("result", {}).get("value") or {}
 
+                # A browser run reads fresh state through its claimed tab. Extra screenshot
+                # calls here can lose the dispatch acknowledgement during navigation.
+                if receipt:
+                    return {"success": bool(val.get("submitted")), "retryable": False,
+                            "detail": val.get("reason") or ("Dispatched" if val.get("submitted")
+                                      else "Could not confirm form dispatch."),
+                            "filled_summary": val, "submit_verified": False}
                 if val.get("submitted"):
                     await asyncio.sleep(1.5)
                 snap_after = await self._snapshot_page(ws)
@@ -3692,7 +3724,7 @@ class BrowserSandboxService:
                     "retryable": False,
                     "outcome": ("UNKNOWN" if dispatched or not val else "FILLED" if ok else "INCOMPLETE"),
                     "detail": ("Submit clicked once. Check the receipt before continuing." if dispatched
-                               else "All fields verified." if ok else "Could not verify every field or submit target."),
+                               else "All fields verified." if ok else val.get("reason") or "Could not verify every field or submit target."),
                     "filled_summary": val,
                     "submit_verified": False if submit_index is not None else None,
                     "used_cdp_fallback": False,

@@ -285,7 +285,8 @@ async def _do_action(sb, step: Dict[str, Any], state: Dict[str, Any],
         return await sb.type_text(step["selector"], step["text"],
                                   press_enter=bool(step.get("press_enter")), clear_first=True)
     if action == "fill":
-        return await sb.fill_form(step.get("fields", []), submit_index=step.get("submit_index"))
+        kwargs = {"receipt": step["expect"]} if step.get("submit_index") is not None else {}
+        return await sb.fill_form(step.get("fields", []), submit_index=step.get("submit_index"), **kwargs)
     if action == "scroll":
         return await sb.scroll(direction=step.get("direction", "down"),
                                amount=int(step.get("amount", 500)),
@@ -379,6 +380,39 @@ async def _recheck(sb, step: Dict[str, Any], before: Dict[str, Any],
         return False, f"verification error: {type(e).__name__}: {e}"
 
 
+async def _wait_form_receipt(sb, expect, initial, wrong_tab, attempts):
+    """Only observe after dispatch. A failed read never authorizes another click."""
+    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS, _JS_FORM_RECEIPT
+    expression = ("(() => {" + _JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT
+                  + "return __xodReceipt(" + json.dumps(expect) + ");})()")
+    state = initial
+    try:
+        async with asyncio.timeout(12):
+            for delay in (0, .25, .5, 1, 1.5, 2, 2, 2):
+                if delay:
+                    await asyncio.sleep(delay)
+                attempt = {"strategy": "receipt-read" if delay else "primary", "verified": False}
+                attempts.append(attempt)
+                try:
+                    state = await page_state(sb)
+                    if wrong_tab(state):
+                        return False, "Lost the original tab before reading the receipt.", state
+                    reply = await sb.evaluate_js(expression)
+                    state = await page_state(sb)
+                    if wrong_tab(state):
+                        return False, "Tab changed while reading the receipt.", state
+                    if _ok(reply) and reply.get("result") is True:
+                        attempt["verified"] = True
+                        return True, "Verified a new receipt in the original tab.", state
+                    if not _ok(reply) or reply.get("result") is not False:
+                        attempt["error"] = "Receipt unavailable"
+                except Exception as exc:
+                    attempt["error"] = type(exc).__name__
+    except TimeoutError:
+        attempts.append({"strategy": "receipt-read", "error": "Timed out"})
+    return False, "Submit clicked once. No confirmation observed. Check the site before retrying.", state
+
+
 async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                     max_recoveries: int, expected_tab=None) -> Dict[str, Any]:
     rec: Dict[str, Any] = {"action": step.get("action"), "attempts": []}
@@ -411,7 +445,20 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                                 for word in ("submit", "send", "pay", "purchase", "place order", "delete", "save"))
     )
 
+    submission = step["action"] == "fill" and step.get("submit_index") is not None
+    if step["action"] == "fill":
+        # Never recover a failed preflight by matching the page without dispatch.
+        rec["retryable"] = False
+    original_owner = getattr(sb, "claim_owner", None)
+
     def wrong_tab(state):
+        if submission and (not before.get("active_tab_id")
+                           or state.get("active_tab_id") != before["active_tab_id"]
+                           or getattr(sb, "claim_owner", None) != original_owner
+                           or state.get("claimed_tab_id") != before.get("claimed_tab_id")
+                           or not any(t.get("type") == "page" and t.get("id") == before["active_tab_id"]
+                                      for t in state["tabs"])):
+            return True
         if step["action"] in ("switch_tab", "close_tab", "open_tab"):
             return False
         if expected_tab:
@@ -439,19 +486,13 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                     t.get("id") == selected and t.get("url") == observed_url for t in state["tabs"]):
                 rec["retryable"] = False
                 raise StepFailed("The selected tab changed before dispatch.")
-            if step["action"] == "fill":
-                # Replaying the batch can repeat a submission, even after a transport error.
-                rec["retryable"] = False
-                if step.get("submit_index") is not None:
-                    expect = step.get("expect")
-                    if not expect:
-                        raise StepFailed("Specify a receipt to verify after submitting the form.")
-                    error = _expect_error(expect)
-                    if error:
-                        raise StepFailed(error)
-                    present, _ = await check_expect(sb, expect, state)
-                    if present:
-                        raise StepFailed("Receipt already present before submission.")
+            if submission:
+                expect = step.get("expect")
+                if not expect:
+                    raise StepFailed("Specify a receipt to verify after submitting the form.")
+                error = _expect_error(expect)
+                if error:
+                    raise StepFailed(error)
             result = await _do_action(sb, step, state, extracts, strategy)
         except StepFailed as e:
             rec["attempts"].append({"strategy": strategy, "error": str(e)})
@@ -464,6 +505,10 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                 rec["retryable"] = False
             rec["attempts"].append({"strategy": strategy, "result": str(result)[:300]})
             return False, f"action reported failure: {str(result)[:200]}", state
+        if submission:
+            if not (result.get("filled_summary") or {}).get("submitted"):
+                return False, "No submission dispatch confirmed.", state
+            return await _wait_form_receipt(sb, step["expect"], state, wrong_tab, rec["attempts"])
         ok, detail, after = await _verify(sb, step, before, result)
         if wrong_tab(after):
             rec["retryable"] = False

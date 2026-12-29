@@ -343,6 +343,29 @@ async def live():
             res = await run_browser_steps(sb, [{**batch, "expect":{"selector":"#batch[data-sent=yes]"}}])
             assert res["status"] == "completed" and await js("batchClicks") == 3, str(res)[:360]
             print("PASS browser run requires a new receipt and never repeats an unconfirmed submit")
+            await js("""document.querySelector('#save').onclick = () => setTimeout(() => {
+                document.querySelector('#batch').dataset.late = 'yes';
+            }, 3300)""")
+            late = {**batch, "expect":{"selector":"#batch[data-late=yes]"}}
+            res = await run_browser_steps(sb, [late])
+            assert res["status"] == "completed" and await js("batchClicks") == 4, str(res)[:450]
+            assert res["steps"][0]["attempts"][-1]["strategy"] == "receipt-read"
+            print("PASS delayed form receipt confirmed in the original tab after exactly one click")
+            await js("""zip.oninput = () => document.querySelector('#batch').dataset.draft='saved'""")
+            res = await run_browser_steps(sb, [{**batch, "expect":{"selector":"#batch[data-draft=saved]"}}])
+            assert res["status"] == "incomplete" and await js("batchClicks") == 4
+            await js("""(() => {
+                zip.oninput = null;
+                const receipt = document.createElement('div');
+                receipt.id = 'hiddenReceipt';
+                receipt.hidden = true;
+                receipt.innerText = 'Saved';
+                document.querySelector('#batch').appendChild(receipt);
+                document.querySelector('#save').onclick = () => {receipt.hidden = false};
+            })()""")
+            res = await run_browser_steps(sb, [{**batch, "expect":{"selector":"#hiddenReceipt"}}])
+            assert res["status"] == "completed" and await js("batchClicks") == 5, str(res)[:450]
+            print("PASS editing alone cannot confirm submission and a hidden receipt must become visible")
             await js("document.querySelector('#batch').remove(); eventsSeen.splice(2)")
             print("PASS exact field, checkbox false, option label and one dispatch without a receipt")
             original_cdp = sb._send_cdp
