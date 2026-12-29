@@ -4883,6 +4883,21 @@ class BrowserSandboxService:
                     return inner;
                 }
 
+                // A search result can point far beyond the markdown budget.
+                // Read the rendered target and nearby content (e.g. dt + dd).
+                let linked = '';
+                const target = document.querySelector(':target');
+                if (target && rootNode.contains(target) && target.getClientRects().length &&
+                    !target.closest('nav,header,footer,aside,[role="navigation"],[hidden],[aria-hidden="true"]')) {
+                    let node = target;
+                    for (let i = 0; node && i < 6 && linked.length < 1600; i++, node = node.nextElementSibling) {
+                        if (i && node.matches('h1,h2,h3,h4,h5,h6,dt,nav,header,footer,aside')) break;
+                        if (!node.getClientRects().length || node.matches('[hidden],[aria-hidden="true"]') ||
+                            getComputedStyle(node).visibility !== 'visible') continue;
+                        const text = (node.innerText || '').trim();
+                        if (text) linked = (linked + '\\n' + text).trim().slice(0, 1600);
+                    }
+                }
                 let md = nodeToMarkdown(clone);
                 // Collapse excessive blank lines
                 md = md.replace(/\\n{3,}/g, '\\n\\n').trim();
@@ -4891,6 +4906,7 @@ class BrowserSandboxService:
                     title: document.title || '',
                     url: window.location.href,
                     markdown: md,
+                    linked,
                     length: md.length
                 };
             })()
@@ -4912,6 +4928,7 @@ class BrowserSandboxService:
                     "title": data.get("title", self.current_title),
                     "url": data.get("url", self.current_url),
                     "markdown": md_text,
+                    "linked_text": data.get("linked", ""),
                     "total_chars": data.get("length", len(md_text))
                 }
 
@@ -6603,6 +6620,11 @@ class BrowserSandboxService:
                 history.append(f"NOTE: {site or 'this site'} blocks automated visits (its bot-check / block page is showing). "
                                "Never press its buttons or fill its fields. Get what's still needed from another site, or "
                                "finish with what you have and say plainly that this site was blocked.")
+            # Keep normal paging, extraction and page-order checks on the same text.
+            linked = md_res.get("linked_text") or ""
+            if (linked and not walled and not public_form and md_res.get("url") == self.current_url
+                    and len(page_md) > MISSION_PAGE_CHUNK and linked not in page_md[:MISSION_PAGE_CHUNK]):
+                page_md = f"Linked section:\n{linked}\n\nPage from the beginning:\n{page_md}"
             page_chunk = page_md[page_offset: page_offset + MISSION_PAGE_CHUNK]
             # Clean markdown strips asides, which can contain the price breakdown.
             draft_total = draft_expression = ""

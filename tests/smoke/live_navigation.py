@@ -7,7 +7,7 @@ import json
 import httpx
 import tempfile
 from unittest.mock import patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from app.services import browser_sandbox as bs, llm
 
 CASES = [
@@ -61,6 +61,11 @@ async def exercise(provider):
         destinations={board:"job-boards.greenhouse.io"}
         cases=[(board, "Find the AI Safety and Security fellowship and check its application form. What contact details are required and what else do I need to complete to be considered? Only read the listing, don't enter anything or submit.",
                 "/anthropic/jobs/5183044008", ("first name","last name","email","constellation"))]
+    if "--search-docs" in sys.argv:
+        cases = [("https://docs.python.org/3/search.html",
+                  "Use the search box to look up testzip and open the matching Python documentation result. "
+                  "What does it return for a broken ZIP, and what does it return if everything is fine?",
+                  "/library/zipfile.html", ("none","first"))]
     if "--parks" in sys.argv:
         cases = []
         for slug, park in (("yell", "Yellowstone"), ("yose", "Yosemite")):
@@ -84,6 +89,9 @@ async def exercise(provider):
             text = re.sub(r"\b(six|6)[ -]months?\b", "6 month", text.replace("12,000","12000"))
             if target=="/jobs/8239/" and not re.search(r"\b(?:3|three)\s*\+?\s*(?:years?|yrs?)\b",text):
                 return False
+        if "--search-docs" in sys.argv:
+            return ("none" in text and "first" in text and "name" in text
+                    and any(k in text for k in ("bad","corrupt","damaged","broken","fail")))
         if "--parks" in sys.argv:
             text = text.replace("**", "").replace("–", "-")
             return bool(re.search(r"(?:\$\s*35\b|\b35\s*(?:dollars|usd))",text)
@@ -96,8 +104,12 @@ async def exercise(provider):
         print("Testing", start, provider, "deadline", deadline, flush=True)
         destination = destinations.get(start, "docs.python.org")
         decisions = []
+        result_views = []
         async def checked(**kw):
             if kw.get("task") == "browser_step":
+                if "--search-docs" in sys.argv and urlsplit(browser.current_url).path.endswith(target):
+                    prompt = str(kw.get("messages", "")).lower()
+                    result_views.append("first bad file" in prompt and "return none" in prompt)
                 if "--parks" in sys.argv and not decisions:
                     assert browser.current_url == start, f"Unrequested navigation before planning: {browser.current_url}"
                     print("Verified start", start, flush=True)
@@ -161,6 +173,8 @@ async def exercise(provider):
                     reply = storage.get_session_messages(sid)[-1]
                     if "--parks" in sys.argv:
                         print("Saved reply", json.dumps(reply["content"].split("<details>")[0][:900]), flush=True)
+                    if "--search-docs" in sys.argv:
+                        print("Chat answer",reply["content"][:350],flush=True)
                     assert reply["role"] == "assistant" and matches(reply["content"]), reply["content"][:600]
                     rec = browser.latest_mission
                     from app.services import resources
@@ -171,6 +185,17 @@ async def exercise(provider):
                         resources.release(probe["claim_id"])
                 else:
                     rec = await asyncio.wait_for(browser.run_browser_mission(goal,start_url=start,max_steps=7), deadline)
+                if "--search-docs" in sys.argv:
+                    actions = [(s["action"],s["status"],s.get("url","")) for s in rec["steps"]]
+                    print("Browser evidence",actions,flush=True)
+                    typed = next((i for i,(a,state,u) in enumerate(actions) if a=="type" and state=="success"),None)
+                    assert typed is not None and any(a=="click" and state=="success" for a,state,u in actions[typed+1:])
+                    assert any(parse_qs(urlsplit(u).query).get("q", [""])[0].lower() == "testzip" for a,state,u in actions)
+                    assert result_views and result_views[0], "First result view omitted the linked section"
+                    page = await browser.evaluate_js("document.querySelector('[id$=testzip]')?.parentElement.innerText")
+                    evidence = (page.get("result") or "").lower()
+                    assert "none" in evidence and "first" in evidence and "name" in evidence, evidence[:200]
+                    print("Verified live method text", evidence[:200],flush=True)
                 url = urlsplit(browser.current_url)
                 text = str(rec.get("final_answer") or "").lower()
                 print("Observed", rec["status"], decisions, url.hostname, url.path, text[:160], flush=True)
