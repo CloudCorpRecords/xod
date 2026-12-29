@@ -69,7 +69,7 @@ def facts(text):
         if ((grid or len(re.findall(CLOCK,t))>=2) and not re.search(
                 r"\b(?:events?|late hours|concert|lecture|tours?|program|tickets?|free|holiday|workshop|classes?|"
                 r"included with admission|members?|after hours|extended hours|call|phone|hours for|"
-                r"showtimes|performance|parking|dining|restaurant|cafe|store|gift shop|theater|theatre)\b",t)
+                r"studio|gallery|this space|exhibits?|exhibitions?|activities|showtimes|performance|parking|dining|restaurant|cafe|store|gift shop|theater|theatre)\b",t)
                 and (grid or re.search(r"\b(?:open|opens|regular hours|general hours|museum hours|opening hours|"
                               r"visiting hours|hours of operation|open daily|daily|every day|weekdays|weekends)\b",t))):
             hit.add(HOURS)
@@ -110,8 +110,15 @@ def priority(wanted, text):
 
 def schedule_hits(text,url):
     tags = facts(text)
-    if HOURS in tags and re.search(r"(?:^|/)(?:[^/]*(?:events?|free-|discount|members?|programs?|tickets?|after-hours|calendar)[^/]*)(?:/|$)",urlsplit(url).path,re.I):
-        tags.remove(HOURS)
+    if HOURS in tags:
+        path = urlsplit(url).path.strip("/").lower()
+        # A facility on the same domain can have its own perfectly valid calendar.
+        # Require a visitor overview, a dedicated hours page or explicit venue wording.
+        overview = re.fullmatch(r"(?:[a-z]{2}/)?(?:home|visit(?:-us)?|plan-(?:a|your)-visit|visitor-information|hours(?:-and-admission)?)?",path)
+        explicit = re.search(r"\b(?:museum|aquarium|zoo|venue) (?:is open|open|opens|hours)\b",text,re.I)
+        if (re.search(r"events?|free-|discount|members?|programs?|tickets?|after-hours|calendar|dining|shopping|caf[eé]|restaurant|store|parking|studio|gallery",path)
+                or not (overview or explicit or re.search(r"(?:^|/)(?:opening-|visiting-)?hours(?:$|-)",path))):
+            tags.remove(HOURS)
     return tags
 
 
@@ -145,7 +152,7 @@ def schedule(wanted,rows,urls):
         for text in row.get("outcomes",[]):
             for tag in schedule_hits(text,url).intersection(wanted):
                 recurring = not re.search(r"\b(?:today|tomorrow)\b",text,re.I)
-                rank = (recurring, *schedule_rank(text))
+                rank = (recurring, len(set(re.findall(DAYS,text.lower())))>=3, *schedule_rank(text))
                 key = host,tag
                 if key not in fields or rank>fields[key][0]:
                     fields[key] = rank,i,url,text
@@ -174,7 +181,7 @@ def schedule(wanted,rows,urls):
         return True,"No verified schedule found."
     heading = f"Found dated or recurring evidence for {total-gaps} of {total} schedule questions."
     if daily:
-        heading += f" {daily} daily snapshots only. Regular schedules for those entries remain unverified."
+        heading += f" Only {total-gaps-daily} of {total} answers go beyond a single day. Regular hours remain unverified for daily snapshots."
     return bool(gaps or daily), heading+"\n\n"+"\n\n".join(lines)
 
 

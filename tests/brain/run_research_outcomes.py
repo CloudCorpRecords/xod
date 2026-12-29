@@ -65,3 +65,9 @@ with sqlite3.connect(":memory:") as db:
     assert reader.followup(db,'other','Verify the findings') is None
     assert "with gaps" in reader.followup(db,'abc','Verify the findings')
 print("PASS recheck limited to completed research in current chat")
+
+assert o.HOURS not in o.schedule_hits("The Artist’s Studio: Pattern Portals Daily (Closed Tuesdays) | 11:00–3:00","https://a.org/")
+assert o.HOURS not in o.schedule_hits("Open daily, weekdays 10 a.m. – 2 p.m. and weekends 10 a.m. – 4 p.m.","https://a.org/plan-a-visit/shopping-and-dining")
+assert o.HOURS not in o.schedule_hits("Open daily 9am to 6pm","https://a.org/families/play-area")
+assert o.HOURS in o.schedule_hits("Open daily 9am to 6pm","https://a.org/plan-a-visit")
+print("PASS facility hours cannot substitute for venue schedules")
