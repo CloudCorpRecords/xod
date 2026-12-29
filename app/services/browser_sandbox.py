@@ -7402,6 +7402,12 @@ class BrowserSandboxService:
                     blocked = _sp.check_browser_allowed(popup["url"], self.browser_mode)
                     if blocked:
                         return await finish("blocked", blocked)
+                    if account_target:
+                        from app.services.browser_choice import account_child
+                        if (not account_child(account_target, origin_tab, popup, link)
+                                or not await same_account()):
+                            record(action, False, ACCOUNT_STOP, index)
+                            return await finish("needs_input", ACCOUNT_STOP)
                     switched = await self.manage_tabs("switch", target_id=popup["id"])
                     if not switched.get("success") or self.active_tab_id != popup["id"]:
                         record(action, False, changed_tab, index)
@@ -7422,6 +7428,16 @@ class BrowserSandboxService:
                     blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
                     if blocked:
                         return await finish("blocked", blocked)
+                    if account_target:
+                        port, _, origin, address = account_target
+                        if (not account_child(account_target, origin_tab, current[0], link)
+                                or self.active_port() != port
+                                or not await account_matches(self, port, current[0], address,
+                                    referrer=None if current[0].get("openerId") else url_before.split("#", 1)[0])):
+                            record(action, False, ACCOUNT_STOP, index)
+                            return await finish("needs_input", ACCOUNT_STOP)
+                        account_target = (port, expected_tab, origin, address)
+                        queued.clear()
                     popup_sites.add(credential_vault.site_key(url_before))
                     history.append(f"NOTE: that click opened a new tab; now on it ({self.current_title}).")
 

@@ -23,7 +23,7 @@ def requested_account(goal):
     return next(iter(unique), None)
 
 
-async def account_matches(sb, port, tab, expected):
+async def account_matches(sb, port, tab, expected, *, referrer=None):
     """Read only visible account markers on a candidate. Return no page contents."""
     import websockets
     if not tab.get("id") or not tab.get("url") or not expected:
@@ -55,11 +55,32 @@ async def account_matches(sb, port, tab, expected):
         async with asyncio.timeout(3):
             async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
                                           open_timeout=2, close_timeout=.5) as ws:
-                result = await sb._send_cdp(ws, "Runtime.evaluate",
-                    {"expression":script, "returnByValue":True}, timeout=2)
+                params = {"expression": script, "returnByValue": True}
+                if referrer is not None:
+                    # A noopener link can omit openerId. Check the browser's referrer
+                    # in a separate JS world, away from page-defined properties.
+                    if not referrer:
+                        return False
+                    tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
+                    world = await sb._send_cdp(ws, "Page.createIsolatedWorld", {
+                        "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-account-check"}, timeout=2)
+                    params["contextId"] = world["executionContextId"]
+                    params["expression"] = "document.referrer === " + json.dumps(referrer) + " && " + script
+                result = await sb._send_cdp(ws, "Runtime.evaluate", params, timeout=2)
                 return result.get("result", {}).get("value") == expected.casefold()
     except Exception:
         return False
+
+
+def account_child(binding, clicked_tab, page, link):
+    """Filter candidates before verifying the account and any missing opener via referrer."""
+    _, parent, origin, _ = binding
+    parsed = urlsplit(page.get("url") or "")
+    opener = page.get("openerId")
+    return bool(parent and parent == clicked_tab
+                and (opener == parent or (not opener and link and link == page.get("url")))
+                and page.get("id") and page["id"] != parent
+                and (parsed.scheme, parsed.netloc) == origin)
 
 
 async def account_tabs(sb, port, candidates, account, *, mode=None):

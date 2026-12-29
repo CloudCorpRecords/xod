@@ -22,8 +22,8 @@ class Profile:
         with urlopen(f"http://127.0.0.1:{self.port}/json",timeout=2) as res:
             return [t for t in json.load(res) if t["type"]=="page"]
 
-    def call(self, method, **params):
-        tabs = self.tabs()
+    def call(self, method, target=None, **params):
+        tabs = [t for t in self.tabs() if target is None or t["id"]==target]
         assert len(tabs)==1
         with connect(tabs[0]["webSocketDebuggerUrl"],open_timeout=2,close_timeout=.5) as ws:
             ws.send(json.dumps(dict(id=1,method=method,params=params)))
@@ -44,8 +44,8 @@ class Profile:
             time.sleep(.1)
         raise AssertionError("Expected redirected account draft did not load")
 
-    def value(self):
-        return self.call("Runtime.evaluate",expression="document.querySelector('#project')?.value",
+    def value(self,target=None):
+        return self.call("Runtime.evaluate",target=target,expression="document.querySelector('#project')?.value",
                          returnByValue=True)["result"].get("value")
 
 

@@ -38,7 +38,7 @@ for name in ("plain_save", "rejected_save", "silent_save"):
 
 
 def run(case,model):
-    if case in ("accounts", "account_change"):
+    if case in ("accounts", "account_change", "account_popup", "account_popup_wrong", "account_popup_change"):
         from account_pages import run_accounts
         return run_accounts(p, case, model)
     goal,html,want=tasks[case]

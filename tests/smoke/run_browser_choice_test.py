@@ -172,6 +172,13 @@ async def checks():
     assert len(bc.popup_matches([dict(good, openerId="src"), dict(twin, openerId="src")],
                                 ["src"], "src", "")) == 2
     child = dict(page("https://forms.example.org/review","child"), openerId="src")
+    binding = (9222, "src", ("https", "forms.example.org"), "riley@example.test")
+    assert bc.account_child(binding, "src", child, link)
+    assert bc.account_child(binding, "src", good, link)
+    assert not bc.account_child(binding, "src", good, link+"-other")
+    assert not bc.account_child(binding, "src", dict(child,openerId="other"), link)
+    assert not bc.account_child(binding, "src", dict(child,url="https://elsewhere.example.org/review"), link)
+    assert not bc.account_child(binding, "src", dict(child,url="http://forms.example.org/review"), link)
     assert bc.clicked_tab([good, child], ["src"], "src", link) == child
     assert not bc.clicked_tab([dict(good, openerId="src"), child], ["src"], "src", link)
     assert not bc.clicked_tab([good], [], "src", link)
@@ -443,6 +450,23 @@ async def live():
                     return {t["id"] for t in snapshot["tabs"] if t["type"] == "page"}
                 assert page_ids(after) == page_ids(before)
                 assert sum(t["url"].startswith(url) for t in after["tabs"]) == 2
+                parent = found["tab_id"]
+                await label('<a id="edit" href="/editor" target="_blank" rel="noreferrer">Edit</a>')
+                token = bc.background.set("Open the editor")
+                try:
+                    assert (await sb.click("#edit"))["success"]
+                    candidates = await sb._popup_candidates(page_ids(after), parent, url+"/editor")
+                    assert candidates and len(candidates)==1
+                    child = candidates[0]
+                    assert (await sb.manage_tabs("switch", target_id=child["id"]))["success"]
+                    await sb._wait_for_page_ready()
+                    await label("<header>Signed in as riley@example.test</header>")
+                    assert await bc.account_matches(sb,port,child,email)
+                    assert not await bc.account_matches(sb,port,child,email,referrer=url+"/a")
+                    assert not await bc.account_matches(sb,port,child,email,referrer="")
+                    print("PASS matching account cannot substitute for a missing referrer")
+                finally:
+                    bc.background.reset(token)
                 print("PASS duplicate, conflicting, hidden and body labels, accessible marker, no new tabs")
                 return
             if "--loading-only" in sys.argv:
