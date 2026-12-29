@@ -1264,6 +1264,15 @@ async def account_read_recovery():
             assert sb._send_cdp.await_count == len(replies)
             assert connect.call_count == (1 if len(replies) == 3 else 2)
     print("PASS transient account reads retry once, conflicts and replaced documents stop")
+    sb = MagicMock()
+    sb._send_cdp = AsyncMock(side_effect=[frame, world, TimeoutError(), frame, world, empty])
+    with patch("websockets.connect"):
+        assert await bc.visible_account(sb, 1234, page("https://test.invalid"),
+                                        referrer="https://start.invalid/") == ""
+    reads = [call for call in sb._send_cdp.await_args_list if call.args[1] == "Runtime.evaluate"]
+    assert len(reads) == 2 and reads[1].kwargs["timeout"] > reads[0].kwargs["timeout"]
+    assert all(call.args[2]["expression"].count("document.referrer ===") == 1 for call in reads)
+    print("PASS retry gets more time while keeping exactly one referrer check")
 
 
 async def main():

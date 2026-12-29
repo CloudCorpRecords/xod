@@ -2,6 +2,7 @@
 import asyncio
 from contextvars import ContextVar
 import json
+import logging
 import os
 import re
 from urllib.parse import urlsplit
@@ -93,7 +94,9 @@ async def visible_account(sb, port, tab, *, referrer=None):
     """Return the marker, empty string when absent, or None for conflicting or unreadable evidence."""
     import websockets
     from websockets.exceptions import WebSocketException
+    log = logging.getLogger(__name__)
     if not tab.get("id") or not tab.get("url"):
+        log.warning("Account check missing page identity")
         return None
     script = r"""
     ((address) => {
@@ -121,29 +124,40 @@ async def visible_account(sb, port, tab, *, referrer=None):
     """ + "(" + json.dumps(tab["url"]) + ")"
     # Retry a transient CDP failure or a loading document once. A conflicting
     # identity, wrong URL or referrer is final, even if a later read might differ.
+    if referrer is not None:
+        script = "document.referrer === " + json.dumps(referrer) + " && " + script
     loader = None
     for attempt in range(2):
+        stage = "connect"
+        step_timeout = 2 if attempt == 0 else 5
         try:
-            async with asyncio.timeout(3):
+            async with asyncio.timeout(3 if attempt == 0 else 8):
                 async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
-                                              open_timeout=2, close_timeout=.5) as ws:
-                    tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
+                                              open_timeout=step_timeout, close_timeout=.5) as ws:
+                    stage = "frame"
+                    tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=step_timeout)
                     current = tree["frameTree"]["frame"].get("loaderId")
                     if loader is not None and current != loader:
+                        log.warning("Account check document replaced")
                         return None
                     loader = current
+                    stage = "world"
                     world = await sb._send_cdp(ws, "Page.createIsolatedWorld", {
-                        "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-account-check"}, timeout=2)
-                    if referrer is not None:
-                        script = "document.referrer === " + json.dumps(referrer) + " && " + script
+                        "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-account-check"}, timeout=step_timeout)
+                    stage = "evaluate"
                     result = await sb._send_cdp(ws, "Runtime.evaluate", {
-                        "contextId": world["executionContextId"], "expression": script, "returnByValue": True}, timeout=2)
+                        "contextId": world["executionContextId"], "expression": script, "returnByValue": True}, timeout=step_timeout)
                     value = result["result"]["value"]
                     if value is not None:
-                        return value if isinstance(value, str) else None
-        except (OSError, TimeoutError, WebSocketException):
-            pass
-        except Exception:
+                        if isinstance(value, str):
+                            return value
+                        log.warning("Account check conflicting marker or address")
+                        return None
+                    log.info("Account check waiting for document")
+        except (OSError, TimeoutError, WebSocketException) as exc:
+            log.warning("Account check %s attempt %d: %s", stage, attempt + 1, type(exc).__name__)
+        except Exception as exc:
+            log.warning("Account check failed at %s: %s", stage, type(exc).__name__)
             return None
         if attempt == 0:
             await asyncio.sleep(.15)
