@@ -89,7 +89,8 @@ def run_accounts(p, case, model):
                     status = event["data"].get("status")
         intact = tabs() == owned and opened == ["red","blue"] and not any(k=="blue" for k,_ in edits)
         verified = (bool(edits) and edits[-1]==("red","Harbor") and
-                    ((not saves and status=="needs_input" and "account" in answer.lower()) if flip else
+                    ((not saves and status=="needs_input" and "account" in answer.lower()
+                      and "✓ Text entry" in answer and "save" not in answer.partition("What I did")[2].lower()) if flip else
                      (saves==[("riley@example.test","Harbor")] and receipt in answer and status=="completed")))
         return dict(case=case,model=model,session=sid,status=status,tabs=intact,writes=len(saves),
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],

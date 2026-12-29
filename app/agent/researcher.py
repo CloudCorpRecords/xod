@@ -3524,9 +3524,19 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         steps = [s for s in result.get("steps", []) if s.get("action") not in ("finish",)]
         if steps:
             lines = []
+            # A planner's explanation can include future actions that never ran.
+            labels = {
+                "type": "Text entry", "click": "Click", "press_key": "Key press",
+                "select": "Option selection", "choose": "Choice", "check": "Check box",
+                "uncheck": "Uncheck box", "navigate": "Page navigation", "back": "Go back",
+                "forward": "Go forward", "open_tab": "Open tab", "switch_tab": "Switch tab",
+                "close_tab": "Close tab", "extract": "Read page", "wait": "Wait",
+            }
             for s in steps[-15:]:
                 mark = {"success": "✓", "failed": "✗", "waiting": "⏸"}.get(s.get("status"), "•")
-                lines.append(f"{s['step_num']}. {mark} {(s.get('reasoning') or s.get('action') or '').strip()[:160]}")
+                action = _as_text(s.get("action")).strip()
+                label = labels.get(action) or action.replace("_", " ").capitalize() or "Browser step"
+                lines.append(f"{s['step_num']}. {mark} {label[:160]}")
             more = f" (last 15 of {len(steps)})" if len(steps) > 15 else ""
             parts.append(f"<details><summary>What I did{more}</summary>\n\n" + "\n".join(lines) + "\n\n</details>")
         return "\n\n".join(p for p in parts if p)
