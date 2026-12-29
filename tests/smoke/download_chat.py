@@ -37,8 +37,10 @@ async def exercise(app):
     if attached:
         sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"brain"))
         from visible_profiles import profile
-        from app.services import browser_download, browser_choice
+        from app.services import browser_choice
         cases = ("parallel", "collision", "ambiguous", "missing")
+    if "--long-download" in sys.argv:
+        cases = ("slow", "stalled")
     if "--download-case" in sys.argv:
         case = sys.argv[sys.argv.index("--download-case")+1]
         assert case in cases
@@ -48,6 +50,9 @@ async def exercise(app):
         requests = []
         visits = []
         competing = threading.Event()
+        stop = threading.Event()
+        started = []
+        payload = (DATA + b"West,234\r\n" * 1_600_000) if case in ("slow", "stalled") else DATA
 
         class Reports(BaseHTTPRequestHandler):
             def do_GET(self):
@@ -62,6 +67,7 @@ async def exercise(app):
                     <p>Ready</p>""")
                 elif self.path == "/export":
                     requests.append(self.path)
+                    started.append(time.monotonic())
                     if attached and case in ("parallel", "ambiguous", "missing"):
                         name = NAME if case == "ambiguous" else "unrelated.csv"
                         chrome.call("Runtime.evaluate", target=other, userGesture=True,
@@ -73,9 +79,15 @@ async def exercise(app):
                         name = "sales-error.txt" if case == "wrong" else NAME
                         self.send_header("Content-Disposition", f'attachment; filename="{name}"')
                         self.send_header("Content-Type", "text/csv")
-                        self.send_header("Content-Length", str(len(DATA)))
+                        self.send_header("Content-Length", str(len(payload)))
                     self.end_headers()
-                    if case != "missing":
+                    if case in ("slow", "stalled"):
+                        for offset in range(0, len(payload), 400000):
+                            if offset and stop.wait(90 if case == "stalled" else .9):
+                                return
+                            self.wfile.write(payload[offset:offset+400000])
+                            self.wfile.flush()
+                    elif case != "missing":
                         self.wfile.write(DATA[:5])
                         time.sleep(.7)
                         self.wfile.write(DATA[5:])
@@ -89,7 +101,7 @@ async def exercise(app):
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
             browser = bs.BrowserSandboxService(port=port, data_dir=tmp+"/chrome", session_id="downloads")
-            dest = Path(tmp)/"reports"
+            dest = Path(tmp)/"Custom reports"
             dest.mkdir()
             if attached:
                 with socket.socket() as sock:
@@ -98,7 +110,6 @@ async def exercise(app):
                 chrome = stack.enter_context(profile(r"C:\Program Files\Google\Chrome\Application\chrome.exe",
                                                      chrome_port, downloads=dest))
                 stack.enter_context(patch.object(browser_choice, "ports", return_value=[]))
-                stack.enter_context(patch.object(browser_download, "downloads_folder", return_value=dest, create=True))
                 # No profile discovery outside this test, even on a failed match.
                 report = chrome.tabs()[0]["id"]
                 url = f"http://127.0.0.1:{httpd.server_port}/reports"
@@ -114,11 +125,11 @@ async def exercise(app):
                 if attached:
                     prompt = (f"Use my open Chrome tab at {url} and download the quarterly sales CSV. "
                               "Tell me where you saved it and its size in bytes.")
-                diagnostic = asyncio.get_running_loop().call_later(18, pending_calls)
+                diagnostic = asyncio.get_running_loop().call_later(70 if case in ("slow", "stalled") else 18, pending_calls)
                 with patch.object(bs, "browser_sandbox_service", browser):
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
                         res = await asyncio.wait_for(client.post("/api/chat", json={"messages":[{"role":"user","content":prompt}],
-                            "active_workspace_path":str(dest), "fireworks_model":model}), 130)
+                            "active_workspace_path":tmp if attached else str(dest), "fireworks_model":model}), 130)
                 events = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
                 sid = next(e["session_id"] for e in events if e["type"]=="session_info")
                 reply = storage.get_session_messages(sid)[-1]["content"]
@@ -131,6 +142,8 @@ async def exercise(app):
                 finally:
                     resources.release(probe["claim_id"])
                 assert len(requests) == 1
+                elapsed = time.monotonic()-started[0]
+                print("Transfer seconds",round(elapsed,1),flush=True)
                 if attached:
                     print("Attached",browser.browser_mode,browser.active_tab_id==report,len(chrome.tabs()),flush=True)
                     assert browser.active_tab_id == report and browser.browser_mode == "user_chrome"
@@ -144,18 +157,31 @@ async def exercise(app):
                         assert sorted(f.read_bytes() for f in dest.iterdir()) == sorted([DATA,b"x"*len(DATA)])
                         assert rec["status"]=="incomplete" and "couldn't verify" in reply.lower()
                         continue
+                if case == "stalled":
+                    assert rec["status"]=="incomplete" and "couldn't verify" in reply.lower()
+                    assert not (dest/NAME).exists() and 19 <= elapsed < 50
+                    if not attached:
+                        assert not list(dest.iterdir()), "abandoned sandbox download"
+                    continue
+                if case == "slow":
+                    assert elapsed >= 35
+                    progress = [e["content"] for e in events if e.get("type")=="status"
+                                and str(e.get("content", "")).startswith("Downloading ")]
+                    print("Progress",len(progress),progress[:1],progress[-1:],flush=True)
+                    assert len(set(progress)) >= 3
                 if case in ("collision", "wrong", "missing"):
                     assert (dest/NAME).read_bytes() == b"old"
-                assert len(list(dest.iterdir())) == (2 if case == "collision" or attached else 1)
-                if case in ("real", "collision", "parallel"):
+                assert len(list(dest.iterdir())) == (2 if case == "collision" or (attached and case != "slow") else 1)
+                if case in ("real", "collision", "parallel", "slow"):
                     target = dest / ("sales-quarter (1).csv" if case == "collision" else NAME)
-                    assert rec["status"]=="completed" and target.read_bytes()==DATA
-                    assert str(target) in reply and f"{len(DATA)} bytes" in reply
+                    assert rec["status"]=="completed" and target.read_bytes()==payload
+                    assert str(target) in reply and f"{len(payload)} bytes" in reply
                     assert any(step.get("verified") == "download" for step in rec["steps"])
                 else:
                     assert rec["status"] in ("incomplete","needs_input") and (dest/NAME).read_bytes()==b"old"
                     assert "couldn't verify" in reply.lower()
             finally:
+                stop.set()
                 diagnostic.cancel()
                 await asyncio.to_thread(browser.close)
                 httpd.shutdown()

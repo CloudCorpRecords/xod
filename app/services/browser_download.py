@@ -11,8 +11,13 @@ import urllib.parse
 
 import websockets
 
+IDLE_SECONDS = 20
 STOP = ("I couldn't verify a new download from that tab. Check the download before trying again. "
         "I won't click it again automatically.")
+
+
+class FolderUnavailable(Exception):
+    """No click has occurred. The user can select a folder or profile."""
 
 
 def requested(goal):
@@ -38,20 +43,45 @@ def control(element, label, ext):
     return bool(re.search(r"\b(?:download|export)\b", label, re.I) or href.endswith("." + ext))
 
 
-async def receive(ws, frame, href, domain="Browser"):
+async def receive(ws, frame, href, domain="Browser", *, browser, bound, pending=None):
+    """Extend the idle deadline only for new bytes belonging to this download."""
     guid = name = None
-    async for raw in ws:
+    loop = asyncio.get_running_loop()
+    idle = loop.time() + IDLE_SECONDS
+    received = 0
+    while bound():
+        remaining = idle - loop.time()
+        if remaining <= 0:
+            return None
+        try:
+            # recv is cancellation-safe. Poll for steering and tab changes, even on stalls.
+            raw = await asyncio.wait_for(ws.recv(), min(remaining, 1.0))
+        except asyncio.TimeoutError:
+            continue
         event = json.loads(raw)
         data = event.get("params", {})
         if event.get("method") == f"{domain}.downloadWillBegin" and data.get("frameId") == frame:
             if guid or (href and data.get("url") != href):
                 return None
             guid, name = data["guid"], data["suggestedFilename"]
-        if (guid and event.get("method") == f"{domain}.downloadProgress" and data.get("guid") == guid
-                and data.get("state") != "inProgress"):
-            if data["state"] == "completed" and data["receivedBytes"] > 0:
-                return guid, name, data["receivedBytes"]
-            return None
+            if pending is not None and re.fullmatch(r"[a-fA-F0-9-]{36}", guid):
+                pending.append(guid)
+            idle = loop.time() + IDLE_SECONDS
+        if (guid and event.get("method") == f"{domain}.downloadProgress" and data.get("guid") == guid):
+            count = data.get("receivedBytes", 0)
+            if data.get("state") != "inProgress":
+                if data.get("state") == "completed" and count > 0:
+                    return guid, name, count
+                return None
+            if count > received:
+                received = count
+                idle = loop.time() + IDLE_SECONDS
+                mission = browser.latest_mission
+                if mission and mission.get("status") == "running":
+                    total = data.get("totalBytes", 0)
+                    suffix = f" of {int(total):,}" if total > 0 else ""
+                    mission["now"] = f"Downloading {int(count):,}{suffix} bytes"
+    return None
 
 
 @contextmanager
@@ -78,6 +108,33 @@ def downloads_folder():
     return Path.home() / "Downloads"
 
 
+def profile_downloads(identity):
+    """Consult only a single unambiguous regular profile's local download preference."""
+    base = identity.get("user_data_dir")
+    if not base or identity.get("profile_mode") != "regular":
+        return downloads_folder()
+    root = Path(base)
+    if not root.is_absolute() or str(root).startswith("\\\\"):
+        return None
+    candidates = [p / "Preferences" for p in root.iterdir()
+                  if re.fullmatch(r"Default|Profile \d+", p.name) and not p.is_symlink()
+                  and (p / "Preferences").is_file()]
+    if not candidates:
+        return downloads_folder()
+    if len(candidates) != 1:
+        return None
+    prefs = candidates[0]
+    if prefs.is_symlink() or prefs.stat().st_size > 16 * 1024 * 1024:
+        return None
+    download = json.loads(prefs.read_text(encoding="utf-8")).get("download", {})
+    if download.get("prompt_for_download"):
+        return None
+    folder = Path(download.get("default_directory") or downloads_folder())
+    if folder.is_absolute() and not str(folder).startswith("\\\\"):
+        return folder
+    return None
+
+
 def new_file(root, before, name, size):
     """Only one newly created file can corroborate a page-scoped event."""
     path = Path(name)
@@ -93,9 +150,12 @@ def new_file(root, before, name, size):
 async def attached_click(browser, index, ext, href, page, frame):
     # Listen only. Changing Browser.setDownloadBehavior would redirect unrelated tabs.
     port, identity = browser.active_port(), browser.attached_identity
-    root = downloads_folder()
-    if not root.is_dir() or not identity or identity.get("kind") != "user_chrome":
+    if not identity or identity.get("kind") != "user_chrome":
         return None
+    root = await asyncio.to_thread(profile_downloads, identity)
+    if not root or not root.is_dir():
+        raise FolderUnavailable("I couldn't confirm one local Chrome download folder. "
+                                "Check which profile is connected and its download settings. I didn't click Download.")
 
     def bound():
         return (browser.browser_mode == "user_chrome" and browser.active_port() == port
@@ -107,7 +167,7 @@ async def attached_click(browser, index, ext, href, page, frame):
     if not bound():
         return None
     await browser.interact_by_index(index=index, action="click")
-    receipt = await asyncio.wait_for(receive(page, frame, href, "Page"), 30)
+    receipt = await receive(page, frame, href, "Page", browser=browser, bound=bound)
     if not receipt or not bound():
         return None
     _, name, size = receipt
@@ -153,20 +213,31 @@ async def click(browser, index, element, ext, workspace):
             async with websockets.connect(version["webSocketDebuggerUrl"], open_timeout=3, close_timeout=.3) as ws:
                 await browser._send_cdp(ws, "Browser.setDownloadBehavior", {
                     "behavior": "allowAndName", "downloadPath": str(staging), "eventsEnabled": True})
+                pending = []
+                receipt = None
                 try:
                     if not bound():
                         return None
                     await browser.interact_by_index(index=index, action="click")
-                    receipt = await asyncio.wait_for(receive(ws, frame, href), 15)
+                    receipt = await receive(ws, frame, href, browser=browser, bound=bound, pending=pending)
                 finally:
-                    await browser._send_cdp(ws, "Browser.setDownloadBehavior", {"behavior":"default", "eventsEnabled":False})
+                    # Cancel only our own unfinished sandbox transfer. Attached
+                    # personal downloads are never cancelled or redirected.
+                    try:
+                        if pending:
+                            source = staging / pending[0]
+                            owned.extend((source, source.with_suffix(".crdownload")))
+                            if not receipt:
+                                await browser._send_cdp(ws, "Browser.cancelDownload", {"guid":pending[0]}, timeout=3)
+                    finally:
+                        await browser._send_cdp(ws, "Browser.setDownloadBehavior",
+                                                {"behavior":"default", "eventsEnabled":False}, timeout=3)
             if not receipt or not bound():
                 return None
             guid, name, size = receipt
             if not re.fullmatch(r"[a-fA-F0-9-]{36}", guid):
                 return None
             source = staging / guid
-            owned.append(source)
             if (not re.fullmatch(r"[\w][\w .()-]{0,175}\." + ext, name, re.I)
                     or re.match(r"(?:CON|PRN|AUX|NUL|COM\d|LPT\d)\.", name, re.I)):
                 return None
@@ -182,6 +253,8 @@ async def click(browser, index, element, ext, workspace):
                 if source.samefile(target) and target.stat().st_size == size:
                     return f"Downloaded {target} ({int(size)} bytes)."
                 return None
+    except FolderUnavailable:
+        raise
     except Exception as exc:
         logging.getLogger(__name__).warning("Download verification failed (%s)", type(exc).__name__)
     return None

@@ -1,0 +1,68 @@
+"""Deterministic event-stream checks. No access to actual Chrome profiles."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
+from app.services import browser_download as dl
+
+
+def folders():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        dest = root / "My reports"
+        dest.mkdir()
+        prefs = root / "Default" / "Preferences"
+        prefs.parent.mkdir()
+        profile = {"user_data_dir":tmp, "profile_mode":"regular"}
+        prefs.write_text(json.dumps({"download":{"default_directory":str(dest)}}))
+        assert dl.profile_downloads(profile) == dest
+        prefs.write_text(json.dumps({"download":{"prompt_for_download":True}}))
+        assert dl.profile_downloads(profile) is None
+        prefs.write_text(json.dumps({"download":{"default_directory":"relative"}}))
+        assert dl.profile_downloads(profile) is None
+        prefs.write_text("{}")
+        assert dl.profile_downloads(profile) == dl.downloads_folder()
+        other = root / "Profile 2" / "Preferences"
+        other.parent.mkdir()
+        other.write_text("{}")
+        assert dl.profile_downloads(profile) is None
+    print("PASS custom, interactive, relative, default and ambiguous folders")
+
+
+async def transfers():
+    browser = SimpleNamespace(latest_mission={"status":"running"})
+    begin = ("downloadWillBegin", dict(frameId="tab",guid="mine",suggestedFilename="report.csv"))
+    def progress(n, key="mine", state="inProgress"):
+        return ("downloadProgress", dict(guid=key,state=state,receivedBytes=n,totalBytes=100))
+    async def run(events):
+        clock = SimpleNamespace(now=0)
+        clock.time = lambda: clock.now
+        stream = iter(events)
+        async def recv():
+            method, data = next(stream)
+            clock.now += 6
+            return json.dumps({"method":"Page."+method, "params":data})
+        fake = SimpleNamespace(get_running_loop=lambda:clock, wait_for=asyncio.wait_for, TimeoutError=asyncio.TimeoutError)
+        with patch.object(dl, "asyncio", fake):
+            return await dl.receive(SimpleNamespace(recv=recv), "tab", "", "Page",
+                                    browser=browser, bound=lambda:True)
+
+    done = progress(100, state="completed")
+    assert await run([begin, *(progress(i) for i in range(10,100,10)), done]) == ("mine", "report.csv", 100)
+    assert browser.latest_mission["now"] == "Downloading 90 of 100 bytes"
+    assert await run([begin, progress(1), *[progress(1)]*5, done]) is None
+    assert await run([begin, *(progress(i,"other") for i in range(10)), done]) is None
+    assert await run([begin, progress(20,state="canceled")]) is None
+    assert await run([begin, begin, done]) is None
+    print("PASS advancing bytes, unchanged counters, unrelated traffic, cancellation and ambiguity")
+
+
+if __name__ == "__main__":
+    folders()
+    asyncio.run(transfers())

@@ -7506,7 +7506,15 @@ class BrowserSandboxService:
                       and browser_download.control(element, label, download_ext)):
                     if download_receipt:
                         return await finish("needs_input", f"{download_receipt} I stopped before repeating the download.")
-                    download_receipt = await browser_download.click(self, index, element, download_ext, download_workspace)
+                    remaining = min(900, wall_sec - (time.time() - start_time)) if wall_sec else 900
+                    try:
+                        download_receipt = await asyncio.wait_for(
+                            browser_download.click(self, index, element, download_ext, download_workspace), remaining)
+                    except browser_download.FolderUnavailable as exc:
+                        record(action, False, str(exc), index)
+                        return await finish("incomplete", str(exc))
+                    except asyncio.TimeoutError:
+                        download_receipt = None
                     record(action, bool(download_receipt), download_receipt or browser_download.STOP, index)
                     if not download_receipt:
                         return await finish("incomplete", browser_download.STOP)
