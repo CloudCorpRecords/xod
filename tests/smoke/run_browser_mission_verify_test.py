@@ -307,7 +307,24 @@ async def scenario_e():
           any("re-pinned" in h for h in rec.get("log", [])), str(rec.get("log", []))[-200:])
 
 
+async def scenario_public_form():
+    from app.services.browser_sandbox import _public_form_excerpt
+    from unittest.mock import AsyncMock
+    text="Role description\nApply for this job\nFirst Name*\nEmail*\n"
+    goal="What does the application form ask for? Only read it."
+    check("Public form instructions visible", "Email" in _public_form_excerpt(goal,"Listing",text))
+    check("Verification wall stays blocked",not _public_form_excerpt(goal,"Verify you are human",text))
+    check("Submission intent stays blocked",not _public_form_excerpt("Just check and submit my application form","Listing",text))
+    for step in (plan("click",index=4),plan("finish",answer="I couldn't access the page.")):
+        sb, log = make_service([step],FakePage())
+        sb.detect_captcha=AsyncMock(return_value={"has_captcha":True,"type":"verification"})
+        sb._page_text_snapshot=AsyncMock(return_value=text)
+        result=await sb.run_browser_mission(goal,start_url="http://t.local/form")
+        check("No interaction or false success at a protected form",result["status"]=="incomplete" and not log["interacts"],str(result["status"]))
+
+
 async def main():
+    await scenario_public_form()
     await scenario_a()
     await scenario_b()
     await scenario_c()

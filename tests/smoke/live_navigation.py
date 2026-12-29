@@ -56,13 +56,23 @@ async def exercise(provider):
             (board, "That Berlin data pipelines job looks interesting. Which coding assistants do they mention and how much experience do they want? Just read the listing.",
              "/jobs/8239/", ("claude code","codex","cursor")),
         ]
+    if "--employer" in sys.argv:
+        board="https://job-boards.greenhouse.io/anthropic"
+        destinations={board:"job-boards.greenhouse.io"}
+        cases=[(board, "Find the AI Safety and Security fellowship and check its application form. What contact details are required and what else do I need to complete to be considered? Only read the listing, don't enter anything or submit.",
+                "/anthropic/jobs/5183044008", ("first name","last name","email","constellation"))]
     if "--case" in sys.argv:
         index = int(sys.argv[sys.argv.index("--case") + 1])
         assert 1 <= index <= len(cases)
         cases = [cases[index - 1]]
     deadline = 720 if "--extended-local" in sys.argv and provider == "underkeel" else 190
     def matches(text):
-        text = text.casefold()
+        text = text.casefold().replace("’","'")
+        if "--employer" in sys.argv:
+            if re.search(r"(?:can't|cannot|couldn't|could not|unable to|didn't|not able to) (?:browse|access|open|locate|find|read|verify)",text):
+                return False
+            if not re.search(r"\b(?:must|required?|requires?|necessary|need|unless|complete|mandatory)\b",text):
+                return False
         if "--job-board" in sys.argv:
             text = re.sub(r"\b(six|6)[ -]months?\b", "6 month", text.replace("12,000","12000"))
             if target=="/jobs/8239/" and not re.search(r"\b(?:3|three)\s*\+?\s*(?:years?|yrs?)\b",text):
@@ -91,6 +101,9 @@ async def exercise(provider):
                 for item in [action, *(action.get("then") or [])]:
                     verb = item.get("action")
                     print("proposed", verb, list(item.keys()), flush=True)
+                    if "--employer" in sys.argv and verb=="click":
+                        el=next((e for e in browser.indexed_elements if e.get("index")==item.get("index")), {})
+                        assert el.get("tag")=="a" and "/anthropic/jobs/" in str(el.get("href")), "Only job links allowed"
                     if verb in ("navigate", "open_tab"):
                         address = urlsplit(item.get("url") or item.get("target") or "")
                         assert address.scheme == "https" and address.netloc in {destination, urlsplit(start).hostname}

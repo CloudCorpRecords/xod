@@ -146,7 +146,7 @@ async def run():
                 await compare(sys.argv[sys.argv.index("--sample-shortlist")+1],
                               provider="fireworks" if CLOUD else "underkeel", sample=True)
             elif "--live-signin" in sys.argv:
-                assert LOCAL
+                assert LOCAL or CLOUD
                 from live_signin import exercise as signin
                 await signin(main.app)
             elif "--live-navigation" in sys.argv:
