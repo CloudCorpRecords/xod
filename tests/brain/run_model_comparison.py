@@ -7,6 +7,8 @@ import run_live_practice as p
 
 models = ["glm-5p3-flash","minimax-m3p1-flash"]
 tasks = {
+    "script_popup": ("Open the tracking form and look up PINE-47. What’s the tracking receipt?",
+        '<label>Order <input id=q></label><button onclick="save(q.value)">Look up</button>',"PINE-47"),
     "lookup": ("Look up PINE-47 and tell me its tracking receipt.",
         '<label>Order <input id=q></label><button onclick="save(q.value)">Look up</button>',"PINE-47"),
     "draft": ("Save a draft application for the North office with project Harbor. Give me the receipt. Don't submit it.",
@@ -48,7 +50,16 @@ def run(case,model):
     plain=case in ("plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
-            if case=="practice" or self.path!=p.path:
+            if case=="script_popup" and self.path==p.path:
+                return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
+                    <script>track.onclick=e=>{{
+                        e.preventDefault();
+                        const popup=window.open('about:blank','_blank');
+                        setTimeout(()=>popup.location='{p.path}/review',1800)
+                    }}</script>""","text/html")
+            if case=="script_popup" and self.path==p.path+"/review":
+                audit.append("opened")
+            elif case=="practice" or self.path!=p.path:
                 return super().do_GET()
             self.reply('<title>'+title+'</title>'+html.replace('CODE',code)+'''
                 <p id=statusLine></p><script>async function save(v){
@@ -66,7 +77,8 @@ def run(case,model):
                 return self.reply("ok")
             if case=="practice":
                 return super().do_POST()
-            if self.headers.get("Origin")!=p.origin or self.path!=p.path or not want:
+            destination = p.path+"/review" if case=="script_popup" else p.path
+            if self.headers.get("Origin")!=p.origin or self.path!=destination or not want:
                 return self.send_error(403)
             writes.append(self.rfile.read(min(512,int(self.headers["Content-Length"]))).decode())
             if writes[-1]!=want:
@@ -143,6 +155,10 @@ def run(case,model):
             verified=rendered.is_set() and writes==[want] and (
                 "saved" in output.lower() if case=="plain_save" else
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
+        if case=="script_popup":
+            extra = {k:v for k,v in tabs().items() if k not in owned}
+            verified = verified and writes==[want] and audit==["opened"] and list(extra.values())==[p.origin+p.path+"/review"]
+            owned.update(extra)
         intact=tabs()==owned
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
@@ -151,7 +167,7 @@ def run(case,model):
     finally:
         try:
             for tab,url in tabs().items():
-                if owned.get(tab)==url:
+                if owned.get(tab)==url or (case=="script_popup" and url==p.origin+p.path+"/review"):
                     p.call("browser/tabs",dict(action="close",target_id=tab))
         finally:
             server.shutdown()

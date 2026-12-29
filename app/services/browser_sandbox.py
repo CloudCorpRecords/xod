@@ -1002,8 +1002,9 @@ _INPUT_BINDING = r"""
 let check, expectedValue;
 function bindTarget(el, frames = []) {
     const link = el.closest('a[href]');
+    const trigger = link || el.closest('button[type=button]');
     const identity = () => [el.id, el.name, el.type, el.href, el.form?.action,
-        el.closest('a[href]'), link?.href, link?.target, link?.download,
+        el.closest('a[href]'), link?.href, link?.target, link?.download, trigger?.onclick,
         el.getAttribute('aria-label'), el.isContentEditable ? null : el.textContent];
     const prior = identity();
     const url = location.href;
@@ -1034,6 +1035,14 @@ function bindTarget(el, frames = []) {
         if (mode === 'click') {
             if (!actual || !(actual === el || el.contains(actual) ||
                 Array.from(el.labels || []).some(label => label.contains(actual)))) return false;
+            // A modifier can change a site's own shortcuts. Only use it for
+            // explicit popup handlers that don't branch on keyboard modifiers.
+            if (trigger && trigger.contains(actual) && typeof trigger.onclick === 'function'
+                && (!link || (!link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)))) {
+                const handler = Function.prototype.toString.call(trigger.onclick);
+                if (/\bwindow\s*\.\s*open\s*\(/.test(handler) && !/ctrlKey|metaKey|getModifierState/.test(handler))
+                    return 'new-tab-link';
+            }
             if (link && actual.closest('a[href]') === link && link.target?.toLowerCase() === '_blank'
                 && !link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)
                 && !actual.closest('button,input,textarea,select,[contenteditable=true]'))
@@ -5015,6 +5024,36 @@ class BrowserSandboxService:
             pass
         return None
 
+    async def _popup_candidates(self, before, origin, link):
+        """Use Chrome target metadata when /json omits the opener. Never activate a candidate."""
+        from app.services.browser_choice import popup_matches
+        listed = await self.manage_tabs("list")
+        if not listed.get("success"):
+            return None
+        if not any(t["type"] == "page" and t["id"] not in before for t in listed["tabs"]):
+            return []
+        port = self.active_port()
+        try:
+            async with asyncio.timeout(5):
+                version = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json/version", 2))
+                async with websockets.connect(version["webSocketDebuggerUrl"], open_timeout=2, close_timeout=.3) as ws:
+                    pending = None
+                    while True:
+                        response = await self._send_cdp(ws, "Target.getTargets", timeout=2)
+                        pages = [dict(t, id=t["targetId"]) for t in response["targetInfos"]
+                                 if t["type"] == "page" and t["targetId"] not in self.reader_tabs]
+                        if self.active_port() != port or not any(t["id"] == origin for t in pages):
+                            return None
+                        matches = popup_matches(pages, before, origin, link)
+                        if pending and not any(t["id"] == pending for t in matches):
+                            return None
+                        if len(matches) != 1 or matches[0].get("url") not in ("", "about:blank", None):
+                            return matches
+                        pending = matches[0]["id"]
+                        await asyncio.sleep(.12)
+        except (RuntimeError, OSError, ValueError, KeyError, websockets.exceptions.WebSocketException):
+            return None
+
     async def manage_tabs(
         self,
         action: str = "list",
@@ -7286,11 +7325,9 @@ class BrowserSandboxService:
 
             # Other people and workers can open tabs during this click.
             if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:
-                from app.services.browser_choice import popup_matches
                 href = (element or {}).get("href")
                 link = urllib.parse.urljoin(url_before, href) if href else ""
-                listed = await self.manage_tabs("list")
-                matches = popup_matches(listed.get("tabs", []), tabs_before, origin_tab, link)
+                matches = await self._popup_candidates(tabs_before, origin_tab, link)
                 ambiguous = "I found multiple matching tabs. I stopped without repeating the click or entering anything in those tabs."
                 changed_tab = "The linked tab changed or disappeared. I stopped before repeating the click."
                 def pause_tabs(candidates):
@@ -7307,6 +7344,9 @@ class BrowserSandboxService:
                         return ambiguous + " Close the extra tab, keep the message open and say “Continue with the remaining tab”. Include “and save as” and the original filename to export."
                     return ambiguous
 
+                if matches is None:
+                    record(action, False, changed_tab, index)
+                    return await finish("needs_input", changed_tab)
                 if len(matches) > 1:
                     ambiguous = pause_tabs(matches)
                     record(action, False, ambiguous, index)
@@ -7326,8 +7366,7 @@ class BrowserSandboxService:
                     await self._wait_for_page_ready()
                     # A second popup or a target replacement can arrive while
                     # the first tab is loading. Check live browser metadata again.
-                    after = await self.manage_tabs("list")
-                    current = popup_matches(after.get("tabs", []), tabs_before, origin_tab, link)
+                    current = await self._popup_candidates(tabs_before, origin_tab, link) or []
                     if (len(current) != 1 or current[0]["id"] != popup["id"]
                             or self.active_tab_id != popup["id"]
                             or (mission_claimed and self.claimed_tab_id != popup["id"])

@@ -166,11 +166,16 @@ def popup_matches(pages, before, origin, link):
         return []
     candidates = [t for t in pages if t.get("type") == "page" and t.get("id")
                   and t["id"] not in before and t.get("openerId") in (None, "", origin)]
+    # A site can intercept an anchor and redirect its popup. A coincidental
+    # URL match in a different window must not displace the actual child.
+    children = [t for t in candidates if t.get("openerId") == origin]
+    if children:
+        return children
     if link and not link.endswith("..."):
         exact = [t for t in candidates if score((link, False), t.get("url")) == 2]
         if exact:
             return exact
-    return [t for t in candidates if t.get("openerId") == origin]
+    return []
 
 
 def clicked_tab(pages, before, origin, link):

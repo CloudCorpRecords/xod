@@ -166,6 +166,9 @@ async def checks():
     assert not bc.popup_matches([other], ["src"], "src", link)
     assert len(bc.popup_matches([dict(good, openerId="src"), dict(twin, openerId="src")],
                                 ["src"], "src", "")) == 2
+    child = dict(page("https://forms.example.org/review","child"), openerId="src")
+    assert bc.clicked_tab([good, child], ["src"], "src", link) == child
+    assert not bc.clicked_tab([dict(good, openerId="src"), child], ["src"], "src", link)
     assert not bc.clicked_tab([good], [], "src", link)
     assert not bc.clicked_tab([dict(good, openerId="unrelated")], ["src"], "src", link)
     assert not bc.mailbox_target("Find the Gmail API documentation")
@@ -284,6 +287,52 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--script-popup" in sys.argv:
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                source = await sb.find_or_open_site_tab(url + "/work", False)
+                await js("""document.body.innerHTML='<a href="/start" id="review">Review</a>';
+                    window.clicks=0;
+                    review.onclick=e=>{
+                        e.preventDefault();++clicks;
+                        const w=window.open('about:blank','_blank');
+                        setTimeout(()=>w.location='/review',1400);
+                    };true""")
+                front = await sb.find_or_open_site_tab(url + "/typing",False)
+                await js("""item.focus();item.value='draft';window.losses=0;
+                    document.addEventListener('visibilitychange',()=>losses++);true""")
+                token = bc.background.set("Review in background")
+                try:
+                    origin = source["tab_id"]
+                    assert (await sb.claim_tab(origin))["success"]
+                    before = [t["id"] for t in (await sb.manage_tabs("list"))["tabs"]]
+                    assert (await sb.click("#review"))["success"]
+                    assert await js("clicks") == 1
+                    sb.release_tab_claim()
+                    unrelated = await sb.manage_tabs("new",url=url+"/start")
+                    assert unrelated["success"], unrelated
+                    matches = await sb._popup_candidates(before, origin, url+"/start")
+                    assert matches and len(matches)==1 and matches[0]["url"]==url+"/review", matches
+                    popup = matches[0]["id"]
+                    assert matches[0].get("openerId") == origin
+                    assert (await sb.claim_tab(popup))["success"]
+                    await sb._wait_for_page_ready()
+                    current = await sb._popup_candidates(before, origin, url+"/start")
+                    assert current and [t["id"] for t in current] == [popup]
+                    assert (await sb.type_text("#item","reviewed"))["success"]
+                    assert (await sb.click("#go"))["success"]
+                    assert await js("document.querySelector('output').textContent") == "reviewed"
+                    sb.release_tab_claim()
+                    assert (await sb.manage_tabs("switch",target_id=unrelated["tab"]["id"]))["success"]
+                    assert await js("[item.value, document.querySelector('output').textContent]") == ["","Waiting"]
+                    assert (await sb.manage_tabs("switch",target_id=front["tab_id"]))["success"]
+                    actual = await js("[document.visibilityState,document.activeElement.id,item.value,losses]")
+                    assert actual == ["visible","item","draft",0], actual
+                    print("PASS scripted popup with competing new tab")
+                finally:
+                    sb.release_tab_claim()
+                    bc.background.reset(token)
+                return
             if "--popup-only" in sys.argv:
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
