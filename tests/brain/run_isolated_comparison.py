@@ -6,8 +6,11 @@ activate the XOD focus test guest window before each chat. The observer requires
 two seconds of stable foreground focus. Use windows_focus.chat_seconds to exclude
 editor startup and teardown from elapsed times. Requires English Edge and pywin32.
 
-The profile identity is a test double. Routing, inference, CDP and pages are real.
+By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
+with accounts or account_change to use two visible guest processes with native
+identification. Discovery is restricted to the two test ports. No personal tabs are used.
 """
+from contextlib import ExitStack
 import asyncio, io, json, os, socket, subprocess, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -57,6 +60,8 @@ async def run():
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
     chrome=bs.BrowserSandboxService(port=port,data_dir=tmp.name+"/chrome",fresh_profile=True)
+    real = os.environ.get("XOD_TEST_PROFILE_PAIR") == "1"
+    profiles = {}
     visible = os.environ.get("XOD_TEST_WINDOWS_FOCUS") == "1"
     if visible:
         from windows_focus import editor
@@ -84,21 +89,51 @@ async def run():
                 req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
                 return asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
             if visible and endpoint=="chat":
-                with editor(stats,chrome.proc.pid):
+                with editor(stats,profiles["red"].proc.pid if profiles else chrome.proc.pid):
                     resp=request()
             else:
                 resp=request()
             resp.raise_for_status()
             return io.BytesIO(resp.content) if endpoint=="chat" else resp.json()
         try:
-            await chrome.ensure_browser_running()
-            with patch.object(bc,"ports",return_value=[port]),patch.object(sb,"identify_chrome",fixture), \
-                    patch.object(ab.p,"call",call),patch.object(desktop_task,"run",side_effect=AssertionError("desktop access")):
+            with ExitStack() as stack:
+                stack.enter_context(patch.object(ab.p,"call",call))
+                stack.enter_context(patch.object(desktop_task,"run",side_effect=AssertionError("desktop access")))
+                if real:
+                    from visible_profiles import pair
+                    from account_pages import run_accounts
+                    assert set(sys.argv[2:-1]) <= {"accounts","account_change"}
+                    profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port))
+                    os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
+                    allowed = {profile.port for profile in profiles.values()}
+                    discover = bc.ports
+                    def scoped_ports(excluded):
+                        return [p for p in discover(excluded) if p in allowed]
+                    assert set(scoped_ports(sb.sandbox_port)) == allowed
+                    stack.enter_context(patch.object(bc,"ports",scoped_ports))
+                    for key,profile in profiles.items():
+                        info=await sb.identify_chrome(profile.port)
+                        print("Detected",key,info["kind"],"profile",info["signed_in_profile"],
+                              "verified",info.get("account_verified"),flush=True)
+                        assert info["kind"]=="user_chrome" and info["pid"]==profile.proc.pid
+                        assert info["profile_mode"]=="guest" and not info["signed_in_profile"] and not info["account_verified"]
+                else:
+                    await chrome.ensure_browser_running()
+                    stack.enter_context(patch.object(bc,"ports",return_value=[port]))
+                    stack.enter_context(patch.object(sb,"identify_chrome",fixture))
                 for case in sys.argv[2:-1]:
                     for model in ab.models:
                         print(case,model,flush=True)
                         stats={}
-                        if case=="script_popup":
+                        if profiles:
+                            if sb.active_port()==profiles["red"].port:
+                                profiles["red"],profiles["blue"]=profiles["blue"],profiles["red"]
+                            os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
+                            row=await asyncio.to_thread(run_accounts,ab.p,case,model,profiles)
+                            row["correct_profile"]=(sb.active_port()==profiles["red"].port and
+                                sb.attached_identity["pid"]==profiles["red"].proc.pid)
+                            row["passed"]=row["passed"] and row["correct_profile"]
+                        elif case=="script_popup":
                             observed=[]
                             identify_receipt=bs._lookup_receipt
                             def capture(*args):

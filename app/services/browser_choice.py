@@ -307,7 +307,7 @@ def ports(sandbox_port):
     return [p for p in dict.fromkeys(candidates) if p != sandbox_port]
 
 
-async def choose_chrome(sb, target, *, prefer_page=False, account=None):
+async def choose_chrome(sb, target, *, prefer_page=False, account=None, instances=None):
     """Compare all pages (identity previews truncate both URLs and tab lists)."""
     async def inspect(port):
         try:
@@ -327,6 +327,10 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None):
                 rank, hits = best_tabs(target, tabs, sb.reader_tabs, prefer_page=prefer_page)
             if account and not await account_tabs(sb, port, hits, account, mode="user_chrome"):
                 return None
+            if instances is not None:
+                if not info.get("browser_instance"):
+                    return None
+                instances[port] = info["browser_instance"]
             return rank, port
         except Exception:
             return None

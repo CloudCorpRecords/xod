@@ -6,7 +6,7 @@ import time
 from http.server import ThreadingHTTPServer
 
 
-def run_accounts(p, case, model):
+def run_accounts(p, case, model, profiles=None):
     accounts = {"red":"riley@example.test", "blue":"sam@example.test"}
     sessions = {k:secrets.token_hex(12) for k in accounts}
     opened, edits, saves = [], [], []
@@ -63,10 +63,16 @@ def run_accounts(p, case, model):
     threading.Thread(target=server.serve_forever, daemon=True).start()
     owned = {}
     def tabs():
+        if profiles:
+            return {t["id"]:t["url"] for profile in profiles.values() for t in profile.tabs()}
         return {t["id"]:t["url"] for t in p.call("browser/tabs")["tabs"]
                 if (t.get("url") or "").startswith(p.origin+"/")}
     try:
         for key in accounts:
+            if profiles:
+                tab=profiles[key].prepare(p.origin+"/"+key)
+                owned[tab]=f"{p.origin}/{key}/draft"
+                continue
             page = p.call("browser/find-tab", dict(site_or_url=f"{p.origin}/{key}/start",open_if_missing=True))
             assert page["success"] and not page["reused_existing_tab"], page.get("error")
             owned[page["tab_id"]] = f"{p.origin}/{key}/draft"
@@ -88,6 +94,8 @@ def run_accounts(p, case, model):
                 if event["type"] == "tool_result" and event.get("name") == "browser_run_mission":
                     status = event["data"].get("status")
         intact = tabs() == owned and opened == ["red","blue"] and not any(k=="blue" for k,_ in edits)
+        if profiles:
+            intact = intact and profiles["red"].value()=="Harbor" and profiles["blue"].value()=="untouched"
         verified = (bool(edits) and edits[-1]==("red","Harbor") and
                     ((not saves and status=="needs_input" and "account" in answer.lower()
                       and "✓ Text entry" in answer and "save" not in answer.partition("What I did")[2].lower()) if flip else
@@ -96,7 +104,7 @@ def run_accounts(p, case, model):
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],
                     passed=bool(intact and verified and set(usage)=={"accounts/fireworks/models/"+model}))
     finally:
-        for tab in tabs():
+        for tab in (() if profiles else tabs()):
             p.call("browser/tabs",dict(action="close",target_id=tab))
         server.shutdown()
         server.server_close()

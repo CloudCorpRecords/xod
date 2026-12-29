@@ -1,0 +1,146 @@
+"""Disposable visible Chrome profiles for Windows account routing tests."""
+import json
+import os
+import socket
+import subprocess
+import tempfile
+import time
+from contextlib import ExitStack, contextmanager
+from pathlib import Path
+from urllib.request import urlopen
+
+from websockets.sync.client import connect
+
+
+class Profile:
+    def __init__(self, proc, port):
+        self.proc = proc
+        self.port = port
+
+    def tabs(self):
+        assert self.proc.poll() is None
+        with urlopen(f"http://127.0.0.1:{self.port}/json",timeout=2) as res:
+            return [t for t in json.load(res) if t["type"]=="page"]
+
+    def call(self, method, **params):
+        tabs = self.tabs()
+        assert len(tabs)==1
+        with connect(tabs[0]["webSocketDebuggerUrl"],open_timeout=2,close_timeout=.5) as ws:
+            ws.send(json.dumps(dict(id=1,method=method,params=params)))
+            while True:
+                r=json.loads(ws.recv(timeout=4))
+                if r.get("id")==1:
+                    return r["result"]
+
+    def prepare(self, url):
+        original = self.tabs()[0]["id"]
+        result = self.call("Page.navigate",url=url+"/start")
+        assert not result.get("errorText"),result
+        for _ in range(80):
+            tabs = self.tabs()
+            if len(tabs)==1 and tabs[0]["id"]==original and tabs[0]["url"]==url+"/draft":
+                if self.value() is not None:
+                    return original
+            time.sleep(.1)
+        raise AssertionError("Expected redirected account draft did not load")
+
+    def value(self):
+        return self.call("Runtime.evaluate",expression="document.querySelector('#project')?.value",
+                         returnByValue=True)["result"].get("value")
+
+
+@contextmanager
+def profile(exe, port):
+    with tempfile.TemporaryDirectory(prefix="XodBrowserTest-",dir=os.environ["LOCALAPPDATA"],
+                                     ignore_cleanup_errors=True) as root:
+        proc=subprocess.Popen([exe,"--user-data-dir="+root,"--guest","--disable-sync","--no-first-run",
+            "--disable-background-networking","--no-default-browser-check","--disable-background-mode",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
+            "--remote-debugging-address=127.0.0.1",f"--remote-debugging-port={port}",
+            "--window-size=630,470","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        try:
+            import psutil
+            for _ in range(100):
+                assert proc.poll() is None
+                if any(c.status=="LISTEN" and c.laddr.port==port and c.laddr.ip=="127.0.0.1"
+                       for c in psutil.Process(proc.pid).net_connections(kind="tcp")):
+                    browser=Profile(proc,port)
+                    if browser.tabs():
+                        break
+                time.sleep(.1)
+            else:
+                raise RuntimeError("Chrome did not open the dedicated test socket")
+            yield browser
+        finally:
+            if proc.poll() is None:
+                try:
+                    with urlopen(f"http://127.0.0.1:{port}/json/version",timeout=2) as response:
+                        ws_url=json.load(response)["webSocketDebuggerUrl"]
+                    if any(c.status=="LISTEN" and c.laddr.port==port
+                           for c in psutil.Process(proc.pid).net_connections(kind="tcp")):
+                        with connect(ws_url,open_timeout=2,close_timeout=1) as ws:
+                            ws.send(json.dumps(dict(id=1,method="Browser.close")))
+                        proc.wait(timeout=6)
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        proc.wait(timeout=6)
+
+
+@contextmanager
+def pair(exe, excluded):
+    profiles={}
+    with ExitStack() as stack:
+        for port in range(9299,9226,-1):
+            if port==excluded:
+                continue
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("127.0.0.1",port))
+                except OSError:
+                    continue
+            key="blue" if not profiles else "red"
+            profiles[key]=stack.enter_context(profile(exe,port))
+            if len(profiles)==2:
+                break
+        assert len(profiles)==2
+        yield profiles
+
+async def restart_check():
+    """Hold the adopted endpoint constant while replacing the underlying browser."""
+    import sys
+    sys.path.insert(0,os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
+    from app.services.browser_sandbox import BrowserSandboxService
+    sb=BrowserSandboxService()
+    exe=sb._get_chrome_path()
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    with profile(exe, port) as first:
+        attached=await sb.adopt_user_chrome(port)
+        assert attached["success"],attached.get("error")
+        assert attached["identity"]["pid"]==first.proc.pid
+        print("Guest labeled signed in",attached["identity"]["signed_in_profile"])
+        assert (await sb.manage_tabs("list"))["success"]
+    with profile(exe,port) as second:
+        assert second.proc.pid!=first.proc.pid
+        listed=await sb.manage_tabs("list")
+        assert not (await sb.manage_tabs("new",url="about:blank"))["success"]
+        assert len(second.tabs())==1
+        print("Replacement automatically accepted",listed["success"])
+        assert not listed["success"] and "changed" in listed["error"].lower(), "stale attachment"
+        assert not attached["identity"]["signed_in_profile"]
+        stale = await sb.adopt_user_chrome(port,expected_instance=attached["identity"]["browser_instance"])
+        assert not stale["success"]
+        assert (await sb.adopt_user_chrome(port))["success"]
+        assert (await sb.manage_tabs("list"))["tabs"][0]["id"]==second.tabs()[0]["id"]
+        sb.detach_user_chrome()
+        assert second.proc.poll() is None
+        print("PASS replacement requires explicit adoption and detach leaves the browser open")
+
+
+if __name__=="__main__":
+    import asyncio
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        os.environ.update(XOD_DATA_DIR=tmp,XOD_SPEECH="off",XOD_NO_UPDATE_CHECK="1")
+        asyncio.run(restart_check())

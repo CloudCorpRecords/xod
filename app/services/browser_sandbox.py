@@ -1307,6 +1307,15 @@ class _DocumentResponses:
             self.responses[key] = int(status), delayed
 
 
+def _browser_instance(version):
+    """An opaque connection identifier. Do not expose the browser control URL."""
+    import hashlib
+    endpoint = version.get("webSocketDebuggerUrl") if isinstance(version, dict) else None
+    if not isinstance(endpoint, str) or not endpoint:
+        return None
+    return hashlib.sha256(endpoint.encode()).hexdigest()
+
+
 class BrowserSandboxService:
     # Set when a mission pauses right before an irreversible submit; cleared once handled.
     pending_submit: Optional[Dict[str, Any]] = None
@@ -1442,13 +1451,18 @@ class BrowserSandboxService:
         else:
             kind = "user_chrome"
 
+        flags = {arg.split("=", 1)[0].lower() for arg in cmdline}
+        profile_mode = "guest" if "--guest" in flags else "incognito" if "--incognito" in flags else "regular"
         pages = [t for t in tabs_data if t.get("type") == "page"]
         return {
             "reachable": True,
             "port": target_port,
             "kind": kind,
             "is_headless": is_headless,
-            "signed_in_profile": kind == "user_chrome" and not is_headless,  # legacy profile type
+            "profile_mode": profile_mode,
+            "browser_instance": _browser_instance(version_data),
+            # Legacy regular-profile indicator. Only a site can verify the active account.
+            "signed_in_profile": kind == "user_chrome" and profile_mode == "regular",
             "account_verified": False,
             "pid": proc_info.get("pid"),
             "exe": proc_info.get("exe") or "",
@@ -1461,7 +1475,7 @@ class BrowserSandboxService:
             ],
         }
 
-    async def adopt_user_chrome(self, port: Optional[int] = None) -> Dict[str, Any]:
+    async def adopt_user_chrome(self, port: Optional[int] = None, *, expected_instance=None) -> Dict[str, Any]:
         """Safely adopts the user's real signed-in Chrome over CDP (W2 / E8).
         Always identifies the Chrome instance before attaching; refuses to adopt
         Xod's own sandbox or hijack another agent's Chrome transport."""
@@ -1510,6 +1524,9 @@ class BrowserSandboxService:
                     }
                 continue
             if kind == "user_chrome":
+                instance = info.get("browser_instance")
+                if not instance or (expected_instance and expected_instance != instance):
+                    return {"success":False, "error":"Chrome changed during selection. Select the browser again."}
                 async with self._lock:
                     self.release_tab_claim()
                     self.active_tab_id = None
@@ -1530,7 +1547,7 @@ class BrowserSandboxService:
 
         return {
             "success": False,
-            "error": "No real signed-in user Chrome with remote debugging enabled was found.",
+            "error": "No accessible desktop Chrome with remote debugging enabled was found.",
             "inspected": inspected,
             "how_to_enable": (
                 "Launch your regular Google Chrome with --remote-debugging-port=9222 "
@@ -1605,7 +1622,8 @@ class BrowserSandboxService:
                 lookup = True
             adopted = False
             if adopt_first and (background or self.browser_mode != "user_chrome"):
-                port = await choose_chrome(self, target, prefer_page=lookup, **({"account":account} if account else {}))
+                instances = {}
+                port = await choose_chrome(self, target, prefer_page=lookup, account=account, instances=instances)
                 if port is None and account:
                     return {"success":False,"error":ACCOUNT_STOP,"opened":False}
                 if port is None:
@@ -1630,7 +1648,7 @@ class BrowserSandboxService:
                 blocked = check_browser_allowed(target[0], "user_chrome")
                 if blocked:
                     return {"success": False, "error": blocked}
-                result = await self.adopt_user_chrome(port=port)
+                result = await self.adopt_user_chrome(port=port, expected_instance=instances.get(port))
                 if not result.get("success"):
                     return {"success": False, "error": "Chrome changed during discovery. Inspect desktop windows again."}
                 adopted = True
@@ -1740,8 +1758,12 @@ class BrowserSandboxService:
         (answered, no pages), "refused" (nothing listening) or "slow" (no
         answer in time; busy is not the same as gone)."""
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{self.active_port()}/json", timeout=timeout) as resp:
+            instance = (self.attached_identity or {}).get("browser_instance") if self.browser_mode == "user_chrome" else None
+            endpoint = "json/version" if instance else "json"
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.active_port()}/{endpoint}", timeout=timeout) as resp:
                 data = json.loads(resp.read().decode())
+                if instance and _browser_instance(data) != instance:
+                    return "replaced"
                 return "ready" if data else "empty"
         except urllib.error.URLError as e:
             if isinstance(getattr(e, "reason", None), ConnectionRefusedError):
@@ -1763,7 +1785,10 @@ class BrowserSandboxService:
     async def ensure_browser_running(self) -> bool:
         """Verifies Chrome is running on active_port() or launches sandbox Chrome."""
         if self.browser_mode == "user_chrome":
+            binding = (self.active_port(), self.attached_identity)
             state = await asyncio.to_thread(self._probe_devtools, 2.5)
+            if state == "replaced" or binding != (self.active_port(), self.attached_identity):
+                raise RuntimeError("The connected Chrome instance changed. Select the intended browser again.")
             if state in ("ready", "empty"):
                 self.last_used = time.time()
                 return True
@@ -5077,10 +5102,9 @@ class BrowserSandboxService:
         Manages browser tabs (list, new, switch, close, claim, release).
         Supports resolving any tab by target_id, target_index, target_url_contains, or target_title_contains.
         """
-        await self.ensure_browser_running()
-        endpoint = f"http://127.0.0.1:{self.active_port()}/json"
-
         try:
+            await self.ensure_browser_running()
+            endpoint = f"http://127.0.0.1:{self.active_port()}/json"
             if not target_id and action in ("switch", "close", "claim") and (
                 target_index is not None or target_url_contains or target_title_contains
             ):

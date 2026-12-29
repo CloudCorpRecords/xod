@@ -238,7 +238,7 @@ async def part_c_chrome_adoption():
             raise OSError("refused")
         if url.endswith("/json/version"):
             ua = "HeadlessChrome/133.0" if port == 9228 else "Chrome/133.0"
-            return json.dumps({"Browser": "Chrome/133.0", "User-Agent": ua})
+            return json.dumps({"Browser": "Chrome/133.0", "User-Agent": ua, "webSocketDebuggerUrl": f"ws://127.0.0.1:{port}/devtools/browser/fixture"})
         if url.endswith("/json"):
             return json.dumps(fake_tabs[port])
         if "/activate/" in url:
