@@ -3178,6 +3178,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                        f"({_claim.get('reason') or 'held by another task'}), so I didn't start. Nothing was done; ask again in a moment."}
                 return
 
+            account_target = None
             # Changing the active browser or tab is itself a browser operation.
             if not resuming and (start_url or "").lower() not in ("current", "__current__"):
                 if sandbox.claimed_tab_id:
@@ -3186,19 +3187,31 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     return
                 if use_session:
                     yield {"type": "status", "content": "Checking for a matching browser tab…"}
+                    from app.services.browser_choice import requested_account
+                    try:
+                        account = requested_account(goal)
+                    except ValueError as exc:
+                        _resources.release(_claim["claim_id"])
+                        yield {"type": "content", "content": str(exc)}
+                        return
+                    kwargs = {"account":account} if account else {}
                     if (target_hint or "").startswith("title:") or existing_tab_request(goal):
-                        selection = await sandbox.find_tab(target_hint)
+                        selection = await sandbox.find_tab(target_hint, **kwargs)
                     else:
-                        selection = await sandbox.find_or_open_site_tab(target_hint)
+                        selection = await sandbox.find_or_open_site_tab(target_hint, **kwargs)
                     if not selection.get("success"):
                         _resources.release(_claim["claim_id"])
-                        if not pinned and selection.get("next_tool") == "desktop_task":
+                        if not account and not pinned and selection.get("next_tool") == "desktop_task":
                             desktop_goal = goal + (f" Start at {start_url}." if start_url else "")
                             async for ev in self._stream_named_surface(desktop_goal, "your browser"):
                                 yield ev
                         else:
                             yield {"type": "content", "content": selection.get("error") or "Could not select the intended tab."}
                         return
+                    if account:
+                        from urllib.parse import urlsplit as split_account_url
+                        origin = split_account_url(selection["url"])
+                        account_target = (sandbox.active_port(), selection["tab_id"], (origin.scheme, origin.netloc), account)
                     start_url = "current"
                     yield {"type": "status", "content": ("Reused your matching Chrome tab." if selection["reused_existing_tab"]
                                                            else "Opened a separate Chrome tab.") + " Checking the page."}
@@ -3216,6 +3229,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 export_fields["_destination"] = target
             task = asyncio.create_task(sandbox.run_browser_mission(
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
+                **({"account_target": account_target} if account_target else {}),
                 **({"signin_receipt": signin_receipt} if signin_receipt else {}),
                 **({"approval": approval} if approval else {}),
                 **({"draft_turn": draft_turn} if draft_turn else {}),

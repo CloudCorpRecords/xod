@@ -1549,19 +1549,20 @@ class BrowserSandboxService:
             "steer": entry,
         }
 
-    async def find_tab(self, site_or_url, adopt_first=True, open_if_missing=False):
+    async def find_tab(self, site_or_url, adopt_first=True, open_if_missing=False, *, account=None):
         """Bind to a matching tab without foreground activation or implicit creation."""
         token = background_chrome.set(background_chrome.get() or "")
         try:
             return await self.find_or_open_site_tab(site_or_url, adopt_first,
-                lookup=True, open_if_missing=open_if_missing)
+                lookup=True, open_if_missing=open_if_missing, account=account)
         finally:
             background_chrome.reset(token)
 
     async def find_or_open_site_tab(self, site_or_url: str, adopt_first: bool = True, *,
-                                    lookup=False, open_if_missing=True) -> Dict[str, Any]:
+                                    lookup=False, open_if_missing=True, account=None) -> Dict[str, Any]:
         """Select a site without navigating an unrelated tab or guessing a profile."""
-        from app.services.browser_choice import best_tabs, choose_chrome, destination, lookup_target
+        from app.services.browser_choice import (best_tabs, choose_chrome, destination, lookup_target,
+                                                 account_tabs, account_matches, ACCOUNT_STOP)
         from app.services.surface_policy import check_browser_allowed
         if self.claimed_tab_id:
             return {"success": False, "error": "Browser has a pinned task. Wait for its release."}
@@ -1577,7 +1578,9 @@ class BrowserSandboxService:
                 lookup = True
             adopted = False
             if adopt_first and (background or self.browser_mode != "user_chrome"):
-                port = await choose_chrome(self, target, prefer_page=lookup)
+                port = await choose_chrome(self, target, prefer_page=lookup, **({"account":account} if account else {}))
+                if port is None and account:
+                    return {"success":False,"error":ACCOUNT_STOP,"opened":False}
                 if port is None:
                     return {"success": False, "error": "No verified desktop Chrome connection.",
                             "next_tool": "desktop_task", "reason": "Use the requested desktop browser and verify the account."}
@@ -1585,13 +1588,16 @@ class BrowserSandboxService:
                     from app.services.browser_choice import title_tabs
                     candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
                     matches = title_tabs(site_or_url[6:],candidates,self.reader_tabs)
+                    matches = await account_tabs(self, port, matches, account, mode="user_chrome")
                     if len(matches)!=1:
                         return {"success":False,"error":"I need one matching tab. Give the page URL. No tab was opened."}
                     selected = matches[0]
                     target = destination(selected["url"])
                 if mailbox:
-                    from app.services.browser_choice import inbox_tab
+                    from app.services.browser_choice import inbox_tab, inbox_tabs
                     candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
+                    candidates = await account_tabs(self, port, inbox_tabs(candidates, self.reader_tabs),
+                                                    account, mode="user_chrome")
                     inbox = inbox_tab(candidates,self.reader_tabs)
                     target = destination(inbox["url"])
                 blocked = check_browser_allowed(target[0], "user_chrome")
@@ -1608,6 +1614,11 @@ class BrowserSandboxService:
             if not listed.get("success"):
                 return {"success": False, "error": listed.get("error") or "Could not list tabs."}
             _, hits = best_tabs(target, listed.get("tabs", []), self.reader_tabs, prefer_page=lookup)
+            if account:
+                port = self.active_port()
+                hits = await account_tabs(self, port, hits, account)
+                if not hits or port != self.active_port() or self.claimed_tab_id:
+                    return {"success": False, "error": ACCOUNT_STOP, "opened": False}
             if len(hits) > 1:
                 return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
                         "next_tool": "browser_tabs", "matches": [t["id"] for t in hits]}
@@ -1634,9 +1645,12 @@ class BrowserSandboxService:
             if hits and ((lookup and tab.get("url") != self.current_url) or
                          not best_tabs(target, [{"id": tab["id"], "type": "page", "url": self.current_url}])[0]):
                 return {"success": False, "error": "Tab changed during selection. Inspect again."}
+            if account and (not await account_matches(self, port, tab, account)
+                            or self.active_tab_id != tab["id"] or self.active_port() != port):
+                return {"success": False, "error": ACCOUNT_STOP, "opened": False}
             return {"success": True, "reused_existing_tab": bool(hits), "adopted_now": adopted,
                     "browser_mode": self.browser_mode, "tab_id": tab["id"], "url": self.current_url,
-                    "title": self.current_title, "next_tool": "browser_observe", "account_verified": False}
+                    "title": self.current_title, "next_tool": "browser_observe", "account_verified": bool(account)}
         except (ValueError, RuntimeError, OSError) as exc:
             return {"success": False, "error": str(exc), "next_tool": "desktop_task"}
 
@@ -5564,6 +5578,7 @@ class BrowserSandboxService:
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
         signin_receipt: Optional[str] = None,
+        account_target=None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
@@ -5584,6 +5599,7 @@ class BrowserSandboxService:
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
+                    **({"account_target": account_target} if account_target else {}),
                     **({"approval": approval} if approval else {}),
                     **({"draft_turn": draft_turn} if draft_turn else {}),
                     **({"mail_choice": mail_choice} if mail_choice else {}),
@@ -5620,6 +5636,7 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
+        account_target=None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5970,6 +5987,16 @@ class BrowserSandboxService:
             self._mission_claim_id = None
             return await finish("needs_input", "I could not pin the requested browser tab. Please select it again.")
 
+        from app.services.browser_choice import account_matches, ACCOUNT_STOP
+
+        async def same_account():
+            port, tab_id, origin, address = account_target
+            parsed = urllib.parse.urlsplit(self.current_url)
+            if (port != self.active_port() or self.claimed_tab_id != tab_id or self.active_tab_id != tab_id
+                    or (parsed.scheme, parsed.netloc) != origin):
+                return False
+            return await account_matches(self, port, {"id": tab_id, "url": self.current_url}, address)
+
         # The file step belongs to the chat, never to the browser model.
         # Keep the original turn intact for interrupted-draft fingerprints.
         if export_fields is not None:
@@ -6259,6 +6286,8 @@ class BrowserSandboxService:
             blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
             if blocked:
                 return await finish("blocked", blocked)
+            if account_target and not await same_account():
+                return await finish("needs_input", ACCOUNT_STOP)
             expected = _sp.expected_account_for(self.current_url, profile, goal)
             if returning:
                 saved = self._signin_return
@@ -6830,6 +6859,8 @@ class BrowserSandboxService:
             if (draft_turn or recovery.endpoint) and (action != "type" or plan.get("press_enter") or plan.get("then")):
                 return await finish("needs_input", "I can only resume filling verified blank fields. Nothing was submitted.")
 
+            if account_target and action == "finish" and not await same_account():
+                return await finish("needs_input", ACCOUNT_STOP)
             if action == "finish":
                 if saved_receipts and not self._mission_steers and not mission_record["steers"]:
                     codes = list(saved_receipts.values())
@@ -7125,6 +7156,8 @@ class BrowserSandboxService:
             if batch and (plan != batch.pending[0] or not await batch.valid(self, goal, guard=draft_guard)
                           or self.pending_submit or self._mission_steers or mission_record["steers"]):
                 return await finish("needs_input", batch_stop)
+            if account_target and not await same_account():
+                return await finish("needs_input", ACCOUNT_STOP)
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
                 if action == "click" and approved_now and approval:

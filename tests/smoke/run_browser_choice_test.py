@@ -202,6 +202,25 @@ async def checks():
     with patch.object(bc, "ports", return_value=list(tabs)), patch.dict(os.environ, XOD_USER_CHROME_PORT=""):
         assert await bc.choose_chrome(sb, target) == 2
         tabs[1] = tabs[2]
+        assert bc.requested_account("search for mail from sam@example.test") is None
+        assert bc.requested_account("signed in as Sam@example.test") == "sam@example.test"
+        try:
+            bc.requested_account("signed in as a@example.test or logged in as b@example.test")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("conflicting account instructions")
+        async def matching(browser, port, tab, expected):
+            return port == 1 or expected == "both"
+        with patch.object(bc, "account_matches", matching):
+            assert await bc.choose_chrome(sb, target, account="one") == 1
+            try:
+                await bc.choose_chrome(sb, target, account="both")
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("duplicate account across profiles")
+
         try:
             await bc.choose_chrome(sb, target)
         except ValueError:
@@ -265,6 +284,37 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--accounts-only" in sys.argv:
+                email = "riley@example.test"
+                async def label(html):
+                    await sb.evaluate_js("document.body.innerHTML=" + json.dumps(html))
+                for path in ("/a", "/b"):
+                    opened = await sb.find_or_open_site_tab(url + path, False)
+                    assert opened["success"], opened
+                    await label("<header>Signed in as riley@example.test</header>")
+                before = await sb.manage_tabs("list")
+                duplicate = await sb.find_tab(url, False, account=email)
+                assert not duplicate["success"] and len(duplicate["matches"]) == 2, duplicate
+                assert sb.active_tab_id == opened["tab_id"]
+                await label("<header>Signed in as sam@example.test</header>")
+                found = await sb.find_tab(url, False, account=email)
+                assert found["account_verified"] and found["url"] == url + "/a", found
+                for html in ("<main><header>Signed in as riley@example.test</header></main>",
+                             "<header hidden>Signed in as riley@example.test</header>",
+                             "<header>Signed in as riley@example.test</header><nav>Logged in as sam@example.test</nav>",
+                             "<p>Shared with riley@example.test</p>"):
+                    await label(html)
+                    rejected = await sb.find_tab(url, False, account=email)
+                    assert not rejected["success"] and not rejected["opened"], rejected
+                await label('<header><button aria-label="Account: riley@example.test">Profile</button></header>')
+                assert (await sb.find_tab(url, False, account=email))["account_verified"]
+                after = await sb.manage_tabs("list")
+                def page_ids(snapshot):
+                    return {t["id"] for t in snapshot["tabs"] if t["type"] == "page"}
+                assert page_ids(after) == page_ids(before)
+                assert sum(t["url"].startswith(url) for t in after["tabs"]) == 2
+                print("PASS duplicate, conflicting, hidden and body labels, accessible marker, no new tabs")
+                return
             if "--loading-only" in sys.argv:
                 for background in (False, True):
                     token = bc.background.set("Work in background" if background else None)

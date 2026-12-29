@@ -36,6 +36,9 @@ for name in ("plain_save", "rejected_save", "silent_save"):
 
 
 def run(case,model):
+    if case in ("accounts", "account_change"):
+        from account_pages import run_accounts
+        return run_accounts(p, case, model)
     goal,html,want=tasks[case]
     code=secrets.token_hex(5)
     title="Training desk "+secrets.token_hex(3)

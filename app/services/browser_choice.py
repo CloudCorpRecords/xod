@@ -9,6 +9,70 @@ from urllib.parse import urlsplit
 # Isolated per run, including tasks created by the browser stream.
 background = ContextVar("background_chrome", default=None)
 
+ACCOUNT_STOP = "I couldn't verify the requested signed-in account on this tab. Check the account before continuing."
+
+
+def requested_account(goal):
+    """Require a sign-in instruction, never a recipient or an address in form data."""
+    from app.services.surface_policy import _EMAIL_RE
+    matches = re.findall(r"\b(?:(?:signed|logged)[ -]in as|using (?:the )?account|my account is)"
+                         r"[:\s]+(" + _EMAIL_RE.pattern + r")", goal, re.I)
+    unique = {value.casefold() for value in matches}
+    if len(unique) > 1:
+        raise ValueError("Which signed-in account should I use? I found more than one in the request.")
+    return next(iter(unique), None)
+
+
+async def account_matches(sb, port, tab, expected):
+    """Read only visible account markers on a candidate. Return no page contents."""
+    import websockets
+    if not tab.get("id") or not tab.get("url") or not expected:
+        return False
+    script = r"""
+    ((address) => {
+        if (location.href !== address || document.readyState === 'loading') return false;
+        const ids = new Set();
+        for (const el of document.querySelectorAll(
+            'header,nav,[role=banner],header [aria-label],nav [aria-label],[role=banner] [aria-label]')) {
+            if (el.closest('article,main,[role=main],[contenteditable=true],[aria-hidden=true]') ||
+                !el.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
+            for (const raw of [el.innerText, el.getAttribute('aria-label')]) {
+                const text = (raw || '').trim();
+                for (const match of text.matchAll(/(?:^|\n)\s*(?:signed in as|logged in as|current account)[:\s]+([\w.%+-]+@[\w.-]+\.[a-z]{2,})(?=\s|$)/ig))
+                    ids.add(match[1].toLowerCase());
+                if (/^account[:\s]/i.test(text) && raw === el.getAttribute('aria-label') ||
+                    location.hostname === 'mail.google.com' && /^google account[:\s]/i.test(text) ||
+                    ['outlook.live.com','outlook.office.com','outlook.office365.com'].includes(location.hostname)
+                        && /^microsoft account[:\s]/i.test(text))
+                    for (const match of text.matchAll(/[\w.%+-]+@[\w.-]+\.[a-z]{2,}/ig))
+                        ids.add(match[0].toLowerCase());
+            }
+        }
+        return ids.size === 1 ? [...ids][0] : null;
+    })
+    """ + "(" + json.dumps(tab["url"]) + ")"
+    try:
+        async with asyncio.timeout(3):
+            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
+                                          open_timeout=2, close_timeout=.5) as ws:
+                result = await sb._send_cdp(ws, "Runtime.evaluate",
+                    {"expression":script, "returnByValue":True}, timeout=2)
+                return result.get("result", {}).get("value") == expected.casefold()
+    except Exception:
+        return False
+
+
+async def account_tabs(sb, port, candidates, account, *, mode=None):
+    """Filter already matched site tabs without activating them or exposing titles to inference."""
+    from app.services.surface_policy import check_browser_allowed
+    if not account:
+        return candidates
+    if not candidates or len(candidates) > 12:
+        return []
+    allowed = [t for t in candidates if not check_browser_allowed(t["url"], mode or sb.browser_mode)]
+    matches = await asyncio.gather(*(account_matches(sb, port, t, account) for t in allowed))
+    return [t for t, match in zip(allowed, matches) if match]
+
 SITES = {
     "facebook": "www.facebook.com/", "x": "x.com/home", "linkedin": "www.linkedin.com/feed/",
     "instagram": "www.instagram.com/", "threads": "www.threads.net/", "reddit": "www.reddit.com/",
@@ -179,9 +243,13 @@ def background_site(goal, surface):
 INBOX_SITES = ("gmail", "outlook", "outlook.office.com", "outlook.office365.com")
 
 
-def inbox_tab(tabs, excluded):
-    hits = [t for t in tabs if t.get("type") == "page" and t.get("id") and t["id"] not in excluded
+def inbox_tabs(tabs, excluded):
+    return [t for t in tabs if t.get("type") == "page" and t.get("id") and t["id"] not in excluded
             and any(score(destination(site), t.get("url")) for site in INBOX_SITES)]
+
+
+def inbox_tab(tabs, excluded):
+    hits = inbox_tabs(tabs, excluded)
     if len(hits) != 1:
         raise ValueError("Open just one Gmail or Outlook inbox in Chrome and try again. I haven't picked an account.")
     return hits[0]
@@ -234,7 +302,7 @@ def ports(sandbox_port):
     return [p for p in dict.fromkeys(candidates) if p != sandbox_port]
 
 
-async def choose_chrome(sb, target, *, prefer_page=False):
+async def choose_chrome(sb, target, *, prefer_page=False, account=None):
     """Compare all pages (identity previews truncate both URLs and tab lists)."""
     async def inspect(port):
         try:
@@ -245,13 +313,15 @@ async def choose_chrome(sb, target, *, prefer_page=False):
                 return None
             tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1.5))
             if isinstance(target,str) and target.startswith("title:"):
-                rank = int(bool(title_tabs(target[6:],tabs,sb.reader_tabs)))
+                hits = title_tabs(target[6:], tabs, sb.reader_tabs)
+                rank = int(bool(hits))
             elif target is None:
-                rank = int(any(score(destination(site), tab.get("url"))
-                               for tab in tabs if tab.get("type") == "page" and tab.get("id") not in sb.reader_tabs
-                               for site in INBOX_SITES))
+                hits = inbox_tabs(tabs, sb.reader_tabs)
+                rank = int(bool(hits))
             else:
-                rank, _ = best_tabs(target, tabs, sb.reader_tabs, prefer_page=prefer_page)
+                rank, hits = best_tabs(target, tabs, sb.reader_tabs, prefer_page=prefer_page)
+            if account and not await account_tabs(sb, port, hits, account, mode="user_chrome"):
+                return None
             return rank, port
         except Exception:
             return None
@@ -262,6 +332,8 @@ async def choose_chrome(sb, target, *, prefer_page=False):
         return None
     rank = max(results)[0]
     best = [p for n, p in results if n == rank]
+    if account and len(best) > 1:
+        raise ValueError("Multiple Chrome profiles show that account. Select the intended profile first.")
     if isinstance(target,str) and target.startswith("title:") and len(best)>1:
         raise ValueError("Multiple Chrome profiles. Give the exact page URL.")
     configured = os.getenv("XOD_USER_CHROME_PORT", "")
