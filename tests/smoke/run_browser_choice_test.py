@@ -482,6 +482,32 @@ async def live():
                         assert await js("eventsSeen") == [["target",True],["target",True]], label
                         print("PASS transformed nested frame",label)
                     await js("outer.style.transform='scale(.6)';eventsSeen=[];true")
+                    await js("""window.doc=nested.contentDocument;
+                        window.btn=doc.querySelector('#target');
+                        window.copy=btn.cloneNode(true);copy.id='copy';copy.style.left='20px';
+                        doc.body.appendChild(copy);hovered=null;true""")
+                    result = await sb.hover("Review")
+                    assert not result["success"] and not result.get("retryable",True), "ambiguous hover accepted"
+                    assert await js("hovered") is None
+                    print("PASS ambiguous hover does not move the pointer")
+                    await js("""copy.remove();window.cover=document.createElement('div');
+                        cover.style='position:fixed;inset:0;z-index:9999';document.body.appendChild(cover);
+                        window.coverHits=0;cover.onmousemove=()=>coverHits++;true""")
+                    obs = await sb.observe()
+                    idx = next(e["index"] for e in obs["elements"] if e["text"] == "Review")
+                    for direct in (True,False):
+                        result = await sb.hover("#target") if direct else await sb.interact_by_index(index=idx,action="hover")
+                        assert not result["success"] and await js("coverHits") == 0
+                    print("PASS overlay blocks direct and numbered hover before dispatch")
+                    await js("cover.remove();hovered=null;true")
+                    result = await sb.hover("Review")
+                    assert result["success"] and result["hovered"]["tagName"] == "BUTTON" and await js("hovered") == "target", (result.get("error"), await js("[hovered, btn.matches(':hover')]"))
+                    print("PASS direct text hover reaches the scaled nested control")
+                    await js("btn.onmousemove=()=>btn.style.left='220px';true")
+                    result = await sb.interact_by_index(index=idx,action="hover")
+                    assert not result["success"] and result.get("outcome") == "UNKNOWN"
+                    await js("btn.onmousemove=null;btn.style.left='160px';true")
+                    print("PASS moved hover target is not reported as reached")
                     guard = {}
                     obs = await sb.observe(draft_guard=guard)
                     idx = next(e["index"] for e in obs["elements"] if e["text"] == "Project")

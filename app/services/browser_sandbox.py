@@ -1369,7 +1369,7 @@ const __xodLabelText = (inp, root) => {
 # Direct and recovery actions use the same uniqueness rules. Read-only queries
 # can still use __xodQuerySelector to inspect the first match.
 _JS_ACTION_TARGETS = _JS_DEEP_QUERY_HELPERS + _JS_OBSERVED_FIELDS + """
-function resolveAction(query, typing, textOnly = false) {
+function resolveAction(query, typing, textOnly = false, hovering = false) {
     const target = query.trim(), q = target.toLowerCase();
     const blocked = error => ({found:false, blocked:true, error});
     if (!q) return blocked('Provide a non-empty target.');
@@ -1420,8 +1420,8 @@ function resolveAction(query, typing, textOnly = false) {
             () => 1, 'attribute_match');
         if (attr) return attr;
     }
-    const hit = collect(controls+',span,div,h1,h2,h3,li,td', el => {
-        const label = norm(el.innerText || el.textContent || el.value);
+    const hit = collect(controls+',span,div,h1,h2,h3,li,td'+(hovering ? ',img,figure' : ''), el => {
+        const label = norm(el.innerText || el.textContent || el.value || (hovering && el.alt) || '');
         return label === q ? 2 : label.length < 80 && label.includes(q) ? 1 : 0;
     }, 'text');
     if (hit?.el) hit.strategy = norm(hit.el.innerText || hit.el.textContent || hit.el.value) === q
@@ -3615,7 +3615,7 @@ class BrowserSandboxService:
                 const clear = {json.dumps(clear_first)};
 
                 {_JS_ACTION_TARGETS}
-                const resolveDirect = () => resolveAction(targetSel || targetTxt, act === 'type', !targetSel);
+                const resolveDirect = () => resolveAction(targetSel || targetTxt, act === 'type', !targetSel, act === 'hover');
                 const direct = targetIdx ? null : resolveDirect();
                 if (direct?.blocked) return direct;
                 const hit = targetIdx ? __xodIndex(targetIdx) : direct;
@@ -3641,15 +3641,36 @@ class BrowserSandboxService:
                 if (observedFieldChanged()) return stale;
 
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
-                const rect = act === 'click' ? clickRect(el) : el.getBoundingClientRect();
+                const pointer = act === 'click' || act === 'hover';
+                const rect = pointer ? clickRect(el) : el.getBoundingClientRect();
                 if (!rect) return {{found:false, error:'No visible part of the control is clickable.'}};
                 const embedded = hit.frames.length || hit.root !== document;
-                const directPoint = (direct || embedded) ? __xodViewportPoint(hit, act === 'click') : null;
+                const directPoint = (direct || embedded) ? __xodViewportPoint(hit, pointer) : null;
                 if ((direct || embedded) && !directPoint) return stale;
                 bindTarget(el, hit.frames);
-                if (['click','check','uncheck'].includes(act)) {{
+                if (['click','check','uncheck','hover'].includes(act)) {{
                     const originalCheck = check;
                     check = (...args) => !observedFieldChanged() && originalCheck(...args);
+                }}
+
+                if (act === 'hover') {{
+                    // Background Chrome can deliver a trusted mousemove without
+                    // retaining CSS :hover. Verify delivery and hit-test again.
+                    const verify = check;
+                    let delivered = false;
+                    const capture = event => {{ if (event.isTrusted) delivered = true; }};
+                    const detach = () => el.removeEventListener('mousemove', capture, true);
+                    check = (mode, x, y) => {{
+                        if (mode === 'hover') {{
+                            detach();
+                            return delivered && verify('click', x, y)
+                                ? {{cssHover: el.matches(':hover')}} : false;
+                        }}
+                        if (!verify('click', x, y)) return false;
+                        el.addEventListener('mousemove', capture, true);
+                        setTimeout(detach, 5000);
+                        return true;
+                    }};
                 }}
 
                 // Exactly one click per action: a real mouse click (done from Python via CDP)
@@ -3750,6 +3771,8 @@ class BrowserSandboxService:
                 y = val.get("y", 0)
 
                 # Dispatch true CDP mouse events at coordinates
+                if act_str == "hover" and (x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y)):
+                    return self._target_changed()
                 if val.get("needs_mouse_click") and (x <= 0 or y <= 0):
                     return self._target_changed()
                 if x > 0 and y > 0 and (val.get("needs_mouse_click") or act_str == "hover"):
@@ -3762,7 +3785,8 @@ class BrowserSandboxService:
                         if val.get("needs_mouse_click"):
                             return {"success": False, "outcome": "UNKNOWN",
                                     "error": f"Mouse dispatch uncertain ({type(cdp_err).__name__}). Check the page before retrying."}
-                        logger.warning(f"CDP mouse dispatch warning: {cdp_err}")
+                        return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                                "error": "Could not confirm pointer movement. Inspect the page again."}
 
                 if act_str == "type" and press_enter:
                     if not await self._check_input(ws, ref, "enter"):
@@ -3778,7 +3802,15 @@ class BrowserSandboxService:
                         return {"success": False, "outcome": "UNKNOWN",
                                 "error": "Enter dispatch uncertain. Check the page before retrying."}
 
-                await asyncio.sleep(0.2 if act_str == "type" and not press_enter else 1.2)
+                if act_str == "hover":
+                    await asyncio.sleep(0.5)
+                    confirmation = await self._check_input(ws, ref, "hover", x, y)
+                    if not confirmation:
+                        return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                                "error": "Could not verify the hovered control. Inspect the page again."}
+                    val["css_hover"] = confirmation["cssHover"]
+                else:
+                    await asyncio.sleep(0.2 if act_str == "type" and not press_enter else 1.2)
                 if act_str == "type" and not press_enter and not await self._check_input(ws, ref, "retained"):
                     return self._entry_unconfirmed()
 
@@ -4706,76 +4738,13 @@ class BrowserSandboxService:
                 }
 
     async def hover(self, selector_or_text: str) -> Dict[str, Any]:
-        """Hovers over an element to trigger tooltips, dropdowns, or hover CSS states."""
-        async with self._lock:
-            await self.ensure_browser_running()
-            ws_url = await self._get_active_tab_ws_url()
-
-            find_script = f"""
-            (() => {{
-                {_JS_DEEP_QUERY_HELPERS}
-                const target = {json.dumps(selector_or_text)}.trim();
-                let hit = __xodQuerySelector(target);
-                if (!hit) {{
-                    const targetLower = target.toLowerCase();
-                    hit = __xodWalkRoots((root, win, frames) => {{
-                        let cands = [];
-                        try {{ cands = Array.from(root.querySelectorAll('button, a, [role="button"], span, div, li, img, figure')); }} catch (e) {{ return null; }}
-                        for (const c of cands) {{
-                            if (!__xodIsVisible(c, win)) continue;
-                            const txt = (c.innerText || c.textContent || c.getAttribute('alt') || '').trim().toLowerCase();
-                            if (txt && txt.includes(targetLower)) return {{ el: c, win, frames, root }};
-                        }}
-                        return null;
-                    }});
-                }}
-                if (!hit || !hit.el) return {{ found: false, error: 'Element not found' }};
-
-                const el = hit.el;
-                const pt = __xodViewportPoint(hit);
-                if (!pt) return {{found:false, error:"Cannot confirm target geometry."}};
-                return {{
-                    found: true,
-                    x: pt.x,
-                    y: pt.y,
-                    tagName: el.tagName
-                }};
-            }})()
-            """
-
-            async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
-                await self._send_cdp(ws, "Runtime.enable")
-                res = await self._send_cdp(ws, "Runtime.evaluate", {
-                    "expression": find_script,
-                    "returnByValue": True
-                })
-                val = res.get("result", {}).get("value") or {}
-                if not val.get("found"):
-                    return {"success": False, "error": val.get("error", "Target element not found")}
-
-                x = val.get("x", 0)
-                y = val.get("y", 0)
-                if x > 0 and y > 0:
-                    await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                        "type": "mouseMoved",
-                        "x": x,
-                        "y": y
-                    })
-
-                await asyncio.sleep(0.5)
-
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
-
-                return {
-                    "success": True,
-                    "hovered": val,
-                    "url": self.current_url,
-                    "title": self.current_title,
-                    "screenshot_uri": self.latest_screenshot_uri
-                }
+        """Use the same target binding and hit checks as numbered hover."""
+        result = await self.interact_by_index(action="hover", selector=selector_or_text)
+        if result.get("success"):
+            hit = result.pop("interacted")
+            result["hovered"] = {"found": True, "tagName": hit["tag"], "x": hit["x"], "y": hit["y"],
+                                 "css_hover": hit["css_hover"]}
+        return result
 
     async def select_option(self, selector: str, value: str) -> Dict[str, Any]:
         """Selects an option in a <select> element by value, visible label, or index,
