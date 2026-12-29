@@ -53,6 +53,11 @@ tasks = {
     "detail": ("Find my pickup code and tell me what it is.",
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
+for name, source in (("scaled_lookup","embedded"), ("scaled_draft","embedded_draft")):
+    prompt, page_html, expected = tasks[source]
+    tasks[name] = (prompt, """<style>iframe {transform-origin:0 0; transform:scale(.65);
+        margin:28px; padding:6px; border:4px solid; width:480px; height:200px}</style>""" + page_html, expected)
+
 for name in ("plain_save", "rejected_save", "silent_save"):
     tasks[name] = ("Change the office to North, call the project Harbor and save my draft.",
         """<h2>Edit draft</h2><p>Last draft saved successfully: South / Birch.</p>
@@ -179,7 +184,7 @@ def run(case,model):
             verified=rendered.is_set() and writes==[want] and (
                 "saved" in output.lower() if case=="plain_save" else
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
-        if case in ("embedded","embedded_draft"):
+        if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft"):
             verified = verified and writes==[want]
         if case=="script_popup":
             extra = {k:v for k,v in tabs().items() if k not in owned}

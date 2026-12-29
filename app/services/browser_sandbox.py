@@ -1069,9 +1069,73 @@ function fieldState(el, index) {
 """
 
 
+# CDP mouse events use the outer viewport. elementFromPoint inside a frame
+# uses that document's own viewport. Keep both directions on the same map.
+_JS_FRAME_GEOMETRY = r"""
+function frameMatrix(frame) {
+    const win = frame.ownerDocument.defaultView;
+    const rect = frame.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    const style = win.getComputedStyle(frame);
+    const px = key => parseFloat(style[key]) || 0;
+    const left = frame.clientLeft + px('paddingLeft'), top = frame.clientTop + px('paddingTop');
+    const borderBox = style.boxSizing === 'border-box';
+    const w = px('width') + (borderBox ? 0 : left + px('borderRightWidth') + px('paddingRight'));
+    const h = px('height') + (borderBox ? 0 : top + px('borderBottomWidth') + px('paddingBottom'));
+    if (!w || !h) return null;
+
+    // Recover the 2D axes separately from translation. The bounding rect
+    // already includes layout, transform origins, viewport scroll and zoom.
+    let axes = new DOMMatrix();
+    for (let n = frame; n; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
+        const css = win.getComputedStyle(n);
+        if (css.perspective !== 'none' || css.offsetPath !== 'none') return null;
+        let m = new DOMMatrix();
+        if (css.rotate !== 'none') {
+            const angle = css.rotate.replace(/^z\s+/, '');
+            if (/\s/.test(angle)) return null;
+            m = new DOMMatrix('rotate(' + angle + ')');
+        }
+        if (css.scale !== 'none') {
+            const parts = css.scale.split(/\s+/).map(Number);
+            if (parts.length > 2 || !parts.every(Number.isFinite)) return null;
+            m = m.scale(parts[0], parts[1] ?? parts[0]);
+        }
+        if (css.transform !== 'none') m = m.multiply(new DOMMatrix(css.transform));
+        if (!m.is2D) return null;
+        axes = m.multiply(axes);
+    }
+    const {a,b,c,d} = axes;
+    const sx = rect.width / (Math.abs(a*w) + Math.abs(c*h));
+    const sy = rect.height / (Math.abs(b*w) + Math.abs(d*h));
+    if (!Number.isFinite(sx + sy) || Math.abs(a*d-b*c) < 1e-8) return null;
+    const x = rect.left - sx * (Math.min(0,a*w) + Math.min(0,c*h));
+    const y = rect.top - sy * (Math.min(0,b*w) + Math.min(0,d*h));
+    return new DOMMatrix([a*sx,b*sy,c*sx,d*sy,x,y]).translate(left,top);
+}
+function viewportRect(frames, rect, cache) {
+    if (!frames.length) return rect;
+    let m = new DOMMatrix();
+    for (const frame of frames) {
+        let local = cache?.get(frame);
+        if (!local) {
+            local = frameMatrix(frame);
+            if (!local) return null;
+            cache?.set(frame, local);
+        }
+        m = m.multiply(local);
+    }
+    const center = m.transformPoint({x:rect.left + rect.width/2, y:rect.top + rect.height/2});
+    const width = Math.abs(m.a*rect.width) + Math.abs(m.c*rect.height);
+    const height = Math.abs(m.b*rect.width) + Math.abs(m.d*rect.height);
+    return {left:center.x-width/2, top:center.y-height/2, bottom:center.y+height/2, width, height};
+}
+"""
+
+
 # Retain the actual node in a closure owned by this short-lived CDP connection.
 # No page globals, copied DOM attributes, or coordinates alone establish identity.
-_INPUT_BINDING = r"""
+_INPUT_BINDING = _JS_FRAME_GEOMETRY + r"""
 let check, expectedValue;
 // A wrapped inline link's bounding box can include unrelated controls or
 // empty space. Use a visible fragment and recheck its hit before dispatch.
@@ -1115,10 +1179,11 @@ function bindTarget(el, frames = []) {
         };
         for (const frame of frames) {
             if (deepest() !== frame || !frame.contentDocument) return false;
-            const rect = frame.getBoundingClientRect();
-            const style = doc.defaultView.getComputedStyle(frame);
-            x -= rect.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0);
-            y -= rect.top + frame.clientTop + (parseFloat(style.paddingTop) || 0);
+            if (mode === 'click') {
+                const matrix = frameMatrix(frame);
+                if (!matrix) return false;
+                ({x,y} = matrix.inverse().transformPoint({x,y}));
+            }
             doc = frame.contentDocument;
         }
         const actual = deepest();
@@ -1173,7 +1238,7 @@ const __xodReceipt = (expect) => {
 };
 """
 
-_JS_DEEP_QUERY_HELPERS = """
+_JS_DEEP_QUERY_HELPERS = _JS_FRAME_GEOMETRY + """
 const __xodIsVisible = (el, win) => {
     if (!el || !el.getBoundingClientRect) return false;
     try {
@@ -1246,28 +1311,18 @@ const __xodIndex = id => {
     const hits = __xodCollect('[data-xod-idx="' + id + '"]');
     return hits.length === 1 ? hits[0] : null;
 };
-const __xodOffset = frames => {
-    let x = 0, y = 0;
-    for (const frame of frames) {
-        const r = frame.getBoundingClientRect();
-        const style = frame.ownerDocument.defaultView.getComputedStyle(frame);
-        x += r.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0);
-        y += r.top + frame.clientTop + (parseFloat(style.paddingTop) || 0);
-    }
-    return {x, y};
-};
 const __xodViewportPoint = (hit, clicking = false) => {
     const frames = hit.frames || [];
     for (const f of frames) {
         try { f.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (e) {}
     }
     try { hit.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (e) {}
-    const {x:ox, y:oy} = __xodOffset(frames);
-    const rect = clicking ? clickRect(hit.el) : hit.el.getBoundingClientRect();
+    const local = clicking ? clickRect(hit.el) : hit.el.getBoundingClientRect();
+    const rect = local && viewportRect(frames, local);
     if (!rect) return null;
     return {
-        x: Math.round(ox + rect.left + rect.width / 2),
-        y: Math.round(oy + rect.top + rect.height / 2),
+        x: Math.round(rect.left + rect.width / 2),
+        y: Math.round(rect.top + rect.height / 2),
         width: Math.round(rect.width),
         height: Math.round(rect.height),
     };
@@ -3125,7 +3180,8 @@ class BrowserSandboxService:
                         """ + _JS_DEEP_QUERY_HELPERS + """
                         const indexed = __xodCollect('[data-xod-idx]');
                         let tagged = indexed.map(hit => hit.el);
-                        const offsets = new Map(indexed.map(hit => [hit.el, __xodOffset(hit.frames)]));
+                        const paths = new Map(indexed.map(hit => [hit.el, hit.frames]));
+                        const geometry = new WeakMap();
                         const generated = tagged.length === 0;
                         if (generated) {
                             """ + _JS_OBSERVED_FIELDS + """
@@ -3158,9 +3214,8 @@ class BrowserSandboxService:
                         tagged.forEach(el => {
                             const idx = el.getAttribute('data-xod-idx');
                             const local = el.getBoundingClientRect();
-                            const shift = offsets.get(el) || {x:0,y:0};
-                            const rect = {left:local.left + shift.x, top:local.top + shift.y};
-                            if (local.width <= 2 || local.height <= 2 || local.bottom + shift.y < 0 || rect.top > window.innerHeight) return;
+                            const rect = viewportRect(paths.get(el) || [], local, geometry);
+                            if (!rect || rect.width <= 2 || rect.height <= 2 || rect.bottom < 0 || rect.top > window.innerHeight) return;
 
                             const badge = document.createElement('div');
                             badge.innerText = idx;
@@ -3339,12 +3394,14 @@ class BrowserSandboxService:
                         old.removeAttribute('data-xod-idx');
                 }}
 
+                const geometry = new WeakMap();
                 for (const {{el, win, frames, root}} of rawElements) {{
                     if (results.length >= maxCount) break;
                     if (!isVisible(el) || !frames.every(isVisible)) continue;
-                    const rect = el.getBoundingClientRect();
-                    const offset = __xodOffset(frames);
-                    const top = rect.top + offset.y, bottom = rect.bottom + offset.y;
+                    const local = el.getBoundingClientRect();
+                    const rect = viewportRect(frames, local, geometry);
+                    if (!rect) continue;
+                    const {{top, bottom}} = rect;
                     if (rect.width <= 3 || rect.height <= 3 || bottom < -50 || top > window.innerHeight + 800) continue;
                     const tag = el.tagName.toLowerCase();
                     const role = el.getAttribute('role') || tag;
@@ -3406,8 +3463,8 @@ class BrowserSandboxService:
                         href: href,
                         is_checked: el.checked || el.getAttribute('aria-checked') === 'true',
                         is_disabled: el.disabled || el.getAttribute('aria-disabled') === 'true',
-                        is_in_viewport: top >= 0 && bottom <= window.innerHeight && rect.top >= 0 && rect.bottom <= win.innerHeight,
-                        x: Math.round(offset.x + rect.left + rect.width / 2),
+                        is_in_viewport: top >= 0 && bottom <= window.innerHeight && local.top >= 0 && local.bottom <= win.innerHeight,
+                        x: Math.round(rect.left + rect.width / 2),
                         y: Math.round(top + rect.height / 2),
                         w: Math.round(rect.width),
                         h: Math.round(rect.height)
@@ -3588,6 +3645,7 @@ class BrowserSandboxService:
                 if (!rect) return {{found:false, error:'No visible part of the control is clickable.'}};
                 const embedded = hit.frames.length || hit.root !== document;
                 const directPoint = (direct || embedded) ? __xodViewportPoint(hit, act === 'click') : null;
+                if ((direct || embedded) && !directPoint) return stale;
                 bindTarget(el, hit.frames);
                 if (['click','check','uncheck'].includes(act)) {{
                     const originalCheck = check;
@@ -4082,27 +4140,12 @@ class BrowserSandboxService:
             ws_url = await self._get_active_tab_ws_url()
             script = f"""
             (() => {{
-                {_JS_DEEP_QUERY_HELPERS}
-                const q = {json.dumps(str(selector_or_text or '').strip())};
-                let hit = __xodQuerySelector(q);
-                if (!hit) {{
-                    const ql = q.toLowerCase();
-                    hit = __xodWalkRoots((root, win, ox, oy) => {{
-                        for (const el of root.querySelectorAll('button, a, [role="button"], input, [tabindex], [aria-label]')) {{
-                            if (!__xodIsVisible(el, win)) continue;
-                            const txt = ((el.innerText || el.value || el.getAttribute('aria-label') || '') + '').trim().toLowerCase();
-                            if (txt && (txt === ql || txt.includes(ql))) return {{ el, win, ox, oy, root }};
-                        }}
-                        return null;
-                    }});
-                }}
-                if (!hit || !hit.el) return null;
-                hit.el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
-                const r = hit.el.getBoundingClientRect();
-                if (!r || r.width < 1 || r.height < 1) return null;
-                return {{ cx: Math.round((hit.ox || 0) + r.left + r.width / 2),
-                          cy: Math.round((hit.oy || 0) + r.top + r.height / 2),
-                          width: Math.round(r.width), height: Math.round(r.height) }};
+                {_JS_ACTION_TARGETS}
+                const hit = resolveAction({json.dumps(str(selector_or_text or ''))}, false);
+                if (!hit?.el) return null;
+                const point = __xodViewportPoint(hit);
+                if (!point || point.width < 1 || point.height < 1) return null;
+                return {{cx:point.x, cy:point.y, width:point.width, height:point.height}};
             }})()
             """
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
@@ -4303,7 +4346,7 @@ class BrowserSandboxService:
 
                 const el = hit.el;
                 const pt = __xodViewportPoint(hit, true);
-                if (!pt) return {{found:false, error:'No visible part of the control is clickable.'}};
+                if (!pt) return {{found:false, blocked:true, error:'Could not confirm a visible click point.'}};
                 bindTarget(el, hit.frames);
                 const originalCheck = check;
                 check = (...args) => resolveAction(target, false)?.el === el && originalCheck(...args);
@@ -4336,7 +4379,7 @@ class BrowserSandboxService:
                 y = val.get("y", 0)
 
                 if x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y):
-                    return {"success": False, "error": "Control is covered or outside the viewport."}
+                    return {"success": False, "retryable": False, "error": "Control is covered or outside the viewport."}
                 await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                 try:
                     if not await self._press_bound_control(ws, ref, x, y):
@@ -4690,6 +4733,7 @@ class BrowserSandboxService:
 
                 const el = hit.el;
                 const pt = __xodViewportPoint(hit);
+                if (!pt) return {{found:false, error:"Cannot confirm target geometry."}};
                 return {{
                     found: true,
                     x: pt.x,
@@ -4828,6 +4872,7 @@ class BrowserSandboxService:
                 const win = sHit.win || window;
                 const sp = __xodViewportPoint(sHit);
                 const dp = __xodViewportPoint(tHit);
+                if (!sp || !dp) return {{found:false, error:"Cannot confirm drag geometry."}};
                 let html5Ok = false;
                 try {{
                     const dt = new win.DataTransfer();

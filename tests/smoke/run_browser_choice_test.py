@@ -432,6 +432,93 @@ async def live():
               patch("app.services.browser_sandbox.browser_sandbox_service", sb)):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--geometry" in sys.argv:
+                page = await sb.find_or_open_site_tab(url + "/work", False)
+                assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                token = bc.background.set("Work on the embedded order")
+                try:
+                    await js("""document.body.innerHTML='<div id=wrap style="position:absolute;left:120px;top:80px;transform-origin:0 0">'
+                        +'<iframe id=outer style="display:block;width:600px;height:300px;border:4px solid;padding:6px;transform-origin:0 0"></iframe></div>';
+                        window.eventsSeen=[];
+                        outer.contentDocument.body.innerHTML='<iframe id=inner style="position:absolute;left:30px;top:20px;'
+                            +'width:500px;height:250px;border:0;transform-origin:0 0"></iframe>';
+                        window.nested=outer.contentDocument.querySelector('#inner');
+                        nested.contentDocument.body.innerHTML='<button id=target style="position:absolute;left:160px;top:60px;width:80px;height:40px">Review</button>'
+                            +'<button id=trap style="position:absolute;left:320px;top:130px;width:80px;height:40px">Discard</button>'
+                            +'<input aria-label="Project" style="position:absolute;left:150px;top:15px;width:120px;height:30px">';
+                        nested.contentDocument.onclick=e=>eventsSeen.push([e.target.id,e.isTrusted]);true""")
+                    # Independent hit-test oracle. Ask Chrome which node sees the old
+                    # coordinates on this local fixture without dispatching a click.
+                    import websockets
+                    await js("""outer.style.transform='scale(.6)';window.hovered=null;
+                        nested.contentDocument.onmousemove=e=>hovered=e.target.id;true""")
+                    async with websockets.connect(await sb._get_active_tab_ws_url()) as ws:
+                        await sb._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved","x":360,"y":190})
+                    assert await js("hovered") == "trap"
+                    print("PASS Chrome confirms old coordinates hit Discard")
+                    for label, parent, outer_css, inner, expected in [
+                        ("scaled", "none", "scale(.6)", "none", [264,146,48,24]),
+                        ("nested", "scale(1.2,.8)", "none", "scale(.75,1.25)", [348,184,72,40]),
+                        ("rotated", "none", "rotate(90deg)", "none", [10,320,40,80]),
+                        ("skewed", "none", "matrix(1,0,.5,1,0,0)", "none", [415,190,100,40]),
+                        ("mirrored", "none", "translateX(620px) scaleX(-1)", "none", [500,190,80,40]),
+                    ]:
+                        await js("wrap.style.transform="+json.dumps(parent)+";outer.style.transform="+json.dumps(outer_css)
+                            +";nested.style.transform="+json.dumps(inner)+";eventsSeen=[];true")
+                        obs = await sb.observe()
+                        target = next(e for e in obs["elements"] if e["text"] == "Review")
+                        actual = [target[k] for k in ("x","y","w","h")]
+                        assert all(abs(a-b)<=1 for a,b in zip(actual,expected)), (label,actual,expected)
+                        box = await sb.find_element_box("#target")
+                        assert [box["cx"],box["cy"],box["width"],box["height"]] == actual
+                        for direct in (False, True):
+                            result = await sb.click("#target") if direct else await sb.interact_by_index(
+                                index=target["index"], action="click")
+                            assert result["success"], (label,direct,result.get("error"))
+                        assert await js("eventsSeen") == [["target",True],["target",True]], label
+                        print("PASS transformed nested frame",label)
+                    await js("outer.style.transform='scale(.6)';eventsSeen=[];true")
+                    guard = {}
+                    obs = await sb.observe(draft_guard=guard)
+                    idx = next(e["index"] for e in obs["elements"] if e["text"] == "Project")
+                    result = await sb.interact_by_index(index=idx,action="type",text="Harbor",draft_guard=guard)
+                    assert result["success"] and await js("nested.contentDocument.querySelector('input').value") == "Harbor"
+                    print("PASS draft focus validation inside scaled frame")
+                    await js("""nested.contentDocument.querySelector('#target').onmousemove=()=>{
+                        outer.style.transform='scale(.35)';
+                    };true""")
+                    from app.services import action_ladder
+                    result = await action_ladder.browser_click_escalated(sb,"#target",coords_hint=(360,190))
+                    assert len(result["attempts"]) == 1
+                    assert not result["success"] and result.get("retryable") is False and await js("eventsSeen") == []
+                    print("PASS changed frame scale during hover prevents click")
+                    await js("outer.style.transform='perspective(700px) rotateY(35deg)';eventsSeen=[];true")
+                    result = await sb.click("#target")
+                    assert not result["success"] and await js("eventsSeen") == []
+                    print("PASS unsupported 3D perspective does not dispatch a guessed click")
+                    from unittest.mock import AsyncMock
+                    for reason in ({"outcome":"UNKNOWN"}, {"refused":True}, {"retryable":False}, {"needs_app_ok":True}):
+                        desktop = AsyncMock()
+                        desktop.click.return_value = {"success":False,**reason}
+                        result = await action_ladder.desktop_click_escalated(
+                            desktop, element=1, coords_hint=(20,20), vision_locator=AsyncMock())
+                        assert not result["success"] and desktop.click.await_count == 1
+                        browser = AsyncMock()
+                        browser.click.return_value = {"success":False}
+                        browser.click_coordinates.return_value = {"success":False,**reason}
+                        locate = AsyncMock()
+                        result = await action_ladder.browser_click_escalated(
+                            browser,"Review",coords_hint=(20,20),vision_locator=locate)
+                        assert not result["success"] and not locate.called
+                    print("PASS no desktop or browser replay after a refusal, uncertain dispatch or terminal stop")
+                finally:
+                    bc.background.reset(token)
+                    sb.release_tab_claim()
+                return
             if "--embedded" in sys.argv:
                 page = await sb.find_or_open_site_tab(url + "/work", False)
                 assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]

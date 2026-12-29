@@ -121,10 +121,9 @@ def guard_script(guard):
                 || !['text','number'].includes(el.type) || el.value !== '' || el.matches(':disabled')
                 || el.readOnly || el.getAttribute('aria-disabled') === 'true'
                 || JSON.stringify(snapshot()) !== JSON.stringify(expected)) return false;
-            const r = el.getBoundingClientRect();
-            const shift = __xodOffset(hit.frames);
-            return r.width > 3 && r.height > 3 && check('click',
-                shift.x + r.left + r.width / 2, shift.y + r.top + r.height / 2);
+            const r = viewportRect(hit.frames, el.getBoundingClientRect());
+            return r && r.width > 3 && r.height > 3 && check('click',
+                r.left + r.width / 2, r.top + r.height / 2);
         };
         const changed = {found:false, error:'Draft changed before entry.'};
         if (!safe()) return changed;
