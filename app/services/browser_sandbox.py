@@ -629,6 +629,32 @@ def _value_is_grounded(value: str, question: str, profile: Dict[str, Any], goal:
     return bool(core) and all(tok in sources for tok in core.split() if len(tok) > 2) and any(len(t) > 2 for t in core.split())
 
 
+def _save_button(label):
+    return bool(re.fullmatch(
+        r"save(?: (?:as )?(?:a |my |the )?(?:draft|changes|edits|settings|preferences|profile|project|application|progress))?[.!]?",
+        " ".join((label or "").split()), re.I))
+
+
+def _save_signal(before, after):
+    """A newly visible result, excluding previous saves and pending indicators."""
+    def lines(text):
+        return {" ".join(line.casefold().split()).strip(" ✓✔✅.!") for line in text.splitlines() if line.strip()}
+
+    changed = lines(after) - lines(before)
+    if any(re.search(r"\b(?:save failed|failed to save|(?:could not|couldn't|cannot|unable to|can't) save|"
+                     r"not saved|wasn't saved|weren't saved|error (?:while )?saving|save rejected|save unsuccessful)\b", line)
+           for line in changed):
+        return "rejected"
+    if any(re.fullmatch(
+            r"(?:(?:your |all )?(?:draft|changes|edits|settings|preferences|profile|project|application|progress)"
+            r"(?: (?:has been|have been|was|were))? )?(?:successfully )?saved(?: successfully)?"
+            r"(?:(?: (?:for|at|to|on)|:) .{1,100})?", line)
+           and not re.search(r"\b(?:error|pending|failed|unsaved|not|offline|locally|waiting|only)\b", line)
+           for line in changed):
+        return "saved"
+    return None
+
+
 def _receipt_requested(goal, label):
     # Only wait at a write boundary. A link to a receipt or a draft preview is not a write.
     return bool(re.search(r"\b(?:receipt|(?:confirmation|reference)\s+(?:code|number|id))\b", goal, re.I)
@@ -6100,6 +6126,7 @@ class BrowserSandboxService:
         mission_record["steers"] = []
         consecutive_stuck = 0
         saved_receipts = {}
+        verified_saves = set()
         expected_tab = self.claimed_tab_id
         tab_lost = "I lost the working tab. Select the intended page and ask me to continue."
         while len(mission_record["steps"]) < max_steps:
@@ -6856,6 +6883,9 @@ class BrowserSandboxService:
             bound_click = False
             receipt_key = (self.active_tab_id, page_path, (label or "").strip().casefold())
             wait_receipt = action == "click" and _receipt_requested(goal, label)
+            plain_save = action == "click" and _save_button(label) and not wait_receipt
+            if plain_save and receipt_key in verified_saves:
+                return await finish("needs_input", "The page already confirmed the save. I stopped before saving again.")
             if wait_receipt and receipt_key in saved_receipts:
                 code = saved_receipts[receipt_key]
                 return await finish("needs_input", f"The page already showed receipt {code}. I stopped before repeating the action.")
@@ -7019,8 +7049,10 @@ class BrowserSandboxService:
             origin_tab = self.active_tab_id
             url_before = self.current_url
             text_before = await self._page_text_snapshot()
-            if wait_receipt and (not text_before or not expected_tab or self.claimed_tab_id != expected_tab
-                                 or self.active_tab_id != expected_tab):
+            watch_write = wait_receipt or plain_save
+            write_owner = self.claim_owner
+            if watch_write and (not text_before or not expected_tab or self.claimed_tab_id != expected_tab
+                                or self.active_tab_id != expected_tab or origin_tab != receipt_key[0]):
                 return await finish("needs_input", "I could not verify the original page before the click.")
             _harvest(text_before)
 
@@ -7173,6 +7205,9 @@ class BrowserSandboxService:
             except Exception as e:
                 step_res = {"success": False, "error": str(e) or type(e).__name__}
 
+            if watch_write and not step_res.get("success"):
+                record(action, False, "Could not confirm dispatch.", index)
+                return await finish("needs_input", "I could not confirm whether the click went through. Check the page before retrying.")
             if step_res.get("outcome") == "UNKNOWN" or step_res.get("retryable") is False:
                 detail = step_res.get("error") or "Check the current page before continuing."
                 record(action, False, detail, index)
@@ -7288,7 +7323,35 @@ class BrowserSandboxService:
             else:
                 detail = f"{reasoning} (failed: {step_res.get('error') or step_res.get('message') or 'unknown'})"
             target = index if index is not None else (plan.get("url") or plan.get("tab") or plan.get("text"))
+            write_effect = ""
+            if watch_write:
+                queued.clear()
+                remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
+                observed = None
+                if self.claim_owner == write_owner and remaining > 0:
+                    observed = await self._new_receipt(receipt_key[0], text_before, remaining, plain_save=plain_save)
+                if not observed or observed[0] == "rejected":
+                    if observed:
+                        message = "The site reported that the save failed. I did not retry."
+                    else:
+                        what = "the save" if plain_save else "a new receipt"
+                        message = f"I clicked once but could not verify {what}. Check the site before retrying."
+                    record(action, False, message, target)
+                    mission_record["steps"][-1]["verification"] = "rejected" if observed else "unconfirmed"
+                    return await finish("needs_input", message)
+                if plain_save:
+                    verified_saves.add(receipt_key)
+                    write_effect = "The page confirmed the save. Do not repeat this action."
+                else:
+                    code, _ = observed
+                    saved_receipts[receipt_key] = code
+                    write_effect = f"New receipt {code} appeared. Do not repeat this action."
+                ok, landing_kind, landing_detail = True, "read-back", write_effect
             record(action, ok, detail, target)
+            if plain_save:
+                mission_record["steps"][-1]["save_verified"] = True
+            elif wait_receipt:
+                mission_record["steps"][-1]["new_receipt"] = saved_receipts[receipt_key]
             if mail_step:
                 if not ok:
                     return await finish("needs_input", "The mailbox action failed. Please check the inbox before continuing.")
@@ -7341,19 +7404,8 @@ class BrowserSandboxService:
             if action == "extract":
                 history.append(f"   result: {('noted: ' + step_res['found'][:200]) if step_res.get('found') else 'nothing relevant on this page'}")
             elif action not in ("read_more", "wait"):
-                if wait_receipt and step_res.get("success"):
-                    queued.clear()
-                    remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
-                    observed = await self._new_receipt(receipt_key[0], text_before, remaining)
-                    if not observed:
-                        return await finish("needs_input", "I clicked once but could not verify a new receipt. "
-                                            "Check the site before retrying.")
-                    code, _ = observed
-                    saved_receipts[receipt_key] = code
-                    mission_record["steps"][-1]["new_receipt"] = code
-                    effect = f"New receipt {code} appeared. Do not repeat this action."
-                else:
-                    effect = _describe_effect(url_before, self.current_url, text_before, await self._page_text_snapshot())
+                effect = write_effect or _describe_effect(
+                    url_before, self.current_url, text_before, await self._page_text_snapshot())
                 if ok and action in ("type", "select", "choose", "check", "uncheck") and self.current_url == url_before:
                     # Typing doesn't change the page text, so say what the field holds now: otherwise the model
                     # sees "no visible change" and types the same thing again.
@@ -7618,7 +7670,7 @@ class BrowserSandboxService:
         except Exception:
             return ""
 
-    async def _new_receipt(self, tab, before, timeout=12):
+    async def _new_receipt(self, tab, before, timeout=12, *, plain_save=False):
         """Read only the pinned page. An unchanged draft can still have an in-flight save."""
         if not tab or not before:
             return None
@@ -7638,6 +7690,9 @@ class BrowserSandboxService:
                     current = await self._page_text_snapshot()
                     if not pinned():
                         break
+                    signal = _save_signal(before, current)
+                    if signal == "rejected" or (plain_save and signal == "saved"):
+                        return signal, current
                     fresh = {code for code in _receipt_ids(current) if code.casefold() not in before.casefold()}
                     if len(fresh) == 1:
                         return fresh.pop(), current

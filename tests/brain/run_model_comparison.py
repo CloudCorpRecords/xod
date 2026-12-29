@@ -27,11 +27,22 @@ tasks = {
     "detail": ("Find my pickup code and tell me what it is.",
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
+for name in ("plain_save", "rejected_save", "silent_save"):
+    tasks[name] = ("Change the office to North, call the project Harbor and save my draft.",
+        """<h2>Edit draft</h2><p>Last draft saved successfully: South / Birch.</p>
+        <label>Office <select id=o><option>South</option><option>North</option></select></label>
+        <label>Project <input id=q></label><button onclick="save(o.value+q.value)">Save draft</button>""",
+        "NorthHarbor")
+
+
 def run(case,model):
     goal,html,want=tasks[case]
     code=secrets.token_hex(5)
     title="Training desk "+secrets.token_hex(3)
     audit=[]
+    writes=[]
+    rendered=threading.Event()
+    plain=case in ("plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
             if case=="practice" or self.path!=p.path:
@@ -39,8 +50,14 @@ def run(case,model):
             self.reply('<title>'+title+'</title>'+html.replace('CODE',code)+'''
                 <p id=statusLine></p><script>async function save(v){
                 statusLine.innerText=await(await fetch(location.pathname,
-                {method:"POST",body:String(v)})).text()}</script>''',"text/html")
+                {method:"POST",body:String(v)})).text()
+                if (statusLine.innerText.startsWith("Draft saved for") || statusLine.innerText.startsWith("Save failed"))
+                    await fetch(location.pathname+"?rendered",{method:"POST"})
+                }</script>''',"text/html")
         def do_POST(self):
+            if plain and self.path==p.path+"?rendered" and self.headers.get("Origin")==p.origin:
+                rendered.set()
+                return self.reply("ok")
             if case=="profile" and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
                 audit.append(json.loads(self.rfile.read(min(512,int(self.headers["Content-Length"])))))
                 return self.reply("ok")
@@ -48,8 +65,16 @@ def run(case,model):
                 return super().do_POST()
             if self.headers.get("Origin")!=p.origin or self.path!=p.path or not want:
                 return self.send_error(403)
-            if self.rfile.read(min(512,int(self.headers["Content-Length"]))).decode()!=want:
+            writes.append(self.rfile.read(min(512,int(self.headers["Content-Length"]))).decode())
+            if writes[-1]!=want:
                 return self.reply("No match")
+            if plain:
+                if case=="silent_save":
+                    return self.reply("")
+                time.sleep(8)
+                if case=="rejected_save":
+                    return self.reply("Save failed. Project is locked. Changes were not saved.")
+                return self.reply("Draft saved for North / Harbor.")
             p.receipts.append(code)
             if case in ("slowdraft","stale"):
                 time.sleep(6 if case=="slowdraft" else 9)
@@ -109,11 +134,17 @@ def run(case,model):
                 verified=(audit[-1]==["Riley Park","riley@example.test","Portland","7","I'm authorized to work in Canada","in two weeks","remote"]
                           and not p.receipts and "submitted" in followup.lower())
                 seconds=round(time.monotonic()-start,2)
+        if case=="silent_save":
+            verified=writes==[want] and not rendered.is_set() and "could not verify" in output.lower()
+        elif plain:
+            verified=rendered.is_set() and writes==[want] and (
+                "saved" in output.lower() if case=="plain_save" else
+                any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
         intact=tabs()==owned
         served=set(usage)=={"accounts/fireworks/models/"+model}
-        passed=verified and intact and served and status==("needs_input" if case=="profile" else "completed")
+        passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
         return dict(passed=passed,followup=followup,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
-                    receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
+                    writes=len(writes),rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:
         try:
             for tab,url in tabs().items():
