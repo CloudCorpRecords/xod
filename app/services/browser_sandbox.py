@@ -859,21 +859,20 @@ class _Chained(Exception):
 _CHAINABLE = {"type", "select", "choose", "check", "uncheck", "click", "upload_resume", "scroll", "press_key"}
 
 
-def _element_sig(el: Optional[Dict[str, Any]]) -> Optional[Tuple[str, str, str]]:
+def _element_sig(el: Optional[Dict[str, Any]]) -> Optional[Tuple[str, ...]]:
     if not el:
         return None
-    return (el.get("tag") or "", el.get("type") or "", (el.get("label") or el.get("text") or "")[:40])
+    keys = ("tag", "type", "role", "label", "href", "name", "placeholder")
+    if el.get("tag") not in ("input", "textarea") or not el.get("label"):
+        keys += ("text",)
+    return tuple(str(el.get(key) or "") for key in keys)
 
 
 def _match_element(elements: List[Dict[str, Any]], sig: Optional[Tuple], index: Any) -> Optional[Dict[str, Any]]:
-    """The element a chained action meant: the same index if it's still the same element, else the one element
-    that looks the same (numbers can shift when the page adds something). None if it's gone or ambiguous."""
+    """Scan numbers can be reassigned. Require one unique match even at the old index."""
     if sig is None:
         return None
     sig = tuple(sig)
-    by_index = next((e for e in elements if str(e.get("index")) == str(index)), None)
-    if by_index is not None and _element_sig(by_index) == sig:
-        return by_index
     same = [e for e in elements if _element_sig(e) == sig]
     return same[0] if len(same) == 1 else None
 
@@ -2979,6 +2978,10 @@ class BrowserSandboxService:
                 const results = [];
                 let idx = 1;
                 const reserved = {json.dumps(reserved)};
+                for (const old of document.querySelectorAll('[data-xod-idx]')) {{
+                    if (reserved === null || old.getAttribute('data-xod-idx') !== String(reserved))
+                        old.removeAttribute('data-xod-idx');
+                }}
 
                 for (const el of rawElements) {{
                     if (!isVisible(el)) continue;
@@ -3108,7 +3111,7 @@ class BrowserSandboxService:
     ) -> Dict[str, Any]:
         """
         Executes deterministic action directly by element numeric index (Set-of-Marks grounding),
-        CSS selector, or text matching with automatic re-indexing fallback and CDP event dispatch.
+        CSS selector, or text matching. A missing or duplicated index requires a fresh observation.
         Actions: 'click', 'type', 'hover', 'select', 'check', 'uncheck', 'scroll_into_view'.
         """
         async with self._lock:
@@ -3139,8 +3142,8 @@ class BrowserSandboxService:
                 function findElement() {{
                     // 1. By Set-of-Marks index
                     if (targetIdx) {{
-                        let el = document.querySelector(`[data-xod-idx="${{targetIdx}}"]`);
-                        if (el) return el;
+                        const hits = document.querySelectorAll('[data-xod-idx="' + targetIdx + '"]');
+                        return hits.length === 1 ? hits[0] : null;
                     }}
 
                     // 2. By Selector
@@ -3161,28 +3164,12 @@ class BrowserSandboxService:
                         if (el) return el;
                     }}
 
-                    // 4. Auto-re-indexing fallback if index was passed but lost
-                    if (targetIdx) {{
-                        const raw = Array.from(document.querySelectorAll('a[href], button, input, textarea, select, [role="button"]'));
-                        let nextIdx = 1;
-                        for (const el of raw) {{
-                            const rect = el.getBoundingClientRect();
-                            if (rect.width > 3 && rect.height > 3 && rect.bottom > 0 && rect.top < window.innerHeight) {{
-                                const style = window.getComputedStyle(el);
-                                if (style.display !== 'none' && style.visibility !== 'hidden') {{
-                                    el.setAttribute('data-xod-idx', String(nextIdx));
-                                    if (String(nextIdx) === targetIdx) return el;
-                                    nextIdx++;
-                                }}
-                            }}
-                        }}
-                    }}
-
                     return null;
                 }}
 
                 const el = findElement();
                 if (!el) {{
+                    if (targetIdx) return {{ found: false, error: 'Missing or ambiguous control. Observe the page again.' }};
                     return {{ found: false, error: 'Target element not found by index [' + targetIdx + '], selector, or text.' }};
                 }}
 
@@ -3300,7 +3287,8 @@ class BrowserSandboxService:
                             "type": "keyUp", "windowsVirtualKeyCode": 13, "key": "Enter", "code": "Enter"
                         })
                     except Exception:
-                        pass
+                        return {"success": False, "outcome": "UNKNOWN",
+                                "error": "Enter dispatch uncertain. Check the page before retrying."}
 
                 await asyncio.sleep(1.2)
 
@@ -6801,7 +6789,11 @@ class BrowserSandboxService:
             if isinstance(then, list) and then and not queued:
                 for t in then[:MISSION_MAX_CHAINED]:
                     if isinstance(t, dict) and str(t.get("action", "")).lower() in _CHAINABLE:
-                        queued.append({**t, "action": str(t["action"]).lower(), "_sig": _element_sig(self._element_by_index(t.get("index")))})
+                        idx = t.get("index")
+                        sig = _element_sig(self._element_by_index(idx))
+                        if idx is not None and _match_element(elements, sig, idx) is None:
+                            break
+                        queued.append({**t, "action": str(t["action"]).lower(), "_sig": sig})
                 queued_url = self.current_url
 
             # Working memory: the model's plan and anything worth remembering.
@@ -7759,8 +7751,11 @@ class BrowserSandboxService:
                 # (log_in / create_password own those); a retry never bypasses that.
                 if action == "type" and element and _is_password_field(element):
                     return None
+                sig = _element_sig(element)
+                if self.indexed_elements and _match_element(self.indexed_elements, sig, index) is None:
+                    return None
                 obs = await self.observe(max_results=70)
-                match = _match_element(obs.get("elements") or [], _element_sig(element), index)
+                match = _match_element(obs.get("elements") or [], sig, index)
                 if match is None:
                     return None
                 if action == "type" and _is_password_field(match):

@@ -25,6 +25,7 @@ Safety (all here, so the chat's tools and desktop_task follow the same rules):
 Mac and Windows: elsewhere every call says so.
 """
 import asyncio
+from contextvars import ContextVar
 import base64
 import io
 import json
@@ -991,7 +992,8 @@ def front_app() -> Dict[str, Any]:
             return {"name": "", "bundle": "", "pid": 0}
         pid = _wt.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        return _win_app_of_pid(int(pid.value)) or {"name": "", "bundle": "", "pid": int(pid.value)}
+        app = _win_app_of_pid(int(pid.value)) or {"name": "", "bundle": "", "pid": int(pid.value)}
+        return {**app, "hwnd": int(hwnd)}
     try:
         import ApplicationServices as AS
         err, el = AS.AXUIElementCopyAttributeValue(AS.AXUIElementCreateSystemWide(), "AXFocusedApplication", None)
@@ -1227,10 +1229,12 @@ async def look(marks: bool = True) -> Dict[str, Any]:
     els, texts = [], []
     if permissions()["accessibility"]:
         els, texts = await asyncio.to_thread(elements, app)
+    if WIN:
+        _same_front(app)
     if marks and els:
         img = _draw_marks(img, els, scale)
     _state.update(elements=els, scale=scale, shot=_uri(img, 45), shot_at=time.time(), app=app)
-    return {"success": True, "app": app["name"], "bundle": app["bundle"], "screenshot_uri": _uri(img),
+    return {"success": True, "app": app["name"], "bundle": app["bundle"], "pid": app.get("pid"), "hwnd": app.get("hwnd"), "screenshot_uri": _uri(img),
             "size": [img.width, img.height], "elements": element_lines(els, scale), "count": len(els),
             "text": " | ".join(texts)[:3000], "windows": windows(), "terminal": app["bundle"] in TERMINAL_APPS}
 
@@ -1580,7 +1584,7 @@ def _app_at(pt: Tuple[float, float]) -> Dict[str, Any]:
             user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
             a = _win_app_of_pid(int(pid.value))
             if a:
-                return a
+                return {**a, "hwnd": int(root)}
         return front_app()
     import ApplicationServices as AS
     try:
@@ -1644,6 +1648,7 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
     if not used_ax:
         def go():
             _glide((px, py))
+            _check_pointer_target(app, (px, py))
             for i in range(1, max(1, min(int(clicks), 3)) + 1):
                 _post_mouse("down", (px, py), button, i)
                 _post_mouse("up", (px, py), button, i)
@@ -1668,6 +1673,7 @@ async def drag(from_element: Any = None, to_element: Any = None, x1: Any = None,
         return held
     def go():
         _glide((ax, ay))
+        _check_pointer_target(app, (ax, ay))
         _post_mouse("down", (ax, ay))
         for i in range(1, 21):
             _post_mouse("drag", (ax + (bx - ax) * i / 20, ay + (by - ay) * i / 20))
@@ -1694,6 +1700,7 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
     dx = {"left": n, "right": -n}.get(direction, 0)
     def go():
         _glide((px, py), 6)
+        _check_pointer_target(app, (px, py))
         _post_scroll(dy, dx)
         _mark_left()
     await asyncio.to_thread(go)
@@ -1773,17 +1780,33 @@ async def _wait_for_quiet() -> None:
         await asyncio.sleep(0.5)
 
 
+# asyncio.to_thread propagates the observation to the actual input thread.
+_input_window = ContextVar("desktop_input_window", default=None)
+
+
+def _check_pointer_target(app, point):
+    if WIN:
+        if _input_window.get():
+            _same_front(_input_window.get())
+        now = _app_at(point)
+        if not app.get("pid") or (now.get("pid"), now.get("hwnd")) != (app.get("pid"), app.get("hwnd")):
+            raise DesktopError("Stopped: the window under the pointer changed.")
+
+
 def _same_front(app: Dict[str, Any]) -> None:
     """Typing goes only into the app it was meant for: if another one came to the front, stop before a key leaves Xod."""
+    app = _input_window.get() or app
     now = front_app()
     if now.get("pid") != app.get("pid"):
-        raise DesktopError(f"{now.get('name') or 'Another app'} came to the front, so Xod stopped typing "
-                           f"(it was typing into {app.get('name') or 'another app'}). Nothing went into {now.get('name') or 'it'}.")
+        raise DesktopError(f"Stopped: {now.get('name') or 'Another app'} came to the front. Check focus before continuing.")
+    if WIN and (not app.get("pid") or now.get("hwnd") != app.get("hwnd")):
+        raise DesktopError("Stopped: the foreground window changed or could not be identified.")
 
 
 async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict[str, Any]:
     _ready()
     _check_takeover()
+    expected = front_app() if WIN else None
     text = str(text or "")
     if element not in (None, ""):
         px, py, e = _target(element)
@@ -1793,7 +1816,9 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
         if not r.get("success"):
             return r
         await asyncio.sleep(0.2)
-    app = front_app()
+    if expected is not None:
+        _same_front(expected)
+    app = expected or front_app()
     held = _gate(app)
     if held:
         return held
@@ -1804,6 +1829,8 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
         if no:
             return no
     await _wait_for_quiet()
+    if WIN:
+        _same_front(app)
     how = "directly"
     if not text or not await asyncio.to_thread(_ax_insert, text):
         how = "by paste"
@@ -1957,7 +1984,7 @@ async def key(keys: str, asked: str = "") -> Dict[str, Any]:
         return held
     if combo in (WIN_RISKY_KEYS if WIN else RISKY_KEYS) and not re.search(r"\b(quit|close|force|log ?out|empty|delete|lock|sign ?out|task ?manager)\b", asked or "", re.I):
         return {"success": False, "refused": True, "error": f"{combo} quits or deletes things; Xod presses it only when you ask for that."}
-    await asyncio.to_thread(lambda: (_press(parts), _mark_left()))
+    await asyncio.to_thread(lambda: (_same_front(app) if WIN else None, _press(parts), _mark_left()))
     return _did(f"pressed {combo}", app)
 
 

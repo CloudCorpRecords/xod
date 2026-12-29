@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
 root = tempfile.mkdtemp(prefix="xod_choice_")
 os.environ.update(XOD_DATA_DIR=root, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off",
                   PYTHON_KEYRING_BACKEND="tests.support.filekeyring.FileKeyring",
@@ -200,7 +200,9 @@ async def live():
             self.end_headers()
             self.wfile.write(b'<title>Test</title><main><input id="item"><button id="go" '
                              b'onclick="document.querySelector(\'output\').textContent=document.querySelector(\'input\').value">'
-                             b'Preview</button><output>Waiting</output></main>')
+                             b'Preview</button><output>Waiting</output>'
+                             b'<button id="remove" onclick="document.querySelectorAll(\'#go\').forEach(el=>el.remove())">Remove</button>'
+                             b'<button id="add" onclick="go.before(go.cloneNode(true))">Add duplicate</button></main>')
         def log_message(self, *args):
             pass
 
@@ -237,6 +239,20 @@ async def live():
             ok = await run({"action": "wait", "target": "output"}, {"action": "extract", "name": "receipt"},
                            {"action": "assert", "expect": {"text_contains": "Bluebird"}})
             assert ok["success"] and "Bluebird" in ok["extracts"]["receipt"], ok
+            from app.services.browser_sandbox import _element_sig, _match_element
+            original = (await sb.observe())["elements"]
+            button = next(e for e in original if e["text"] == "Preview")
+            sig = _element_sig(button)
+            assert (await sb.click("#add"))["success"]
+            duplicate = await sb.interact_by_index(index=button["index"], action="click")
+            assert not duplicate["success"] and "ambiguous" in duplicate["error"], duplicate
+            updated = (await sb.observe())["elements"]
+            assert len([e for e in updated if _element_sig(e) == sig]) == 2
+            assert _match_element(updated, sig, button["index"]) is None
+            assert (await sb.click("#remove"))["success"]
+            missing = await sb.interact_by_index(index=button["index"], action="click")
+            assert not missing["success"] and "Observe" in missing["error"], missing
+            print("PASS real Chrome rejects duplicated and missing targets before dispatch")
             bad = await run({"action": "assert", "expect": {"title_contains": "missing"}},
                             {"action": "scroll"})
             assert not bad["success"] and len(bad["steps"]) == 1 and bad["next_tool"] == "browser_observe", bad

@@ -263,44 +263,37 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
     from app.services.llm import llm_service
     if not desktop.enabled() or not desktop.SUPPORTED:
         desktop._ready()
+    if desktop._state.get("task") and desktop._state["task"].get("running"):
+        return {"success": False, "error": "Xod is already using the screen for another task. Wait for it, or press Stop."}
     perms = desktop.permissions()
     if not (perms["screen"] and perms["accessibility"]):
         # Open what's missing and wait a little for you to switch it on, rather than stop and send you looking.
         desktop._state["task"] = {"running": True, "goal": goal, "step": 0, "now": "Waiting for you to allow Xod to use the screen…",
                                   "started": time.time(), "shot": None}
-        ok = await desktop.wait_for_permissions(PERMISSION_WAIT, on_wait=lambda m: desktop._state["task"].update(now=m))
-        desktop._state["task"]["running"] = False
+        try:
+            ok = await desktop.wait_for_permissions(PERMISSION_WAIT, on_wait=lambda m: desktop._state["task"].update(now=m))
+        finally:
+            desktop._state["task"].update(running=False, now="", ended=time.time())
         if not ok:
             desktop._ready()                  # says what's still missing (and has opened its page)
-    if desktop._state.get("task") and desktop._state["task"].get("running"):
-        return {"success": False, "error": "Xod is already using the screen for another task. Wait for it, or press Stop."}
     desktop._state["stop"] = False
     desktop._state["left_at"] = None
     task = {"running": True, "goal": goal, "step": 0, "now": "Looking at the screen…", "started": time.time(), "shot": None}
     desktop._state["task"] = task
     history: List[str] = []
     actions = []
-    sees = await vision.main_sees()
-    helper = None if sees is not False else await vision.model()
-    tab_hint = ""
-    default_browser = _default_windows_browser() if desktop.WIN else ""
-    if desktop.WIN:
-        try:
-            tab_hint = await asyncio.wait_for(asyncio.to_thread(_windows_tab_hint, goal), timeout=2)
-        except Exception:
-            logger.debug("Desktop tab hints unavailable", exc_info=True)
     outcome: Dict[str, Any] = {}
     fail_counts: Dict[str, int] = {}
     last_failure = ""
     bad_replies = 0
 
     async def verify_done(claimed: str):
-        """'Done' is checked, not believed: a fresh look, and the model must agree the goal is met on it.
-        If the check itself can't run or can't be read, the claim stands (don't loop on a broken check)."""
-        try:
-            fresh = await desktop.look()
-        except Exception:
-            return True, ""
+        """Only an explicit verdict on fresh evidence can establish completion."""
+        desktop._check_takeover()
+        fresh = await desktop.look()
+        if not fresh.get("success", True) or not (fresh.get("elements") or fresh.get("text") or
+                                                (sees is not False and fresh.get("screenshot_uri"))):
+            return None, "No readable screen evidence."
         task["now"] = "Checking it really worked…"
         prompt = (f"CHECK YOUR WORK.\nGOAL: {goal}\n{context}YOU CLAIMED: {claimed}\n"
                   f"FRONT APP: {fresh['app']}\nCONTROLS:\n{fresh['elements'][:4000]}\nTEXT IN IT: {fresh['text'][:2000]}\n"
@@ -310,25 +303,32 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
         if sees is not False:
             content = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": fresh["screenshot_uri"]}}]
         elif helper:
-            desc = await vision.describe(fresh["screenshot_uri"], f"Someone using this Mac to: {goal[:300]}. Is that done on this screen?")
+            desc = await vision.describe(fresh["screenshot_uri"], f"Someone using this computer to: {goal[:300]}. Is that done on this screen?")
             if desc:
                 content = prompt + f"\nWHAT THE SCREENSHOT SHOWS:\n{desc[:2000]}\n"
-        try:
-            reply = await llm_service.chat_completion([{"role": "system", "content": "You check work. Reply with only the JSON asked for."},
+        reply = await llm_service.chat_completion([{"role": "system", "content": "You check work. Reply with only the JSON asked for."},
                                                        {"role": "user", "content": content}],
                                                       temperature=0.1, max_tokens=300, think=False, task="desktop")
-            from app.services.llm import parse_llm_json
-            d = parse_llm_json(reply.get("content") or "")
-        except Exception:
-            return True, ""
-        if not isinstance(d, dict):
-            return True, ""
-        if d.get("verified") is False or str(d.get("action") or "").lower() == "not_done":
-            return False, str(d.get("missing") or d.get("summary") or "the goal is not met yet")[:300]
-        return True, ""
+        d = json.loads(reply.get("content") or "")
+        if isinstance(d, dict):
+            if d.get("verified") is False or str(d.get("action") or "").lower() == "not_done":
+                return False, str(d.get("missing") or d.get("summary") or "the goal is not met yet")[:300]
+            if d.get("verified") is True and not d.get("missing"):
+                return True, ""
+        return None, "No clear verification verdict."
+
     prev_sig: Optional[tuple] = None
     no_change_streak = 0
     try:
+        sees = await vision.main_sees()
+        helper = None if sees is not False else await vision.model()
+        tab_hint = ""
+        default_browser = _default_windows_browser() if desktop.WIN else ""
+        if desktop.WIN:
+            try:
+                tab_hint = await asyncio.wait_for(asyncio.to_thread(_windows_tab_hint, goal), timeout=2)
+            except Exception:
+                logger.debug("Desktop tab hints unavailable", exc_info=True)
         for step in range(1, max(1, min(int(max_steps), 60)) + 1):
             if time.time() - task["started"] > MAX_SECONDS:
                 outcome = {"stopped": f"Out of time after {step - 1} steps."}
@@ -392,7 +392,7 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
                 content = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": seen["screenshot_uri"]}}]
             elif helper:
                 task["now"] = "Reading the screen…"
-                desc = await vision.describe(seen["screenshot_uri"], f"Someone using this Mac to: {goal[:300]}. Numbered boxes mark "
+                desc = await vision.describe(seen["screenshot_uri"], f"Someone using this computer to: {goal[:300]}. Numbered boxes mark "
                                              "controls: say which numbers matter and what the screen shows.")
                 if desc:
                     content = prompt + f"\nWHAT THE SCREENSHOT SHOWS (described by a vision model):\n{desc[:2500]}\n"
@@ -412,7 +412,21 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
             thought = str(a.get("thought") or "")[:200]
             if act == "done":
                 claimed = str(a.get("summary") or thought)
-                really, missing = await verify_done(claimed)
+                # Retry the read alone. Replaying a write could submit twice.
+                for _ in range(2):
+                    try:
+                        really, missing = await verify_done(claimed)
+                        if really is not None:
+                            break
+                    except DesktopError as exc:
+                        really, missing = None, str(exc)
+                        if missing.startswith("Stopped:") or "taken over" in missing:
+                            break
+                    except Exception:
+                        really, missing = None, "The screen check failed."
+                if really is None:
+                    outcome = {"stopped": f"I couldn't verify completion. {missing}", "unverified": True}
+                    break
                 if really:
                     outcome = {"done": claimed}
                     break
@@ -424,7 +438,16 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
                 break
             task["now"] = f"{thought or act}"
             try:
-                res = await _do(a, goal)
+                if desktop.WIN and act in ("type", "key", "click", "right_click", "double_click", "scroll", "drag"):
+                    target = {"pid": seen.get("pid"), "hwnd": seen.get("hwnd"), "name": seen["app"]}
+                    desktop._same_front(target)
+                    token = desktop._input_window.set(target)
+                    try:
+                        res = await _do(a, goal)
+                    finally:
+                        desktop._input_window.reset(token)
+                else:
+                    res = await _do(a, goal)
                 if res.get("success") and re.fullmatch("[a-z_]{1,32}", act):
                     actions.append(act)
             except DesktopError as e:
@@ -472,4 +495,4 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
                 "error": f"Xod hasn't used {r['app']} before: it needs your OK first."}
     if "safety" in outcome:
         return {"success": False, "steps": history, "error": f"Held by the safety check: {outcome['safety']['why']}"}
-    return {"success": False, "stopped": True, "recent_actions": actions[-10:], "error": outcome.get("stopped") or "Stopped.", "steps": history, "count": steps}
+    return {"success": False, "stopped": True, "unverified": bool(outcome.get("unverified")), "recent_actions": actions[-10:], "error": outcome.get("stopped") or "Stopped.", "steps": history, "count": steps}
