@@ -685,7 +685,7 @@ def _read_only_mission(allow_submit: bool, steps: List[Dict[str, Any]]) -> bool:
     return not allow_submit and not any(s.get("action") in _WRITE_ACTIONS and s.get("status") == "success" for s in steps)
 
 
-async def _draft_completion(goal, steps, field, value, complete, *, pairs=None):
+async def _draft_completion(goal, steps, field, value, complete, *, pairs=None, prior_mail_checks=()):
     """A bounded, tool-free review of a draft. No extra navigation on success."""
     if not re.search(r"\b(?:leave (?:it |this |the form )?as a draft|do not submit|don['’]t submit|"
                      r"without submitting|stop before (?:sending|submitting))\b", goal, re.I):
@@ -714,11 +714,12 @@ async def _draft_completion(goal, steps, field, value, complete, *, pairs=None):
         review["form_status"] = "Draft left open without submitting."
         review["steps"] = [dict(action=e["action"], status=e["status"]) for e in evidence]
         opened = next((s for s in reversed(steps) if s.get("verified_mail_open") and s.get("status") == "success"), None)
-        if opened:
+        if opened or prior_mail_checks:
             review["mailbox"] = ("Xod verified the signed-in account, searched the inbox and opened the "
                                  "matching message. The source values were checked against the draft.")
-            if opened.get("mail_checks"):
-                review["matched_user_constraints"] = opened["mail_checks"]
+            checks = opened.get("mail_checks") if opened else prior_mail_checks
+            if checks:
+                review["matched_user_constraints"] = list(checks)
     try:
         from app.services.llm import parse_llm_json
         result = await complete(messages=[
@@ -5998,6 +5999,7 @@ class BrowserSandboxService:
         mail_phase = "results" if mail_choice else "search" if mail_request else ""
         before_search = None
         selection_note = ""
+        prior_mail_checks = ()
         returning_to_form = resume_here and prev.get("mail_signin")
         if returning_to_form:
             if (not signin or not mail_request or allow_submit or mail_choice or not mission_claimed
@@ -6012,6 +6014,9 @@ class BrowserSandboxService:
             if not any(t.get("id") == signin["tab"] and t.get("url") == signin["url"] for t in tabs):
                 return await finish("needs_input", draft_stop)
             _harvest(signin["source"])
+            # Restore only checks paired with this validated message and form.
+            # Do not replay prior actions or copy message text into the step log.
+            prior_mail_checks = signin.get("mail_checks", ())
             mail_phase = ""
             selection_note = "The original linked draft is already open. Stay on this form.\n"
 
@@ -6032,9 +6037,12 @@ class BrowserSandboxService:
             if (mail_request and not mail_phase and mission_claimed and self.claimed_tab_id
                     and self.active_tab_id == self.claimed_tab_id and browser_draft.owner()
                     and not form_started and harvested_parts and expected):
-                # Retain only the message that opened the form, in memory for this handoff.
+                # Keep the verified message and its checks together for this short-lived handoff.
+                checks = next((tuple(step["mail_checks"]) for step in reversed(mission_record["steps"])
+                               if step.get("verified_mail_open") and step.get("status") == "success"
+                               and step.get("mail_checks")), prior_mail_checks)
                 self._mail_signin = dict(mission=mission_record["mission_id"], tab=self.claimed_tab_id,
-                                         source=harvested_parts[-1],
+                                         source=harvested_parts[-1], mail_checks=checks,
                                          url=self.current_url, mode=self.browser_mode,
                                          target=destination, time=time.monotonic())
                 def expire(mission=mission_record["mission_id"]):
@@ -7365,7 +7373,8 @@ class BrowserSandboxService:
                                         return await finish("needs_input", batch_stop)
                                 try:
                                     summary = await _draft_completion(goal, mission_record["steps"], held,
-                                                                      str(plan.get("text") or ""), draft_model, pairs=pairs)
+                                                                      str(plan.get("text") or ""), draft_model, pairs=pairs,
+                                                                      prior_mail_checks=prior_mail_checks)
                                 except verification_backup.Unavailable as failure:
                                     if (not review_checkpoint or self._mission_steers or mission_record["steers"]
                                             or self.pending_submit or not recovery.activate(failure)

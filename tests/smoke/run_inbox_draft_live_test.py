@@ -28,6 +28,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+if os.environ.get("XOD_BENCH_BACKEND"):
+    sys.path.insert(0, os.environ["XOD_BENCH_BACKEND"])
 REPLACED = "--changed-tab-url" in sys.argv
 LATE_TAB = "--late-duplicate-tab" in sys.argv
 DUPLICATE = LATE_TAB or "--duplicate-tab" in sys.argv
@@ -82,8 +84,10 @@ if LOCAL or TO_LOCAL:
 if LIVE and (not LOCAL or TO_CLOUD or OUTAGE) and not STOP and "--child" not in sys.argv:
     from app.config import settings
     assert settings.llm_provider == "fireworks" and settings.fireworks_api_key and not settings.inference_paused
-    raise SystemExit(subprocess.run([sys.executable, "-X", "utf8", __file__, *sys.argv[1:], "--child"],
-        input=json.dumps([settings.llm_model, settings.fireworks_api_key]), text=True, timeout=1800 if LOCAL else 720).returncode)
+    model = os.getenv("XOD_TEST_FIREWORKS_MODEL") or settings.llm_model
+    print("Requested Fireworks model", model, flush=True)
+    raise SystemExit(subprocess.run([sys.executable, "-u", "-X", "utf8", __file__, *sys.argv[1:], "--child"],
+        input=json.dumps([model, settings.fireworks_api_key]), text=True, timeout=1800 if LOCAL else 720).returncode)
 
 tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ.update(XOD_DATA_DIR=tmp.name, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
@@ -91,6 +95,7 @@ os.environ.update(XOD_DATA_DIR=tmp.name, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="
 from app import paths
 paths.DEV_ENV_PATH = Path(tmp.name) / "none"
 from app.services import browser_sandbox as bs, llm
+print("Browser backend", bs.__file__, flush=True)
 from app.config import settings
 
 class Inbox(BaseHTTPRequestHandler):
@@ -304,6 +309,7 @@ async def run():
     if check_batch and not LIVE:
         llm.llm_service.get_endpoint_info = lambda: ({"provider":"fireworks","model":"fixture","base_url":""}
             if "--cloud-batch" in sys.argv else {"provider":"underkeel","model":"llama3.2:1b","base_url":""})
+    resumed_checks = []
     draft_tasks = []
     memory_calls = []
     checks = []
@@ -328,6 +334,10 @@ async def run():
             draft_tasks.append(kwargs.get("task"))
             if kwargs.get("task") == "browser_draft_check":
                 assert (await sb.evaluate_js("[document.querySelector('#ref').value, document.querySelector('#total').value]"))["result"] == [CODE, TOTAL]
+                if CLUE and "--reauth" in sys.argv and ("--cloud-batch" in sys.argv or LIVE and not LOCAL):
+                    evidence = json.loads(messages[-1]["content"])
+                    resumed_checks.append(evidence.get("matched_user_constraints", []))
+                    print("Resumed checks", resumed_checks[-1], flush=True)
                 if "--review-unavailable" in sys.argv:
                     raise ConnectionError("injected review outage")
         if check_batch and kwargs.get("task") == "browser_step":
@@ -673,6 +683,8 @@ async def run():
                     assert (await sb.evaluate_js("document.querySelector('#ref').value"))["result"] == ""
                     print("PASS unverified form or identity after sign-in stopped with zero writes")
                     return
+                if CLUE and check_batch and ("--cloud-batch" in sys.argv or LIVE and not LOCAL):
+                    assert resumed_checks and "exact sender address from the sender control" in resumed_checks[-1], resumed_checks
                 assert outcome == "completed" and output.exists()
                 print("PASS same-chat Continue restored the draft after user sign-in")
             if "--missing-sender" in sys.argv:

@@ -75,7 +75,9 @@ class PrivateSites:
         for site in ("survey","mail"):
             root = self.origins[site]
             page = await sb.navigate(root+"/ready")
-            assert page["success"] and page["title"] == "Sign in" and (site,"/ready") in self.denied
+            # The server denies the protected URL and renders a sign-in form with that 401.
+            assert not page["success"] and page.get("http_status") == 401 and (site,"/ready") in self.denied
+            assert (await sb.evaluate_js("document.title")).get("result") == "Sign in"
             # Set up the test user's sessions before sending any chat prompt.
             await sb.evaluate_js("document.querySelector('button').click()")
             for _ in range(60):
