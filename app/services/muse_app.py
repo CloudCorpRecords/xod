@@ -1656,7 +1656,9 @@ async def scan_once() -> List[Dict[str, Any]]:
             # Only a completed scan proving absence ends a showing. A timeout
             # or transport failure never reaches here and cannot clear intent.
             with _intent_lock:
-                _save_pending(_pending_presses() & _state["present_ids"])
+                pending = _pending_presses()
+                if not pending.issubset(_state["present_ids"]):
+                    _save_pending(pending & _state["present_ids"])
             _state["no_button_ids"] = no_button
             from app.services import muse_escalate
             for pid in [pid for pid in marks if pid not in _state["present_ids"]]:

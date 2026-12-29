@@ -218,27 +218,50 @@ def recover_abandoned(db):
                           WHERE mission=? AND token=?""",(mid,token))
 
 
-async def tick(mission, now=time.time):
-    """Claim one due page. Advance the cursor and evidence in the same transaction."""
-    mid = mission["id"]
-    spec = mission["plan"]["web_watch"]
-    token = _claim_token()
+async def _transaction(fn, *args):
+    # Do not release a lease while the thread that acquired it can still
+    # commit. Drain the transaction on cancellation before token cleanup.
+    task = asyncio.create_task(asyncio.to_thread(fn, *args))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        await asyncio.gather(task, return_exceptions=True)
+        raise
+
+
+def _claim_page(mid,spec,token,now):
     with closing(M._conn()) as db, db:
         stamp = now()
         if not db.execute("""UPDATE web_watches SET token=?, due=? WHERE mission=? AND due<=?
                 AND NOT EXISTS (SELECT 1 FROM chat_work_holds h WHERE h.mission=web_watches.mission)
                 AND EXISTS (SELECT 1 FROM missions WHERE id=? AND state='running')""",
                 (token, stamp + (240 if spec.get("research") else 100), mid, stamp, mid)).rowcount:
-            return False
+            return None
         rows = json.loads(db.execute("SELECT samples FROM web_watches WHERE mission=?", (mid,)).fetchone()[0])
+    return stamp,rows
+
+
+def _release_page(mid,token):
+    with closing(M._conn()) as db, db:
+        db.execute("UPDATE web_watches SET token=NULL,due=0 WHERE mission=? AND token=?",
+                   (mid,token))
+
+
+async def tick(mission, now=time.time):
+    """Claim one due page. Advance the cursor and evidence in the same transaction."""
+    mid = mission["id"]
+    spec = mission["plan"]["web_watch"]
+    token = _claim_token()
     try:
+        claim = await _transaction(_claim_page,mid,spec,token,now)
+        if claim is None:
+            return False
+        stamp,rows = claim
         return await _read_claim(mission,now,token,stamp,rows)
     except (asyncio.CancelledError,Exception):
         # A graceful shutdown can leave the process alive. Do not make a
         # replacement driver wait for its own old lease to expire.
-        with closing(M._conn()) as db, db:
-            db.execute("UPDATE web_watches SET token=NULL,due=0 WHERE mission=? AND token=?",
-                       (mid,token))
+        await _transaction(_release_page,mid,token)
         raise
 
 
@@ -291,11 +314,16 @@ async def _read_claim(mission,now,token,stamp,rows):
             report = summary(spec, rows)
             verified = sum(bool(r.get("titles")) for r in rows)
             usable = all(sum(bool(r.get("titles")) for r in rows if r["url"] == u) >= 2 for u in spec["urls"])
+    return await _transaction(_save_page,mid,spec,token,stamp,rows,now,last,report,verified,next_due,usable)
+
+
+def _save_page(mid,spec,token,stamp,rows,now,last,report,verified,next_due,usable):
+    encoded = json.dumps(rows)
     with closing(M._conn()) as db, db:
         finished = now()
         if not db.execute("""UPDATE web_watches SET samples=?, due=?, token=NULL
                 WHERE mission=? AND token=? AND EXISTS (SELECT 1 FROM missions WHERE id=? AND state='running')""",
-                (json.dumps(rows), next_due, mid, token, mid)).rowcount:
+                (encoded, next_due, mid, token, mid)).rowcount:
             return False
         status = ("done" if usable else "failed") if last else "working"
         verdict = ("verified" if verified == len(rows) else "unverifiable") if usable else "failed"

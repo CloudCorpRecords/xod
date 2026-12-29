@@ -7,6 +7,7 @@ Order of preference shown to the user:
   3. Xod's built-in engine with the model recommended for this Mac's memory (one download)
 A cloud key can be added any time in Settings; while Xod still picks the model itself, a saved key wins (prefer_key()).
 """
+import asyncio
 import json
 import os
 import platform
@@ -44,7 +45,7 @@ def _mac() -> Dict[str, Any]:
 
 async def _ollama() -> Dict[str, Any]:
     try:
-        async with httpx.AsyncClient(timeout=1.5) as c:
+        async with await asyncio.to_thread(httpx.AsyncClient, timeout=1.5) as c:
             r = await c.get("http://localhost:11434/api/tags")
         from app.services.ollama_context import is_variant
         models = [m["name"] for m in r.json().get("models", []) if not is_variant(m["name"])]   # not Xod's own long-context copies

@@ -3516,7 +3516,7 @@ class MissionRunner:
         """Runs one mission as far as it can go: plan it, then work through
         its subtasks in order until it finishes, fails, or a subtask waits
         on the user (the mission pauses and a later drive call resumes it)."""
-        mission = get_mission(mission_id)
+        mission = await asyncio.to_thread(get_mission,mission_id)
         if not mission or mission.get("held") or mission["state"] in ("done", "failed"):
             return
         if mission["state"] == "planning" or not mission.get("plan"):

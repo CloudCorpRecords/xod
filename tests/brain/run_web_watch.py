@@ -163,6 +163,33 @@ async def main():
     assert mid not in M._missions_needing_drive() and not samples(mid)
     print("PASS cancelled old reader cannot release a newer claim")
 
+    import threading
+    for stage in ("_claim_page","_save_page"):
+        sid,m=await create()
+        mid=m["id"]
+        entered=threading.Event()
+        unblock=threading.Event()
+        original=getattr(W,stage)
+        def slow_io(*args):
+            entered.set()
+            assert unblock.wait(4)
+            return original(*args)
+        async def read_page(*args,**kwargs):
+            return ["A local test headline"]
+        with patch.object(W,stage,slow_io),patch.object(W,"observe",read_page):
+            work=asyncio.create_task(W.tick(m))
+            assert await asyncio.to_thread(entered.wait,3)
+            work.cancel()
+            await asyncio.sleep(.02)
+            assert not work.done()
+            unblock.set()
+            result,=await asyncio.gather(work,return_exceptions=True)
+            assert isinstance(result,asyncio.CancelledError)
+        with closing(M._conn()) as db:
+            token,raw=db.execute("SELECT token,samples FROM web_watches WHERE mission=?",(mid,)).fetchone()
+        assert token is None and len(json.loads(raw))==int(stage=="_save_page")
+    print("PASS cancellation during claim and save drains writes without leaking leases")
+
 
 if __name__ == "__main__":
     asyncio.run(main())

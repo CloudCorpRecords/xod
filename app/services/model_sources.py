@@ -9,6 +9,7 @@ Model servers you add yourself, beyond the ones Xod finds on this computer (serv
 
 Keys go in the Keychain / Credential Manager. Xod never switches to one of these by itself; you pick it.
 """
+import asyncio
 import ipaddress
 import json
 import re
@@ -85,7 +86,7 @@ def is_mine(base_url: str) -> bool:
 async def _models(base: str, key: str = "") -> Optional[List[str]]:
     headers = {"Authorization": f"Bearer {key}"} if key else {}
     try:
-        async with httpx.AsyncClient(timeout=6) as c:
+        async with await asyncio.to_thread(httpx.AsyncClient, timeout=6) as c:
             r = await c.get(f"{base}/v1/models", headers=headers)
         if r.status_code in (401, 403):
             return None

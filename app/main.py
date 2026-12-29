@@ -4696,7 +4696,7 @@ async def terminal_command_uninstall():
 async def desktop_status():
     """The real screen, mouse and keyboard (services/desktop.py): the platform's permissions (macOS switches, or the Windows desktop session), the apps Xod may use, the task running."""
     from app.services import desktop
-    return desktop.status()
+    return await asyncio.to_thread(desktop.status)
 
 
 @app.post("/api/desktop/permissions")
@@ -7658,7 +7658,7 @@ async def preview_check(req: PreviewCheckRequest):
 @app.get("/api/soul")
 async def soul_state():
     from app.services import soul
-    return soul.public()
+    return await asyncio.to_thread(soul.public)
 
 
 class SoulEvent(BaseModel):
@@ -7896,7 +7896,7 @@ async def get_system_resources(sort: str = "cpu"):
 
     async def _probe_engines() -> List[Dict[str, Any]]:
         engines: List[Dict[str, Any]] = []
-        async with httpx.AsyncClient(timeout=1.2) as client:
+        async with await asyncio.to_thread(httpx.AsyncClient, timeout=1.2) as client:
             # 1. Underkeel
             try:
                 uk_root = llm_service.get_underkeel_native_base()

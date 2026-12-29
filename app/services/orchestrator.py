@@ -2017,15 +2017,27 @@ async def _pool_run(q: Any, task_id: str) -> None:
         wake_pool()
 
 
+def _queued_work_available() -> bool:
+    # The idle poll is read-only. Keep the conditional claim and task
+    # registration together, with no cancellation point between them.
+    c = _conn()
+    try:
+        return c.execute("SELECT 1 FROM tasks WHERE status='queued' AND mode='stepwise' LIMIT 1").fetchone() is not None
+    finally:
+        c.close()
+
+
 async def _pool_main(q: Any) -> None:
     while True:
         try:
+            _pool_wake.clear()
             while len([t for t in _pool.values() if not t.done()]) < POOL_SIZE:
+                if not await asyncio.to_thread(_queued_work_available):
+                    break
                 tid = _claim_next()
                 if not tid:
                     break
                 _pool[tid] = asyncio.ensure_future(_pool_run(q, tid))
-            _pool_wake.clear()
             try:
                 await asyncio.wait_for(_pool_wake.wait(), timeout=2)
             except asyncio.TimeoutError:

@@ -178,7 +178,7 @@ class Doctor:
         import httpx
         from app.services.browser_sandbox import DEBUG_PORT
         try:
-            async with httpx.AsyncClient(timeout=1.5) as c:
+            async with await asyncio.to_thread(httpx.AsyncClient, timeout=1.5) as c:
                 r = await c.get(f"http://127.0.0.1:{DEBUG_PORT}/json/version")
                 return r.status_code == 200
         except Exception:

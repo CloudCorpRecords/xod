@@ -1069,7 +1069,7 @@ class LLMService:
         root_url = self.get_lmstudio_native_base()
         try:
             from app.services import engine_probe
-            async with httpx.AsyncClient(**engine_probe.options(root_url, 4.0)) as client:
+            async with await asyncio.to_thread(httpx.AsyncClient, **engine_probe.options(root_url, 4.0)) as client:
                 res = await client.get(f"{root_url}/api/v1/models")
                 if res.status_code == 200:
                     data = res.json()
@@ -1171,7 +1171,7 @@ class LLMService:
         st = None
         try:
             from app.services import engine_probe
-            async with httpx.AsyncClient(**engine_probe.options(root_url, 3.0)) as client:
+            async with await asyncio.to_thread(httpx.AsyncClient, **engine_probe.options(root_url, 3.0)) as client:
                 res = await client.get(f"{root_url}/api/status")
                 if res.status_code == 200 and (res.json() or {}).get("engine") == "underkeel":
                     st = res.json()
@@ -1267,7 +1267,7 @@ class LLMService:
         root_url = self.get_underkeel_native_base()
         try:
             from app.services import engine_probe
-            async with httpx.AsyncClient(**engine_probe.options(root_url, 3.0)) as client:
+            async with await asyncio.to_thread(httpx.AsyncClient, **engine_probe.options(root_url, 3.0)) as client:
                 res = await client.get(f"{root_url}/api/status")
                 if res.status_code != 200:
                     return {"available": False,
