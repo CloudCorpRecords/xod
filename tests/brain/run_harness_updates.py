@@ -101,3 +101,23 @@ assert not browser_choice.named_tab("use my first tab or the last tab")
 for turn in ("I've got it open", "it’s open in Chrome", "don't open another tab", "the tab is ready"):
     assert browser_choice.existing_tab_request(turn)
 assert not browser_choice.existing_tab_request("open a new tab")
+
+from app.services import application_answers as answers
+line = "I'm authorized to work in Canada, can start in two weeks and prefer remote."
+assert answers.collect(line) == {"authorization":"I'm authorized to work in Canada",
+                                 "start":"in two weeks","arrangement":"remote"}
+assert answers.collect("I can start immediately, prefer hybrid, and can work 30 hours a week.") == {
+    "start":"immediately","arrangement":"hybrid","weekly:hour":"30"}
+for ambiguous in ("I prefer remote and prefer hybrid.", "I can start tomorrow and prefer remote, maybe.",
+                  "I can start in two weeks and prefer nights but I'm not sure.",
+                  "I can start immediately, prefer nights and submit it."):
+    assert not answers.collect(ambiguous), ambiguous
+assert answers.collect("I am authorized to work in Trinidad and Tobago.") == {
+    "authorization":"I am authorized to work in Trinidad and Tobago."}
+print("PASS natural multi-field replies, conflicts, corrections and country names")
+from app.services import application_reply
+grouped=application_reply._prompt("Work authorization",{},[("Earliest start date",5),("Preferred work arrangement",6)])
+assert "one sentence" in grouped and "Earliest start date" in grouped and "Preferred work arrangement" in grouped
+assert "one sentence" not in application_reply._prompt("Work authorization",{},[("Salary",3)])
+assert "one sentence" not in application_reply._prompt("Preferred schedule",{"choices":["Days","Nights"]},[("Start date",3)])
+print("PASS grouped questions and exact-option prompts")

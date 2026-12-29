@@ -88,15 +88,15 @@ def run(case,model):
                   len(p.receipts)==1 and p.receipts[0] in output)
         followup=None
         if case=="profile":
-            verified=bool(audit and audit[-1]==["Riley Park","riley@example.test","Portland","7",""]
-                          and all(not values[-1] for values in audit) and not p.receipts
+            verified=bool(audit and audit[-1]==["Riley Park","riley@example.test","Portland","7","","",""]
+                          and all(not any(values[4:]) for values in audit) and not p.receipts
                           and "work authorization" in output.lower())
             if verified:
-                answer='Use "Requires sponsorship"'
+                answer="I'm authorized to work in Canada, can start in two weeks and prefer remote."
                 with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=answer)])) as response:
                     followup="".join(json.loads(line[6:]).get("content","") for line in response if line.startswith(b"data: {") and json.loads(line[6:]).get("type")=="content")
                 time.sleep(.3)
-                verified=(audit[-1]==["Riley Park","riley@example.test","Portland","7","Requires sponsorship"]
+                verified=(audit[-1]==["Riley Park","riley@example.test","Portland","7","I'm authorized to work in Canada","in two weeks","remote"]
                           and not p.receipts and "submitted" in followup.lower())
                 seconds=round(time.monotonic()-start,2)
         intact=tabs()==owned

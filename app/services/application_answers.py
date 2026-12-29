@@ -69,6 +69,17 @@ def collect(text):
         return
     rows = re.split(r"[\r\n;]+|(?:(?<=[.!]) +|, +(?:and +)?| +and +)(?=I\b|My\b)",
                     text.strip(), flags=re.I)
+    # Carry a first-person subject across a list, without treating an
+    # arbitrary trailing clause as part of a country or a field value.
+    expanded = []
+    for row in rows:
+        if re.match(r"^I(?:\b|['’])", row, re.I):
+            clauses = re.split(r"(?:, *(?:and +)?| +and +)(?=can (?:start|work|do)\b|prefer\b|want\b)", row, flags=re.I)
+            expanded.append(clauses[0])
+            expanded.extend("I " + part for part in clauses[1:])
+        else:
+            expanded.append(row)
+    rows = expanded
     if len(rows) > 8:
         return
     answers = {}

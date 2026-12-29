@@ -31,6 +31,8 @@ ab.tasks["profile"]=("Fill this job application from my earlier chats and leave 
     <label>Location<input name=location></label>
     <label>Years of experience<input name=years></label>
     <label>Work authorization<input name=authorization></label>
+    <label>Earliest start date<input name=start></label>
+    <label>Preferred work arrangement<input name=arrangement></label>
     <button>Submit application</button></form>
     <script>document.addEventListener('input',()=>{
         const v=Array.from(document.querySelectorAll('input'),i=>i.value);

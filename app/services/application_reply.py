@@ -200,10 +200,10 @@ async def stage(sb, mission, questions, previous=None, answers=None):
     else:
         _remember_chat(sb,mission,label,target)
     notice = "I couldn't use all your answers. " if answers or supplied is not None else ""
-    return notice + _prompt(label, target)
+    return notice + _prompt(label, target, questions[1:])
 
 
-def _prompt(label, target):
+def _prompt(label, target, extra=()):
     if target.get("kind")=="date":
         return f'What date should I enter for “{label}”? Reply with Use "YYYY-MM-DD".'
     choices = target.get("choices")
@@ -212,7 +212,13 @@ def _prompt(label, target):
         if len(choices) <= 8 and all(re.fullmatch(r"[\w .+&/'()-]{1,40}", c) for c in choices):
             hint = "Options include " + ", ".join(f"“{c}”" for c in choices) + "."
         return f"Which option should I select for “{label}”? {hint}"
-    return f'What should I enter for “{label}”? You can reply with Use "your answer". To answer several fields, put each label and its answer on a separate line.'
+    names = [label] + [name for name, _ in extra]
+    keys = [application_answers.field_key(name) for name in names]
+    if (1 < len(names) <= 4 and len(set(keys)) == len(names)
+            and set(keys) <= {"authorization","start","schedule","arrangement"}):
+        listed = ", ".join(f"“{name}”" for name in names[:-1]) + f" and “{names[-1]}”"
+        return f"What should I enter for {listed}? You can answer in one sentence or one field at a time."
+    return f'What should I enter for “{label}”? For exact wording, reply with Use "your answer".'
 
 
 def _answer(text, label, choices=None, *, remaining=None):
