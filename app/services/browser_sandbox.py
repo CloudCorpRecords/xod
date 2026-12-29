@@ -685,11 +685,15 @@ def _receipt_ids(text):
     return {v for v in candidates if any(c.isdigit() for c in v)}
 
 
+def _lookup_requested(goal, label):
+    return (re.search(r"\b(?:receipt|(?:reference|confirmation) (?:code|number|id))\b", goal, re.I)
+            and re.fullmatch(r"\s*(?:look ?up|search|track|check)(?: (?:order|status|shipment|package))?\s*",
+                             label or "", re.I))
+
+
 def _lookup_receipt(goal, label, before, after):
     """A fresh lookup result is read evidence. It does not imply a save or submission."""
-    if (not before or not after or not re.search(r"\b(?:receipt|(?:reference|confirmation) (?:code|number|id))\b", goal, re.I)
-            or not re.fullmatch(r"\s*(?:look ?up|search|track|check)(?: (?:order|status|shipment|package))?\s*",
-                                label or "", re.I)):
+    if not before or not after or not _lookup_requested(goal, label):
         return None
     fresh = [code for code in _receipt_ids(after) if code.casefold() not in before.casefold()]
     return fresh[0] if len(fresh) == 1 else None
@@ -7199,9 +7203,19 @@ class BrowserSandboxService:
                                 or (action == "press_key" and str(plan.get("key")).lower() in
                                     ("f5", "ctrl+r", "control+r", "cmd+r", "meta+r"))))
             repeat_write = action == "click" and (receipt_key in verified_saves or receipt_key in saved_receipts)
-            if reload_page or repeat_write:
+            lookup_stamp = None
+            repeat_lookup = False
+            watch_lookup = action == "click" and _lookup_requested(goal, label) and not mission_record["steers"]
+            if (watch_lookup
+                    and not re.search(r"\b(?:again|repeat|twice|retry|refresh)\b", goal, re.I)):
+                lookup_stamp = await browser_choice.form_stamp(
+                    self, self.active_port(), self.claimed_tab_id, self.current_url)
+                if lookup_here and lookup_stamp and lookup_result[3:] == (receipt_key[2], lookup_stamp):
+                    live = await self._write_status_text(await self._page_text_snapshot())
+                    repeat_lookup = lookup_result[2] in _receipt_ids(live)
+            if reload_page or repeat_write or repeat_lookup:
                 queued.clear()
-                proof = (f"The lookup returned receipt {lookup_result[2]}" if reload_page and lookup_here else
+                proof = (f"The lookup returned receipt {lookup_result[2]}" if (reload_page or repeat_lookup) and lookup_here else
                          "The page showed receipt " + ", ".join(saved_receipts.values())
                          if saved_receipts else "The page confirmed the save")
                 blocked = (receipt_key[:2], action)
@@ -7372,7 +7386,7 @@ class BrowserSandboxService:
             url_before = self.current_url
             watch_write = wait_receipt or plain_save
             text_before = await self._page_text_snapshot()
-            write_before = await self._write_status_text(text_before) if watch_write else None
+            write_before = await self._write_status_text(text_before) if watch_write or watch_lookup else None
             write_owner = self.claim_owner
             if watch_write and (not write_before or not expected_tab or self.claimed_tab_id != expected_tab
                                 or self.active_tab_id != expected_tab or origin_tab != receipt_key[0]):
@@ -7800,9 +7814,12 @@ class BrowserSandboxService:
                     lookup_result = None
                     if (action == "click" and origin_tab == self.active_tab_id == self.claimed_tab_id
                             and url_before == self.current_url and not mission_record["steers"]):
-                        found_code = _lookup_receipt(goal, label, text_before, after_text)
+                        found_code = None
+                        if watch_lookup and write_before:
+                            lookup_after = await self._write_status_text(after_text)
+                            found_code = _lookup_receipt(goal, label, write_before, lookup_after)
                         if found_code:
-                            lookup_result = (origin_tab, url_before, found_code)
+                            lookup_result = (origin_tab, url_before, found_code, receipt_key[2], lookup_stamp)
                             mission_record["steps"][-1]["lookup_receipt"] = found_code
                             queued.clear()
                 if ok and action in ("type", "select", "choose", "check", "uncheck") and self.current_url == url_before:

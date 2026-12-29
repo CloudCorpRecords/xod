@@ -809,6 +809,43 @@ async def live():
                 assert (await sb.evaluate_js("window.saves"))["result"] == 1
                 assert len(decisions)==4 and sum(s["status"]=="skipped" for s in result["steps"])==2
                 print("PASS verified receipt survives attempted reload and repeated click, then finishes once")
+                await sb.evaluate_js("""(() => {
+                    document.body.innerHTML = '<label>Order<input value="PINE-47"></label><button>Look up</button><output></output>';
+                    window.lookups=0;
+                    document.querySelector("button").onclick=()=>{
+                        document.querySelector("output").innerText="Receipt L-77"+(++window.lookups);
+                    };
+                })()""")
+                decisions.clear()
+                async def lookup(**kwargs):
+                    decisions.append(len(decisions))
+                    button=next(e for e in sb.indexed_elements if "Look up" in e.get("text",""))
+                    actions = [{"action":"click","index":button["index"]},
+                               {"action":"wait","seconds":0.1},
+                               {"action":"click","index":button["index"]},
+                               {"action":"finish","answer":"Receipt L-771"}]
+                    return {"content":json.dumps(actions[min(3,decisions[-1])])}
+                with patch.object(llm_service,"chat_completion",lookup):
+                    result = await sb.run_browser_mission("Look up PINE-47 and give me its receipt.",start_url="current",max_steps=6)
+                observed = [(s["action"],s.get("lookup_receipt"),s["status"]) for s in result["steps"]]
+                assert (await sb.evaluate_js("window.lookups"))["result"]==1, observed
+                assert result["status"]=="completed" and "L-771" in result["final_answer"]
+                assert any(s["status"]=="skipped" and "L-771" in s["reasoning"] for s in result["steps"]), observed
+                print("PASS repeat lookup after waiting keeps one fresh receipt")
+                decisions.clear()
+                async def different_order(**kwargs):
+                    decisions.append(len(decisions))
+                    button=next(e for e in sb.indexed_elements if "Look up" in e.get("text",""))
+                    if len(decisions)==2:
+                        await sb.evaluate_js("document.querySelector('input').value='MAPLE-12'")
+                    return {"content":json.dumps({"action":"click","index":button["index"]} if len(decisions)<3
+                                                 else {"action":"finish","answer":"Receipts L-772 and L-773"})}
+                with patch.object(llm_service,"chat_completion",different_order):
+                    result = await sb.run_browser_mission("Look up PINE-47 and MAPLE-12 and give me each receipt.",
+                                                          start_url="current",max_steps=5)
+                assert (await sb.evaluate_js("window.lookups"))["result"]==3
+                assert [s["lookup_receipt"] for s in result["steps"] if s.get("lookup_receipt")]==["L-772","L-773"]
+                print("PASS a changed order in the same form gets a new lookup")
                 return
             first = await sb.find_or_open_site_tab(url + "/keep", False)
             home = await sb.find_or_open_site_tab(url + "/",False)
