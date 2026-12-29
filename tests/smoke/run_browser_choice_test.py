@@ -24,6 +24,28 @@ def page(url, key="a"):
 async def checks():
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
+    from app.services.browser_sandbox import _receipt_requested, _receipt_ids
+    assert _receipt_requested("Save and get the confirmation code", "Save draft")
+    assert not _receipt_requested("Show my receipt", "Download receipt")
+    assert not _receipt_requested("Read this document", "Save")
+    assert _receipt_ids("Receipt: R-240. Reference number 3192") == {"R-240","3192"}
+    tab = BrowserSandboxService()
+    tab.active_tab_id = tab.claimed_tab_id = "form"
+    tab.claim_owner = "mission"
+    prior = "Receipt: R-240"
+    with patch.object(tab, "_page_text_snapshot", mock.AsyncMock(side_effect=[
+            prior, prior + " Confirmation code A19B"])):
+        assert (await tab._new_receipt("form", prior))[0] == "A19B"
+    with patch.object(tab, "_page_text_snapshot", mock.AsyncMock(return_value=prior)):
+        assert not await tab._new_receipt("form", prior, .05)
+    with patch.object(tab, "_page_text_snapshot", mock.AsyncMock(return_value="Receipt X25 Receipt Y27")):
+        assert not await tab._new_receipt("form", prior)
+    async def lost():
+        tab.claim_owner="other"
+        return "Receipt: A19B"
+    with patch.object(tab, "_page_text_snapshot", lost):
+        assert not await tab._new_receipt("form", prior)
+    print("PASS new receipt excludes stale and ambiguous codes and rejects a lost claim")
     draft = "Calculate a net total for this draft"
     formula = "Freight $102 + Fuel fee $8 \u2212 Discount $15"
     assert _displayed_total(formula, draft) == "95.00"
@@ -366,6 +388,22 @@ async def live():
             res = await run_browser_steps(sb, [{**batch, "expect":{"selector":"#hiddenReceipt"}}])
             assert res["status"] == "completed" and await js("batchClicks") == 5, str(res)[:450]
             print("PASS editing alone cannot confirm submission and a hidden receipt must become visible")
+            await js("""(() => {
+                const button = document.querySelector('#save');
+                button.setAttribute('data-xod-idx', '901');
+                button.onclick = () => setTimeout(() => {
+                    document.querySelector('#batch').dataset.chat = 'confirmed';
+                }, 2300);
+            })()""")
+            args = {"fields":fields, "submit_index":901}
+            for extra in ({}, {"expect":{"text_contains":" "}}, {"expect":{"bogus":"success"}}):
+                denied = await tools.execute_tool("browser_fill_form", {**args, **extra})
+                assert denied.get("invalid_arguments") and await js("batchClicks") == 5, str(denied)[:260]
+            args["expect"] = {"selector":"#batch[data-chat=confirmed]"}
+            result = await tools.execute_tool("browser_fill_form", args)
+            assert result.get("submit_verified") and not result["retryable"], str(result)[:340]
+            assert await js("batchClicks") == 6 and not sb.claimed_tab_id
+            print("PASS chat form tool validates receipt arguments and verifies one delayed submission")
             await js("document.querySelector('#batch').remove(); eventsSeen.splice(2)")
             print("PASS exact field, checkbox false, option label and one dispatch without a receipt")
             original_cdp = sb._send_cdp

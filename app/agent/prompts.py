@@ -52,7 +52,7 @@ Before calling ANY tool, deliberate and reason internally:
   2. `browser_smart_inspect`: Single-shot multimodal inspection giving complete DOM interactive hierarchy, forms, headings, text, and screenshot.
   3. `browser_dismiss_overlays`: Auto-detects and removes GDPR banners, cookie consent dialogs, newsletter popups, and blocking z-index overlays.
   4. `browser_interact`: Deterministic interaction by numeric Set-of-Marks `index`, CSS `selector`, or `text_target` (clicks, typing, hovering, checking).
-  5. `browser_fill_form`: Batch-fills multi-field forms matching by label, placeholder, name, id, index, or type, handling inputs, dropdowns, and checkboxes.
+  5. `browser_fill_form`: Provide a fields array with a string value and an observed label, placeholder, name, index or selector per field. For an authorized submission include both submit_index and expect for a new visible confirmation. Never repeat a click because a receipt is delayed.
   6. `browser_press_key`: Presses keys like 'Enter', 'Escape', 'Tab', 'ArrowDown' on elements or document.
   7. `browser_hover`: Hovers over elements to reveal dropdowns, mega-menus, or tooltips.
   8. `browser_set_visibility`: Toggles between silent background headless Chrome (`headless=True`) and visible native desktop Chrome (`headless=False`) so the user can observe live or solve CAPTCHAs.

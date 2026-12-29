@@ -629,6 +629,21 @@ def _value_is_grounded(value: str, question: str, profile: Dict[str, Any], goal:
     return bool(core) and all(tok in sources for tok in core.split() if len(tok) > 2) and any(len(t) > 2 for t in core.split())
 
 
+def _receipt_requested(goal, label):
+    # Only wait at a write boundary. A link to a receipt or a draft preview is not a write.
+    return bool(re.search(r"\b(?:receipt|(?:confirmation|reference)\s+(?:code|number|id))\b", goal, re.I)
+                and re.match(r"^\s*(?:save|send|submit|place order|purchase|book|pay|register|confirm|create)\b",
+                             label or "", re.I)
+                and not re.search(r"\b(?:preview|view|download|receipt|as pdf)\b", label, re.I))
+
+
+def _receipt_ids(text):
+    candidates = re.findall(
+        r"(?i)\b(?:receipt|confirmation|reference)(?:[ \t]+(?:number|code|id|no\.?))?"
+        r"[ \t]*(?:is\b[ \t]*)?[:#\-]?\s*([a-z0-9][a-z0-9_-]{2,63})\b", text or "")
+    return {v for v in candidates if any(c.isdigit() for c in v)}
+
+
 def _describe_effect(url_before: str, url_after: str, text_before: str, text_after: str) -> str:
     """Short summary of what changed on screen after an action."""
     parts = []
@@ -6084,6 +6099,7 @@ class BrowserSandboxService:
         self._steer_event = asyncio.Event()
         mission_record["steers"] = []
         consecutive_stuck = 0
+        saved_receipts = {}
         expected_tab = self.claimed_tab_id
         tab_lost = "I lost the working tab. Select the intended page and ask me to continue."
         while len(mission_record["steps"]) < max_steps:
@@ -6779,6 +6795,15 @@ class BrowserSandboxService:
                 return await finish("needs_input", "I can only resume filling verified blank fields. Nothing was submitted.")
 
             if action == "finish":
+                if saved_receipts and not self._mission_steers and not mission_record["steers"]:
+                    codes = list(saved_receipts.values())
+                    answer = str(plan.get("answer") or reasoning or "")
+                    if any(code not in answer for code in codes):
+                        history.append("Report the new verified receipt(s) " + ", ".join(codes)
+                                       + ". Do not send or save again.")
+                        queued.clear()
+                        record("finish", False, "The answer omitted a verified receipt.")
+                        continue
                 dataset_recorder.label(step_example, 1, "finished the goal")
                 record("finish", True, reasoning or "Goal reached.")
                 return await finish("completed", plan.get("answer") or reasoning or "Done.")
@@ -6829,6 +6854,11 @@ class BrowserSandboxService:
             page_path = urllib.parse.urlparse(self.current_url).path
             approved_now = False
             bound_click = False
+            receipt_key = (self.active_tab_id, page_path, (label or "").strip().casefold())
+            wait_receipt = action == "click" and _receipt_requested(goal, label)
+            if wait_receipt and receipt_key in saved_receipts:
+                code = saved_receipts[receipt_key]
+                return await finish("needs_input", f"The page already showed receipt {code}. I stopped before repeating the action.")
             # An approved action that already worked must not happen again (e.g. a second Send).
             if gated and (label, page_path) in done_gated:
                 dataset_recorder.label(step_example, -1, f"tried to repeat '{label}' after it worked")
@@ -6989,6 +7019,9 @@ class BrowserSandboxService:
             origin_tab = self.active_tab_id
             url_before = self.current_url
             text_before = await self._page_text_snapshot()
+            if wait_receipt and (not text_before or not expected_tab or self.claimed_tab_id != expected_tab
+                                 or self.active_tab_id != expected_tab):
+                return await finish("needs_input", "I could not verify the original page before the click.")
             _harvest(text_before)
 
             # --- AGE-116: expected-account verification before acting -------
@@ -7308,7 +7341,19 @@ class BrowserSandboxService:
             if action == "extract":
                 history.append(f"   result: {('noted: ' + step_res['found'][:200]) if step_res.get('found') else 'nothing relevant on this page'}")
             elif action not in ("read_more", "wait"):
-                effect = _describe_effect(url_before, self.current_url, text_before, await self._page_text_snapshot())
+                if wait_receipt and step_res.get("success"):
+                    queued.clear()
+                    remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
+                    observed = await self._new_receipt(receipt_key[0], text_before, remaining)
+                    if not observed:
+                        return await finish("needs_input", "I clicked once but could not verify a new receipt. "
+                                            "Check the site before retrying.")
+                    code, _ = observed
+                    saved_receipts[receipt_key] = code
+                    mission_record["steps"][-1]["new_receipt"] = code
+                    effect = f"New receipt {code} appeared. Do not repeat this action."
+                else:
+                    effect = _describe_effect(url_before, self.current_url, text_before, await self._page_text_snapshot())
                 if ok and action in ("type", "select", "choose", "check", "uncheck") and self.current_url == url_before:
                     # Typing doesn't change the page text, so say what the field holds now: otherwise the model
                     # sees "no visible change" and types the same thing again.
@@ -7476,7 +7521,8 @@ class BrowserSandboxService:
         return await finish(
             "incomplete",
             f"I used all {max_steps} steps without finishing. I stopped on **{_page_name(self.current_title, self.current_url)}**. "
-            + (f"I did press {', '.join(chr(34) + l + chr(34) for (l, _p) in done_gated)} as you approved. " if done_gated else "Nothing was submitted. ")
+            + ("Verified receipts: " + ", ".join(saved_receipts.values()) + ". " if saved_receipts
+               else "Check the page before repeating any previous actions. ")
             + "Ask me to continue and I'll pick up from here."
         )
 
@@ -7571,6 +7617,35 @@ class BrowserSandboxService:
             return str((await self.evaluate_js(js)).get("result") or "")
         except Exception:
             return ""
+
+    async def _new_receipt(self, tab, before, timeout=12):
+        """Read only the pinned page. An unchanged draft can still have an in-flight save."""
+        if not tab or not before:
+            return None
+        owner = self.claim_owner
+
+        def pinned():
+            return (self.active_tab_id == self.claimed_tab_id == tab and self.claim_owner == owner
+                    and not self._mission_steers)
+
+        try:
+            async with asyncio.timeout(timeout):
+                for delay in (0, .3, .6, 1, 1.5, 2, 2, 2, 2):
+                    if delay:
+                        await asyncio.sleep(delay)
+                    if not pinned():
+                        break
+                    current = await self._page_text_snapshot()
+                    if not pinned():
+                        break
+                    fresh = {code for code in _receipt_ids(current) if code.casefold() not in before.casefold()}
+                    if len(fresh) == 1:
+                        return fresh.pop(), current
+                    if fresh:
+                        break
+        except TimeoutError:
+            pass
+        return None
 
     async def _page_text_snapshot(self) -> str:
         try:

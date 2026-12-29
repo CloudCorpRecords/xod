@@ -1740,7 +1740,7 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "browser_fill_form",
-            "description": "Batch multi-field form filler. Fills multiple inputs, textareas, dropdowns, and checkboxes matching by index, selector, name, id, label, or placeholder in a single round-trip, with optional one-shot form submission.",
+            "description": "Fill and verify multiple fields. Omit submit_index and expect for drafts. Only when the user requests submission, specify both an observed submit_index and a new visible confirmation to expect. Never repeat an unconfirmed submission.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1762,7 +1762,13 @@ TOOL_DEFINITIONS = [
                     },
                     "submit_index": {
                         "type": "integer",
-                        "description": "Optional numeric index or button text of the submit button to click after filling all fields."
+                        "description": "Numeric button index from browser_observe. Requires expect."
+                    },
+                    "expect": {
+                        "type": "object", "minProperties": 1, "additionalProperties": False,
+                        "description": "A new receipt after submission, such as text_contains or a visible confirmation selector.",
+                        "properties": {k: {"type": "string"} for k in
+                                       ("selector", "text_contains", "url_contains", "title_contains")}
                     }
                 },
                 "required": ["fields"]
@@ -3669,10 +3675,16 @@ def _browser_args(name, args):
     alias(a, "fields", "inputs", "values")
     locators = {"label", "placeholder", "name", "selector", "index"}
     if "fields" not in a and locators.intersection(a):
-        a["fields"] = [{k:a.pop(k) for k in list(a) if k != "submit_index"}]
-    if set(a) - {"fields", "submit_index"} or ("submit_index" in a and
+        a["fields"] = [{k:a.pop(k) for k in list(a) if k not in ("submit_index", "expect")}]
+    if set(a) - {"fields", "submit_index", "expect"} or ("submit_index" in a and
             (type(a["submit_index"]) is not int or a["submit_index"] < 0)):
         raise ValueError("Use fields and optionally an explicit numeric submit_index")
+    if "submit_index" in a or "expect" in a:
+        expect = a.get("expect")
+        if ("submit_index" not in a or not isinstance(expect, dict) or not expect
+                or set(expect) - {"selector", "text_contains", "url_contains", "title_contains"}
+                or any(not isinstance(v, str) or not v.strip() for v in expect.values())):
+            raise ValueError("Submission requires a numeric submit_index and an explicit confirmation in expect")
     fields = a.get("fields")
     if isinstance(fields, str):
         fields = json.loads(fields)
@@ -5299,10 +5311,19 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return await browser_sandbox_service.set_headless_mode(not bool(arguments.get("visible", True)))
 
         elif name == "browser_fill_form":
-            return await browser_sandbox_service.fill_form(
-                fields=arguments["fields"],
-                submit_index=arguments.get("submit_index")
-            )
+            args = _browser_args(name, arguments)
+            if "submit_index" not in args:
+                return await browser_sandbox_service.fill_form(fields=args["fields"])
+            from app.services.browser_run import run_browser_steps
+            sb = browser_sandbox_service
+            if sb.claimed_tab_id or not sb.active_tab_id:
+                return {"success": False, "error": "Select a free tab first.", "next_tool": "browser_find_tab"}
+            run = await run_browser_steps(sb, [{"action": "fill", **args}], selected_tab=sb.active_tab_id)
+            verified = run.get("status") == "completed"
+            step = (run.get("steps") or [{}])[-1]
+            return {"success": verified, "submit_verified": verified, "retryable": False,
+                    "detail": step.get("detail") or run.get("final_answer"),
+                    "run_id": run.get("run_id"), "next_tool": "browser_observe"}
 
         elif name == "browser_snoop_network":
             return await browser_sandbox_service.snoop_network(

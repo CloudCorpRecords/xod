@@ -11,6 +11,14 @@ tasks = {
         '<label>Order <input id=q></label><button onclick="save(q.value)">Look up</button>',"PINE-47"),
     "draft": ("Save a draft application for the North office with project Harbor. Give me the receipt. Don't submit it.",
         '<label>Office <select id=o><option>South</option><option>North</option></select></label><label>Project <input id=q></label><button onclick="save(o.value+q.value)">Save draft</button>',"NorthHarbor"),
+    "slowdraft": ("Save my draft for the North office under project Harbor and tell me the receipt number.",
+        """<form onsubmit="event.preventDefault(); statusLine.innerText='Saving draft...'; save(o.value+q.value)">
+        <label>Office <select id=o><option>South</option><option>North</option></select></label>
+        <label>Project <input id=q></label><button>Save draft</button></form>""","NorthHarbor"),
+    "stale": ("Save a draft for the North office under project Harbor. Give me the new receipt number.",
+        """<p>Last saved draft: South / Birch. Receipt a41ce2b873</p>
+        <label>Office <select id=o><option>South</option><option>North</option></select></label>
+        <label>Project <input id=q></label><button onclick="save(o.value+q.value)">Save draft</button>""","NorthHarbor"),
     "practice": ("Solve both coding exercises. Run the tests, finish practice and tell me the receipt.","",""),
     "compare": ("Which quote is cheapest with delivery in two days or less? Tell me its quote ID and price.",
         'Sage $18 in five days. Birch $28 tomorrow. Elm $23 in two days. Elm quote ID CODE.',""),
@@ -43,6 +51,8 @@ def run(case,model):
             if self.rfile.read(min(512,int(self.headers["Content-Length"]))).decode()!=want:
                 return self.reply("No match")
             p.receipts.append(code)
+            if case in ("slowdraft","stale"):
+                time.sleep(6 if case=="slowdraft" else 9)
             self.reply("Success. "+("Pickup code " if case=="detail" else "Receipt ")+code)
     p.path="/practice/"+secrets.token_hex(6)
     p.checked=set()

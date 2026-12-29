@@ -621,7 +621,7 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
 
 async def run_browser_steps(sb, steps: List[Dict[str, Any]], owner: str = "browser-run",
                             stop_on_failure: bool = True, max_recoveries: int = 2,
-                            claim: bool = True, longform_session: Optional[str] = None) -> Dict[str, Any]:
+                            claim: bool = True, longform_session: Optional[str] = None, *, selected_tab=None) -> Dict[str, Any]:
     """Runs a scripted long-form browser run with per-step verification and recovery.
     Serializes with missions through the sandbox mission lock and holds the tab claim
     for the whole run. When longform_session is provided, every landed extract is
@@ -629,10 +629,10 @@ async def run_browser_steps(sb, steps: List[Dict[str, Any]], owner: str = "brows
     if getattr(sb, "_mission_lock", None) is None:
         sb._mission_lock = asyncio.Lock()
     async with sb._mission_lock:
-        return await _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session)
+        return await _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session, selected_tab)
 
 
-async def _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session=None):
+async def _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session=None, selected_tab=None):
     started = time.time()
     record: Dict[str, Any] = {
         "run_id": f"run_{int(started * 1000)}",
@@ -657,7 +657,10 @@ async def _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries,
             if getattr(sb, "claimed_tab_id", None):
                 record.update(status="failed", final_answer="The browser is reserved by another task.")
                 return record
-            claim_res = await sb.claim_tab(owner=owner)
+            if selected_tab and sb.active_tab_id != selected_tab:
+                record.update(status="failed", final_answer="Tab changed while waiting. Inspect the intended tab again.")
+                return record
+            claim_res = await sb.claim_tab(tab_id=selected_tab, owner=owner) if selected_tab else await sb.claim_tab(owner=owner)
             record["claim"] = claim_res
             if not _ok(claim_res):
                 record["status"] = "failed"
