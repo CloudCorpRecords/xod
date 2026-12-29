@@ -94,11 +94,19 @@ def pair(exe, excluded):
         for port in range(9299,9226,-1):
             if port==excluded:
                 continue
-            with socket.socket() as sock:
-                try:
+            # Keep an independent loopback reservation while Chrome starts,
+            # serves and exits. A TCP availability probe alone races other
+            # simultaneous tests between close() and the Chrome child bind.
+            lease = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            try:
+                lease.bind(("127.0.0.1",port))
+                with socket.socket() as sock:
                     sock.bind(("127.0.0.1",port))
-                except OSError:
-                    continue
+            except OSError:
+                lease.close()
+                continue
+            stack.enter_context(lease)
+            print("Reserved guest port",port,flush=True)
             key="blue" if not profiles else "red"
             profiles[key]=stack.enter_context(profile(exe,port))
             if len(profiles)==2:
