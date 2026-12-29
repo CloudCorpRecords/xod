@@ -43,6 +43,7 @@ async def checks():
     tab = BrowserSandboxService()
     tab.active_tab_id = tab.claimed_tab_id = "form"
     tab.claim_owner = "mission"
+    tab.evaluate_js = mock.AsyncMock(return_value={"success": True, "result": []})
     prior = "Receipt: R-240"
     with patch.object(tab, "_page_text_snapshot", mock.AsyncMock(side_effect=[
             prior, prior + " Confirmation code A19B"])):
@@ -252,6 +253,34 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--replay-only" in sys.argv:
+                from app.services.llm import llm_service
+                await sb.find_or_open_site_tab(url + "/edit", False)
+                await sb.evaluate_js("""(() => {
+                    document.body.innerHTML='<button>Save draft</button><output></output>';
+                    window.saves = 0;
+                    document.querySelector("button").onclick = () => {
+                        window.saves++;
+                        document.querySelector("output").innerText="Receipt R-777";
+                    };
+                })()""")
+                decisions = []
+                async def choose(**kwargs):
+                    decisions.append(len(decisions))
+                    button = next(e for e in sb.indexed_elements if "Save draft" in e.get("text",""))
+                    actions = [{"action":"click", "index":button["index"]},
+                               {"action":"navigate", "url":sb.current_url},
+                               {"action":"click", "index":button["index"]},
+                               {"action":"finish", "answer":"Draft saved with receipt R-777."}]
+                    return {"content":json.dumps(actions[decisions[-1]])}
+                with patch.object(llm_service, "chat_completion", choose):
+                    result = await sb.run_browser_mission("Save the draft and tell me the receipt number.",
+                                                          start_url="current", max_steps=6)
+                assert result["status"]=="completed", (result["status"], str(result.get("final_answer"))[:260], decisions)
+                assert (await sb.evaluate_js("window.saves"))["result"] == 1
+                assert len(decisions)==4 and sum(s["status"]=="skipped" for s in result["steps"])==2
+                print("PASS verified receipt survives attempted reload and repeated click, then finishes once")
+                return
             first = await sb.find_or_open_site_tab(url + "/keep", False)
             home = await sb.find_or_open_site_tab(url + "/",False)
             assert home["success"]
