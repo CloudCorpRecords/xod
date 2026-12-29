@@ -1697,6 +1697,8 @@ class BrowserSandboxService:
                     "browser_mode": self.browser_mode, "tab_id": tab["id"], "url": self.current_url,
                     "title": self.current_title, "next_tool": "browser_observe", "account_verified": bool(account)}
         except (ValueError, RuntimeError, OSError) as exc:
+            if account:
+                return {"success": False, "error": str(exc), "opened": False}
             return {"success": False, "error": str(exc), "next_tool": "desktop_task"}
 
     def set_workspace_path(self, path: Optional[str]):

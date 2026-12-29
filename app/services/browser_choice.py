@@ -24,7 +24,7 @@ def requested_account(goal):
 
 
 async def account_matches(sb, port, tab, expected, *, referrer=None):
-    """Read only visible account markers on a candidate. Return no page contents."""
+    """Match a visible marker. None indicates an unreliable read, never a mismatch."""
     import websockets
     if not tab.get("id") or not tab.get("url") or not expected:
         return False
@@ -48,7 +48,7 @@ async def account_matches(sb, port, tab, expected, *, referrer=None):
                         ids.add(match[0].toLowerCase());
             }
         }
-        return ids.size === 1 ? [...ids][0] : null;
+        return ids.size === 1 ? [...ids][0] : false;
     })
     """ + "(" + json.dumps(tab["url"]) + ")"
     try:
@@ -67,9 +67,16 @@ async def account_matches(sb, port, tab, expected, *, referrer=None):
                     params["contextId"] = world["executionContextId"]
                     params["expression"] = "document.referrer === " + json.dumps(referrer) + " && " + script
                 result = await sb._send_cdp(ws, "Runtime.evaluate", params, timeout=2)
-                return result.get("result", {}).get("value") == expected.casefold()
+                value = result["result"]["value"]
+                if value is False:  # URL changed, document is loading, or referrer failed.
+                    return None
+                return value == expected.casefold()
     except Exception:
-        return False
+        return None
+
+
+class AccountReadError(ValueError):
+    """A candidate could not be ruled out during account selection."""
 
 
 def account_child(binding, clicked_tab, page, link):
@@ -88,10 +95,20 @@ async def account_tabs(sb, port, candidates, account, *, mode=None):
     from app.services.surface_policy import check_browser_allowed
     if not account:
         return candidates
-    if not candidates or len(candidates) > 12:
-        return []
+    if len(candidates) > 12:
+        raise AccountReadError("Too many matching tabs to check. Give the exact page URL.")
     allowed = [t for t in candidates if not check_browser_allowed(t["url"], mode or sb.browser_mode)]
-    matches = await asyncio.gather(*(account_matches(sb, port, t, account) for t in allowed))
+
+    async def check(tab):
+        match = await account_matches(sb, port, tab, account)
+        if match is None:
+            await asyncio.sleep(.15)
+            match = await account_matches(sb, port, tab, account)
+        return match
+
+    matches = await asyncio.gather(*(check(t) for t in allowed))
+    if any(match is None for match in matches):
+        raise AccountReadError("I couldn't check every matching tab. Let them finish loading and try again.")
     return [t for t, match in zip(allowed, matches) if match]
 
 SITES = {
@@ -331,12 +348,14 @@ def ports(sandbox_port):
 async def choose_chrome(sb, target, *, prefer_page=False, account=None, instances=None):
     """Compare all pages (identity previews truncate both URLs and tab lists)."""
     async def inspect(port):
+        verified = False
         try:
             info = await sb.identify_chrome(port)
             exe = (info.get("exe") or "").replace("\\", "/").split("/")[-1].lower()
             if (info.get("kind") != "user_chrome" or not info.get("pid")
                     or exe not in ("chrome", "chrome.exe", "google chrome", "google chrome.app", "google-chrome")):
                 return None
+            verified = True
             tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1.5))
             if isinstance(target,str) and target.startswith("title:"):
                 hits = title_tabs(target[6:], tabs, sb.reader_tabs)
@@ -353,7 +372,11 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
                     return None
                 instances[port] = info["browser_instance"]
             return rank, port
-        except Exception:
+        except AccountReadError:
+            raise
+        except Exception as exc:
+            if verified and account:
+                raise AccountReadError("I couldn't read the tabs in one Chrome profile. Try again.") from exc
             return None
 
     candidates = await asyncio.to_thread(ports, sb.sandbox_port)

@@ -227,6 +227,17 @@ async def checks():
             raise AssertionError("conflicting account instructions")
         async def matching(browser, port, tab, expected):
             return port == 1 or expected == "both"
+        async def partial(browser, port, tab, expected):
+            return True if port==1 else None
+        with patch.object(bc, "account_matches", partial):
+            try:
+                await bc.choose_chrome(sb, target, account="one")
+            except bc.AccountReadError:
+                pass
+            else:
+                raise AssertionError("Unreadable matching profile was silently excluded")
+        with patch.object(bc, "account_matches", side_effect=[None,True]):
+            assert await bc.account_tabs(sb, 1, [tabs[1][-1]], "one", mode="user_chrome")
         with patch.object(bc, "account_matches", matching):
             assert await bc.choose_chrome(sb, target, account="one") == 1
             try:
@@ -424,7 +435,8 @@ async def live():
             if "--accounts-only" in sys.argv:
                 email = "riley@example.test"
                 async def label(html):
-                    await sb.evaluate_js("document.body.innerHTML=" + json.dumps(html))
+                    applied = await sb.evaluate_js("document.body.innerHTML=" + json.dumps(html))
+                    assert applied.get("result")==html, applied
                 for path in ("/a", "/b"):
                     opened = await sb.find_or_open_site_tab(url + path, False)
                     assert opened["success"], opened
