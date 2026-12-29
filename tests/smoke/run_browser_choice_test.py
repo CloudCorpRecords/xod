@@ -21,7 +21,64 @@ def page(url, key="a"):
     return {"id": key, "url": url, "type": "page"}
 
 
+async def account_restart():
+    from app.services import activity, browser_signin as signin, storage
+    from contextlib import closing
+    from unittest.mock import AsyncMock, Mock
+    import concurrent.futures
+    import time
+    storage.init_db()
+    owner = storage.create_session("Return to Chrome")["id"]
+    goal = "Use Chrome signed in as me@example.test to save the draft"
+    url = "https://example.test/private-link"
+    origin = activity.origin.set("chat:"+owner)
+    turn = activity.chat_turn.set(storage.add_message(owner,"user",goal)["id"])
+    try:
+        saved = dict(previous=dict(chat_owner=owner,goal=goal), form="field-signature", instance="browser-1",
+                     target=(9222,"page",("https","example.test"),"me@example.test"), url=url,write_attempted=True)
+        signin.remember_account(saved)
+        assert "token" not in saved
+        saved["write_attempted"]=False
+        signin.remember_account(saved)
+        with closing(storage.get_db_connection()) as db:
+            contents=str(tuple(db.execute("SELECT * FROM chat_chrome_wait").fetchone()))
+            assert not any(v in contents for v in (goal,"me@example.test",url,"field-signature","browser-1"))
+        storage.add_message(owner,"assistant","Return to the same tab and say Continue within 15 minutes.")
+        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        assert signin.waiting_account()["goal"]==goal
+        other=activity.origin.set("chat:other")
+        assert not signin.waiting_account()
+        activity.origin.reset(other)
+        browser=Mock(claimed_tab_id=None,pending_submit=None,pending_draft_export=None,_mission_steers=(),
+                     sandbox_port=9300,identify_chrome=AsyncMock(return_value=dict(kind="user_chrome",browser_instance="browser-2")),
+                     _devtools=AsyncMock(return_value=json.dumps([dict(id="page",url=url,type="page")])),
+                     adopt_user_chrome=AsyncMock(return_value=dict(success=True)))
+        with patch.object(bc,"ports",return_value=[9222]), patch.object(bc,"account_matches",return_value=True), \
+             patch.object(bc,"form_stamp",return_value=saved["form"]):
+            assert not await signin.recover_account(browser,saved["token"],goal)
+            browser.adopt_user_chrome.assert_not_called()
+            browser.identify_chrome.return_value["browser_instance"]="browser-1"
+            restored=await signin.recover_account(browser,saved["token"],goal)
+            assert restored["target"]==saved["target"]
+            with closing(storage.get_db_connection()) as db, db:
+                db.execute("UPDATE chat_chrome_wait SET expires=?", (time.time()-1,))
+            assert not await signin.recover_account(browser,saved["token"],goal)
+            assert not signin.consume_account(saved)
+            with closing(storage.get_db_connection()) as db, db:
+                db.execute("UPDATE chat_chrome_wait SET expires=?", (time.time()+30,))
+            storage.add_message(owner,"assistant","Unrelated work")
+            activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+            assert not signin.waiting_account()
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                assert sum(pool.map(signin.consume_account,[saved,restored]))==1
+        print("PASS restart checks chat, browser replacement, expiry, intervening messages and one-time consumption")
+    finally:
+        activity.origin.reset(origin)
+        activity.chat_turn.reset(turn)
+
+
 async def checks():
+    await account_restart()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
     from app.services import browser_draft

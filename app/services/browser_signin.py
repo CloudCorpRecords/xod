@@ -137,3 +137,106 @@ async def restore(browser, record, previous):
     except Exception:
         return None
     return None
+
+
+def remember_account(saved):
+    """Only store opaque checks and routing IDs. Recover the goal from chat history."""
+    from app.services import activity, browser_choice, storage
+    prior = saved["previous"]
+    owner, turn, goal = prior["chat_owner"], activity.chat_turn.get(), prior["goal"]
+    port, tab, _, address = saved["target"]
+    if (not turn or not saved["instance"] or not saved["form"] or saved["write_attempted"]
+            or activity.origin.get() != "chat:"+owner or browser_choice.requested_account(goal) != address):
+        return
+    token = secrets.token_hex(16)
+    proof = _proof(token, tab, port, [owner, turn, saved["instance"], saved["url"]], goal)
+    form = hashlib.sha256((token+saved["form"]).encode()).hexdigest()
+    now = time.time()
+    with closing(storage.get_db_connection()) as db, db:
+        row = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+                         (owner,)).fetchone()
+        if not row or row["id"] != turn or row["role"] != "user" or row["content"].strip() != goal:
+            return
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_chrome_wait (
+            session_id TEXT PRIMARY KEY, turn TEXT, token TEXT, tab TEXT, port INTEGER,
+            proof TEXT, form TEXT, expires REAL)""")
+        db.execute("DELETE FROM chat_chrome_wait WHERE expires<=?", (now,))
+        db.execute("INSERT OR REPLACE INTO chat_chrome_wait VALUES(?,?,?,?,?,?,?,?)",
+                   (owner, turn, token, tab, port, proof, form, now+900))
+    saved["token"] = token
+
+
+def waiting_account():
+    from app.services import activity, browser_draft, storage
+    owner, turn = browser_draft.owner(), activity.chat_turn.get()
+    if not owner or not turn:
+        return
+    with closing(storage.get_db_connection()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_chrome_wait'").fetchone():
+            return
+        item = db.execute("SELECT * FROM chat_chrome_wait WHERE session_id=?", (owner,)).fetchone()
+        if not item:
+            return
+        rows = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 11",
+                          (owner,)).fetchall()
+    if not rows or rows[0]["id"] != turn:
+        return
+    # An early Continue while the account is still wrong must leave the same
+    # request recoverable. Never skip an unrelated instruction or a completed turn.
+    for n in range(0, len(rows)-2, 2):
+        request, reply, previous = rows[n:n+3]
+        if (request["role"]!="user" or not confirmation(request["content"])
+                or reply["role"]!="assistant" or previous["role"]!="user"):
+            return
+        if previous["id"] == item["turn"]:
+            if "same tab and say Continue within 15 minutes" in reply["content"]:
+                return dict(item, goal=previous["content"].strip())
+            return
+        if "I couldn't verify the original Chrome tab, page and account." not in reply["content"]:
+            return
+
+
+def consume_account(saved):
+    if not saved.get("token"):
+        return True
+    from app.services import storage
+    with closing(storage.get_db_connection()) as db, db:
+        return db.execute("DELETE FROM chat_chrome_wait WHERE session_id=? AND token=? AND expires>?",
+                          (saved["previous"]["chat_owner"], saved["token"], time.time())).rowcount==1
+
+
+async def recover_account(browser, token, goal):
+    """Rebuild a paused account task from the exact surviving Chrome document."""
+    from app.services import browser_choice
+    item = waiting_account()
+    if (not item or item["token"] != token or item["goal"] != goal or browser.claimed_tab_id
+            or browser.pending_submit or browser.pending_draft_export or browser._mission_steers
+            or not time.time() < item["expires"] <= time.time()+900):
+        return
+    port, tab, owner = item["port"], item["tab"], item["session_id"]
+    address = browser_choice.requested_account(goal)
+    if not address or port not in await asyncio.to_thread(browser_choice.ports, browser.sandbox_port):
+        return
+    info = await browser.identify_chrome(port)
+    instance = info.get("browser_instance")
+    if not instance or info.get("kind") != "user_chrome":
+        return
+    pages = json.loads(await browser._devtools(f"http://127.0.0.1:{port}/json", 2))
+    url = next((p.get("url") for p in pages if p.get("type")=="page" and p.get("id")==tab), None)
+    if not url or item["proof"] != _proof(token, tab, port, [owner, item["turn"], instance, url], goal):
+        return
+    parsed = urlsplit(url)
+    if (not await browser_choice.account_matches(browser, port, {"id":tab,"url":url}, address)
+            or browser.claimed_tab_id or waiting_account() != item):
+        return
+    result = await browser.adopt_user_chrome(port=port, expected_instance=instance)
+    if not result.get("success"):
+        return
+    form = await browser_choice.form_stamp(browser, port, tab, url)
+    if not form or hashlib.sha256((token+form).encode()).hexdigest()!=item["form"]:
+        form = None
+    prior = dict(mission_id=token, chat_owner=owner, goal=goal, account_return=True,
+                 log=["Resuming in the original tab after a restart. Check the existing values before acting."])
+    return dict(token=token, mission=token, target=(port, tab, (parsed.scheme, parsed.netloc), address),
+                previous=prior, form=form, instance=instance, url=url, context="", write_attempted=False,
+                until=time.monotonic()+item["expires"]-time.time())

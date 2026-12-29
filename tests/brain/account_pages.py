@@ -7,7 +7,7 @@ from http.server import ThreadingHTTPServer
 
 
 CHANGED = {"site_edited","site_checked"}
-RESUME = CHANGED | {"site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
+RESUME = CHANGED | {"site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
 CROSS_SITE = RESUME | {"site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
@@ -182,6 +182,9 @@ def run_accounts(p, case, model, profiles=None):
                 second_id = next(i for i,v in tabs().items() if v==editor_origin+"/blue/editor")
                 owned.update({editor_id:editor_url, second_id:editor_origin+"/blue/editor"})
                 paused = paused and status=="needs_input" and "account" in answer.lower() and not saves
+            if case=="site_retry":
+                chat("continue")
+                assert status=="needs_input" and "account" in answer.lower() and not saves and len(edits)==1
             if case != "site_still_wrong":
                 renew("red", editor_id)
             if case in CHANGED:
@@ -243,7 +246,7 @@ def run_accounts(p, case, model, profiles=None):
                 verified = verified and other and other["verified"]
             elif case in CHANGED:
                 verified = not saves and status=="needs_input" and "form" in answer.lower()
-            elif case != "site_resume":
+            elif case not in {"site_resume","site_retry"}:
                 verified = not saves and status=="needs_input" and "account" in answer.lower()
             verified = verified and paused and len(edits)==1
         return dict(case=case,other=other,paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,

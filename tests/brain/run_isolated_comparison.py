@@ -9,6 +9,8 @@ editor startup and teardown from elapsed times. Requires English Edge and pywin3
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
 with accounts or account_change to use two visible guest processes with native
 identification. Discovery is restricted to the two test ports. No personal tabs are used.
+With that pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
+turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
 """
 from contextlib import ExitStack
 import asyncio, io, json, os, socket, subprocess, sys, tempfile
@@ -84,7 +86,22 @@ async def run():
         user_memory.add("Lives in Portland",key="city",source="you said")
     loop=asyncio.get_running_loop()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
+        restart = os.environ.get("XOD_TEST_RESTART")=="1"
+        workers = []
         def call(endpoint,body=None):
+            if restart and endpoint=="chat":
+                assert real
+                cmd=[sys.executable,"-B","-X","utf8",str(Path(__file__).with_name("restart_chat.py"))]
+                payload=dict(root=tmp.name,key=settings.fireworks_api_key,model=settings.llm_model,
+                             ports=list(allowed),request=body)
+                proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=True)
+                response=json.loads(proc.stdout.splitlines()[-1])
+                workers.append((response["worker"],response["chrome"]))
+                return io.BytesIO(response["events"].encode())
+            if restart and endpoint=="browser/tabs" and body and body.get("action")=="close":
+                target=body["target_id"]
+                return profiles["red"].call("Target.closeTarget",target=target,targetId=target)
+
             def request():
                 req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
                 return asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
@@ -129,10 +146,19 @@ async def run():
                             if sb.active_port()==profiles["red"].port:
                                 profiles["red"],profiles["blue"]=profiles["blue"],profiles["red"]
                             os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
+                            workers.clear()
                             row=await asyncio.to_thread(run_accounts,ab.p,case,model,profiles)
                             expected=profiles["blue" if case=="site_pair" else "red"]
                             row["correct_profile"]=(sb.active_port()==expected.port and
                                 sb.attached_identity["pid"]==expected.proc.pid)
+                            if restart:
+                                row["workers"]=list(workers)
+                                target=expected.proc.pid
+                                expected_ids=([profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
+                                              [target,None,target] if case=="site_retry" else
+                                              [target,None] if case in {"site_moved","site_still_wrong"} else [target,target])
+                                row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
+                                                        and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]
                         elif case=="script_popup":
                             observed=[]

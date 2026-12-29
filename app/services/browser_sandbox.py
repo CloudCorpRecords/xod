@@ -5705,9 +5705,15 @@ class BrowserSandboxService:
             self._mission_lock = asyncio.Lock()
         async with self._mission_lock:
             previous = self.latest_mission
-            from app.services import browser_draft, browser_choice
+            from app.services import browser_draft, browser_choice, browser_signin
             owner = browser_draft.owner()
             saved = self._account_pauses.get(owner)
+            if (account_return and not saved and start_url=="current" and not allow_submit
+                    and not draft_turn and not mail_choice and not approval and export_fields is None):
+                try:
+                    saved = await asyncio.wait_for(browser_signin.recover_account(self, account_return, goal), 12)
+                except Exception:
+                    logger.warning("Could not restore Chrome after restart")
             if account_return and saved:
                 previous = saved["previous"]
             if account_return or (not account_target and (previous or {}).get("account_return")
@@ -5743,6 +5749,8 @@ class BrowserSandboxService:
                         await browser_choice.form_stamp(self, port, tab, saved["url"]) != saved["form"]):
                     return dict(status="needs_input", steps=[], final_answer=browser_choice.FORM_STOP)
                 if self.claimed_tab_id or self.active_port() != port:
+                    return stop
+                if not browser_signin.consume_account(saved):
                     return stop
                 self.active_tab_id = tab
                 self.current_url = saved["url"]
@@ -6046,6 +6054,14 @@ class BrowserSandboxService:
                     instance=(self.attached_identity or {}).get("browser_instance"),
                     url=return_url or self.current_url, context=background_chrome.get(),
                     write_attempted=account_write_attempted, until=time.monotonic()+900)
+
+                if (answer.startswith(browser_choice.ACCOUNT_STOP) and not mission_record.get("steers")
+                        and not draft_turn and not allow_submit and export_fields is None and not self.pending_submit):
+                    try:
+                        from app.services import browser_signin
+                        browser_signin.remember_account(self._account_pauses[chat])
+                    except Exception:
+                        logger.warning("Chrome continuation available in memory only")
 
                 def expire_pause(key=mission_record["mission_id"]):
                     if self._account_pauses.get(chat, {}).get("mission") == key:

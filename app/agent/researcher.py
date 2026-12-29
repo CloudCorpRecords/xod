@@ -2954,6 +2954,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         paused = getattr(sandbox, "_account_pauses", {}).get(browser_draft.owner())
         if paused and browser_signin.confirmation(query):
             last = paused["previous"]
+        if not paused and not last and not pending and browser_signin.confirmation(query):
+            item = browser_signin.waiting_account()
+            if item:
+                return dict(goal=item["goal"], start_url="current", allow_submit=False,
+                            account_return=item["token"], max_steps=25, resuming=True)
         if not last and not sandbox.latest_mission and not pending and browser_signin.confirmation(query):
             receipt = browser_signin.waiting()
             if receipt:
