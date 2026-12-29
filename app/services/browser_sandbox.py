@@ -1627,6 +1627,8 @@ class BrowserSandboxService:
             else:
                 result = await self.manage_tabs("new", url=target[0])
                 tab = result.get("tab") or {}
+                if not result.get("success") and result.get("opened"):
+                    return {**result, "tab_id": tab.get("id"), "next_tool": "browser_tabs"}
             if not result.get("success") or not tab.get("id") or self.active_tab_id != tab["id"]:
                 return {"success": False, "error": result.get("error") or "Tab selection failed. Recheck tabs."}
             if hits and ((lookup and tab.get("url") != self.current_url) or
@@ -4946,6 +4948,48 @@ class BrowserSandboxService:
         self.claim_owner = None
         return {"success": True, "action": "release", "released_tab_id": was}
 
+    async def _new_tab_document(self, tab_id, timeout=12):
+        """Read the created target directly. Chrome initially exposes an empty document."""
+        port = self.active_port()
+        claim = (self.claimed_tab_id, self.claim_owner)
+
+        def selected():
+            return (self.active_port() == port and self.active_tab_id == tab_id
+                    and claim == (self.claimed_tab_id, self.claim_owner))
+
+        try:
+            async with asyncio.timeout(timeout):
+                while selected():
+                    try:
+                        pages = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
+                        ws_url = next((t.get("webSocketDebuggerUrl") for t in pages
+                                       if t.get("type") == "page" and t.get("id") == tab_id), None)
+                        if not ws_url or not selected():
+                            return None
+                        async with websockets.connect(ws_url, open_timeout=2, close_timeout=1) as ws:
+                            while selected():
+                                response = await self._send_cdp(ws, "Runtime.evaluate", {
+                                    "expression": """({url:location.href, title:document.title,
+                                        error:document.documentURI.startsWith('chrome-error:'),
+                                        ready:document.readyState !== 'loading' && !!document.body})""",
+                                    "returnByValue": True,
+                                }, timeout=2)
+                                state = response.get("result", {}).get("value") or {}
+                                if state.get("error"):
+                                    return None
+                                if state.get("ready") and state.get("url") not in ("", "about:blank", None):
+                                    break
+                                await asyncio.sleep(.1)
+                            else:
+                                return None
+                        return state if selected() else None
+                    except (OSError, RuntimeError, websockets.exceptions.ConnectionClosed):
+                        # A cross-process redirect can briefly replace the renderer.
+                        await asyncio.sleep(.15)
+        except TimeoutError:
+            pass
+        return None
+
     async def manage_tabs(
         self,
         action: str = "list",
@@ -5012,6 +5056,15 @@ class BrowserSandboxService:
                 if self.claimed_tab_id and new_tab.get("id"):
                     self.claimed_tab_id = new_tab.get("id")
                     claim_moved = True
+                if not new_tab.get("id"):
+                    return {"success": False, "retryable": False, "error": "Chrome did not confirm a tab ID."}
+                if url and url.startswith(("https://", "http://")):
+                    document = await self._new_tab_document(new_tab["id"])
+                    if not document:
+                        return {"success": False, "opened": True, "tab": new_tab, "retryable": False,
+                                "error": "Tab opened but the document was not confirmed. Check the tab before continuing."}
+                    self.current_url, self.current_title = document["url"], document["title"]
+                    new_tab.update(url=self.current_url, title=self.current_title)
                 return {"success": True, "action": "new", "tab": new_tab, "active_tab_id": self.active_tab_id,
                         "claim_moved": claim_moved, "claimed_tab_id": self.claimed_tab_id}
 

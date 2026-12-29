@@ -231,9 +231,21 @@ async def live():
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path == "/slow":
+                self.send_response(302)
+                self.send_header("Location", "/delayed")
+                self.end_headers()
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
+            if self.path == "/delayed":
+                import time
+                self.wfile.write(b'<html><head><title>Working</title></head><body>')
+                self.wfile.flush()
+                time.sleep(2)
+                self.wfile.write(b'<input id="ready"><script>document.title="Ready"</script></body></html>')
+                return
             self.wfile.write(b'<title>Test</title><main><input id="item"><button id="go" '
                              b'onclick="document.querySelector(\'output\').textContent=document.querySelector(\'input\').value">'
                              b'Preview</button><output>Waiting</output>'
@@ -253,6 +265,40 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--loading-only" in sys.argv:
+                for background in (False, True):
+                    token = bc.background.set("Work in background" if background else None)
+                    try:
+                        opened = await sb.find_or_open_site_tab(url + "/slow", False)
+                        assert opened.get("success"), opened
+                        ready = await sb.evaluate_js("[location.pathname,document.title,!!document.querySelector('#ready')]")
+                        assert ready.get("result") == ["/delayed", "Ready", True], (opened, ready)
+                        assert opened["url"] == url+"/delayed" and opened["title"] == "Ready"
+                        await sb.manage_tabs("close", target_id=opened["tab_id"])
+                    finally:
+                        bc.background.reset(token)
+                print("PASS foreground and background tab creation wait for the redirected document and first control")
+                keep = await sb.find_or_open_site_tab(url + "/keep", False)
+                assert keep["success"]
+                await sb.evaluate_js("item.value='unsaved'")
+                waiting = asyncio.Event()
+                original = sb._new_tab_document
+                async def delayed(tab_id):
+                    waiting.set()
+                    return await original(tab_id)
+                with patch.object(sb, "_new_tab_document", delayed):
+                    pending = asyncio.create_task(sb.find_or_open_site_tab(url + "/slow", False))
+                    await asyncio.wait_for(waiting.wait(), 5)
+                    created = sb.active_tab_id
+                    assert created != keep["tab_id"]
+                    switched = await sb.manage_tabs("switch", target_id=keep["tab_id"])
+                    assert switched["success"]
+                    result = await pending
+                assert not result["success"] and result["opened"] and not result["retryable"]
+                assert result["tab_id"] == created and sb.active_tab_id == keep["tab_id"]
+                assert sb.current_url == url + "/keep" and (await sb.evaluate_js("item.value"))["result"] == "unsaved"
+                print("PASS interrupted load preserves the selected tab, its address and unsaved draft")
+                return
             if "--dialogs-only" in sys.argv:
                 async def page():
                     await sb.evaluate_js("""(() => {
