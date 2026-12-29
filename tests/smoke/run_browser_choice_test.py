@@ -29,7 +29,7 @@ async def checks():
     sb.browser_mode, sb.cdp_port, sb.active_tab_id = "user_chrome", 4321, "a"
     sb.attached_identity = dict(browser_instance="original")
     sb.latest_mission = dict(mission_id="m", chat_owner="mine", account_return=True, goal="rename")
-    saved = dict(mission="m", instance="original", target=(4321,"a",("https","a.test"),"me@example.test"),
+    saved = dict(previous=sb.latest_mission, mission="m", instance="original", target=(4321,"a",("https","a.test"),"me@example.test"),
                  url="https://a.test/item", context="original context", until=float("inf"), write_attempted=False)
     async def run(*args, **kwargs):
         assert bc.background.get()=="original context"
@@ -38,7 +38,7 @@ async def checks():
     with patch.object(browser_draft,"owner",return_value="mine") as owner, patch.object(sb,"_probe_devtools",return_value="ready") as probe, \
             patch.object(bc,"account_matches",return_value=True), patch.object(sb,"_run_browser_mission_unlocked",run):
         async def resume(**change):
-            sb._account_pause = {**saved, **change}
+            sb._account_pauses["mine"] = {**saved, **change}
             return (await sb.run_browser_mission("rename",start_url="current",account_return="m"))["status"]
         for item in [dict(mission="stale"),dict(instance="other"),dict(until=0),dict(write_attempted=True)]:
             assert await resume(**item)=="needs_input"
@@ -49,7 +49,7 @@ async def checks():
         assert await resume()=="needs_input"
         probe.return_value="ready"
         assert await resume()=="completed" and bc.background.get() is None
-        assert sb._account_pause is None
+        assert "mine" not in sb._account_pauses
     print("PASS account pause checks chat, expiry, instance, previous writes and background restoration")
     from app.services.browser_sandbox import _receipt_requested, _receipt_ids, _lookup_receipt
     from app.services.browser_sandbox import _save_signal, _save_button
@@ -759,6 +759,18 @@ async def live():
             print("PASS real Chrome rejects duplicated and missing targets before dispatch")
             async def js(expression):
                 return (await sb.evaluate_js(expression)).get("result")
+
+            await js("""(() => {
+                document.body.innerHTML = '<div style="width:300px;font:20px monospace"><span style="display:inline-block;width:218px"></span><a id="wrap" href="#wrap">Open Editor</a></div>';
+                window.hits=[];
+                document.querySelector("#wrap").onclick=e=>{e.preventDefault();hits.push(e.isTrusted)};
+            })()""")
+            assert await js("document.querySelector('#wrap').getClientRects().length") == 2
+            assert (await sb.click("#wrap"))["success"]
+            idx = next(e["index"] for e in (await sb.observe())["elements"] if "Editor" in e["text"])
+            assert (await sb.interact_by_index(index=idx,action="click"))["success"]
+            assert await js("hits") == [True,True]
+            print("PASS wrapped links receive one trusted click by selector and by index")
 
             await js("""(() => {
                 document.body.innerHTML = '<input id="trap"><input id="search"><div id="editor" contenteditable>old</div>'

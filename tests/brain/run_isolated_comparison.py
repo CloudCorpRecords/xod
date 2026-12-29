@@ -130,8 +130,9 @@ async def run():
                                 profiles["red"],profiles["blue"]=profiles["blue"],profiles["red"]
                             os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
                             row=await asyncio.to_thread(run_accounts,ab.p,case,model,profiles)
-                            row["correct_profile"]=(sb.active_port()==profiles["red"].port and
-                                sb.attached_identity["pid"]==profiles["red"].proc.pid)
+                            expected=profiles["blue" if case=="site_pair" else "red"]
+                            row["correct_profile"]=(sb.active_port()==expected.port and
+                                sb.attached_identity["pid"]==expected.proc.pid)
                             row["passed"]=row["passed"] and row["correct_profile"]
                         elif case=="script_popup":
                             observed=[]

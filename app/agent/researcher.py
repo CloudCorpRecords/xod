@@ -2951,7 +2951,10 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             last = {}
         from app.services import mail_results
         from app.services import browser_signin
-        if not sandbox.latest_mission and not pending and browser_signin.confirmation(query):
+        paused = getattr(sandbox, "_account_pauses", {}).get(browser_draft.owner())
+        if paused and browser_signin.confirmation(query):
+            last = paused["previous"]
+        if not last and not sandbox.latest_mission and not pending and browser_signin.confirmation(query):
             receipt = browser_signin.waiting()
             if receipt:
                 return dict(goal=receipt["goal"], start_url="current", allow_submit=False,
@@ -3230,6 +3233,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 sandbox.pending_submit = None
             if export and target is not None:
                 export_fields["_destination"] = target
+            previous_record = sandbox.latest_mission
             task = asyncio.create_task(sandbox.run_browser_mission(
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
                 **({"account_target": account_target} if account_target else {}),
@@ -3250,6 +3254,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     _beat = time.time()
                     _resources.heartbeat(_claim["claim_id"])
                 rec = sandbox.latest_mission or {}
+                if rec is previous_record or (_chat and rec.get("chat_owner") != _origin[5:]):
+                    continue
                 if mission_id is None and rec.get("goal") == goal:
                     mission_id = rec.get("mission_id")
                 if mission_id and rec.get("mission_id") == mission_id:
@@ -3388,7 +3394,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             overall = "incomplete"
         # A terminal chat has no more browser operations. Let the next
         # conversation take the slot now, while keeping paused drafts pinned.
-        if (_chat and owned and overall in ("completed", "failed") and not draft_turn and not export
+        releasable = overall in ("completed", "failed") or result.get("account_return") or account_return
+        if (_chat and owned and releasable and not draft_turn and not export
                 and not sandbox.pending_submit and not getattr(sandbox, "pending_draft_export", None)):
             _resources.release(owned)
         report_data = {**result, "status": overall, "step_count": len(result.get("steps", [])),

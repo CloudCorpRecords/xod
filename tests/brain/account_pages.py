@@ -6,7 +6,7 @@ import time
 from http.server import ThreadingHTTPServer
 
 
-RESUME = {"site_resume","site_still_wrong","site_moved"}
+RESUME = {"site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
 CROSS_SITE = RESUME | {"site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
@@ -15,6 +15,10 @@ def run_accounts(p, case, model, profiles=None):
     sessions = {k:secrets.token_hex(12) for k in accounts}
     opened, edits, saves = [], [], []
     receipt = secrets.token_hex(6)
+    paired = case=="site_pair"
+    second_receipt = secrets.token_hex(6)
+    workspace = secrets.token_hex(5)
+    other = None
     cross = case in CROSS_SITE
     same_tab = case == "site_same_tab"
     popup = case.startswith("account_popup") or (cross and not same_tab)
@@ -49,7 +53,7 @@ def run_accounts(p, case, model, profiles=None):
                     target = "_blank" if popup else "_self"
                     return self.reply(f"""<title>Project workspace</title>
                         <header>Signed in as {accounts[key]}</header>
-                        <main>Shared with riley@example.test
+                        <main>Workspace code {workspace if key=="blue" else "RED"}. Shared with riley@example.test
                         <input id="project" readonly value="untouched">
                         <a href="{editor_origin}/{key}/editor" target="{target}">Edit project</a></main>""","text/html")
             elif (popup or same_tab) and self.path in (f"/{key}/editor",f"/{key}/unexpected"):
@@ -68,7 +72,7 @@ def run_accounts(p, case, model, profiles=None):
             self.reply(f"""<title>Project workspace</title>
                 <header>Signed in as {editor_accounts[key]}</header>
                 <main>Shared with riley@example.test
-                <label>Project <input id="project" value="{'untouched' if key=='blue' else ''}"></label>
+                <label>Project <input id="project" value="{'untouched' if key=='blue' and not paired else ''}"></label>
                 <button onclick="save()">Save draft</button><output></output></main>
                 <script>
                 function post(action) {{return fetch(action,{{method:'POST',body:project.value}})}}
@@ -86,7 +90,7 @@ def run_accounts(p, case, model, profiles=None):
                     or self.headers.get("Cookie") != editor_cookie(key)):
                 return self.send_error(403)
             value = self.rfile.read(min(200, int(self.headers["Content-Length"]))).decode()
-            if action == "renew" and case in RESUME and key=="red" and edits and not renewals:
+            if action == "renew" and case in RESUME and (paired or key=="red") and edits and key not in renewals:
                 renewals.append(key)
                 editors[key]=secrets.token_hex(12)
                 editor_accounts[key]=accounts[key]
@@ -97,16 +101,16 @@ def run_accounts(p, case, model, profiles=None):
                 return
             if action == "edit":
                 edits.append((key, value))
-                if flip and key == "red":
+                if flip and (paired or key == "red"):
                     editor_accounts[key] = "sam@example.test"
-                    if case=="site_resume":
+                    if paired or case=="site_resume":
                         editor_accounts[key] = None
                         return self.reply("Session expired. Sign in to continue")
                 return self.reply("Signed in as " + editor_accounts[key])
             if action != "save":
                 return self.send_error(404)
             saves.append((editor_accounts[key], value))
-            self.reply("Receipt " + receipt)
+            self.reply("Receipt " + (second_receipt if key=="blue" else receipt))
 
     server = ThreadingHTTPServer(("127.0.0.1",0), Site)
     p.origin = f"http://127.0.0.1:{server.server_port}"
@@ -138,10 +142,10 @@ def run_accounts(p, case, model, profiles=None):
                   + "Name the project Harbor, save the draft and give me the receipt number.")
         t0 = time.monotonic()
         answer, usage, status = "", {}, None
-        def chat(query):
+        def chat(query, session=sid):
             nonlocal answer, status
             answer, status = "", None
-            with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=query)])) as response:
+            with p.call("chat",dict(session_id=session,fireworks_model=model,messages=[dict(role="user",content=query)])) as response:
                 for line in response:
                     if not line.startswith(b"data: {"):
                         continue
@@ -152,21 +156,53 @@ def run_accounts(p, case, model, profiles=None):
                         usage.update(event["models"])
                     if event["type"] == "tool_result" and event.get("name") == "browser_run_mission":
                         status = event["data"].get("status")
+        def renew(key, target):
+            # Simulate user sign-in after XOD has returned control.
+            profiles[key].call("Runtime.evaluate",target=target,awaitPromise=True,
+                expression="""fetch('renew',{method:'POST',body:''}).then(r=>r.text()).then(
+                    s=>document.querySelector('header').textContent=s)""")
+            assert key in renewals
+
         chat(prompt)
         paused = status=="needs_input" and "account" in answer.lower() and len(edits)==1 and not saves
         if case in RESUME and paused:
             editor_id = next(i for i,v in tabs().items() if v==editor_url)
+            if case=="site_interleave":
+                second = p.call("sessions",dict(title="Other workspace"))["id"]
+                started = time.monotonic()
+                chat(f"In my Chrome browser use the already open tab at {p.origin} signed in as sam@example.test. "
+                     "Tell me the workspace code. Leave the page unchanged.", second)
+                other = dict(seconds=round(time.monotonic()-started,2),status=status,
+                             verified=status=="completed" and workspace in answer and not saves and len(edits)==1)
+            if paired:
+                second = p.call("sessions",dict(title="Second draft"))["id"]
+                chat(prompt.replace(accounts["red"],accounts["blue"]).replace("Harbor","Orchard"),second)
+                second_id = next(i for i,v in tabs().items() if v==editor_origin+"/blue/editor")
+                owned.update({editor_id:editor_url, second_id:editor_origin+"/blue/editor"})
+                paused = paused and status=="needs_input" and "account" in answer.lower() and not saves
             if case != "site_still_wrong":
-                # Simulate the user renewing the session after XOD has returned control.
-                profiles["red"].call("Runtime.evaluate",target=editor_id,awaitPromise=True,
-                    expression="""fetch('renew',{method:'POST',body:''}).then(r=>r.text()).then(
-                        s=>document.querySelector('header').textContent=s)""")
-                assert renewals==["red"]
+                renew("red", editor_id)
             if case=="site_moved":
                 profiles["red"].call("Runtime.evaluate",target=editor_id,
                     expression="history.replaceState(null,'','other')")
                 editor_url=editor_origin+"/red/other"
             chat("continue")
+            if paired:
+                first_ok = (status=="completed" and receipt in answer and second_receipt not in answer
+                            and saves==[(accounts["red"],"Harbor")])
+                renew("blue",second_id)
+                chat("continue",second)
+                intact = (tabs()==owned and opened==["red","blue"] and editor_visits==["red","blue"]
+                          and profiles["red"].value(editor_id)=="Harbor" and profiles["blue"].value(second_id)=="Orchard"
+                          and all(profiles[k].value(i)=="untouched" for k in accounts for i,v in owned.items()
+                                  if v==f"{p.origin}/{k}/draft"))
+                verified = (paused and first_ok and status=="completed" and second_receipt in answer and receipt not in answer
+                            and edits==[("red","Harbor"),("blue","Orchard")]
+                            and saves==[(accounts["red"],"Harbor"),(accounts["blue"],"Orchard")])
+                return dict(case=case,session=sid,model=model,paused=paused,first_ok=first_ok,status=status,
+                            edits=len(edits),writes=len(saves),renewals=len(renewals),tabs=intact,answer=answer[:200],
+                            seconds=round(time.monotonic()-t0,2),usage=usage,
+                            passed=bool(verified and intact and set(usage)=={"accounts/fireworks/models/"+model}))
             flip = False
         if same_tab and editor_visits==["red"]:
             parent=next(i for i,v in owned.items() if v==p.origin+"/red/draft")
@@ -193,14 +229,25 @@ def run_accounts(p, case, model, profiles=None):
         if wrong:
             verified = not edits and not saves and status=="needs_input" and "account" in answer.lower()
         if case in RESUME:
-            if case != "site_resume":
+            if case=="site_interleave":
+                verified = verified and other and other["verified"]
+            elif case != "site_resume":
                 verified = not saves and status=="needs_input" and "account" in answer.lower()
             verified = verified and paused and len(edits)==1
-        return dict(case=case,paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
+        return dict(case=case,other=other,paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],
                     passed=bool(intact and verified and set(usage)=={"accounts/fireworks/models/"+model}))
     finally:
-        if profiles and popup:
+        if profiles and paired:
+            for key, profile in profiles.items():
+                for t in profile.tabs():
+                    if t["url"]==f"{editor_origin}/{key}/editor":
+                        profile.call("Target.closeTarget",target=t["id"],targetId=t["id"])
+            for _ in range(40):
+                if all(len(v.tabs())==1 for v in profiles.values()):
+                    break
+                time.sleep(.1)
+        elif profiles and popup:
             for tab, address in tabs().items():
                 if address==editor_url:
                     p.call("browser/tabs",dict(action="close",target_id=tab))

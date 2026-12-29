@@ -1010,6 +1010,17 @@ def browser_idle_minutes() -> int:
 # No page globals, copied DOM attributes, or coordinates alone establish identity.
 _INPUT_BINDING = r"""
 let check, expectedValue;
+// A wrapped inline link's bounding box can include unrelated controls or
+// empty space. Use a visible fragment and recheck its hit before dispatch.
+function clickRect(el) {
+    const fragments = Array.from(el.getClientRects());
+    if (fragments.length < 2) return el.getBoundingClientRect();
+    const root = el.getRootNode();
+    return fragments.sort((a,b)=>b.width-a.width).find(r => {
+        const node = root.elementFromPoint(Math.round(r.left+r.width/2), Math.round(r.top+r.height/2));
+        return r.width > 0 && r.height > 0 && node && (node===el || el.contains(node));
+    });
+}
 function bindTarget(el, frames = []) {
     const link = el.closest('a[href]');
     const trigger = link || el.closest('button[type=button]');
@@ -1132,7 +1143,7 @@ const __xodWalkRoots = (fn) => {
     };
     return visit(document, window, []);
 };
-const __xodViewportPoint = (hit) => {
+const __xodViewportPoint = (hit, clicking = false) => {
     const frames = hit.frames || [];
     for (const f of frames) {
         try { f.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (e) {}
@@ -1145,7 +1156,8 @@ const __xodViewportPoint = (hit) => {
         ox += fr.left + (parseFloat(fs?.borderLeftWidth) || 0) + (parseFloat(fs?.paddingLeft) || 0);
         oy += fr.top + (parseFloat(fs?.borderTopWidth) || 0) + (parseFloat(fs?.paddingTop) || 0);
     }
-    const rect = hit.el.getBoundingClientRect();
+    const rect = clicking ? clickRect(hit.el) : hit.el.getBoundingClientRect();
+    if (!rect) return null;
     return {
         x: Math.round(ox + rect.left + rect.width / 2),
         y: Math.round(oy + rect.top + rect.height / 2),
@@ -1339,6 +1351,7 @@ class BrowserSandboxService:
         self.latest_screenshot_uri: Optional[str] = None
         self.action_history: List[Dict[str, Any]] = []
         self.latest_mission: Optional[Dict[str, Any]] = None
+        self._account_pauses = {}
         self.pending_draft_export = None
         self.indexed_elements: List[Dict[str, Any]] = []
         self.active_workspace_path: Optional[str] = None
@@ -1528,6 +1541,8 @@ class BrowserSandboxService:
                 if not instance or (expected_instance and expected_instance != instance):
                     return {"success":False, "error":"Chrome changed during selection. Select the browser again."}
                 async with self._lock:
+                    if expected_instance and self.claimed_tab_id:
+                        return {"success": False, "error": "Another task is using this browser."}
                     self.release_tab_claim()
                     self.active_tab_id = None
                     self.browser_mode = "user_chrome"
@@ -3367,7 +3382,8 @@ class BrowserSandboxService:
                 }}
 
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
-                const rect = el.getBoundingClientRect();
+                const rect = act === 'click' ? clickRect(el) : el.getBoundingClientRect();
+                if (!rect) return {{found:false, error:'No visible part of the control is clickable.'}};
                 bindTarget(el);
 
                 // Exactly one click per action: a real mouse click (done from Python via CDP)
@@ -4074,7 +4090,8 @@ class BrowserSandboxService:
                 }}
 
                 const el = hit.el;
-                const pt = __xodViewportPoint(hit);
+                const pt = __xodViewportPoint(hit, true);
+                if (!pt) return {{found:false, error:'No visible part of the control is clickable.'}};
                 bindTarget(el, hit.frames);
 
                 return {{
@@ -5671,10 +5688,13 @@ class BrowserSandboxService:
             self._mission_lock = asyncio.Lock()
         async with self._mission_lock:
             previous = self.latest_mission
-            saved = getattr(self, "_account_pause", None)
+            from app.services import browser_draft, browser_choice
+            owner = browser_draft.owner()
+            saved = self._account_pauses.get(owner)
+            if account_return and saved:
+                previous = saved["previous"]
             if account_return or (not account_target and (previous or {}).get("account_return")
                                   and start_url == "current" and goal.split("\n")[0] == previous["goal"].split("\n")[0]):
-                from app.services import browser_draft, browser_choice
                 stop = dict(status="needs_input", steps=[], final_answer=(
                     "I couldn't verify the original Chrome tab, page and account. Return to the same "
                     "page and account and say Continue within 15 minutes of the pause. "
@@ -5684,7 +5704,7 @@ class BrowserSandboxService:
                         or not browser_draft.owner() or previous.get("chat_owner") != browser_draft.owner()
                         or goal != previous["goal"] or allow_submit or draft_turn or export_fields is not None
                         or time.monotonic() >= saved["until"] or self.browser_mode != "user_chrome"
-                        or not saved["instance"] or (self.attached_identity or {}).get("browser_instance") != saved["instance"]):
+                        or not saved["instance"] or self.claimed_tab_id or self.pending_submit or self.pending_draft_export):
                     return stop
                 if saved["write_attempted"]:
                     return dict(status="needs_input", steps=[], final_answer=(
@@ -5692,11 +5712,23 @@ class BrowserSandboxService:
                         "result on the original page. I did not repeat the action."))
                 account_target = saved["target"]
                 port, tab, _, address = account_target
-                if (port != self.active_port() or self.active_tab_id != tab
+                # Other chats may have selected another profile. Reconnect only
+                # to the saved browser instance. Never search or create a tab.
+                if port != self.active_port():
+                    attached = await self.adopt_user_chrome(port=port, expected_instance=saved["instance"])
+                    if not attached.get("success"):
+                        return stop
+                if ((self.attached_identity or {}).get("browser_instance") != saved["instance"]
                         or await asyncio.to_thread(self._probe_devtools, 2.5) != "ready"
                         or not await browser_choice.account_matches(self, port, {"id":tab,"url":saved["url"]}, address)):
                     return stop
-            self._account_pause = None
+                if self.claimed_tab_id or self.active_port() != port:
+                    return stop
+                self.active_tab_id = tab
+                self.current_url = saved["url"]
+                self.current_title = ""
+                self.latest_screenshot_uri = None
+            self._account_pauses.pop(owner, None)
             if signin_receipt:
                 from app.services import browser_signin
                 try:
@@ -5714,7 +5746,7 @@ class BrowserSandboxService:
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
-                    **({"return_url": saved["url"]} if account_return else {}),
+                    **({"return_url": saved["url"], "return_record": previous} if account_return else {}),
                     **({"account_target": account_target} if account_target else {}),
                     **({"approval": approval} if approval else {}),
                     **({"draft_turn": draft_turn} if draft_turn else {}),
@@ -5754,7 +5786,7 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
-        account_target=None, return_url=None,
+        account_target=None, return_url=None, return_record=None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5818,7 +5850,7 @@ class BrowserSandboxService:
         destination = export_fields.pop("_destination", None) if export_fields is not None else None
         pending_tab = getattr(self, "_pending_mail_tab", None)
         self._pending_mail_tab = None
-        prev = {} if draft_turn else (self.latest_mission or {})
+        prev = {} if draft_turn else (return_record or self.latest_mission or {})
         resume_here = (start_url or "").strip().lower() in ("current", "__current__")
         history: List[str] = []
         if resume_here and prev.get("chat_owner") == browser_draft.owner() and prev.get("goal", "").split("\n")[0] == goal.split("\n")[0]:
@@ -5972,18 +6004,22 @@ class BrowserSandboxService:
             dataset_recorder.set_group_outcome(mission_record["mission_id"], "browser_step", status)
             if status == "completed" and mission_record.get("draft_backup"):
                 answer += " The cloud connection failed, so I verified the draft with your local model."
-            if account_target and status in {"blocked","failed","incomplete","needs_input"}:
+            if account_target and mission_record["chat_owner"] and status in {"blocked","failed","incomplete","needs_input"}:
                 mission_record["account_return"] = True
                 if answer == browser_choice.ACCOUNT_STOP and not account_write_attempted:
                     answer += " Return to this page in the same tab and say Continue within 15 minutes."
-                self._account_pause = dict(mission=mission_record["mission_id"], target=account_target,
+                chat = mission_record["chat_owner"]
+                prior = {k: mission_record[k] for k in ("mission_id", "goal", "chat_owner", "account_return")}
+                prior.update(log=history[-10:], notes=list(mission_record["notes"]), plan=list(mission_record["plan"]))
+                self._account_pauses[chat] = dict(mission=mission_record["mission_id"], target=account_target,
+                    previous=prior,
                     instance=(self.attached_identity or {}).get("browser_instance"),
                     url=return_url or self.current_url, context=background_chrome.get(),
                     write_attempted=account_write_attempted, until=time.monotonic()+900)
 
                 def expire_pause(key=mission_record["mission_id"]):
-                    if (self._account_pause or {}).get("mission") == key:
-                        self._account_pause = None
+                    if self._account_pauses.get(chat, {}).get("mission") == key:
+                        self._account_pauses.pop(chat, None)
 
                 asyncio.get_running_loop().call_later(900, expire_pause)
             mission_record["status"] = status
