@@ -154,6 +154,25 @@ def verifier_for(tool: str, args: Dict[str, Any]) -> Optional[Verifier]:
     return None if v is None or (applies is not None and not applies(args)) else v
 
 
+def _folder_verifier(args):
+    raw = args.get("folder_path") or args.get("path") or args.get("name")
+    if not raw or not Path(str(raw)).is_absolute():
+        return UNKNOWN, "No absolute folder to check"
+    path = Path(str(raw))
+    try:
+        if path.is_symlink():
+            return UNKNOWN, "Folder points to a link"
+        path.stat()
+        if path.is_dir():
+            return CONFIRMED, f"Directory present at {path}"
+        return FAILED, f"{path} is not a directory"
+    except FileNotFoundError:
+        return FAILED, f"Directory missing at {path}"
+    except (ValueError, OSError):
+        return UNKNOWN, "Cannot inspect folder"
+
+
+VERIFIERS["fs_create_folder"] = _folder_verifier
 VERIFIERS["test_send"] = _test_send_verifier
 VERIFIERS["computer_write_file"] = _file_verifier
 VERIFIERS["fs_write_workspace_file"] = _file_verifier
@@ -230,7 +249,12 @@ def history(origin: str) -> list:
 
 
 def _proof(tool, args):
-    """Keep only a destination and expected digest for plain replacement writes."""
+    """Persist enough to recheck a plain write or a directory after interruption."""
+    if tool == "fs_create_folder":
+        path = Path(str(args.get("folder_path") or args.get("path") or args.get("name") or ""))
+        if path.is_absolute() and not path.is_symlink() and path.resolve() == path:
+            return str(path), "directory"
+        return None, None
     if tool not in ("computer_write_file", "fs_write_workspace_file"):
         return None, None
     raw = args.get("filepath") or args.get("file_path") or args.get("path")
@@ -280,6 +304,8 @@ def interruption_message(tools):
 def _matches(destination, digest):
     path = Path(destination)
     try:
+        if digest == "directory":
+            return path.resolve() == path and path.is_dir()
         if path.resolve() != path or not path.is_file():
             return False
         actual = hashlib.sha256()
@@ -350,7 +376,7 @@ def guard(origin: str, tool: str, args: Dict[str, Any]) -> Optional[Dict[str, An
         destination, digest = _proof(tool, args)
         if destination and _matches(destination, digest):
             return {"success":True, "already_done":True, "outcome":CONFIRMED, "message":last["evidence"]}
-        return {"success":False, "outcome":UNKNOWN, "error":"The recovered file changed. Check it before writing again."}
+        return {"success":False, "outcome":UNKNOWN, "error":"The recovered destination changed. Check it before writing again."}
     if state == CONFIRMED and tool in NON_IDEMPOTENT:
         return {"success": True, "outcome": CONFIRMED, "already_done": True,
                 "message": "This exact action was already done and confirmed in this task. Not repeated."}
@@ -459,7 +485,14 @@ def settle(origin: str, tool: str, args: Dict[str, Any], result: Any = None,
             with closing(_conn()) as c, c:
                 c.execute("DELETE FROM pending_dispatch WHERE ticket=?", (ticket,))
         return res
-    if verify:
+    if tool == "computer_edit_file" and ok and res.get("verified_on_disk") and res.get("sha256"):
+        path = args.get("filepath") or args.get("file_path") or args.get("path")
+        if (path and isinstance(res["sha256"], str) and len(res["sha256"]) == 64
+                and _matches(os.path.expanduser(str(path)), res["sha256"])):
+            outcome, evidence = CONFIRMED, "Edited file matches the verified SHA-256 digest"
+        else:
+            outcome, evidence = UNKNOWN, "Could not confirm the edited bytes. Inspect before retrying."
+    elif verify:
         outcome, evidence = verify(args)
         if not ok and outcome == CONFIRMED:
             evidence = "the tool reported an error, but " + evidence
@@ -469,4 +502,6 @@ def settle(origin: str, tool: str, args: Dict[str, Any], result: Any = None,
         if ok and tool == "computer_start_job" and res.get("job_id"):
             evidence += f" (job_id={res['job_id']})"
     _record(origin, tool, h, outcome, evidence, ticket)
+    if ok and outcome in (FAILED, UNKNOWN):
+        res = {**res, "success": False, "error": evidence}
     return {**res, "outcome": outcome, "outcome_evidence": evidence}

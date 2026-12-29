@@ -1,17 +1,17 @@
 """Read-only, time-bounded web checks. No account, persistent browser or model required."""
 import asyncio
-from contextlib import closing, asynccontextmanager
+from contextlib import closing
 import html
 import ipaddress
 import json
 import re
 import socket
-import tempfile
 import time
 from urllib.parse import urlsplit
 import uuid
 
 from app.services import missions as M
+from app.services.watch_cache import profile as _watch_profile
 
 _FEEDS = {
     "hacker news": ("https://news.ycombinator.com/", ".titleline > a:first-child"),
@@ -77,17 +77,6 @@ def valid_url(url):
                 and not re.search(r"/(?:logout|delete|unsubscribe|confirm|signout|reset)(?:/|$)", u.path, re.I))
     except ValueError:
         return False
-
-
-@asynccontextmanager
-async def _watch_profile():
-    # Chrome can leave hundreds of small files. Windows cleanup may wait on
-    # file locks, so keep it away from chat streams and mission polling.
-    tmp = tempfile.TemporaryDirectory(prefix="xod-watch-", ignore_cleanup_errors=True)
-    try:
-        yield tmp.name
-    finally:
-        await asyncio.to_thread(tmp.cleanup)
 
 
 async def observe(url, *, form=None, research=False):

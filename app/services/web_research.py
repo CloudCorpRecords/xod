@@ -602,7 +602,22 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
     _,url,_,parent = candidate
     row = {"url":url,"parent":parent,"at":time.time()}
     try:
-        data = await asyncio.wait_for(W.observe(url,research=True),min(40,remaining()))
+        # Only retry a public read, never a browser action. Keep the original
+        # page deadline even when the browser disconnects halfway through.
+        end = time.monotonic() + min(40, remaining())
+        for attempt in (1, 2):
+            row["read_attempts"] = attempt
+            budget = min(end - time.monotonic(), remaining())
+            if budget <= 0:
+                raise TimeoutError
+            try:
+                data = await asyncio.wait_for(W.observe(url, research=True), budget)
+                break
+            except (ConnectionError, TimeoutError) as exc:
+                if attempt == 2 or min(end - time.monotonic(), remaining()) < 3:
+                    raise
+                row["retry_reason"] = type(exc).__name__
+                await asyncio.sleep(.25)
         landed = data.get("url",url)
         if key(landed) != key(url):
             if not allowed({"urls":[url]},landed) or not allowed(spec,landed):

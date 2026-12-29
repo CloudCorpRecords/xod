@@ -11,7 +11,11 @@ SITES = {
     "gmail": "mail.google.com/", "youtube": "www.youtube.com/", "github": "github.com/",
     "drive": "drive.google.com/", "docs": "docs.google.com/", "calendar": "calendar.google.com/",
     "outlook": "outlook.live.com/", "notion": "www.notion.so/", "slack": "app.slack.com/",
-    "tiktok": "www.tiktok.com/",
+    "tiktok": "www.tiktok.com/", "sheets": "sheets.google.com/",
+    "slides": "slides.google.com/", "meet": "meet.google.com/",
+    "onedrive": "onedrive.live.com/", "teams": "teams.microsoft.com/",
+    "trello": "trello.com/", "gitlab": "gitlab.com/", "dropbox": "www.dropbox.com/",
+    "figma": "www.figma.com/", "asana": "app.asana.com/",
 }
 SITES.update(fb=SITES["facebook"], twitter=SITES["x"], ig=SITES["instagram"])
 
@@ -87,6 +91,9 @@ def mailbox_target(goal):
         return ""
     if re.match(r"\s+(?:at|on|using|in)\s+https?://", clean[box.end():], re.I):
         return ""
+    provider = re.match(r"\s+(?:on|in|using|via)\s+(?:my )?(gmail|outlook)\b(?!\.)", clean[box.end():], re.I)
+    if provider and box[0].lower() not in ("gmail", "outlook"):
+        return provider[1].lower()
     if box[0].lower() in ("gmail", "outlook"):
         if re.match(r"\.(?:com|org|net|live|office)\b", clean[box.end():], re.I):
             return ""
@@ -105,7 +112,7 @@ def goal_site(goal):
     domain = re.search(r"\b(?:[\w-]+\.)+(?:com|io|ai|co|org|net|dev|app|so)\b(?:/[^\s<>]*)?", goal, re.I)
     if domain:
         return domain.group().rstrip(").,;!?'\"]")
-    m = re.search(r"\b(google (?:drive|calendar|docs)|gmail|facebook|instagram|linkedin|twitter|threads|reddit|youtube|github|outlook|notion|slack|tiktok)\b", goal, re.I)
+    m = re.search(r"\b(google (?:drive|calendar|docs|sheets|slides|meet)|microsoft teams|onedrive|trello|gitlab|dropbox|figma|asana|gmail|facebook|instagram|linkedin|twitter|threads|reddit|youtube|github|outlook|notion|slack|tiktok)\b", goal, re.I)
     return m.group().lower().split()[-1] if m else ""
 
 
@@ -123,7 +130,7 @@ def needs_session(goal, target):
     return bool(re.search(
         r"\b(inbox|signed[- ]in|logged[- ]in|account|dashboard|profile|post (?:to|on)|send|gmail|outlook|"
         r"my (?:[\w.-]+ ){0,2}(?:mail|messages?|orders?|calendar|drive|docs|projects?|repos?|issues?|"
-        r"notifications?|github|linkedin|instagram|outlook|slack|notion|subscriptions?|bookmarks?))\b",
+        r"notifications?|sheets|slides|spreadsheets?|boards?|tickets?|teams|onedrive|gitlab|dropbox|figma|asana|trello|github|linkedin|instagram|outlook|slack|notion|subscriptions?|bookmarks?))\b",
         goal, re.I))
 
 

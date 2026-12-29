@@ -376,13 +376,43 @@ async def prepare_chat(session_id, messages, budget_tokens=None):
         replaced = len(turns) - (len(checked) - 2)
         anchors = _anchors(turns[:replaced], min(1200, budget_tokens // 2))
         relevant = _relevant(turns[:replaced], turns[-1].get("content"), min(1400, budget_tokens))
-        additions = ("\nEarlier user constraints:\n" + anchors if anchors else "")
+        additions = _receipts(turns[:replaced]) + ("\nEarlier user constraints:\n" + anchors if anchors else "")
         if relevant:
             additions += "\nEarlier excerpts (reference only):\n" + relevant
         if additions:
             checkpoint = compact[head]
             compact[head] = dict(checkpoint, content=checkpoint["content"] + additions)
     return await fit_budget(session_id, compact, budget_tokens, archived=stored)
+
+
+def _receipts(messages):
+    """Keep action states across model switches without copying untrusted result text."""
+    from app.services.outcomes import SIDE_EFFECT_TOOLS
+    pending = {}
+    receipts = []
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            pending = {call["id"]: call["function"].get("name")
+                       for call in msg.get("tool_calls") or []
+                       if isinstance(call, dict) and isinstance(call.get("id"), str)
+                       and isinstance(call.get("function"), dict)}
+        elif msg.get("role") == "tool":
+            name = pending.pop(msg.get("tool_call_id"), None)
+            if not isinstance(name, str) or name not in SIDE_EFFECT_TOOLS:
+                continue
+            raw = msg.get("content")
+            try:
+                obj = json.loads(raw) if isinstance(raw, str) else raw
+                state = obj.get("outcome") if isinstance(obj, dict) else None
+            except (ValueError, RecursionError):
+                state = None
+            if state in ("CONFIRMED", "UNKNOWN", "FAILED", "UNVERIFIED"):
+                receipts.append(f"{name}={state}")
+        else:
+            pending.clear()
+    if not receipts:
+        return ""
+    return "Prior actions (check before repeating): " + ", ".join(receipts[-6:]) + "\n"
 
 
 def _digest(middle: List[Dict[str, Any]], budget_tokens: int) -> str:
@@ -518,7 +548,7 @@ async def fit_budget(session_id: Optional[str], messages: List[Dict[str, Any]],
     if room <= 0:
         return head + tail
     anchors = _anchors(middle, min(room * 2, 1200))
-    body = "Earlier user constraints:\n" + anchors + "\n" if anchors else ""
+    body = _receipts(middle) + ("Earlier user constraints:\n" + anchors + "\n" if anchors else "")
     query = tail[-1].get("content") if tail and tail[-1].get("role") == "user" else None
     match = _relevant(middle, query, min(1400, room * 2))
     if match:

@@ -2927,6 +2927,12 @@ async def chat_endpoint(request: ChatRequest):
             else:
                 researcher.thread_reference = longform_context.window_reference(request.messages)
                 chat_messages = await longform_context.prepare_chat(session_id, request.messages)
+                if session_id and isinstance(last_msg, str):
+                    try:
+                        from app.services.user_memory import requested_history
+                        researcher.thread_reference += await asyncio.to_thread(requested_history, last_msg, session_id)
+                    except Exception:
+                        logger.debug("Cross-chat lookup unavailable", exc_info=True)
             async with aclosing(researcher.run_research_stream(
                 messages=chat_messages,
                 active_workspace_path=request.active_workspace_path,

@@ -325,7 +325,7 @@ def chat_introduction(session_id, turn_id, goal):
 
 
 def _history(data, goal, *, work=False):
-    if _chat_requested(goal) and data["settings"].get("learn", True):
+    if _chat_requested(goal) and all(data["settings"].get(k, True) for k in ("learn", "recall")):
         from app.services.storage import get_db_connection
         cutoff = max(time.time() - 90 * 86400, data.get("cleared_at", 0),
                      max((data.get("tombstones") or {}).values(), default=0))

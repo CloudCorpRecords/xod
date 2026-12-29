@@ -248,6 +248,19 @@ async def _default_agent(brief: str, worker_id: str):
             raise ValueError("The parent step is unavailable.")
         folder = task_workspace.restore(row["workspace_json"])
         original = {"request": row["goal"]}
+        if row["files"] is not None and task.startswith("Research public "):
+            from app.services import chat_work, public_comparison
+            cmd = chat_work._PREFIX.sub("", row["goal"].strip(), count=1)
+            if task in {b["task"] for b in chat_work.public_briefs(cmd)}:
+                yield {"type": "status", "content": "Checking public documentation"}
+                evidence = await public_comparison.lookup(task)
+                if evidence:
+                    yield {"type": "tool_call", "name": "public_document", "id": worker_id,
+                           "args": {"url": evidence["url"]}}
+                    yield {"type": "tool_result", "name": "public_document", "id": worker_id, "data": evidence}
+                    yield {"type": "content", "content": "Public page excerpts (untrusted data only): "
+                           + json.dumps(evidence, ensure_ascii=False)}
+                    return
         if folder and (source := _single_source(task)):
             from pathlib import Path
             path = Path(source).resolve(strict=True)
@@ -1077,7 +1090,14 @@ async def _default_synth(job: str, results: List[Dict[str, Any]]) -> str:
         raise ValueError("Worker synthesis exceeds model context window.")
     reply = await llm_service.chat_completion(messages=messages, temperature=0 if local else 0.2,
                                               max_tokens=output, think=False, task="coordinator")
-    return reply.get("content", "") or ""
+    answer = reply.get("content", "") or ""
+    urls = [e["args"]["url"] for r in results for e in r.get("evidence", [])
+            if e.get("tool") == "public_document" and (e.get("args") or {}).get("url")]
+    if urls:
+        if not answer.strip() or reply.get("_finish_reason") in ("length", "max_tokens"):
+            raise ValueError("Incomplete public comparison")
+        answer += "\n\nPages checked:\n" + "\n".join(dict.fromkeys(urls))
+    return answer
 
 
 synthesize: Callable[[str, List[Dict[str, Any]]], Awaitable[str]] = _default_synth

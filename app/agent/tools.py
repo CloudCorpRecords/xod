@@ -3772,6 +3772,11 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
             relative = Path(os.path.expanduser(raw))
             if workspace.is_absolute() and not relative.anchor:
                 arguments = {**arguments, "filepath": str(workspace / relative)}
+    if name == "fs_create_folder":
+        raw = arguments.get("folder_path") or arguments.get("path") or arguments.get("name")
+        if not isinstance(raw, str) or not raw.strip():
+            return {"success": False, "error": "Specify a folder path."}
+        arguments = {**arguments, "folder_path": str(Path(active_workspace_path or Path.home() / "Documents") / raw)}
     # screen_capture_tab only reads, and its adapter resolves a tab named by URL, title or a plan's placeholder
     # against the live tabs, or answers with the tabs (services/browser_ops.py resolve_shot_target).
     bad = None if name == "screen_capture_tab" else placeholder_argument(arguments)
@@ -3838,7 +3843,7 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
     # of a confirmed send; every side-effecting call comes back with CONFIRMED, FAILED, UNKNOWN
     # or UNVERIFIED, read back at the destination where a reader exists.
     _origin = str(activity.origin.get() or "chat")
-    answered = _outcomes.guard(_origin, name, arguments or {})
+    answered = await asyncio.to_thread(_outcomes.guard, _origin, name, arguments or {})
     if answered is not None:
         return answered
     # Orchestrator Phase 3: capacity-1 resources (the browser, the Mac's screen, each phone) are
@@ -3875,7 +3880,7 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
             _outcomes.settle(_origin, name, arguments or {}, error=e, ticket=ticket)
         raise
     else:
-        result = _outcomes.settle(_origin, name, arguments or {}, result=result, ticket=ticket)
+        result = await asyncio.to_thread(_outcomes.settle, _origin, name, arguments or {}, result=result, ticket=ticket)
     try:
         await asyncio.to_thread(activity.after, ctx, result)
     except Exception as e:
@@ -5544,7 +5549,7 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             target_content = _real_newlines(filepath, arguments.get("target_content") or arguments.get("search_text") or "")
             replacement_content = _real_newlines(filepath, arguments.get("replacement_content") or arguments.get("replace_text") or "")
             allow_multiple = bool(arguments.get("allow_multiple", False))
-            return system_control_service.edit_file(
+            return await asyncio.to_thread(system_control_service.edit_file,
                 filepath=filepath,
                 target_content=target_content,
                 replacement_content=replacement_content,

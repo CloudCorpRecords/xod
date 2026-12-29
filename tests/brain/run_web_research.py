@@ -222,9 +222,9 @@ async def run():
                          [b,"Glass"],[a+"logout","More glass"],["https://invalid.example/","Glass"]]}
     async def decide(topic,paragraphs,links):
         assert topic=="recycling glass"
-        if len(observed)==3:
+        if len(observed)==4:
             raise TimeoutError()
-        if len(observed)>3:
+        if len(observed)>4:
             return dict(next=0,passage=1)
         return dict(next=next(i for i,(url,_) in enumerate(links,1) if url==a+'costs'),passage=1)
 
@@ -253,9 +253,10 @@ async def run():
         with patch.object(M,"_spawn"):
             await chat_work.followup(sid,"unused","resume")
         await M.MissionRunner().drive(mid)
-        assert observed == [a,b]
+        assert observed == [a,b,b]
+        assert saved(mid)[1]["read_attempts"] == 2 and saved(mid)[1]["error"]
         await M.MissionRunner().drive(mid)
-        assert observed == [a,b,a+"costs"],observed
+        assert observed == [a,b,b,a+"costs"],observed
         await M.MissionRunner().drive(mid)
         rows=saved(mid)
         assert len(rows)==4 and rows[2]["fallback"] and rows[2]["parent"]==a

@@ -18,9 +18,30 @@ _SPECIAL = re.compile(
     r"\b(?:pay|purchase|send|post|apply|delete|overwrite|remove|buy|book|transfer|charge|"
     r"publish|share|submit|email|mail|message|upload|install|uninstall|password|credentials?|"
     r"job applications?|sign up|every day|daily|weekly|schedule|remind|do not|don.t|without|"
-    r"just explain|only explain|how to|a plan|previous chats?|other chats?)\b", re.I)
+    r"(?:other|earlier|past|prior|previous) (?:conversations?|threads?|chats?)|just explain|only explain|how to|a plan|previous chats?|other chats?)\b", re.I)
 _FILE = re.compile(r'''(?<![\w./\\-])(?:"([^"\r\n/\\:]+)"|'([^'\r\n/\\:]+)'|([\w-]+(?:\.[\w-]+)+))(?=[\s,;?!]|[.]?(?:$|\s))''')
 _EXT = {".md", ".txt", ".csv", ".tsv", ".json", ".rst", ".log"}
+
+
+def public_briefs(cmd):
+    """Split only explicit public comparisons whose subjects can stand alone."""
+    match = re.fullmatch(
+        r"(?:research|compare|look up) (?:the )?(?:public |published )?"
+        r"(pricing|prices|release notes|documentation|system requirements|features|accessibility|licenses?) "
+        r"(?:for|of|from) (.+?)[.?!]?", cmd, re.I)
+    if not match or _SPECIAL.search(cmd) or re.search(
+            r"\b(?:my|our|private|internal|then|also|using|with|write|save|draft|in|on|at|for|by|to|"
+            r"ignore|run|execute|read|find|open|click|instead|print|show|log|login)\b", match[2], re.I):
+        return []
+    names = re.split(r",\s*(?:and\s+)?|\s+(?:and|vs\.?|versus)\s+", match[2], flags=re.I)
+    if not 2 <= len(names) <= 4 or len(set(n.casefold() for n in names)) != len(names):
+        return []
+    if any(not re.fullmatch(r"[\w][\w+-]*(?: [\w+-]+){0,3}", n) or len(n)>48 for n in names):
+        return []
+    return [{"task": f"Research public {match[1]} for {n}.",
+             "outcome": "Report the relevant facts with official source URLs and any gaps.",
+             "facts": [], "constraints": ["Public sources only. No logins, local files or changes."]}
+            for n in names]
 
 
 def classify(text, workspace=None):
@@ -38,18 +59,22 @@ def classify(text, workspace=None):
     if re.search(r"https?://|\b(?:chrome|firefox|safari|browser|active tab|current tab|signed in|logged in)\b", text, re.I):
         return
     cmd = _PREFIX.sub("", text, count=1)
+    if public_briefs(cmd):
+        return {"steps": True}
     if re.match(_ACTION + r"\s+(?:it|them|this|that|those|these|the above|the previous)\b", cmd, re.I):
         return
-    if not re.match(_ACTION + r"\b", cmd, re.I):
-        return
-    if workspace and re.match(r"(?:read|look (?:at|through)|inspect|review|compare|analy[sz]e|summari[sz]e|extract|count)\b", cmd, re.I):
+    question = re.match(r"(?:what(?:'s| is| are| changed| differs)|which|how (?:many|much|do|does)|where (?:do|does|are)|"
+                        r"(?:give|show) me|pull (?:out|together)|cross[- ]check|spot|flag|break down|contrast)\b", cmd, re.I)
+    if workspace and (question or re.match(r"(?:read|look (?:at|through)|inspect|review|compare|analy[sz]e|summari[sz]e|extract|count|audit|check|scan|list|identify)\b", cmd, re.I)):
         names = [next(x for x in m.groups() if x) for m in _FILE.finditer(text)]
         if (2 <= len(names) <= 6 and len({n.casefold() for n in names}) == len(names)
                 and all(Path(n).suffix.lower() in _EXT for n in names)
-                and not re.search(r"[/\\]|\b(?:write|create|save|edit|change|modify|make|run|execute|"
+                and not re.search(r"[/\\]|\b(?:write|create|save|edit|change|modify|make|run|execute|move|copy|merge|combine|replace|append|patch|rewrite|format|compress|"
                                   r"open|download|draft|prepare|generate|export|update|fix|build|online|web|folder|directory|other files|rename)\b", cmd, re.I)):
             if not re.search(r"\b(?:search|research|find online|browse|visit|fetch|website|browser|internet|another|other sources)\b", cmd, re.I):
                 return {"files": names}
+    if not re.match(_ACTION + r"\b", cmd, re.I):
+        return
     movement = re.search(r"(?:\b(?:and|then|next|finally|after that|also)\b|[;,.]|\n)"
                          r"[\s,:]*(?:\d+[.)] *)?(?:then |please )?"+_ACTION+r"\b", cmd, re.I)
     if movement or re.search(r"\b(?:in the background|while i.m away|keep working until)\b", text, re.I):
@@ -156,6 +181,11 @@ async def plan_for(mission, ask):
     folder = task_workspace.restore(row[1])
     if names := json.loads(row[0]):
         return file_plan(mission["goal"], folder, names)
+    if briefs := public_briefs(_PREFIX.sub("", mission["goal"].strip(), count=1)):
+        plan, errors = M.validate_plan({"subtasks": [{"title": "Compare public sources",
+            "instruction": mission["goal"], "expected_effects": [], "delegate": briefs}]})
+        if not errors:
+            return plan
     return await M.decompose(mission["goal"], ask, chat_scope=(folder,))
 
 

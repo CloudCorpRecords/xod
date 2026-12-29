@@ -628,6 +628,14 @@ async def health_loop() -> None:
             pressured = (prev.get("memory") or {}).get("free_pct", 100) < cfg["free_pct_floor"]
             latest = await asyncio.to_thread(run_check, cfg, True, pressured)
             extra = await pressure_relief(latest_census_full(), latest["findings"])
+            if not pressured:
+                try:
+                    from app.services.watch_cache import sweep
+                    removed = await asyncio.to_thread(sweep)
+                    if removed:
+                        logger.info("Removed %d abandoned browser profiles", removed)
+                except Exception:
+                    logger.debug("Browser cache maintenance unavailable", exc_info=True)
             if extra:
                 _append_log({"at": time.time(), "kind": "pressure_relief", "actions": extra})
             try:

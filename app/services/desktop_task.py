@@ -106,7 +106,9 @@ def _windows_tab_hint(goal):
         return ""
     token = {"mail.google.com": "gmail", "docs.google.com": "google docs",
              "drive.google.com": "google drive", "calendar.google.com": "google calendar",
-             "app.slack.com": "slack"}.get(host, host.split(".")[0])
+             "sheets.google.com": "google sheets", "slides.google.com": "google slides",
+             "meet.google.com": "google meet", "teams.microsoft.com": "teams",
+             "app.asana.com": "asana", "app.slack.com": "slack"}.get(host, host.split(".")[0])
     if len(token) < 3:
         return ""
     requested = named_surface(goal)
