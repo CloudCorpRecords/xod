@@ -59,3 +59,18 @@ async def test():
     print("PASS event loop can answer during slow mission scans and evidence lookups")
 
 asyncio.run(test())
+
+def test_census_fairness():
+    from app.services import computer_health as health
+    records = [object() for _ in range(6)]
+    for platform in ("win32","darwin"):
+        with patch.object(health.psutil,"process_iter",return_value=iter(records)) as scan, \
+             patch.object(health.sys,"platform",platform), \
+             patch.object(health.time,"monotonic",side_effect=[n*.02 for n in range(20)]), \
+             patch.object(health.time,"sleep") as pause:
+            assert list(health._census_processes()) == records
+            assert scan.call_args.args[0] == ["pid","ppid","name","cmdline","create_time","memory_info","cpu_times"]
+            assert pause.call_count == (len(records) if platform=="win32" else 0)
+    print("PASS Windows scan yields without dropping records or changing non-Windows scans")
+
+test_census_fairness()

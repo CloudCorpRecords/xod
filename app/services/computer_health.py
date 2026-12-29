@@ -207,6 +207,26 @@ def _darwin_memory_extra() -> Dict[str, Any]:
         return {}
 
 
+def _census_processes():
+    """On Windows let request handlers finish short bursts of SQLite calls.
+
+    Reading another process's command line can hold the interpreter lock.
+    A worker thread alone cannot prevent hundreds of consecutive reads
+    from starving the API. Keep the same fields and all process records.
+    """
+    records = psutil.process_iter(["pid", "ppid", "name", "cmdline", "create_time",
+                                   "memory_info", "cpu_times"])
+    if sys.platform != "win32":
+        yield from records
+        return
+    deadline = time.monotonic() + 0.010
+    for record in records:
+        yield record
+        if time.monotonic() >= deadline:
+            time.sleep(0.005)
+            deadline = time.monotonic() + 0.010
+
+
 def collect_census(config: Optional[Dict[str, Any]] = None, prev: Optional[Dict[str, Any]] = None,
                    light: bool = False) -> Dict[str, Any]:
     """One read-only pass over the machine. Cheap: a single process_iter sweep plus one
@@ -258,7 +278,7 @@ def collect_census(config: Optional[Dict[str, Any]] = None, prev: Optional[Dict[
     wall = max(started - prev_at, 0.001)
 
     procs: List[Dict[str, Any]] = []
-    for p in psutil.process_iter(["pid", "ppid", "name", "cmdline", "create_time", "memory_info", "cpu_times"]):
+    for p in _census_processes():
         try:
             info = p.info
             cmd = _cmdline(info)
