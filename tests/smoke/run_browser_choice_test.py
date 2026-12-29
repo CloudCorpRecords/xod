@@ -22,11 +22,13 @@ def page(url, key="a"):
 
 
 async def checks():
-    from app.services.browser_sandbox import _displayed_total
+    from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
     draft = "Calculate a net total for this draft"
     formula = "Freight $102 + Fuel fee $8 \u2212 Discount $15"
     assert _displayed_total(formula, draft) == "95.00"
+    assert _displayed_sum(formula, draft) == ("95.00", "102 + 8 - 15")
+    assert _displayed_sum(formula + "\n" + formula, draft) == ("", "")
     assert _displayed_total("$0.10 + $0.20", draft) == "0.30"
     assert not _displayed_total(formula + "\n" + formula, draft)
     assert not _displayed_total(formula, "Open a survey")

@@ -334,8 +334,9 @@ async def run():
             draft_tasks.append(kwargs.get("task"))
             if kwargs.get("task") == "browser_draft_check":
                 assert (await sb.evaluate_js("[document.querySelector('#ref').value, document.querySelector('#total').value]"))["result"] == [CODE, TOTAL]
-                if CLUE and "--reauth" in sys.argv and ("--cloud-batch" in sys.argv or LIVE and not LOCAL):
+                if CLUE and ("--reauth" in sys.argv or "--resume-tab" in sys.argv) and ("--cloud-batch" in sys.argv or LIVE and not LOCAL):
                     evidence = json.loads(messages[-1]["content"])
+                    assert evidence.get("displayed_calculation") == f"{FARE}.50 + 8.25 - 4.00 = {TOTAL}"
                     resumed_checks.append(evidence.get("matched_user_constraints", []))
                     print("Resumed checks", resumed_checks[-1], flush=True)
                 if "--review-unavailable" in sys.argv:
@@ -754,6 +755,8 @@ async def run():
                         print("PASS unverified tab recovery stopped before typing or saving")
                         return
                     assert sb.current_url == base+"/draft" and sb.active_tab_id not in extra_tabs
+                    if CLUE and check_batch and ("--cloud-batch" in sys.argv or LIVE and not LOCAL):
+                        assert resumed_checks and "exact sender address from the sender control" in resumed_checks[-1], resumed_checks
                     assert outcome == "completed"
                     print("PASS resumed surviving tab without another request or submission")
                     if foreground:

@@ -535,11 +535,15 @@ _YES_NO = {"yes", "no", "y", "n", "true", "false"}
 
 
 def _displayed_total(page: str, goal: str) -> str:
+    return _displayed_sum(page, goal)[0]
+
+
+def _displayed_sum(page: str, goal: str) -> Tuple[str, str]:
     """Evaluate one unambiguous, displayed currency sum for a requested draft."""
     from decimal import Decimal
     if not (re.search(r"\b(?:draft|review)\b", goal, re.I)
             and re.search(r"\b(?:calculate\w*|compute\w*|sum|net total)\b", goal, re.I)):
-        return ""
+        return "", ""
     amount = r"\$(\d{1,8}(?:\.\d{1,2})?)(?![\d.,%])"
     term = r"\s*([+\-−])\s*(?:[a-zA-Z]+ ){0,3}" + amount
     values = []
@@ -547,13 +551,16 @@ def _displayed_total(page: str, goal: str) -> str:
         line = " ".join(line.replace("**", "").split())
         if len(line) > 200 or not re.fullmatch(r"(?:[a-zA-Z]+ ){0,3}" + amount + "(?:" + term + "){1,6}", line):
             continue
-        total = Decimal(re.search(amount, line)[1])
+        first = re.search(amount, line)[1]
+        total = Decimal(first)
+        components = [first]
         for sign, number in re.findall(term, line):
+            components.extend(("+" if sign == "+" else "-", number))
             total += Decimal(number) if sign == "+" else -Decimal(number)
-        values.append(total)
-    if len(values) == 1 and values[0] >= 0:
-        return format(values[0], ".2f")
-    return ""
+        values.append((total, " ".join(components)))
+    if len(values) == 1 and values[0][0] >= 0:
+        return format(values[0][0], ".2f"), values[0][1]
+    return "", ""
 
 
 def _practice_expression(goal, question, value, page):
@@ -685,7 +692,7 @@ def _read_only_mission(allow_submit: bool, steps: List[Dict[str, Any]]) -> bool:
     return not allow_submit and not any(s.get("action") in _WRITE_ACTIONS and s.get("status") == "success" for s in steps)
 
 
-async def _draft_completion(goal, steps, field, value, complete, *, pairs=None, prior_mail_checks=()):
+async def _draft_completion(goal, steps, field, value, complete, *, pairs=None, prior_mail_checks=(), calculation=""):
     """A bounded, tool-free review of a draft. No extra navigation on success."""
     if not re.search(r"\b(?:leave (?:it |this |the form )?as a draft|do not submit|don['’]t submit|"
                      r"without submitting|stop before (?:sending|submitting))\b", goal, re.I):
@@ -711,6 +718,8 @@ async def _draft_completion(goal, steps, field, value, complete, *, pairs=None, 
             'If anything is missing or uncertain, return {"done":false,"missing":"what is missing"}.')
         review["verified_entries"] = [dict(field=label, source_or_calculation=source, read_back=actual)
                                       for label, source, actual in pairs]
+        if calculation:
+            review["displayed_calculation"] = calculation
         review["form_status"] = "Draft left open without submitting."
         review["steps"] = [dict(action=e["action"], status=e["status"]) for e in evidence]
         opened = next((s for s in reversed(steps) if s.get("verified_mail_open") and s.get("status") == "success"), None)
@@ -6045,6 +6054,11 @@ class BrowserSandboxService:
 
         form_started = False
 
+        def verified_mail_checks():
+            return next((tuple(step["mail_checks"]) for step in reversed(mission_record["steps"])
+                         if step.get("verified_mail_open") and step.get("status") == "success"
+                         and step.get("mail_checks")), prior_mail_checks)
+
         async def request_signin(host):
             host = urllib.parse.urlsplit(self.current_url or "").hostname or host
             prompt = (f"Please sign in on the open {host or 'browser'} tab and check the account. "
@@ -6053,11 +6067,8 @@ class BrowserSandboxService:
                     and self.active_tab_id == self.claimed_tab_id and browser_draft.owner()
                     and not form_started and harvested_parts and expected):
                 # Keep the verified message and its checks together for this short-lived handoff.
-                checks = next((tuple(step["mail_checks"]) for step in reversed(mission_record["steps"])
-                               if step.get("verified_mail_open") and step.get("status") == "success"
-                               and step.get("mail_checks")), prior_mail_checks)
                 self._mail_signin = dict(mission=mission_record["mission_id"], tab=self.claimed_tab_id,
-                                         source=harvested_parts[-1], mail_checks=checks,
+                                         source=harvested_parts[-1], mail_checks=verified_mail_checks(),
                                          url=self.current_url, mode=self.browser_mode,
                                          target=destination, time=time.monotonic())
                 def expire(mission=mission_record["mission_id"]):
@@ -6123,6 +6134,7 @@ class BrowserSandboxService:
                     if not source or hashlib.sha256(source.encode()).digest() != pending_tab["digest"]:
                         return await finish("needs_input", stop)
                     _harvest(source)
+            prior_mail_checks = pending_tab.get("mail_checks", ())
             selection_note = pending_tab["selection"] + "The linked draft is already open. Stay on this form.\n"
             mail_phase = ""
             mail_choice = None
@@ -6340,9 +6352,9 @@ class BrowserSandboxService:
                                "finish with what you have and say plainly that this site was blocked.")
             page_chunk = page_md[page_offset: page_offset + MISSION_PAGE_CHUNK]
             # Clean markdown strips asides, which can contain the price breakdown.
-            draft_total = ""
+            draft_total = draft_expression = ""
             if re.search(r"\b(?:calculate\w*|compute\w*|sum|net total)\b", goal, re.I):
-                draft_total = _displayed_total(await self._page_text_snapshot(), goal)
+                draft_total, draft_expression = _displayed_sum(await self._page_text_snapshot(), goal)
             recent_clicks = [s.get("target") for s in mission_record["steps"][-6:] if s.get("action") == "click"]
             cycle = len(recent_clicks) >= 4 and recent_clicks[-4:-2] == recent_clicks[-2:]
             more_text = len(page_md) > page_offset + MISSION_PAGE_CHUNK
@@ -7235,6 +7247,7 @@ class BrowserSandboxService:
                         self._pending_mail_tab = dict(
                             mission=mission_record["mission_id"], time=time.monotonic(), mode=self.browser_mode,
                             origin=origin_tab, url=url_before, link=link, ids={p["id"] for p in candidates},
+                            mail_checks=verified_mail_checks(),
                             digest=hashlib.sha256(text_before.encode()).digest(), selection=selection_note)
                         mission_record["pending_tab"] = True
                         return ambiguous + " Close the extra tab, keep the message open and say “Continue with the remaining tab”. Include “and save as” and the original filename to export."
@@ -7397,6 +7410,7 @@ class BrowserSandboxService:
                                     review_checkpoint = await browser_draft.snapshot(
                                         self, goal, mission_record["steps"], complete=True)
                                 pairs = None
+                                calculation = ""
                                 if completed_batch:
                                     current = (await self.observe(max_results=70)).get("elements") or []
                                     fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, url_before)
@@ -7404,10 +7418,15 @@ class BrowserSandboxService:
                                         pairs = browser_choices.draft_evidence(goal, current, fields, harvested_parts, draft_total)
                                     if not pairs:
                                         return await finish("needs_input", batch_stop)
+                                    if draft_expression and any(source == draft_total for _, source, _ in pairs):
+                                        if _displayed_sum(await self._page_text_snapshot(), goal) != (draft_total, draft_expression):
+                                            return await finish("needs_input", batch_stop)
+                                        calculation = f"{draft_expression} = {draft_total}"
                                 try:
                                     summary = await _draft_completion(goal, mission_record["steps"], held,
                                                                       str(plan.get("text") or ""), draft_model, pairs=pairs,
-                                                                      prior_mail_checks=prior_mail_checks)
+                                                                      prior_mail_checks=prior_mail_checks,
+                                                                      calculation=calculation)
                                 except verification_backup.Unavailable as failure:
                                     if (not review_checkpoint or self._mission_steers or mission_record["steers"]
                                             or self.pending_submit or not recovery.activate(failure)
