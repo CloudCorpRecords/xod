@@ -1,5 +1,11 @@
 """Read-only local aggregates over a verified Chrome CSV. Rows never enter the planner."""
+from contextlib import closing
 import csv
+import hashlib
+import io
+import json
+import logging
+from pathlib import Path
 from decimal import Decimal, localcontext
 import os
 import re
@@ -51,14 +57,18 @@ def _plan(headers, text):
     return operation, group[0] if group else None, measures[0] if measures else None
 
 
-def _calculate(stream, text):
+def _calculate(stream, text, info=None):
     reader = csv.reader(stream, strict=True)
     headers = [_label(h) for h in next(reader, [])]
     if not 1 <= len(headers) <= 128 or len(set(headers)) != len(headers) or any(
             not re.fullmatch(r"[\w ]{1,80}", h) for h in headers):
         raise ValueError("I couldn't confirm unique, readable CSV columns.")
+    if info is not None:
+        info["headers"] = headers
     op, group, metric = _plan(headers, text)
     field = headers[metric] if metric is not None else "rows"
+    if info is not None:
+        info["metric"] = field if metric is not None else ""
     groups = {}
     total = Decimal(0)
     count = 0
@@ -103,20 +113,122 @@ def _calculate(stream, text):
     return "\n".join(lines)
 
 
-def answer(saved, text):
+CHANGED = "The saved CSV changed or is unavailable. I didn't use the old results. Download it again to refresh the report."
+
+
+def _read(saved):
+    if saved.stamp[2] > 32*1024*1024 or saved.path.is_symlink():
+        raise ValueError("The file is too large or changed before I could check it.")
+    with saved.path.open("rb") as stream:
+        if saved.fingerprint(os.fstat(stream.fileno())) != saved.stamp:
+            raise ValueError(CHANGED)
+        raw = stream.read(saved.stamp[2] + 1)
+        if (len(raw) != saved.stamp[2] or saved.fingerprint(os.fstat(stream.fileno())) != saved.stamp
+                or saved.fingerprint(saved.path.lstat()) != saved.stamp):
+            raise ValueError(CHANGED)
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def answer(saved, text, *, info=None, expected=None):
     try:
-        if saved.stamp[2] > 32*1024*1024 or saved.path.is_symlink():
-            raise ValueError("The file is too large or changed before I could check it.")
-        with saved.path.open("r", encoding="utf-8-sig", newline="") as stream, localcontext() as ctx:
+        raw, digest = _read(saved)
+        if expected and expected != digest:
+            return False, CHANGED
+        if info is not None:
+            info["digest"] = digest
+        with io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8-sig", newline="") as stream, localcontext() as ctx:
             ctx.prec = 48
-            if saved.fingerprint(os.fstat(stream.fileno())) != saved.stamp:
-                raise ValueError("The saved file changed before I could check it.")
-            summary = _calculate(stream, text)
-            if (saved.fingerprint(os.fstat(stream.fileno())) != saved.stamp
-                    or saved.fingerprint(saved.path.lstat()) != saved.stamp):
-                raise ValueError("The saved file changed during the calculation.")
+            summary = _calculate(stream, text, info)
+            if saved.fingerprint(saved.path.lstat()) != saved.stamp:
+                return False, CHANGED
             return True, summary
-    except (OSError, UnicodeError, csv.Error, ArithmeticError):
+    except OSError:
+        return False, CHANGED
+    except (UnicodeError, csv.Error, ArithmeticError):
         return False, "I couldn't read a complete UTF-8 CSV from the verified download."
     except ValueError as exc:
         return False, str(exc)
+
+
+def remember(saved, text, workspace):
+    """Bind a verified report to the originating chat turn without storing its rows."""
+    from app.services import activity, browser_draft, storage
+    session, turn = browser_draft.owner(), activity.chat_turn.get()
+    info = {}
+    if text:
+        result = answer(saved, text, info=info)
+        if not result[0]:
+            return result
+    else:
+        result = None
+    if not session or not turn:
+        return result
+    try:
+        if not text:
+            info["digest"] = _read(saved)[1]
+        with closing(storage.get_db_connection()) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS chat_csv_receipts(
+                session_id TEXT PRIMARY KEY, turn TEXT, workspace TEXT, path TEXT,
+                stamp TEXT, digest TEXT, metric TEXT)""")
+            db.execute("""INSERT OR REPLACE INTO chat_csv_receipts
+                SELECT session_id,id,?,?,?,?,? FROM messages
+                WHERE id=? AND session_id=? AND role='user'""",
+                (str(workspace or ""), str(saved.path), json.dumps(saved.stamp), info["digest"],
+                 info.get("metric", ""), turn, session))
+    except Exception:
+        logging.getLogger(__name__).warning("Unable to retain the verified CSV reference")
+    return result
+
+
+_FOLLOW = re.compile(
+    r"(?:(?:and|now|also|please|then) )*(?:(?:what(?: was| is| were| are|'s)|show me|give me|calculate|what about|how about) )?"
+    r"(?:the )?(?P<op>average|mean|total|sum|count|how many)(?: of)?"
+    r"(?: (?P<metric>(?!(?:by|per|for each) )[\w -]+?))?(?: (?:by|per|for each) (?P<group>[\w -]+))?[.?!]?", re.I)
+
+
+def followup(sid, turn, text, workspace):
+    """Only consider a contiguous report exchange in this session and workspace."""
+    if not turn or not sid or len(text) > 180:
+        return
+    match = _FOLLOW.fullmatch(" ".join(text.split()))
+    if not match:
+        return
+    from app.services import storage
+    from app.services.browser_download import SavedFile
+    with closing(storage.get_db_connection()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_csv_receipts'").fetchone():
+            return
+        entry = db.execute("""SELECT turn,workspace,path,stamp,digest,metric
+                             FROM chat_csv_receipts WHERE session_id=?""", (sid,)).fetchone()
+        if not entry:
+            return
+        previous, folder, path, stamp, digest, metric = entry
+        recent = db.execute("""SELECT id,role FROM messages WHERE session_id=?
+                              ORDER BY created_at DESC,rowid DESC LIMIT 3""", (sid,)).fetchall()
+        if (len(recent) != 3 or recent[0][0] != turn or recent[0][1] != "user" or recent[1][1] != "assistant"
+                or recent[2][0] != previous or recent[2][1] != "user" or folder != str(workspace or "")):
+            return
+    saved = SavedFile(Path(path), tuple(json.loads(stamp)))
+    op = match["op"].casefold()
+    column = match["metric"] or ("rows" if op in ("how many","count") else metric)
+    if op in ("how many", "count") and column.lower() not in ("rows", "entries", "records"):
+        return
+    query = f"{op} {column}" + (" by " + match["group"] if match["group"] else "")
+    info = {}
+    ok, message = answer(saved, query, expected=digest, info=info)
+    # A new topic such as "what is the average speed of light?" must
+    # continue through regular chat, even immediately after a report.
+    if "headers" in info:
+        if match["metric"] and op not in ("how many","count") and _label(column) not in info["headers"]:
+            return
+        if match["group"] and _label(match["group"]) not in info["headers"]:
+            return
+    if not column and "headers" in info:
+        message = "Which numeric column should I use from the downloaded CSV?"
+    with closing(storage.get_db_connection()) as db, db:
+        updated = db.execute("""UPDATE chat_csv_receipts SET turn=?,metric=?
+                            WHERE session_id=? AND turn=? AND digest=?""",
+                            (turn, (info.get("metric") if ok else None) or metric, sid, previous, digest))
+        if updated.rowcount != 1:
+            return "The active report changed. Please ask again about the current file."
+    return message + (f"\n\nCalculated from {saved.path.name}." if ok else "")

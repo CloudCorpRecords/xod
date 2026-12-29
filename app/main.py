@@ -2825,6 +2825,12 @@ async def chat_endpoint(request: ChatRequest):
                 and isinstance(last_msg, str) and not request.attached_document and not request.voice
                 and last_msg.strip().lower().startswith("/engine")):
             response = await inference_control.command(last_msg)
+        if (response is None and not is_new_session and chat_turn_id and isinstance(last_msg, str)
+                and not request.attached_document and not request.voice and not request.route and not request.source
+                and request.persona in (None, "", "ultimate_researcher") and not inference_control.paused()):
+            from app.services import download_table
+            response = await asyncio.to_thread(download_table.followup, session_id, chat_turn_id,
+                                               last_msg, request.active_workspace_path)
         if response is not None or inference_control.paused():
             response = response or inference_control.PAUSED
             add_message(session_id=session_id, role="assistant", content=response)

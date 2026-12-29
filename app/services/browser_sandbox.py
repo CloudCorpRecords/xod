@@ -7523,13 +7523,16 @@ class BrowserSandboxService:
                     queued.clear()
                     if (not self._mission_steers and not mission_record["steers"]
                             and browser_download.receipt_only(goal, download_ext)):
+                        if download_ext == "csv":
+                            from app.services import download_table
+                            await asyncio.to_thread(download_table.remember, saved_file, "", download_workspace)
                         return await finish("completed", download_receipt)
                     if download_ext == "csv" and not self._mission_steers and not mission_record["steers"]:
                         from app.services import download_table
                         question = download_table.question(goal)
                         if question:
                             mission_record["now"] = "Checking the downloaded CSV and calculating the answer"
-                            ok, summary = await asyncio.to_thread(download_table.answer, saved_file, question)
+                            ok, summary = await asyncio.to_thread(download_table.remember, saved_file, question, download_workspace)
                             if self._mission_steers:
                                 return await finish("incomplete", download_receipt + " I stopped during analysis.")
                             record("analyze_csv", ok, "Checked the saved CSV." if ok else summary)

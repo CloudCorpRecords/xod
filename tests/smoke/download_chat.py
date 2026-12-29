@@ -2,6 +2,7 @@
 import asyncio
 from contextlib import ExitStack
 import json
+import os
 import socket
 import secrets
 import sys
@@ -46,6 +47,8 @@ async def exercise(app):
         cases = ("redirect", "substituted") if attached else ("redirect",)
     if "--analyze-download" in sys.argv:
         cases = ("sales", "returns", "incomplete-data")
+    if "--csv-follow" in sys.argv:
+        cases = ("sales", "returns")
     if "--download-case" in sys.argv:
         case = sys.argv[sys.argv.index("--download-case")+1]
         assert case in cases
@@ -217,6 +220,53 @@ async def exercise(app):
                             assert all(x in answer for x in ("highest total for units — **north**",str(a+b),str(a+b+c))), answer
                         else:
                             assert all(x in answer for x in ("ash", "bay",f"{a+b}.30",f"{c}.10","lowest total for amount — **bay**")), answer
+                    if "--csv-follow" in sys.argv:
+                        calls = len(prompts)
+                        async def ask(text, restart=False):
+                            if restart:
+                                process = await asyncio.create_subprocess_exec(
+                                    sys.executable, "-B", "-X", "utf8", str(Path(__file__).with_name("report_restart.py")),
+                                    sid, tmp if attached else str(dest), text)
+                                assert await asyncio.wait_for(process.wait(), timeout=45) == 0
+                                content = storage.get_session_messages(sid)[-1]["content"]
+                                assert len(requests)==len(visits)==1 and "Calculated from" in content
+                                print("Verified restart", text, flush=True)
+                                return content.lower().replace(",","")
+                            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as chat:
+                                again = await asyncio.wait_for(chat.post("/api/chat", json={
+                                    "session_id":sid,"messages":[{"role":"user","content":text}],
+                                    "active_workspace_path":tmp if attached else str(dest),"fireworks_model":model}), 75)
+                            stream = [json.loads(line[6:]) for line in again.text.splitlines() if line.startswith("data: ")]
+                            content = storage.get_session_messages(sid)[-1]["content"]
+                            print("Follow-up",text,content[:220],len(prompts)-calls,flush=True)
+                            assert any(e.get("type")=="done" for e in stream)
+                            assert len(prompts)==calls and len(requests)==len(visits)==1
+                            return content.lower().replace(",","")
+                        field = "region" if case=="sales" else "store"
+                        average = await ask(f"What was the average by {field}?", restart="--restart-report" in sys.argv)
+                        from decimal import Decimal
+                        expected = (Decimal(a+b) + (Decimal("0.30") if case=="returns" else 0)) / 2
+                        assert f"{expected:f}" in average and ("north" if case=="sales" else "ash east") in average
+                        counted = await ask(f"How many rows per {field}?")
+                        assert "| 2 |" in counted and "| 1 |" in counted
+                        info = target.stat()
+                        target.write_bytes(payload.replace(str(a).encode(), b"9999", 1))
+                        os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns))
+                        changed = await ask(f"What was the average by {field}?")
+                        assert "changed" in changed and "9999" not in changed
+                        from app.services import download_table
+                        workspace = tmp if attached else str(dest)
+                        query = f"Average by {field}?"
+                        nxt = storage.add_message(sid, "user", query)["id"]
+                        assert download_table.followup(sid, nxt, query, workspace+"-other") is None
+                        storage.add_message(sid, "assistant", "Moving to another topic")
+                        later = storage.add_message(sid, "user", query)["id"]
+                        assert download_table.followup(sid, later, query, workspace) is None
+                        storage.delete_session(sid)
+                        from contextlib import closing
+                        with closing(storage.get_db_connection()) as db:
+                            assert not db.execute("SELECT 1 FROM chat_csv_receipts WHERE session_id=?", (sid,)).fetchone()
+                        print("PASS workspace isolation, topic boundary and deletion", flush=True)
                     continue
                 if case in ("redirect", "substituted"):
                     print("Redirects", hops, flush=True)

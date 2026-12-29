@@ -381,6 +381,8 @@ def delete_session(session_id: str):
     memory_layers._refreshing_sessions.discard(session_id)
     longform_context.forget_chat(session_id)
     conn = get_db_connection()
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_csv_receipts'").fetchone():
+        conn.execute("DELETE FROM chat_csv_receipts WHERE session_id=?", (session_id,))
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_form_wait'").fetchone():
         conn.execute("DELETE FROM chat_form_wait WHERE session_id=?", (session_id,))
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_signin_wait'").fetchone():
