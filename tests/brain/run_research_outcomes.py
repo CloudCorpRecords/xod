@@ -32,3 +32,36 @@ missing,summary=o.result(q,rows)
 assert missing and "2 of 4" in summary and "b.org" in summary
 assert "Partial coverage." in compare.summary(dict(items=["One","Two"],criteria=["storage"]),[],"")
 print("PASS outcome checks per site and missing comparison data")
+
+assert o.HOURS in o.facts("Mon 11–5 Tue Closed Wed–Thu 11–5 Fri Closed Sat–Sun 11–5")
+assert o.HOURS not in o.schedule_hits("Open daily 9am to 6pm","https://a.org/events/free-days")
+assert o.HOURS not in o.facts("Free hours for residents Monday open 9am to 5pm")
+assert o.FREE not in o.facts("Free admission for active military on Wednesdays.")
+assert o.FREE not in o.facts("No free admission on Wednesdays.")
+snapshot = [{"url":"https://a.org","read_at":1750000000,"outcomes":["We are open from 9am to 9pm today."]}]
+gaps,answer = o.schedule([o.HOURS],snapshot,["https://a.org"])
+assert gaps and "page checked 2025" in answer
+assert not o.facts("Can this web automation agent run fully offline with Ollama?")
+assert o.WEB not in o.facts("The agent has access control and can enable web search.")
+assert o.result(dict(spec,focus="Ollama and offline support"),[
+    dict(url="https://a.org",outcomes=["Alpha is an open source browser automation agent that runs fully offline with local models."])])[0]
+assert o.result(spec,[dict(url="https://a.org",outcomes=["Alpha is an open source browser automation agent and Beta runs fully offline with local models."])])[0]
+print("PASS weekly grids, snapshots, restrictions, mixed products and named focus")
+
+import json,sqlite3
+with sqlite3.connect(":memory:") as db:
+    db.executescript("""
+        CREATE TABLE web_watches(mission,samples);
+        CREATE TABLE missions(id,plan_json,state);
+        CREATE TABLE chat_work(mission,reply,session);
+        CREATE TABLE messages(id,session_id);
+        INSERT INTO chat_work VALUES(1,2,'abc');
+        INSERT INTO messages VALUES(2,'abc');
+    """)
+    db.execute("INSERT INTO missions VALUES(1,?,'running')",(json.dumps(dict(web_watch=q)),))
+    db.execute("INSERT INTO web_watches VALUES(1,?)",(json.dumps(snapshot),))
+    assert reader.followup(db,'abc','Verify the findings') is None
+    db.execute("UPDATE missions SET state='done'")
+    assert reader.followup(db,'other','Verify the findings') is None
+    assert "with gaps" in reader.followup(db,'abc','Verify the findings')
+print("PASS recheck limited to completed research in current chat")

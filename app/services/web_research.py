@@ -150,9 +150,16 @@ _READ = r"""(() => {
  const visible = e=>e.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
  const text = e=>(e.innerText||'').replace(/\s+/g,' ').trim();
  return {url:location.href,title:document.title.slice(0,160),
-   blocks:[...root.querySelectorAll('tr,dl,section,article,li,div,p')].filter(e=>visible(e)&&
-     !e.closest("header,nav,footer,aside,[hidden],[aria-hidden=true]")&&e.textContent.length<1000)
-     .map(text).filter(s=>s.length>=18&&s.length<=520).slice(0,450),
+   blocks:[...new Set([
+     ...[...document.querySelectorAll('table,[role=table],h1,h2,h3,h4')].filter(visible)
+        .map(e=>e.matches('table,[role=table]')?e:e.parentElement)
+        .filter(e=>!e.closest('nav,[hidden],[aria-hidden=true]')).map(text)
+        .filter(s=>s.length<1100&&/\b(?:hours|mon|tue|wed|thu|fri|sat|sun)\b/i.test(s)),
+     ...[root,...document.querySelectorAll('header,footer')].flatMap(
+    section=>[...section.querySelectorAll('tr,table,dl,section,article,ul,li,div,p')].filter(e=>visible(e)&&
+     !e.closest("nav,aside,[hidden],[aria-hidden=true]")&&e.textContent.length<1800)
+     .map(text).filter(s=>s.length>=18&&s.length<=1100).filter(s=>section===root||
+        /\b(open|hours|closed|admission)\b/i.test(s)))])].slice(0,450),
    bodyText:[...root.querySelectorAll('p,li,dd,blockquote,figcaption')].filter(e=>visible(e)&&!e.closest("header,nav,footer,aside,h1,h2,h3,h4,h5,h6")&&!e.querySelector("p,ul,ol")&&![...e.querySelectorAll("a")].some(a=>text(a)===text(e)))
      .map(text).filter(s=>s.length>=48).slice(0,180).map(s=>s.slice(0,1500)),
    paragraphs:[...root.querySelectorAll('p,li,dd,blockquote,figcaption,h2,h3')].filter(e=>visible(e)&&!e.closest("header,nav,footer,aside")&&!e.querySelector('p,ul,ol'))
@@ -584,7 +591,23 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
         source = data.get("bodyText",data["paragraphs"]) if config else data["paragraphs"]
         paragraphs = list(dict.fromkeys(s for s in windows(source) if s not in past))
         if wanted:
-            blocks = [b for b in data.get("blocks",[]) if outcomes.priority(wanted,b) and b not in past]
+            blocks = []
+            for block in data.get("blocks",[]):
+                # Keep calendar headings with their actual time ranges.
+                if len(block)>520 and set(wanted).intersection((outcomes.HOURS,outcomes.FREE)):
+                    end = block.rfind(")",180,490)
+                    block = block[:end+1] if end>0 else block[:490].rsplit(" ",1)[0].rstrip()
+                if outcomes.HOURS in wanted:
+                    # Trim a separate introductory note only when the full day grid follows it.
+                    grid = re.search(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+(?:Closed|\d).*",block,re.I)
+                    if grid and outcomes.HOURS in outcomes.facts(grid[0]):
+                        blocks.append(grid[0])
+                    daily = re.match(r"(?:today|tomorrow)\b.{0,55}?\bopen\s+\d[\d:. apm–—-]*\d(?:\s*[ap]\.?m\.?)?(?:\s*\([^)]*\))?",block,re.I)
+                    if daily and outcomes.HOURS in outcomes.facts(daily[0]):
+                        blocks.append(daily[0])
+                        continue
+                if len(block)<=520 and block not in past and outcomes.priority(wanted,block):
+                    blocks.append(block)
             paragraphs = list(dict.fromkeys(paragraphs+blocks))
         paragraphs.sort(key=lambda p:-score(p))
         outcomes.collect(wanted,row,paragraphs)
@@ -971,17 +994,23 @@ async def step(mission,rows,now):
     return bool(reason), report(spec,rows,reason), supported_pages(rows,spec["research"])
 
 
-def history(db,sid,text,query=None):
-    saved = db.execute("""SELECT w.samples,m.plan_json FROM web_watches w
+def history(db,sid,text,query=None,*,recheck=False):
+    saved = db.execute("""SELECT w.samples,m.plan_json,m.state FROM web_watches w
         JOIN chat_work c ON c.mission=w.mission JOIN missions m ON m.id=w.mission
         JOIN messages a ON a.id=c.reply AND a.session_id=c.session
         WHERE c.session=? AND json_extract(m.plan_json,'$.web_watch.research') IS NOT NULL
         ORDER BY a.rowid DESC LIMIT 1""",(sid,)).fetchone()
     if not saved:
-        if query:
+        if query or recheck:
             return None
         return "No research run found in this conversation."
     rows = json.loads(saved[0])
+    if recheck:
+        spec = json.loads(saved[1])["web_watch"]
+        if saved[2] != "done" or not outcomes.kind(spec):
+            return None
+        gaps,answer = outcomes.result(spec,rows)
+        return ("Rechecked saved evidence with gaps. " if gaps else "Rechecked saved evidence. ") + answer
     if query:
         requested = outcomes.requirements(query)
         scope = json.loads(saved[1])["web_watch"]
@@ -1084,6 +1113,8 @@ def history(db,sid,text,query=None):
 
 
 def followup(db,sid,text):
+    if re.fullmatch(r"(?:please )?(?:recheck|verify) (?:the |these )?(?:research )?(?:findings|results|outcomes)[.!?]?",text,re.I):
+        return history(db,sid,text,recheck=True)
     lookup = re.fullmatch(r"(?:what did you find (?:out )?about|which (?:research )?sources mention) (.{2,180})[.?]?",text,re.I)
     if lookup:
         return history(db,sid,text,lookup[1])
