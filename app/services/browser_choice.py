@@ -23,6 +23,64 @@ def requested_account(goal):
     return next(iter(unique), None)
 
 
+FORM_STOP = ("I couldn't verify that the form still matches the paused draft. I left it alone. "
+             "Review your changes and tell me what you want saved.")
+
+
+async def form_stamp(sb, port, tab, url):
+    """Compare draft controls without sending their contents over CDP or to the planner."""
+    import websockets
+    if not tab or not url or port != sb.active_port():
+        return None
+    script = r"""
+    (async expected => {
+        if (location.href !== expected || document.readyState === 'loading') return null;
+        const state = [];
+        function scan(root, depth) {
+            if (depth > 12) throw Error();
+            for (const el of root.querySelectorAll('*')) {
+                if (el.shadowRoot) scan(el.shadowRoot, depth+1);
+                if (el.localName === 'iframe') {
+                    if (el.contentDocument) scan(el.contentDocument, depth+1);
+                    continue;
+                }
+                if (!el.matches('input,textarea,select,[contenteditable]')) continue;
+                if (el.matches('input[type=hidden],input[type=submit],input[type=button],input[type=reset]')) continue;
+                if (el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]')) {
+                    if (el.value) throw Error();
+                    continue;
+                }
+                const value = el.localName === 'select'
+                    ? Array.from(el.selectedOptions, o=>[o.index,o.value,o.text])
+                    : el.isContentEditable ? el.innerHTML : el.value;
+                state.push([el.localName,el.type,el.id,el.name,el.form?.action,
+                            el.getAttribute('aria-label'),value,el.checked,el.indeterminate]);
+                if (state.length > 512) throw Error();
+            }
+        }
+        scan(document,0);
+        const data = JSON.stringify(state);
+        if (data.length > 1000000) return null;
+        const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(data));
+        return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
+    })
+    """ + "(" + json.dumps(url) + ")"
+    try:
+        async with asyncio.timeout(3):
+            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}",
+                                          open_timeout=2, close_timeout=.5) as ws:
+                tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
+                world = await sb._send_cdp(ws, "Page.createIsolatedWorld", {
+                    "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-form-check"}, timeout=2)
+                result = await sb._send_cdp(ws, "Runtime.evaluate", {
+                    "contextId": world["executionContextId"], "expression": script,
+                    "awaitPromise": True, "returnByValue": True}, timeout=2)
+                value = result["result"]["value"]
+                return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) else None
+    except Exception:
+        return None
+
+
 async def account_matches(sb, port, tab, expected, *, referrer=None):
     """Match a visible marker. None indicates an unreliable read, never a mismatch."""
     import websockets

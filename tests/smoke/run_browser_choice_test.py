@@ -29,13 +29,14 @@ async def checks():
     sb.browser_mode, sb.cdp_port, sb.active_tab_id = "user_chrome", 4321, "a"
     sb.attached_identity = dict(browser_instance="original")
     sb.latest_mission = dict(mission_id="m", chat_owner="mine", account_return=True, goal="rename")
-    saved = dict(previous=sb.latest_mission, mission="m", instance="original", target=(4321,"a",("https","a.test"),"me@example.test"),
+    saved = dict(form="original", previous=sb.latest_mission, mission="m", instance="original", target=(4321,"a",("https","a.test"),"me@example.test"),
                  url="https://a.test/item", context="original context", until=float("inf"), write_attempted=False)
     async def run(*args, **kwargs):
         assert bc.background.get()=="original context"
         assert kwargs["account_target"]==saved["target"] and kwargs["return_url"]==saved["url"]
         return dict(status="completed")
     with patch.object(browser_draft,"owner",return_value="mine") as owner, patch.object(sb,"_probe_devtools",return_value="ready") as probe, \
+            patch.object(bc,"form_stamp",return_value="original") as stamp, \
             patch.object(bc,"account_matches",return_value=True), patch.object(sb,"_run_browser_mission_unlocked",run):
         async def resume(**change):
             sb._account_pauses["mine"] = {**saved, **change}
@@ -48,6 +49,9 @@ async def checks():
         probe.return_value="replaced"
         assert await resume()=="needs_input"
         probe.return_value="ready"
+        for stamp.return_value in ("edited", None):
+            assert await resume()=="needs_input"
+        stamp.return_value="original"
         assert await resume()=="completed" and bc.background.get() is None
         assert "mine" not in sb._account_pauses
     print("PASS account pause checks chat, expiry, instance, previous writes and background restoration")
@@ -704,6 +708,32 @@ async def live():
                         document.querySelector("output").innerText="Receipt R-777";
                     };
                 })()""")
+                from urllib.parse import urlsplit
+                await sb.evaluate_js("document.body.insertAdjacentHTML('beforeend','<textarea>original</textarea>')")
+                original = await bc.form_stamp(sb,sb.active_port(),sb.active_tab_id,sb.current_url)
+                assert original
+                async def changed_while_thinking(**kwargs):
+                    button = next(e for e in sb.indexed_elements if "Save draft" in e.get("text",""))
+                    await sb.evaluate_js("document.querySelector('textarea').value='my changes'")
+                    return {"content":json.dumps({"action":"click","index":button["index"]})}
+                parts = urlsplit(sb.current_url)
+                target = (sb.active_port(),sb.active_tab_id,(parts.scheme,parts.netloc),"me@example.test")
+                with patch.object(llm_service,"chat_completion",changed_while_thinking), patch.object(bc,"account_matches",return_value=True):
+                    result = await sb._run_browser_mission_unlocked("Save the draft and tell me the receipt number.",
+                        start_url="current",account_target=target,return_form=original,return_url=sb.current_url,max_steps=3)
+                assert result["status"]=="needs_input" and result["final_answer"]==bc.FORM_STOP, result["final_answer"]
+                assert (await sb.evaluate_js("[window.saves,document.querySelector('textarea').value]"))["result"] == [0,"my changes"]
+                print("PASS editing during planning stops a resumed save before dispatch")
+                await sb.evaluate_js("document.querySelector('textarea').remove()")
+                async def premature(**kwargs):
+                    return {"content":json.dumps({"action":"finish", "answer":"Stopped. The draft was not saved."})}
+                with patch.object(llm_service, "chat_completion", premature):
+                    result = await sb.run_browser_mission("Name it Harbor, save the draft and report the receipt.",
+                                                          start_url="current", max_steps=3)
+                assert result["status"]=="needs_input" and "receipt" in result["final_answer"]
+                assert result["verdict"]["reason"]=="missing_draft_receipt"
+                assert (await sb.evaluate_js("window.saves"))["result"] == 0
+                print("PASS premature finish cannot claim a draft receipt without a save")
                 decisions = []
                 async def choose(**kwargs):
                     decisions.append(len(decisions))
@@ -759,6 +789,29 @@ async def live():
             print("PASS real Chrome rejects duplicated and missing targets before dispatch")
             async def js(expression):
                 return (await sb.evaluate_js(expression)).get("result")
+
+            await js("""(() => {
+                document.body.innerHTML = '<textarea>abc</textarea><select><option>A</option><option>B</option></select>'
+                    + '<div contenteditable>note</div><span id=box></span><iframe></iframe>';
+                box.attachShadow({mode:"open"}).innerHTML='<input type="checkbox">';
+                document.querySelector('iframe').contentDocument.body.innerHTML='<input value="abc">';
+            })()""")
+            async def stamp():
+                return await bc.form_stamp(sb,sb.active_port(),sb.active_tab_id,sb.current_url)
+            original = await stamp()
+            assert original and len(original)==64
+            for edit in ["document.querySelector('textarea').value='other'",
+                         "document.querySelector('select').selectedIndex=1",
+                         "document.querySelector('[contenteditable]').textContent='updated'",
+                         "box.shadowRoot.querySelector('input').checked=true",
+                         "document.querySelector('iframe').contentDocument.querySelector('input').value='other'"]:
+                await js(edit)
+                current = await stamp()
+                assert current and current!=original, edit
+                original = current
+            await js("document.body.insertAdjacentHTML('beforeend','<input type=password value=sample>')")
+            assert await stamp() is None
+            print("PASS form checks cover textarea, select, rich text, shadow DOM, iframe and sensitive fields")
 
             await js("""(() => {
                 document.body.innerHTML = '<div style="width:300px;font:20px monospace"><span style="display:inline-block;width:218px"></span><a id="wrap" href="#wrap">Open Editor</a></div>';

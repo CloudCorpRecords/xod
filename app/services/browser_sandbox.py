@@ -663,6 +663,21 @@ def _receipt_requested(goal, label):
                 and not re.search(r"\b(?:preview|view|download|receipt|as pdf)\b", label, re.I))
 
 
+_MISSING_RECEIPT = "I couldn't verify a new receipt for the requested draft save. Check the draft before retrying."
+
+
+def _missing_draft_receipt(goal, steps):
+    """A request to save a draft and report its receipt needs fresh save evidence."""
+    if not _receipt_requested(goal, "Save draft"):
+        return False
+    if not re.search(r"(?i)(?:^|[.!?,;]\s*|\b(?:and|then|please|to)\s+)save\s+(?:(?:a|the|my|this|as a)\s+)?draft\b", goal):
+        return False
+    if re.search(r"(?i)\b(?:do not|don't|don’t|never|not to|avoid)\s+(?:click(?:ing)?\s+)?save\b", goal):
+        return False
+    return not any(s.get("status") == "success" and s.get("new_receipt") and s.get("draft_save")
+                   for s in steps)
+
+
 def _receipt_ids(text):
     candidates = re.findall(
         r"(?i)\b(?:receipt|confirmation|reference)(?:[ \t]+(?:number|code|id|no\.?))?"
@@ -1235,6 +1250,8 @@ def evaluate_mission_verdict(
         "destination_title": current_title,
     }
 
+    if _missing_draft_receipt(mission_record.get("goal") or "", steps):
+        return {**base, "passed": False, "reason": "missing_draft_receipt", "detail": _MISSING_RECEIPT}
     if action_steps and not succeeded:
         return {
             **base,
@@ -5722,6 +5739,9 @@ class BrowserSandboxService:
                         or await asyncio.to_thread(self._probe_devtools, 2.5) != "ready"
                         or not await browser_choice.account_matches(self, port, {"id":tab,"url":saved["url"]}, address)):
                     return stop
+                if (not saved.get("form") or
+                        await browser_choice.form_stamp(self, port, tab, saved["url"]) != saved["form"]):
+                    return dict(status="needs_input", steps=[], final_answer=browser_choice.FORM_STOP)
                 if self.claimed_tab_id or self.active_port() != port:
                     return stop
                 self.active_tab_id = tab
@@ -5746,7 +5766,8 @@ class BrowserSandboxService:
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
-                    **({"return_url": saved["url"], "return_record": previous} if account_return else {}),
+                    **({"return_url": saved["url"], "return_record": previous,
+                        "return_form": saved["form"]} if account_return else {}),
                     **({"account_target": account_target} if account_target else {}),
                     **({"approval": approval} if approval else {}),
                     **({"draft_turn": draft_turn} if draft_turn else {}),
@@ -5786,7 +5807,7 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
-        account_target=None, return_url=None, return_record=None,
+        account_target=None, return_url=None, return_record=None, return_form=None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5955,6 +5976,13 @@ class BrowserSandboxService:
                     await browser_draft.completed_fields(self, goal, mission_record["steps"], checkpoint=export_fields)
                 except Exception:
                     logger.warning("Could not confirm the final draft for export")
+            pausing_account = (account_target and mission_record["chat_owner"]
+                                and status in {"blocked", "failed", "incomplete", "needs_input"})
+            form = return_form
+            if pausing_account and not account_write_attempted and form is None:
+                port, tab, _, _ = account_target
+                if self.claimed_tab_id == self.active_tab_id == tab:
+                    form = await browser_choice.form_stamp(self, port, tab, self.current_url)
             # The mission's tab claim (AGE-100) ends with the mission, on every
             # outcome. The wrapper's finally covers an exception escaping here.
             if getattr(self, "_mission_claim_id", None) == mission_record["mission_id"]:
@@ -5995,7 +6023,9 @@ class BrowserSandboxService:
                 mission_record["verdict"] = verdict
                 if not verdict.get("passed"):
                     status = "failed"
-                    if verdict.get("reason") == "missing_destination":
+                    if verdict.get("reason") == "missing_draft_receipt":
+                        status, answer = "needs_input", verdict["detail"]
+                    elif verdict.get("reason") == "missing_destination":
                         answer = verdict["detail"]
                     else:
                         answer = f"Verdict gate blocked 'completed': {verdict.get('detail')} (Original claim: {answer})"
@@ -6004,7 +6034,7 @@ class BrowserSandboxService:
             dataset_recorder.set_group_outcome(mission_record["mission_id"], "browser_step", status)
             if status == "completed" and mission_record.get("draft_backup"):
                 answer += " The cloud connection failed, so I verified the draft with your local model."
-            if account_target and mission_record["chat_owner"] and status in {"blocked","failed","incomplete","needs_input"}:
+            if pausing_account:
                 mission_record["account_return"] = True
                 if answer == browser_choice.ACCOUNT_STOP and not account_write_attempted:
                     answer += " Return to this page in the same tab and say Continue within 15 minutes."
@@ -6012,7 +6042,7 @@ class BrowserSandboxService:
                 prior = {k: mission_record[k] for k in ("mission_id", "goal", "chat_owner", "account_return")}
                 prior.update(log=history[-10:], notes=list(mission_record["notes"]), plan=list(mission_record["plan"]))
                 self._account_pauses[chat] = dict(mission=mission_record["mission_id"], target=account_target,
-                    previous=prior,
+                    previous=prior, form=form,
                     instance=(self.attached_identity or {}).get("browser_instance"),
                     url=return_url or self.current_url, context=background_chrome.get(),
                     write_attempted=account_write_attempted, until=time.monotonic()+900)
@@ -6163,6 +6193,10 @@ class BrowserSandboxService:
         if return_url and self.current_url != return_url:
             return await finish("needs_input", ACCOUNT_STOP)
         return_url = None
+
+        async def unchanged_form():
+            port, tab, _, _ = account_target
+            return return_form == await browser_choice.form_stamp(self, port, tab, self.current_url)
 
         async def same_account():
             port, tab_id, origin, address = account_target
@@ -6479,6 +6513,8 @@ class BrowserSandboxService:
                 return await finish("blocked", blocked)
             if account_target and not await same_account():
                 return await finish("needs_input", ACCOUNT_STOP)
+            if return_form and not await unchanged_form():
+                return await finish("needs_input", browser_choice.FORM_STOP)
             expected = _sp.expected_account_for(self.current_url, profile, goal)
             if returning:
                 saved = self._signin_return
@@ -7068,6 +7104,10 @@ class BrowserSandboxService:
                         queued.clear()
                         record("finish", False, "The answer omitted a verified receipt.")
                         continue
+                if _missing_draft_receipt(mission_record["goal"], mission_record["steps"]):
+                    dataset_recorder.label(step_example, 0, "missing draft receipt")
+                    record("finish", False, _MISSING_RECEIPT)
+                    return await finish("needs_input", _MISSING_RECEIPT)
                 dataset_recorder.label(step_example, 1, "finished the goal")
                 record("finish", True, reasoning or "Goal reached.")
                 return await finish("completed", plan.get("answer") or reasoning or "Done.")
@@ -7357,6 +7397,13 @@ class BrowserSandboxService:
                 return await finish("needs_input", batch_stop)
             if account_target and not await same_account():
                 return await finish("needs_input", ACCOUNT_STOP)
+            # The user may have edited while the planner was deciding.
+            # Once we act, our own edits can change the original stamp.
+            if return_form:
+                if not await unchanged_form():
+                    return await finish("needs_input", browser_choice.FORM_STOP)
+                if action not in ("wait", "scroll", "hover"):
+                    return_form = None
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
                 if account_target and watch_write:
@@ -7654,6 +7701,7 @@ class BrowserSandboxService:
                 mission_record["steps"][-1]["save_verified"] = True
             elif wait_receipt:
                 mission_record["steps"][-1]["new_receipt"] = saved_receipts[receipt_key]
+                mission_record["steps"][-1]["draft_save"] = bool(re.match(r"^\s*save\b", label, re.I))
             if mail_step:
                 if not ok:
                     return await finish("needs_input", "The mailbox action failed. Please check the inbox before continuing.")
