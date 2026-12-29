@@ -430,6 +430,55 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--edit-race" in sys.argv:
+                await sb.find_or_open_site_tab(url + "/work", False)
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                await js("""window.changes=0;
+                    document.addEventListener("input",()=>changes++);
+                    document.addEventListener("change",()=>changes++);true""")
+                for label, html, change, action in [
+                    ("long edit", "<textarea id=q></textarea>", "q.value=q.value.replace('A','B')", "type"),
+                    ("replaced", "<input id=q>", "q.replaceWith(q.cloneNode(true))", "type"),
+                    ("focus", "<input id=q>", "q.onfocus=()=>q.value='hand edited'", "type"),
+                    ("rich", "<div id=q contenteditable=true>original</div>", "q.innerText='mine'", "type"),
+                    ("option", "<select id=q><option>A<option>B<option>C</select>", "q.selectedIndex=1", "select"),
+                    ("toggle", "<input id=q type=checkbox checked>", "q.checked=false", "check"),
+                ]:
+                    await js("document.body.innerHTML="+json.dumps(html)+";changes=0;true")
+                    if label == "long edit":
+                        await js("q.value='x'.repeat(180)+'A'+'y'.repeat(180);true")
+                    idx = (await sb.observe())["elements"][0]["index"]
+                    await js(change+";true")
+                    state = "[q.value,q.innerHTML,q.checked,changes]"
+                    before = await js(state)
+                    result = await sb.interact_by_index(index=idx, action=action, text="C")
+                    after = await js(state)
+                    assert not result["success"] and result.get("retryable") is False, label
+                    if label == "focus":
+                        assert after[0] == "hand edited" and after[-1] == 0
+                    else:
+                        assert before == after, label
+                    print("PASS preserved", label)
+                    await js("q.onfocus=null;true")
+                    idx = (await sb.observe())["elements"][0]["index"]
+                    assert (await sb.interact_by_index(index=idx, action=action, text="C"))["success"], label
+                    assert await js("q.type==='checkbox'?q.checked:(q.value||q.innerText)==='C'"), label
+                print("PASS fresh observations accept each action")
+                await js("document.body.innerHTML='<input id=q type=checkbox>';q.onmousemove=()=>q.checked=true;true")
+                idx = (await sb.observe())["elements"][0]["index"]
+                result = await sb.interact_by_index(index=idx, action="check")
+                assert not result["success"] and result.get("retryable") is False and await js("q.checked")
+                print("PASS hover change stops stale checkbox click")
+                await js("document.body.innerHTML='<input id=q>';true")
+                await sb.take_screenshot(overlay_som=True)
+                idx = await js("q.getAttribute('data-xod-idx')")
+                assert idx and (await sb.interact_by_index(index=idx, action="type", text="fresh"))["success"]
+                assert await js("q.value") == "fresh"
+                print("PASS screenshot-generated indices still allow fresh edits")
+                return
             if "--script-popup" in sys.argv:
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]

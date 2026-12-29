@@ -1025,6 +1025,28 @@ def browser_idle_minutes() -> int:
         return default
 
 
+# A consistency check for edits between observation and dispatch. Keep the
+# unabridged draft inside a closure, out of the public observation and model.
+_JS_OBSERVED_FIELDS = """
+const fieldKey = Symbol.for('xod.observedFields');
+function rememberField(el, index) {
+    if (!el.matches('input,textarea,select,[contenteditable],[role=checkbox],[role=switch],[role=radio]')) return;
+    const original = fieldState(el, index);
+    document[fieldKey].set(el, (node, id) => node === el && fieldState(node, id) === original);
+}
+function fieldState(el, index) {
+    const sensitive = el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]');
+    const value = sensitive ? Boolean(el.value) :
+        el.isContentEditable ? el.innerHTML :
+        el.tagName === 'SELECT' ? Array.from(el.options, o=>[o.selected,o.value,o.text,o.disabled]) :
+        el.value;
+    return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,
+        el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
+        el.isContentEditable,el.disabled,el.readOnly,el.checked,el.indeterminate,value]);
+}
+"""
+
+
 # Retain the actual node in a closure owned by this short-lived CDP connection.
 # No page globals, copied DOM attributes, or coordinates alone establish identity.
 _INPUT_BINDING = r"""
@@ -2853,6 +2875,8 @@ class BrowserSandboxService:
                     const selectors = ['a[href]', 'button', 'input', 'textarea', 'select', '[role="button"]'];
                     const raw = Array.from(document.querySelectorAll(selectors.join(',')));
                     const elements = [];
+                    """ + _JS_OBSERVED_FIELDS + """
+                    document[fieldKey] = new WeakMap();
                     let idx = 1;
                     for (const el of raw) {
                         const rect = el.getBoundingClientRect();
@@ -2860,6 +2884,7 @@ class BrowserSandboxService:
                             const style = window.getComputedStyle(el);
                             if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
                                 el.setAttribute('data-xod-idx', String(idx));
+                                rememberField(el, idx);
                                 const txt = (el.innerText || el.textContent || el.value || el.placeholder || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
                                 elements.push({
                                     index: idx,
@@ -2952,6 +2977,8 @@ class BrowserSandboxService:
 
                         let tagged = Array.from(document.querySelectorAll('[data-xod-idx]'));
                         if (tagged.length === 0) {
+                            """ + _JS_OBSERVED_FIELDS + """
+                            document[fieldKey] = new WeakMap();
                             const selectors = [
                                 'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
                                 '[role="button"]', '[role="link"]', 'div[onclick]', 'span[onclick]'
@@ -2963,7 +2990,8 @@ class BrowserSandboxService:
                                 if (rect.width > 3 && rect.height > 3 && rect.bottom > 0 && rect.top < window.innerHeight) {
                                     const style = window.getComputedStyle(el);
                                     if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
-                                        el.setAttribute('data-xod-idx', String(nextIdx++));
+                                        el.setAttribute('data-xod-idx', String(nextIdx));
+                                        rememberField(el, nextIdx++);
                                         tagged.push(el);
                                     }
                                 }
@@ -3116,6 +3144,8 @@ class BrowserSandboxService:
             (() => {{
                 const filter = {json.dumps(filt)}.toLowerCase();
                 const maxCount = {int(max_cnt)};
+                {_JS_OBSERVED_FIELDS}
+                document[fieldKey] = new WeakMap();
 
                 let selectors = [
                     'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
@@ -3213,6 +3243,7 @@ class BrowserSandboxService:
                     const pinned = reserved !== null && el.getAttribute('data-xod-idx') === String(reserved);
                     const scanId = pinned ? reserved : idx++;
                     if (!pinned) el.setAttribute('data-xod-idx', String(scanId));
+                    rememberField(el, scanId);
 
                     results.push({{
                         index: scanId,
@@ -3402,10 +3433,23 @@ class BrowserSandboxService:
                     return {{ found: false, error: 'Target element not found by index [' + targetIdx + '], selector, or text.' }};
                 }}
 
+                {_JS_OBSERVED_FIELDS}
+                const guarded = targetIdx && (['type','select','check','uncheck'].includes(act) ||
+                    (act === 'click' && el.matches('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch],[role=radio]')));
+                const matches = guarded && document[fieldKey]?.get(el);
+                const changed = () => guarded && (!el.isConnected ||
+                    el.getAttribute('data-xod-idx') !== targetIdx || !matches?.(el, targetIdx));
+                const stale = {{found:false, stale:true}};
+                if (changed()) return stale;
+
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
                 const rect = act === 'click' ? clickRect(el) : el.getBoundingClientRect();
                 if (!rect) return {{found:false, error:'No visible part of the control is clickable.'}};
                 bindTarget(el);
+                if (guarded && ['click','check','uncheck'].includes(act)) {{
+                    const originalCheck = check;
+                    check = (...args) => !changed() && originalCheck(...args);
+                }}
 
                 // Exactly one click per action: a real mouse click (done from Python via CDP)
                 // when the element is visible and on top, otherwise a single JS click here.
@@ -3421,11 +3465,13 @@ class BrowserSandboxService:
                             needsMouseClick = true;
                         }} else {{
                             el.focus();
+                            if (changed()) return stale;
                             el.click();
                         }}
                     }}
                 }} else if (act === 'type') {{
                     {focus}
+                    if (changed()) return stale;
 
                     const isInput = el instanceof HTMLInputElement;
                     const isTextarea = el instanceof HTMLTextAreaElement;
@@ -3491,6 +3537,9 @@ class BrowserSandboxService:
                     val, ref = res.get("result", {}).get("value") or {}, None
                 else:
                     val, ref = await self._bound_input(ws, script)
+                if val.get("stale"):
+                    return {"success": False, "retryable": False,
+                            "error": "The field changed after I read it. I left the current value alone."}
                 if not val.get("found"):
                     return {"success": False, "error": val.get("error", "Element not found")}
 
