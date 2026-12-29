@@ -15,6 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Dict, Any, List, Optional, Tuple
 import websockets
+from app.services.browser_choice import background as background_chrome
 from app.services import credential_vault
 from app.services import dataset_recorder
 from app.paths import DATA_DIR as XOD_DATA_DIR
@@ -1362,13 +1363,22 @@ class BrowserSandboxService:
         if self.claimed_tab_id:
             return {"success": False, "error": "Browser has a pinned task. Wait for its release."}
         try:
-            target = destination(site_or_url)
+            background = background_chrome.get() is not None
+            mailbox = background and site_or_url == "mailbox"
+            if mailbox and not adopt_first:
+                return {"success": False, "error": "Select the requested mailbox first."}
+            target = None if mailbox else destination(site_or_url)
             adopted = False
-            if adopt_first and self.browser_mode != "user_chrome":
+            if adopt_first and (background or self.browser_mode != "user_chrome"):
                 port = await choose_chrome(self, target)
                 if port is None:
                     return {"success": False, "error": "No verified desktop Chrome connection.",
                             "next_tool": "desktop_task", "reason": "Use the requested desktop browser and verify the account."}
+                if mailbox:
+                    from app.services.browser_choice import inbox_tab
+                    candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
+                    inbox = inbox_tab(candidates,self.reader_tabs)
+                    target = destination(inbox["url"])
                 blocked = check_browser_allowed(target[0], "user_chrome")
                 if blocked:
                     return {"success": False, "error": blocked}
@@ -1386,6 +1396,8 @@ class BrowserSandboxService:
             if len(hits) > 1:
                 return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
                         "next_tool": "browser_tabs", "matches": [t["id"] for t in hits]}
+            if mailbox and (len(hits)!=1 or hits[0]["id"]!=inbox["id"]):
+                return {"success":False,"error":"The inbox tab changed. Please select the mailbox again."}
             if hits:
                 tab = hits[0]
                 blocked = check_browser_allowed(tab["url"], self.browser_mode)
@@ -1593,6 +1605,22 @@ class BrowserSandboxService:
 
         raise RuntimeError("Background Chrome failed to start or open remote debugging port.")
 
+    async def _page_read(self, read, **kwargs):
+        """Retry only observations, on the same claimed tab and document URL."""
+        if background_chrome.get() is None or not self.claimed_tab_id:
+            return await read(**kwargs)
+        tab = self.claimed_tab_id
+        url = self.current_url
+        try:
+            return await asyncio.wait_for(read(**kwargs), timeout=8)
+        except (TimeoutError, ConnectionError, websockets.ConnectionClosed):
+            if self.claimed_tab_id != tab or self.active_tab_id != tab:
+                raise
+            listed = await self.manage_tabs("list")
+            if not any(t.get("id")==tab and t.get("url")==url for t in listed.get("tabs",[])):
+                raise RuntimeError("The background page changed during the read. Please check the tab.")
+            return await asyncio.wait_for(read(**kwargs), timeout=12)
+
     async def _get_active_tab_ws_url(self) -> str:
         port = self.active_port()
         tabs = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
@@ -1657,6 +1685,10 @@ class BrowserSandboxService:
             return {"success": True, "handled": False, "armed": True, "detail": str(e), "last_dialog": self.last_dialog}
 
     async def _send_cdp(self, ws, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
+        # Runtime.evaluate works directly. Subscribing on every short-lived
+        # socket can stall a background renderer while it replays past events.
+        if background_chrome.get() is not None and method == "Runtime.enable":
+            return {}
         msg_id = self._next_id()
         payload = {"id": msg_id, "method": method, "params": params or {}}
         await ws.send(json.dumps(payload))
@@ -4977,8 +5009,15 @@ class BrowserSandboxService:
                 return {"success": True, "action": "list", "tabs": formatted, "active_tab_id": self.active_tab_id, "count": len(formatted)}
 
             elif action == "new":
-                create_url = f"{endpoint}/new?{urllib.parse.quote(url or 'about:blank')}"
-                new_tab = json.loads(await self._devtools(create_url, 3.0, "PUT"))
+                if background_chrome.get() is not None:
+                    version = json.loads(await self._devtools(endpoint + "/version", 2.0))
+                    async with websockets.connect(version["webSocketDebuggerUrl"],open_timeout=3) as ws:
+                        created = await self._send_cdp(ws,"Target.createTarget",
+                            {"url":url or "about:blank","background":True},timeout=4)
+                    new_tab = {"id":created["targetId"],"url":url}
+                else:
+                    create_url = f"{endpoint}/new?{urllib.parse.quote(url or 'about:blank')}"
+                    new_tab = json.loads(await self._devtools(create_url, 3.0, "PUT"))
                 if new_tab.get("id"):
                     self.active_tab_id = new_tab.get("id")
                     self.current_url = url or "about:blank"
@@ -4992,7 +5031,13 @@ class BrowserSandboxService:
 
             elif action == "switch" and target_id:
                 activate_url = f"{endpoint}/activate/{target_id}"
-                res = await self._devtools(activate_url, 2.0)
+                if background_chrome.get() is not None:
+                    pages = json.loads(await self._devtools(endpoint,2.0))
+                    if not any(t.get("type")=="page" and t.get("id")==target_id for t in pages):
+                        return {"success":False,"error":"Background tab closed."}
+                    res = "Bound without changing foreground"
+                else:
+                    res = await self._devtools(activate_url, 2.0)
                 self.active_tab_id = target_id
                 try:
                     tabs = json.loads(await self._devtools(endpoint, 2.0))
@@ -5868,6 +5913,8 @@ class BrowserSandboxService:
         mission_claimed = bool(claim_res.get("success"))
         if not mission_claimed:
             self._mission_claim_id = None
+            if background_chrome.get() is not None:
+                return await finish("needs_input","I could not pin the requested Chrome tab. No other tab was used.")
             history.append(f"(note) could not pin a tab for this task ({claim_res.get('error') or 'unknown'}); continuing unpinned.")
 
         # The file step belongs to the chat, never to the browser model.
@@ -6055,6 +6102,8 @@ class BrowserSandboxService:
                     return await finish("needs_input", draft_stop)
                 remaining = snapshot[2]
             elif mission_claimed and self.claimed_tab_id is None:
+                if background_chrome.get() is not None:
+                    return await finish("needs_input","The background tab is gone. I stopped instead of switching tabs.")
                 try:
                     re_claim = await self.claim_tab(owner=f"mission:{mission_record['mission_id']}")
                 except Exception:
@@ -6066,6 +6115,8 @@ class BrowserSandboxService:
                     tabs_now = await self.manage_tabs("list")
                     live_ids = {t.get("id") for t in tabs_now.get("tabs", []) if t.get("type") == "page"}
                     if self.claimed_tab_id not in live_ids:
+                        if background_chrome.get() is not None:
+                            return await finish("needs_input","The background tab closed. I left other tabs alone.")
                         if returning:
                             mission_record["signin_return"] = True
                             return await finish("needs_input",browser_signin.STOP)
@@ -6131,11 +6182,11 @@ class BrowserSandboxService:
             else:
                 if not allow_submit and re.search(r"\bdraft\b", goal, re.I):
                     observed_guard = {}
-                obs_res = await self.observe(max_results=70, **(
+                obs_res = await self._page_read(self.observe, max_results=70, **(
                     {"draft_guard": observed_guard} if observed_guard is not None else {}))
                 elements = obs_res.get("elements") or []
             element_text_map = _compact_element_map(elements)
-            md_res = await self.extract_clean_markdown(max_length=40000)
+            md_res = await self._page_read(self.extract_clean_markdown, max_length=40000)
             page_md = _strip_link_targets(md_res.get("markdown", "") or "")
             # A redirected or newly opened tab can have a different session.
             # Check before sending page content to the planner, as well as before acting.
@@ -6287,7 +6338,16 @@ class BrowserSandboxService:
             just_approved, escalate_next, escalate_next_reason = False, False, ""
 
             # Always keep a fresh picture for the live view; send it to the model only when it helps.
-            shot = await self.take_screenshot(format="jpeg", quality=55, overlay_som=True) if use_vision else {}
+            if use_vision and background_chrome.get() is not None:
+                # Hidden windows may not produce compositor frames. Never lose
+                # a successful DOM observation waiting on an optional picture.
+                try:
+                    shot = await asyncio.wait_for(self.take_screenshot(
+                        format="jpeg", quality=55, overlay_som=False), timeout=3)
+                except (TimeoutError, ConnectionError):
+                    shot = {}
+            else:
+                shot = await self.take_screenshot(format="jpeg", quality=55, overlay_som=True) if use_vision else {}
             send_shot = bool(shot.get("screenshot_uri")) and (
                 MISSION_VISION == "always" or look_next or last_failed or last_no_change or think
                 or (len(elements) < 3 and len(page_md) > 0))
@@ -6297,7 +6357,7 @@ class BrowserSandboxService:
             # Things that stay the same from step to step come first, so the model server can reuse its work on
             # them (prompt caching); the page, which changes every step, comes last.
             user_prompt = (
-                f"GOAL: {goal}\n{selection_note}\n"
+                f"GOAL: {goal}\n{selection_note}\n{background_chrome.get() or ''}"
                 f"USER PROFILE (the only personal details you may type into forms):\n{_format_profile(profile)}\n\n"
                 f"WHAT YOU HAVE DONE SO FAR:\n{chr(10).join(history[-16:]) or '(nothing yet)'}\n\n"
                 f"PLAN: {json.dumps(mission_record['plan']) if mission_record['plan'] else '(none yet: write one)'}\n"
@@ -7428,6 +7488,10 @@ class BrowserSandboxService:
 
     async def _tabs_block(self) -> str:
         self._shown_tabs = []
+        if background_chrome.get() is not None:
+            # Only the explicit click/popup tracker may follow new tabs. Never
+            # send the user's unrelated tab titles or URLs to the model.
+            return ""
         try:
             res = await self.manage_tabs("list")
             tabs = [t for t in res.get("tabs", []) if t.get("type") == "page"]
@@ -7443,6 +7507,8 @@ class BrowserSandboxService:
     async def _mission_tab_action(self, action: str, tab_num: Any) -> Dict[str, Any]:
         res = await self.manage_tabs("list")
         tabs = [t for t in res.get("tabs", []) if t.get("type") == "page"]
+        if background_chrome.get() is not None:
+            return {"success": False, "error": "Stay in the assigned background tab."}
         shown = getattr(self, "_shown_tabs", [])
         if not re.fullmatch(r"[1-9]\d{0,5}", str(tab_num)) or int(tab_num) > len(shown):
             return {"success": False, "error": f"no tab number {tab_num}"}

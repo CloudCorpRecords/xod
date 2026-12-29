@@ -257,7 +257,7 @@ def _short(res: Dict[str, Any]) -> str:
     return res.get("did") or res.get("error") or json.dumps(res, default=str)[:300]
 
 
-async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
+async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Dict[str, Any]:
     """Works on the goal until it's done or something stops it. Returns what it did."""
     from app.services import vision, sentinel
     from app.services.llm import llm_service
@@ -279,6 +279,7 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
     task = {"running": True, "goal": goal, "step": 0, "now": "Looking at the screen…", "started": time.time(), "shot": None}
     desktop._state["task"] = task
     history: List[str] = []
+    actions = []
     sees = await vision.main_sees()
     helper = None if sees is not False else await vision.model()
     tab_hint = ""
@@ -301,7 +302,7 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
         except Exception:
             return True, ""
         task["now"] = "Checking it really worked…"
-        prompt = (f"CHECK YOUR WORK.\nGOAL: {goal}\nYOU CLAIMED: {claimed}\n"
+        prompt = (f"CHECK YOUR WORK.\nGOAL: {goal}\n{context}YOU CLAIMED: {claimed}\n"
                   f"FRONT APP: {fresh['app']}\nCONTROLS:\n{fresh['elements'][:4000]}\nTEXT IN IT: {fresh['text'][:2000]}\n"
                   "Is the GOAL actually met on this screen? Reply with only the JSON: "
                   "{\"verified\": true} or {\"verified\": false, \"missing\": \"<what is still not done>\"}")
@@ -369,7 +370,7 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
                     else:
                         delta_line = "\nSCREEN DELTA: page/controls updated after your last action."
             prev_sig = cur_sig
-            prompt = (f"GOAL: {goal}\n\nDONE SO FAR:\n" + ("\n".join(history[-14:]) or "(nothing yet)") +
+            prompt = (f"GOAL: {goal}\n{context}\nDONE SO FAR:\n" + ("\n".join(history[-14:]) or "(nothing yet)") +
                       f"\n\nSTEP {step} of {max_steps}\nFRONT APP: {seen['app']}" + (" (a terminal: use read_terminal / send_terminal)" if seen["terminal"] else "") +
                       (f"\nAVAILABLE BROWSERS: {', '.join(browsers)}" if browsers else "") +
                       (f"\nCHROME OPEN TABS (reuse existing tabs instead of opening duplicates):\n" + "\n".join(f"  - {t}" for t in chrome_tabs) if chrome_tabs else "") +
@@ -424,6 +425,8 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
             task["now"] = f"{thought or act}"
             try:
                 res = await _do(a, goal)
+                if res.get("success") and re.fullmatch("[a-z_]{1,32}", act):
+                    actions.append(act)
             except DesktopError as e:
                 res = {"success": False, "error": str(e)}
                 if "taken over" in str(e) or str(e).startswith("Stopped:"):
@@ -469,4 +472,4 @@ async def run(goal: str, max_steps: int = MAX_STEPS) -> Dict[str, Any]:
                 "error": f"Xod hasn't used {r['app']} before: it needs your OK first."}
     if "safety" in outcome:
         return {"success": False, "steps": history, "error": f"Held by the safety check: {outcome['safety']['why']}"}
-    return {"success": False, "stopped": True, "error": outcome.get("stopped") or "Stopped.", "steps": history, "count": steps}
+    return {"success": False, "stopped": True, "recent_actions": actions[-10:], "error": outcome.get("stopped") or "Stopped.", "steps": history, "count": steps}

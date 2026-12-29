@@ -1,9 +1,13 @@
 """Browser routing helpers. Tab metadata is untrusted and never proves account identity."""
 import asyncio
+from contextvars import ContextVar
 import json
 import os
 import re
 from urllib.parse import urlsplit
+
+# Isolated per run, including tasks created by the browser stream.
+background = ContextVar("background_chrome", default=None)
 
 SITES = {
     "facebook": "www.facebook.com/", "x": "x.com/home", "linkedin": "www.linkedin.com/feed/",
@@ -82,7 +86,7 @@ def mailbox_target(goal):
     clean = re.sub(r"[\w.+-]+@[\w.-]+", " ", goal, flags=re.I)
     if re.search(r"\b(?:gmail|outlook) (?:documentation|docs|api|tutorial|alternatives|reviews|pricing)\b", clean, re.I):
         return ""
-    action = re.search(r"\b(?:search|check|open|find|look (?:in|through|for)|go through|scan|read)\b", clean, re.I)
+    action = re.search(r"\b(?:search|check|open|find|look (?:in|through|for)|go thr(?:ough|u)|scan|read)\b", clean, re.I)
     if not action:
         return ""
     box = re.search(r"\b(?:gmail|outlook|my (?:e-?mails?|inbox|mailbox|mail))\b"
@@ -99,6 +103,26 @@ def mailbox_target(goal):
             return ""
         return box[0].lower()
     return "mailbox"
+
+
+def background_site(goal, surface):
+    if surface not in ("your Chrome profile", "Google Chrome", "your email inbox"):
+        return ""
+    if re.search(r"\b(?:current tab|active tab|this tab|incognito|private window|default profile|"
+                 r"work profile|personal profile|switch profile|foreground|firefox|edge|safari)\b", goal, re.I):
+        return ""
+    return mailbox_target(goal) or goal_site(goal)
+
+
+INBOX_SITES = ("gmail", "outlook", "outlook.office.com", "outlook.office365.com")
+
+
+def inbox_tab(tabs, excluded):
+    hits = [t for t in tabs if t.get("type") == "page" and t.get("id") and t["id"] not in excluded
+            and any(score(destination(site), t.get("url")) for site in INBOX_SITES)]
+    if len(hits) != 1:
+        raise ValueError("Open just one Gmail or Outlook inbox in Chrome and try again. I haven't picked an account.")
+    return hits[0]
 
 
 def goal_site(goal):
@@ -158,7 +182,12 @@ async def choose_chrome(sb, target):
                     or exe not in ("chrome", "chrome.exe", "google chrome", "google chrome.app", "google-chrome")):
                 return None
             tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1.5))
-            rank, _ = best_tabs(target, tabs, sb.reader_tabs)
+            if target is None:
+                rank = int(any(score(destination(site), tab.get("url"))
+                               for tab in tabs if tab.get("type") == "page" and tab.get("id") not in sb.reader_tabs
+                               for site in INBOX_SITES))
+            else:
+                rank, _ = best_tabs(target, tabs, sb.reader_tabs)
             return rank, port
         except Exception:
             return None

@@ -2824,7 +2824,12 @@ async def chat_endpoint(request: ChatRequest):
                        {"type": "content", "content": response}, {"type": "done"}):
                 yield f"data: {json.dumps(ev)}\n\n"
             return
-        if (chat_turn_id and isinstance(last_msg, str) and not request.attached_document
+        researcher.desktop_resume = None
+        if (not is_new_session and not request.source and not request.voice and not request.route
+                and not request.attached_document and isinstance(last_msg, str)):
+            from app.services import desktop_resume
+            researcher.desktop_resume = await asyncio.to_thread(desktop_resume.lookup, session_id, chat_turn_id, last_msg)
+        if (not researcher.desktop_resume and chat_turn_id and isinstance(last_msg, str) and not request.attached_document
                 and not request.voice and not request.route and not request.source
                 and request.persona in (None, "", "ultimate_researcher")):
             from app.services import chat_work
@@ -2919,7 +2924,9 @@ async def chat_endpoint(request: ChatRequest):
                 researcher.comparison_reply = await asyncio.to_thread(
                     comparison_reply.select, session_id, chat_turn_id, last_msg, request.messages)
                 excerpt = thread_answer.select(request.messages)
-            if researcher.job_intro_reply or getattr(researcher, "comparison_reply", None):
+            if researcher.desktop_resume:
+                chat_messages = [{"role": "user", "content": researcher.desktop_resume["content"]}]
+            elif researcher.job_intro_reply or getattr(researcher, "comparison_reply", None):
                 chat_messages = request.messages[-1:]
             elif excerpt:
                 researcher.thread_excerpt = excerpt
