@@ -319,6 +319,23 @@ async def checks():
     sb.identify_chrome, sb._devtools = identity, read
     with patch.object(bc, "ports", return_value=list(tabs)), patch.dict(os.environ, XOD_USER_CHROME_PORT=""):
         assert await bc.choose_chrome(sb, target) == 2
+        assert bc.existing_tab_request("Use my open Chrome tab at the reports site")
+        attached = BrowserSandboxService()
+        attached.browser_mode, attached.cdp_port = "user_chrome", 55001
+        attached.attached_identity = {"browser_instance":"bound"}
+        attached.identify_chrome = mock.AsyncMock(return_value=dict(kind="user_chrome", pid=100,
+            exe="chrome.exe", browser_instance="bound"))
+        attached._devtools = mock.AsyncMock(return_value=json.dumps([page(target[0])]))
+        with patch.object(bc, "ports", return_value=[]):
+            assert await bc.choose_chrome(attached, target) == 55001
+            attached.identify_chrome.return_value["browser_instance"] = "replaced"
+            try:
+                await bc.choose_chrome(attached, target)
+            except bc.AccountReadError:
+                pass
+            else:
+                raise AssertionError("Replaced Chrome at a dynamic port was reused")
+        print("PASS dynamic Chrome binding and replacement detection")
         tabs[1] = tabs[2]
         assert bc.requested_account("search for mail from sam@example.test") is None
         assert bc.requested_account("signed in as Sam@example.test") == "sam@example.test"

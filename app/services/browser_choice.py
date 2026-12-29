@@ -333,7 +333,7 @@ def mailbox_target(goal):
 def existing_tab_request(goal):
     """An existing-tab instruction must not silently fall back to creating one."""
     return bool(re.search(
-        r"\b(?:already (?:open|loaded|in (?:my |the )?browser)|existing tab|open tab|"
+        r"\b(?:already (?:open|loaded|in (?:my |the )?browser)|existing tab|open (?:chrome |browser )?tab|"
         r"tab(?: is|['’]s)? (?:open|ready)|(?:it|that|the page)(?:['’]s| is) (?:already )?open|"
         r"(?:have|got) (?:it|that|the page|the tab) (?:already )?open|"
         r"(?:don't|don’t|do not|never) (?:open|create|make) (?:another|a new) tab)\b",
@@ -431,10 +431,18 @@ def ports(sandbox_port):
 
 async def choose_chrome(sb, target, *, prefer_page=False, account=None, instances=None):
     """Compare all pages (identity previews truncate both URLs and tab lists)."""
+    attached = None
+    instance = None
+    if getattr(sb, "browser_mode", None) == "user_chrome":
+        attached = sb.active_port()
+        instance = (sb.attached_identity or {}).get("browser_instance")
+
     async def inspect(port):
         verified = False
         try:
             info = await sb.identify_chrome(port)
+            if port == attached and instance and info.get("browser_instance") != instance:
+                raise AccountReadError("The connected Chrome instance changed. Select the intended browser again.")
             exe = (info.get("exe") or "").replace("\\", "/").split("/")[-1].lower()
             if (info.get("kind") != "user_chrome" or not info.get("pid")
                     or exe not in ("chrome", "chrome.exe", "google chrome", "google chrome.app", "google-chrome")):
@@ -464,6 +472,10 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
             return None
 
     candidates = await asyncio.to_thread(ports, sb.sandbox_port)
+    # An explicitly connected profile may use a dynamic debugging port.
+    # Only the same Chrome process can retain that binding.
+    if instance and attached != sb.sandbox_port and attached not in candidates:
+        candidates = [*candidates, attached]
     results = [r for r in await asyncio.gather(*(inspect(p) for p in candidates)) if r]
     if not results:
         return None

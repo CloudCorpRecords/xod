@@ -1733,7 +1733,7 @@ class BrowserSandboxService:
                     "browser_mode": self.browser_mode, "tab_id": tab["id"], "url": self.current_url,
                     "title": self.current_title, "next_tool": "browser_observe", "account_verified": bool(account)}
         except (ValueError, RuntimeError, OSError) as exc:
-            if account:
+            if account or not open_if_missing:
                 return {"success": False, "error": str(exc), "opened": False}
             return {"success": False, "error": str(exc), "next_tool": "desktop_task"}
 
@@ -6003,7 +6003,7 @@ class BrowserSandboxService:
         account_write_attempted = False
 
         from app.services import browser_download
-        download_ext = browser_download.requested(goal) if self.browser_mode == "sandbox" else ""
+        download_ext = browser_download.requested(goal)
         download_receipt = None
 
         async def finish(status: str, answer: str) -> Dict[str, Any]:

@@ -50,10 +50,19 @@ class Profile:
 
 
 @contextmanager
-def profile(exe, port):
+def profile(exe, port, *, downloads=None):
     with tempfile.TemporaryDirectory(prefix="XodBrowserTest-",dir=os.environ["LOCALAPPDATA"],
                                      ignore_cleanup_errors=True) as root:
-        proc=subprocess.Popen([exe,"--user-data-dir="+root,"--guest","--disable-sync","--no-first-run",
+        flags = ["--guest"]
+        if downloads is not None:
+            # Guest mode ignores persistent download preferences. This regular
+            # profile is still disposable and has no external network access.
+            prefs = Path(root)/"Default"/"Preferences"
+            prefs.parent.mkdir()
+            prefs.write_text(json.dumps({"download":{"default_directory":str(downloads),
+                                                    "prompt_for_download":False}}), encoding="utf8")
+            flags = ["--start-minimized"]
+        proc=subprocess.Popen([exe,"--user-data-dir="+root,*flags,"--disable-sync","--no-first-run",
             "--disable-background-networking","--no-default-browser-check","--disable-background-mode",
             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
             "--remote-debugging-address=127.0.0.1",f"--remote-debugging-port={port}",

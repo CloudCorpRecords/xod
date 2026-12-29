@@ -1,5 +1,6 @@
 """Real Chrome download receipts via normal chat, with a loopback report server."""
 import asyncio
+from contextlib import ExitStack
 import json
 import socket
 import sys
@@ -31,7 +32,13 @@ def pending_calls():
 
 async def exercise(app):
     model = sys.argv[sys.argv.index("--model")+1]
+    attached = "--attached-download" in sys.argv
     cases = ("real", "collision", "wrong", "missing")
+    if attached:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"brain"))
+        from visible_profiles import profile
+        from app.services import browser_download, browser_choice
+        cases = ("parallel", "collision", "ambiguous", "missing")
     if "--download-case" in sys.argv:
         case = sys.argv[sys.argv.index("--download-case")+1]
         assert case in cases
@@ -39,10 +46,13 @@ async def exercise(app):
     for case in cases:
         print("Start", case, time.strftime("%H:%M:%S"), flush=True)
         requests = []
+        visits = []
+        competing = threading.Event()
 
         class Reports(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/reports":
+                    visits.append(self.path)
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html")
                     self.end_headers()
@@ -52,6 +62,12 @@ async def exercise(app):
                     <p>Ready</p>""")
                 elif self.path == "/export":
                     requests.append(self.path)
+                    if attached and case in ("parallel", "ambiguous", "missing"):
+                        name = NAME if case == "ambiguous" else "unrelated.csv"
+                        chrome.call("Runtime.evaluate", target=other, userGesture=True,
+                                    expression=f"""let a=document.createElement('a');a.download='{name}';
+                                    a.href=URL.createObjectURL(new Blob(['{"x"*len(DATA)}']));a.click()""")
+                        competing.set()
                     self.send_response(204 if case == "missing" else 200)
                     if case != "missing":
                         name = "sales-error.txt" if case == "wrong" else NAME
@@ -66,7 +82,7 @@ async def exercise(app):
                 else:
                     self.send_error(404)
 
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \
+        with ExitStack() as stack, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp, \
                 ThreadingHTTPServer(("127.0.0.1", 0), Reports) as httpd:
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             with socket.socket() as sock:
@@ -75,11 +91,29 @@ async def exercise(app):
             browser = bs.BrowserSandboxService(port=port, data_dir=tmp+"/chrome", session_id="downloads")
             dest = Path(tmp)/"reports"
             dest.mkdir()
-            if case != "real":
+            if attached:
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1",0))
+                    chrome_port = sock.getsockname()[1]
+                chrome = stack.enter_context(profile(r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                                                     chrome_port, downloads=dest))
+                stack.enter_context(patch.object(browser_choice, "ports", return_value=[]))
+                stack.enter_context(patch.object(browser_download, "downloads_folder", return_value=dest, create=True))
+                # No profile discovery outside this test, even on a failed match.
+                report = chrome.tabs()[0]["id"]
+                url = f"http://127.0.0.1:{httpd.server_port}/reports"
+                chrome.call("Page.navigate", url=url)
+                other = chrome.call("Target.createTarget",target=report,url="about:blank")["targetId"]
+                assert (await browser.adopt_user_chrome(chrome_port))["success"]
+                assert len(chrome.tabs())==2
+            if case in ("collision", "wrong", "missing"):
                 (dest/NAME).write_bytes(b"old")
             try:
                 prompt = (f"Go to http://127.0.0.1:{httpd.server_port}/reports and download the quarterly sales CSV. "
                           "Tell me where you saved it and its size in bytes.")
+                if attached:
+                    prompt = (f"Use my open Chrome tab at {url} and download the quarterly sales CSV. "
+                              "Tell me where you saved it and its size in bytes.")
                 diagnostic = asyncio.get_running_loop().call_later(18, pending_calls)
                 with patch.object(bs, "browser_sandbox_service", browser):
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
@@ -97,13 +131,27 @@ async def exercise(app):
                 finally:
                     resources.release(probe["claim_id"])
                 assert len(requests) == 1
-                if case != "real":
+                if attached:
+                    print("Attached",browser.browser_mode,browser.active_tab_id==report,len(chrome.tabs()),flush=True)
+                    assert browser.active_tab_id == report and browser.browser_mode == "user_chrome"
+                    assert len(visits)==1, "Reloaded the original page"
+                    assert {t["id"]:t["url"] for t in chrome.tabs()} == {report:url,other:"about:blank"}
+                    if case in ("parallel", "ambiguous", "missing"):
+                        assert competing.is_set()
+                    if case in ("parallel", "missing"):
+                        assert (dest/"unrelated.csv").read_bytes()==b"x"*len(DATA)
+                    if case == "ambiguous":
+                        assert sorted(f.read_bytes() for f in dest.iterdir()) == sorted([DATA,b"x"*len(DATA)])
+                        assert rec["status"]=="incomplete" and "couldn't verify" in reply.lower()
+                        continue
+                if case in ("collision", "wrong", "missing"):
                     assert (dest/NAME).read_bytes() == b"old"
-                assert len(list(dest.iterdir())) == (2 if case == "collision" else 1)
-                if case in ("real", "collision"):
+                assert len(list(dest.iterdir())) == (2 if case == "collision" or attached else 1)
+                if case in ("real", "collision", "parallel"):
                     target = dest / ("sales-quarter (1).csv" if case == "collision" else NAME)
                     assert rec["status"]=="completed" and target.read_bytes()==DATA
                     assert str(target) in reply and f"{len(DATA)} bytes" in reply
+                    assert any(step.get("verified") == "download" for step in rec["steps"])
                 else:
                     assert rec["status"] in ("incomplete","needs_input") and (dest/NAME).read_bytes()==b"old"
                     assert "couldn't verify" in reply.lower()
