@@ -3,6 +3,7 @@ import asyncio
 from contextlib import ExitStack
 import json
 import socket
+import secrets
 import sys
 import tempfile
 import threading
@@ -43,6 +44,8 @@ async def exercise(app):
         cases = ("slow", "stalled")
     if "--redirect-download" in sys.argv:
         cases = ("redirect", "substituted") if attached else ("redirect",)
+    if "--analyze-download" in sys.argv:
+        cases = ("sales", "returns", "incomplete-data")
     if "--download-case" in sys.argv:
         case = sys.argv[sys.argv.index("--download-case")+1]
         assert case in cases
@@ -57,6 +60,20 @@ async def exercise(app):
         started = []
         payload = (DATA + b"West,234\r\n" * 1_600_000) if case in ("slow", "stalled") else DATA
 
+        analyze = "--analyze-download" in sys.argv
+        if analyze:
+            a = 1100 + secrets.randbelow(800)
+            b = 900 + secrets.randbelow(200)
+            c = a + 50
+            if case == "returns":
+                question = "What's the total refund amount by store, and which store had the lowest total?"
+                payload = (f'\ufeffstore,amount,ref\r\n"Ash, East",{a}.25,X\r\nBay,{c}.10,Y\r\n'
+                           f'"Ash, East",{b}.05,Z\r\n').encode()
+            else:
+                question = "Which region sold the most units? Give me the winning region's total and the overall total."
+                payload = (f"region,units,notes\r\nNorth,{a},private-test-note\r\nSouth,{c},ok\r\n"
+                           f"North,{b if case == 'sales' else 'N/A'},ok\r\n").encode()
+
         class Reports(BaseHTTPRequestHandler):
             def do_GET(self):
                 if self.path == "/reports":
@@ -64,7 +81,7 @@ async def exercise(app):
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html")
                     self.end_headers()
-                    if case in ("redirect", "substituted"):
+                    if case in ("redirect", "substituted", "sales"):
                         extra = b' onclick="event.preventDefault();location.href=\'/other\'"' if case == "substituted" else b""
                         self.wfile.write(b'<h1>Reports</h1><a href="/link"' + extra + b'>Download quarterly sales CSV</a>')
                         return
@@ -100,9 +117,9 @@ async def exercise(app):
                             self.wfile.write(payload[offset:offset+400000])
                             self.wfile.flush()
                     elif case != "missing":
-                        self.wfile.write(DATA[:5])
+                        self.wfile.write(payload[:5])
                         time.sleep(.7)
-                        self.wfile.write(DATA[5:])
+                        self.wfile.write(payload[5:])
                 else:
                     self.send_error(404)
 
@@ -129,7 +146,7 @@ async def exercise(app):
                 other = chrome.call("Target.createTarget",target=report,url="about:blank")["targetId"]
                 assert (await browser.adopt_user_chrome(chrome_port))["success"]
                 assert len(chrome.tabs())==2
-            if case in ("collision", "wrong", "missing"):
+            if case in ("collision", "wrong", "missing", "returns"):
                 (dest/NAME).write_bytes(b"old")
             try:
                 prompt = (f"Go to http://127.0.0.1:{httpd.server_port}/reports and download the quarterly sales CSV. "
@@ -137,6 +154,16 @@ async def exercise(app):
                 if attached:
                     prompt = (f"Use my open Chrome tab at {url} and download the quarterly sales CSV. "
                               "Tell me where you saved it and its size in bytes.")
+                if analyze:
+                    prompt = prompt.split("Tell me where")[0] + question
+                if analyze:
+                    from app.services import llm
+                    original = llm.llm_service.chat_completion
+                    prompts = []
+                    async def audit(*args, **kwargs):
+                        prompts.append(("private-test-note" in str((args, kwargs)), kwargs.get("task")))
+                        return await original(*args, **kwargs)
+                    stack.enter_context(patch.object(llm.llm_service, "chat_completion", audit))
                 diagnostic = asyncio.get_running_loop().call_later(70 if case in ("slow", "stalled") else 18, pending_calls)
                 with patch.object(bs, "browser_sandbox_service", browser):
                     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client:
@@ -169,6 +196,28 @@ async def exercise(app):
                         assert sorted(f.read_bytes() for f in dest.iterdir()) == sorted([DATA,b"x"*len(DATA)])
                         assert rec["status"]=="incomplete" and "couldn't verify" in reply.lower()
                         continue
+                if analyze:
+                    target = dest / ("sales-quarter (1).csv" if case=="returns" else NAME)
+                    assert target.read_bytes() == payload and str(target) in reply
+                    if case == "returns":
+                        assert (dest/NAME).read_bytes() == b"old"
+                    if case == "sales":
+                        assert hops == ["/link", "/delivery"]
+                    assert any(st.get("verified")=="download" for st in rec["steps"])
+                    assert rec["steps"][-1]["action"] == "analyze_csv"
+                    answer = reply.split("<details>")[0].lower().replace(",","")
+                    assert "private-test-note" not in reply
+                    assert any(task == "browser_step" for _,task in prompts) and not any(leak for leak,_ in prompts)
+                    print("Audited model calls",len(prompts),flush=True)
+                    if case == "incomplete-data":
+                        assert rec["status"] == "incomplete" and "units" in answer
+                    else:
+                        assert rec["status"] == "completed"
+                        if case == "sales":
+                            assert all(x in answer for x in ("highest total for units — **north**",str(a+b),str(a+b+c))), answer
+                        else:
+                            assert all(x in answer for x in ("ash", "bay",f"{a+b}.30",f"{c}.10","lowest total for amount — **bay**")), answer
+                    continue
                 if case in ("redirect", "substituted"):
                     print("Redirects", hops, flush=True)
                     assert hops == ["/link" if case=="redirect" else "/other", "/delivery"]

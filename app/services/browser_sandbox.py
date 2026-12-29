@@ -7508,8 +7508,9 @@ class BrowserSandboxService:
                         return await finish("needs_input", f"{download_receipt} I stopped before repeating the download.")
                     remaining = min(900, wall_sec - (time.time() - start_time)) if wall_sec else 900
                     try:
-                        download_receipt = await asyncio.wait_for(
+                        saved_file = await asyncio.wait_for(
                             browser_download.click(self, index, element, download_ext, download_workspace), remaining)
+                        download_receipt = str(saved_file) if saved_file else None
                     except browser_download.FolderUnavailable as exc:
                         record(action, False, str(exc), index)
                         return await finish("incomplete", str(exc))
@@ -7523,6 +7524,17 @@ class BrowserSandboxService:
                     if (not self._mission_steers and not mission_record["steers"]
                             and browser_download.receipt_only(goal, download_ext)):
                         return await finish("completed", download_receipt)
+                    if download_ext == "csv" and not self._mission_steers and not mission_record["steers"]:
+                        from app.services import download_table
+                        question = download_table.question(goal)
+                        if question:
+                            mission_record["now"] = "Checking the downloaded CSV and calculating the answer"
+                            ok, summary = await asyncio.to_thread(download_table.answer, saved_file, question)
+                            if self._mission_steers:
+                                return await finish("incomplete", download_receipt + " I stopped during analysis.")
+                            record("analyze_csv", ok, "Checked the saved CSV." if ok else summary)
+                            return await finish("completed" if ok else "incomplete",
+                                                f"{summary}\n\n{download_receipt}")
                     history.append(f"{download_receipt} Verified on disk. Do not download again.")
                     continue
                 elif action == "click":

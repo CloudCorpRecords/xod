@@ -9,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
-from app.services import browser_download as dl
+from app.services import browser_download as dl, download_table
 
 
 def folders():
@@ -33,6 +33,32 @@ def folders():
         other.write_text("{}")
         assert dl.profile_downloads(profile) is None
     print("PASS custom, interactive, relative, default and ambiguous folders")
+
+
+def reports():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "test.csv"
+
+        def saved(data):
+            path.write_text(data, encoding="utf8")
+            return dl.SavedFile.verified(path, path.stat().st_size)
+
+        test = saved('team,net_cost,memo\nEast,"1,000.10",untouched\nEast,-100.00,private\nWest,900.10,ok\n')
+        ok, text = download_table.answer(test, "What is the total net cost by team?")
+        assert ok and "East, West" in text and "1,800.20" in text and "private" not in text, text
+        ok, text = download_table.answer(test, "Average net cost by team?")
+        assert ok and "450.05" in text and "900.10" in text, text
+        ok, text = download_table.answer(test, "How many rows per team?")
+        assert ok and "| East | 2 |" in text and "| West | 1 |" in text, text
+        for question in ("total net cost for East", "total net cost after July", "total net cost by country",
+                         "total net cost by team, then email everyone", "average net cost and total net cost"):
+            assert not download_table.answer(test, question)[0], question
+        path.unlink()
+        saved("team,net_cost\nEast,12")
+        assert not download_table.answer(test, "total net cost")[0]
+        for invalid in ("a,a\n1,2", "a,b\n1,2,3", "a,b\n1,\"2", "a,b\n1,=2+3", "a,b\n1,NaN", "a,b\n1,", "a,b\n"):
+            assert not download_table.answer(saved(invalid), "total b")[0], invalid
+        print("PASS grouped decimal sums, ties, counts, averages, file replacement, malformed values and unsupported filters")
 
 
 async def transfers():
@@ -81,4 +107,5 @@ async def transfers():
 
 if __name__ == "__main__":
     folders()
+    reports()
     asyncio.run(transfers())

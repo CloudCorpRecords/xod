@@ -1,6 +1,7 @@
 """Bind a browser report download to a single click, frame and finished file."""
 import asyncio
 from contextlib import contextmanager
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -14,6 +15,26 @@ import websockets
 IDLE_SECONDS = 20
 STOP = ("I couldn't verify a new download from that tab. Check the download before trying again. "
         "I won't click it again automatically.")
+
+
+@dataclass(frozen=True)
+class SavedFile:
+    path: Path
+    stamp: tuple
+
+    @staticmethod
+    def fingerprint(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    @classmethod
+    def verified(cls, target, size):
+        info = target.lstat()
+        if not target.is_symlink() and target.is_file() and info.st_size == size:
+            return cls(target, cls.fingerprint(info))
+        return None
+
+    def __str__(self):
+        return f"Downloaded {self.path} ({self.stamp[2]} bytes)."
 
 
 class FolderUnavailable(Exception):
@@ -190,7 +211,7 @@ async def attached_click(browser, index, ext, href, page, frame):
         return None
     target = await asyncio.to_thread(new_file, root, before, name, size)
     if target and bound():
-        return f"Downloaded {target} ({int(size)} bytes)."
+        return SavedFile.verified(target, size)
     return None
 
 
@@ -279,5 +300,5 @@ async def sandbox_click(browser, index, ext, href, page, frame, workspace, bound
             except FileExistsError:
                 continue
             if source.samefile(target) and target.stat().st_size == size:
-                return f"Downloaded {target} ({int(size)} bytes)."
+                return SavedFile.verified(target, size)
             return None
