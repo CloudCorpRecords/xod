@@ -94,7 +94,7 @@ def matches(config,url,text):
         if name not in site and not _mentions(name,sentence):
             continue
         if re.search(r"\b(?:see (?:also|our|the|more)|click (?:here|to)|read (?:more|our|also)|"
-                     r"related (?:posts|articles)|check out|comparison hub|learn more|"
+                     r"related (?:posts|articles)|check out|comparison hub|learn more|how to (?:record|enable|use) |"
                      r"see [\w .-]+ vs\.? |visit (?:the|our)|table of contents)\b",sentence,re.I):
             continue
         for feature in config["criteria"]:
@@ -177,4 +177,7 @@ def summary(config,rows,reason):
              f"Found passages for {len(cells)} of {count} entries across {len(rows)} page attempts. "+reason,
              "These excerpts may describe third-party tools. A mention alone doesn’t confirm built-in support. "
              "A missing passage doesn’t establish that a feature is unavailable.",""]
+    partial = len(cells)<count
+    if partial:
+        lines[0] = "Partial coverage. " + lines[0]
     return "\n".join(lines+sections+["","Ask “show research sources” for the full reading history."])

@@ -329,7 +329,7 @@ _NEGATION = re.compile(r"\b(do not|don't|never)\b", re.I)
 # work whose only fault was being quoted (re-run 3 T1A and T1D, where
 # the round 3 carry-forward pasted the earlier step's backticked report
 # into the next step's request and this parser believed it).
-_PATH_RE = re.compile(r"(?:~|/|[A-Za-z]:[\\/])[^\s\"'<>|`]+")
+_PATH_RE = re.compile(r"(?:~(?=[\\/])|(?<![\w.\\:/-])/|[A-Za-z]:[\\/])[^\s\"'<>|`]+")
 _NAMED_INSIDE_RE = re.compile(r"file named ([^\s/]+?) inside the ([^\s/]+?) folder", re.I)
 _FOLDER_NAMED_RE = re.compile(r"folder named ([^\s/(]+)", re.I)
 _FILE_NAMED_RE = re.compile(r"file named ([^\s/]+)", re.I)

@@ -289,6 +289,9 @@ async def _read_claim(mission,now,token,stamp,rows):
         status = ("done" if usable else "failed") if last else "working"
         verdict = ("verified" if verified == len(rows) else "unverifiable") if usable else "failed"
         evidence = f"{verified} of {len(rows)} page reads verified."
+        if spec.get("research") and report.startswith("Partial coverage. "):
+            verdict = "unverifiable" if usable else "failed"
+            evidence += " Some requested outcomes lack direct support."
         if spec.get("comparison"):
             from app.services import research_comparison
             gaps = research_comparison.missing(spec["comparison"],rows)

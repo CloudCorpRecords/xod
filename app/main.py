@@ -2955,6 +2955,18 @@ async def chat_endpoint(request: ChatRequest):
 
                     yield f"data: {json.dumps(event)}\n\n"
 
+                    # Starting delegated work is a receipt, not a result. Close the
+                    # planner stream before it can independently perform the same job.
+                    if event_type == "tool_result" and event.get("name") == "xod_task":
+                        receipt = event.get("data")
+                        if (isinstance(receipt, dict) and receipt.get("success")
+                                and receipt.get("type") == "ack" and receipt.get("task_id")):
+                            notice = ("I queued this in Tasks (" + str(receipt["task_id"]) +
+                                      "). The result is still pending.")
+                            assistant_content += notice
+                            yield f"data: {json.dumps({'type':'content','content':notice})}\n\n"
+                            break
+
             # A finished answer leaves a little stardust (js/joy.js: give it back to Xod as a treat).
             if assistant_content.strip():
                 try:

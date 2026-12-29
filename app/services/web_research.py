@@ -6,7 +6,7 @@ import re
 import time
 from urllib.parse import urlsplit
 
-from app.services import web_watch as W, research_comparison as compare
+from app.services import web_watch as W, research_comparison as compare, research_outcomes as outcomes
 
 
 def safe(url):
@@ -58,7 +58,7 @@ def parse(text):
         topic = trimmed
     topic = " ".join(topic.strip(".,!? :").split())
     # Distinguish a feature under comparison from an instruction to operate a browser.
-    screened = re.sub(r"\bbrowser (?:support|automation|compatibility|testing)\b","feature",topic,flags=re.I) if comparing else topic
+    screened = re.sub(r"\bbrowser (?:support|automation|compatibility|testing)\b","feature",topic,flags=re.I) if comparing else re.sub(r"\bbrowser automation\b","automation",topic,flags=re.I)
     if (len(urls)>5 or not all(safe(u) for u in urls) or not 6<=len(topic)<=300
         or re.search(r"https?:|@|[\\<>]|(?:^| )[\w-]+\.[a-z]{2,}\b|\b(?:watch|monitor|every|"
                      r"sign in|logged in|private|my|internal|inbox|passwords?|accounts?|credentials?|browser|chrome|"
@@ -150,6 +150,9 @@ _READ = r"""(() => {
  const visible = e=>e.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
  const text = e=>(e.innerText||'').replace(/\s+/g,' ').trim();
  return {url:location.href,title:document.title.slice(0,160),
+   blocks:[...root.querySelectorAll('tr,dl,section,article,li,div,p')].filter(e=>visible(e)&&
+     !e.closest("header,nav,footer,aside,[hidden],[aria-hidden=true]")&&e.textContent.length<1000)
+     .map(text).filter(s=>s.length>=18&&s.length<=520).slice(0,450),
    bodyText:[...root.querySelectorAll('p,li,dd,blockquote,figcaption')].filter(e=>visible(e)&&!e.closest("header,nav,footer,aside,h1,h2,h3,h4,h5,h6")&&!e.querySelector("p,ul,ol")&&![...e.querySelectorAll("a")].some(a=>text(a)===text(e)))
      .map(text).filter(s=>s.length>=48).slice(0,180).map(s=>s.slice(0,1500)),
    paragraphs:[...root.querySelectorAll('p,li,dd,blockquote,figcaption,h2,h3')].filter(e=>visible(e)&&!e.closest("header,nav,footer,aside")&&!e.querySelector('p,ul,ol'))
@@ -170,7 +173,7 @@ async def inspect(sb,url):
         data = (await sb.evaluate_js(_READ)).get("result") or {}
         if not allowed({"urls":[url]}, data.get("url","")):
             raise ValueError("Unexpected redirect")
-        if data.get("paragraphs") and data.get("title"):
+        if (data.get("paragraphs") or data.get("blocks")) and data.get("title"):
             if re.search(r"not found|access denied|just a moment|verify you are human|^404",data["title"],re.I):
                 raise ValueError("Page unavailable")
             return data
@@ -293,6 +296,17 @@ def next_search(spec, rows, exhausted=False):
     since = len(rows)-(searches[-1] if searches else 0)
     if not exhausted and since<3:
         return
+    wanted = outcomes.kind(spec)
+    if outcomes.WEB in wanted:
+        # Recombine the user's original public terms only, never page text or private follow-ups.
+        terms_in_order = re.findall(r"[a-z0-9]+",spec["research"].lower())
+        used = {rows[i]["search"]["query"] for i in searches}
+        for group in (("offline","local","browser","automation","agents","models"),
+                      ("web","tasks","agents","local","models"),
+                      ("open","source","browser","automation","agents","offline")):
+            q = " ".join(w for w in group if w in terms_in_order)
+            if len(q.split())>=4 and q not in used:
+                return q
     if (not spec.get("focus") and _conditions(spec["research"])
             and any(r.get("review") for r in rows)):
         query = _connected_queries(spec["research"],rows)
@@ -332,6 +346,7 @@ def frontier(spec, rows, *, automatic=False):
     missing = missing_terms(spec,rows)
     pool = {}
     config = spec.get("comparison")
+    wanted = outcomes.kind(spec)
     gaps = compare.missing(config,rows) if config else []
     # De-emphasize navigation sections that repeat the same topic words
     # on every child page while producing little actual evidence.
@@ -350,6 +365,11 @@ def frontier(spec, rows, *, automatic=False):
         penalty = min(12,thin[(parsed.netloc,parsed.path.rsplit("/",2)[0])]*3) if parent else 0
         score = (len(words & tokens)*4 + len(focus & tokens)*12 + len(missing & tokens)*6
                  + len(words & terms(label))*2 + bonus - penalty)
+        if (outcomes.FREE in wanted or outcomes.HOURS in wanted) and parent:
+            if re.search(r"\b(?:visit|admission|free|hours|ticket|tickets|discounts)\b",label+" "+parsed.path,re.I):
+                score += 20
+            if re.search(r"\b(?:history|events?|exhibitions?|tour|blog|programs)\b",parsed.path,re.I):
+                score -= 40
         if k not in pool or score>pool[k][0]:
             pool[k] = (score,url,label,parent)
     for url in spec["urls"]:
@@ -361,6 +381,13 @@ def frontier(spec, rows, *, automatic=False):
         score,url,label,parent = item
         focused = bool(focus & terms(label+" "+urlsplit(url).path))
         runs = hosts[urlsplit(url).netloc]
+        if parent and wanted:
+            section = urlsplit(url).path.split("/")[:2]
+            repeats = sum(urlsplit(r["url"]).netloc==urlsplit(url).netloc
+                          and urlsplit(r["url"]).path.split("/")[:2]==section for r in rows[-8:])
+            if repeats>=3:
+                score -= 30
+                focused = False
         # A rotating pool discourages a single host with hundreds of near-identical links.
         direct = compare.priority(gaps,url,label) if gaps else 0
         if automatic and not config:
@@ -370,6 +397,9 @@ def frontier(spec, rows, *, automatic=False):
             # explicitly supplied roots behind inferred links.
             path = urlsplit(url).path.strip("/")
             hits = len(words & terms(label+" "+path))
+            if wanted and runs>4 and sum(urlsplit(r["url"]).netloc==urlsplit(url).netloc
+                                         for r in rows[-6:])>=3:
+                return (True,True,True,99,True,runs//3,runs,-score)
             if not parent:
                 score -= 1000
             article = bool(path) and hits>=2 and runs<3
@@ -533,13 +563,14 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
         config = spec.get("comparison")
         conditions = None if config or focus else _conditions(spec["research"])
         gaps = set(compare.missing(config,rows)) if config else set()
+        wanted = outcomes.kind(spec)
         def score(text):
             tokens = terms(text)
             new = len(gaps & compare.matches(config,landed,text)) if gaps else 0
             if not config and promotion(spec["research"],text):
                 return 0
             linked = len(_links(conditions,text)) if conditions else 0
-            return len(words & tokens) + 3*len(focus & tokens) + 8*new + 3*linked
+            return len(words & tokens) + 3*len(focus & tokens) + 8*new + 3*linked + outcomes.priority(wanted,text)
         seen = visited(rows)|{key(url),key(landed)}
         links = []
         for link,label in data["links"]:
@@ -552,7 +583,11 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
         past = {p for r in rows for p in excerpts(r)}
         source = data.get("bodyText",data["paragraphs"]) if config else data["paragraphs"]
         paragraphs = list(dict.fromkeys(s for s in windows(source) if s not in past))
+        if wanted:
+            blocks = [b for b in data.get("blocks",[]) if outcomes.priority(wanted,b) and b not in past]
+            paragraphs = list(dict.fromkeys(paragraphs+blocks))
         paragraphs.sort(key=lambda p:-score(p))
+        outcomes.collect(wanted,row,paragraphs)
         if not paragraphs:
             row["error"]="No new passage"
             return row
@@ -595,6 +630,10 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
                 if hits & gaps:
                     row.setdefault("support",[]).append(text)
                     gaps.difference_update(hits)
+        if row.get("outcomes"):
+            for text in row["outcomes"]:
+                if text not in set(excerpts(row)):
+                    row.setdefault("support",[]).append(text)
         row["score"] = max(map(score,excerpts(row)))
     except Exception as exc:
         row["error"] = str(exc)[:90] if type(exc) is ValueError else "Could not read this page"
@@ -787,6 +826,9 @@ def report(spec, rows, reason):
         heading += f" Follow-up searches · {attempts}."
         last = next(r["search"] for r in reversed(rows) if r.get("search"))
         heading += " Most recent query · “" + plain(last["query"]) + "”."
+    if reason and (result := outcomes.result(spec,rows)):
+        partial, answer = result
+        return ("Partial coverage. " if partial else "") + answer + "\n\n" + heading + "\n\nAsk “show research sources” for the reading history."
     missing = missing_terms(spec,rows)
     if reason and missing:
         seen = {w for row in rows if not row.get("fallback") for passage in evidence(row,spec["research"]) for w in terms(passage)}
@@ -896,7 +938,7 @@ async def step(mission,rows,now):
         if search and search["added"] and not spec.get("comparison") and not candidate[3]:
             # A new search may return unrelated homepages. Follow a better
             # article first instead of forcing the first fresh homepage.
-            fresh = next(c for c in choices if c[1] in search["added"])
+            fresh = next((c for c in choices if c[1] in search["added"]),candidate)
             if urlsplit(fresh[1]).path.strip("/") or not urlsplit(candidate[1]).path.strip("/"):
                 candidate = fresh
         row = await read(spec,rows,candidate,remaining=lambda: deadline-now())
@@ -924,6 +966,8 @@ async def step(mission,rows,now):
         if not reason and len(cells)==2*len(config["criteria"]):
             reason = "Found matching evidence for all requested features."
         return bool(reason),compare.summary(config,rows,reason),len(sides)
+    if automatic:
+        spec["urls"] = []
     return bool(reason), report(spec,rows,reason), supported_pages(rows,spec["research"])
 
 
@@ -939,6 +983,16 @@ def history(db,sid,text,query=None):
         return "No research run found in this conversation."
     rows = json.loads(saved[0])
     if query:
+        requested = outcomes.requirements(query)
+        scope = json.loads(saved[1])["web_watch"]
+        if requested and outcomes.kind(scope):
+            if outcomes.HOURS in requested or outcomes.FREE in requested:
+                return outcomes.schedule(requested,rows,scope["urls"])[1]
+            if outcomes.OFFLINE in requested:
+                relevant = [dict(r,outcomes=[t for t in r.get("outcomes",[]) if outcomes.OFFLINE in outcomes.facts(t)]) for r in rows]
+                if not any(r["outcomes"] for r in relevant):
+                    return "I found no explicit evidence of offline operation in the saved pages."
+                return outcomes.capabilities(list(dict.fromkeys(outcomes.kind(scope)+requested)),relevant)[1]
         words = terms(query)
         matches = []
         for n,row in enumerate(rows,1):
@@ -1006,7 +1060,11 @@ def history(db,sid,text,query=None):
     if page == 1:
         verified = sum(r.get("review")=="QUOTE" and any(evidence(r,topic)) for r in rows)
         queries = [r["search"]["query"] for r in rows if r.get("search")]
-        lines.append(f"{verified} exact quote matches across {len(rows)} page attempts.")
+        if any(r.get("review") for r in rows):
+            lines.append(f"{verified} model-generated quotes matched source text across {len(rows)} page attempts.")
+        else:
+            count = sum(bool(r.get("passage_text")) for r in rows)
+            lines.append(f"Saved passages from {count} of {len(rows)} page attempts. Excerpts are copied directly from the pages.")
         if queries:
             lines.append("Follow-up searches · " + " · ".join(W._plain(q) for q in queries))
     for n,row in enumerate(rows[start:start+15],start+1):
