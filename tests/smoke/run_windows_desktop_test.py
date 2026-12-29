@@ -103,7 +103,16 @@ class FakeWindows:
         d._user_active = lambda: False
         d._clipboard_get = lambda: self.clipboard
         d._clipboard_set = lambda t: setattr(self, "clipboard", t)
-        d._win_clipboard_clear = lambda: setattr(self, "clipboard", "")
+        self.sequence = 7
+        self.api.GetClipboardSequenceNumber = lambda: self.sequence
+        def copy(text, expected):
+            assert self.sequence == expected
+            self.clipboard = text
+            self.sequence += 1
+            return self.sequence
+        d._win_clipboard_get = lambda: self.clipboard
+        d._win_clipboard_set = copy
+        d._win_clipboard_clear = lambda expected: copy("", expected)
         d._win_launch_app = lambda name: (self.launched.append(name),
                                           setattr(self, "front", {"name": name, "bundle": d._WIN_APP_EXES.get(name.lower(), ""), "pid": 43}),
                                           (True, ""))[2]
@@ -199,6 +208,38 @@ async def main() -> None:
     check("typed by paste", r["success"] and "by paste" in r["did"], str(r))
     check("paste is ctrl+v: VK_CONTROL and VK_V go down and up", ("keybd", 0x11, 0) in kb and ("keybd", 0x56, 0) in kb and ("keybd", 0x56, 2) in kb, str(kb))
     check("your clipboard is put back", fake.clipboard == "your own clipboard", fake.clipboard)
+    real_press = desktop._press
+    def user_copy(keys):
+        real_press(keys)
+        desktop._win_clipboard_set("new copy", fake.sequence)
+    desktop._press = user_copy
+    await desktop.type_text("second paste")
+    check("a new copy during paste survives", fake.clipboard == "new copy")
+    def failed_press(keys):
+        raise DesktopError("synthetic input error")
+    desktop._press = failed_press
+    try:
+        await desktop.type_text("failed paste")
+    except DesktopError:
+        check("original text restored on key failure", fake.clipboard == "new copy")
+    else:
+        check("original text restored on key failure", False)
+    desktop._press = real_press
+    real_set = desktop._win_clipboard_set
+    def changed_before_paste(text, expected):
+        seq = real_set(text, expected)
+        real_set("copied before paste", seq)
+        return seq
+    desktop._win_clipboard_set = changed_before_paste
+    api.events.clear()
+    try:
+        await desktop.type_text("private", enter=True)
+    except DesktopError:
+        check("clipboard race prevents paste and Enter",
+              not any(e[0] == "keybd" for e in api.events) and fake.clipboard == "copied before paste")
+    else:
+        check("clipboard race prevents paste and Enter", False)
+    desktop._win_clipboard_set = real_set
     fake.password_focus = True
     r = await desktop.type_text("hunter2")
     check("a password field is refused", r.get("refused") is True, str(r))
@@ -242,9 +283,25 @@ async def main() -> None:
         check("reading exact text says not supported yet", "desktop_look" in str(e), str(e))
     sent = []
     desktop._type_now = lambda text, enter, app=None: sent.append((text, enter))
-    desktop._bring_forward = lambda name, bundle, seconds=6.0: True
+    desktop._win_focus_handle = lambda app: 42
+    focused = []
+    def focus(hwnd):
+        focused.append(hwnd)
+        fake.front = dict(name="Windows Terminal", bundle="windowsterminal.exe", pid=77, hwnd=hwnd)
+        return True
+    desktop._win_focus_window = focus
+    wins.append(dict(wins[0], _hwnd=559))
     r = await desktop.terminal_send("echo hello", window=555)
     check("send types into the named window", r["success"] and sent == [("echo hello", True)], str(r) + str(sent))
+
+    check("send focused the exact HWND among two terminals", focused == [555], str(focused))
+    desktop._win_focus_window = lambda hwnd: focus(559)
+    try:
+        await desktop.terminal_send("echo wrong", window=555)
+    except DesktopError as exc:
+        check("wrong terminal window prevents sending", "window changed" in str(exc) and len(sent)==1)
+    else:
+        check("wrong terminal window prevents sending", False)
 
     print("W10 UIA failure degrades to no controls, never a crash")
     desktop._win_elements = real_win_elements

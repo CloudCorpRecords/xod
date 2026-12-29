@@ -440,6 +440,8 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
             try:
                 if desktop.WIN and act in ("type", "key", "click", "right_click", "double_click", "scroll", "drag"):
                     target = {"pid": seen.get("pid"), "hwnd": seen.get("hwnd"), "name": seen["app"]}
+                    if (act == "key" or act == "type" and a.get("element") in (None, "")) and seen.get("focus") is not None:
+                        target["focus"] = seen["focus"]
                     desktop._same_front(target)
                     token = desktop._input_window.set(target)
                     try:

@@ -38,7 +38,7 @@ import sys
 import tempfile
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import ctypes
 
@@ -152,6 +152,12 @@ def _win_api() -> Dict[str, Any]:
     user32.GetLastInputInfo.restype, user32.GetLastInputInfo.argtypes = B, [V]
     user32.GetGUIThreadInfo.restype, user32.GetGUIThreadInfo.argtypes = B, [D, V]
     user32.GetWindowLongW.restype, user32.GetWindowLongW.argtypes = ctypes.c_long, [V, ctypes.c_int]
+    user32.GetClassNameW.restype, user32.GetClassNameW.argtypes = ctypes.c_int, [V, _wt.LPWSTR, ctypes.c_int]
+    user32.IsWindowEnabled.restype, user32.IsWindowEnabled.argtypes = B, [V]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    user32.SendMessageTimeoutW.argtypes = [V, U, ctypes.c_size_t, ctypes.c_ssize_t, U, U, ctypes.POINTER(ctypes.c_size_t)]
+    user32.CountClipboardFormats.restype, user32.CountClipboardFormats.argtypes = ctypes.c_int, []
+    user32.GetClipboardSequenceNumber.restype, user32.GetClipboardSequenceNumber.argtypes = D, []
     user32.OpenClipboard.restype, user32.OpenClipboard.argtypes = B, [V]
     user32.CloseClipboard.restype, user32.CloseClipboard.argtypes = B, []
     user32.EmptyClipboard.restype, user32.EmptyClipboard.argtypes = B, []
@@ -379,14 +385,16 @@ def _win_clipboard_get() -> Optional[str]:
     w = _win_api()
     user32, kernel32 = w["user32"], w["kernel32"]
     if not _win_clipboard_open(user32):
-        return None
+        raise DesktopError("Stopped: another app is using the clipboard.")
     try:
         h = user32.GetClipboardData(13)                              # CF_UNICODETEXT
         if not h:
+            if user32.CountClipboardFormats():
+                raise DesktopError("Stopped: the clipboard contains non-text data I cannot restore.")
             return None
         ptr = kernel32.GlobalLock(h)
         if not ptr:
-            return None
+            raise DesktopError("Stopped: the current clipboard text could not be saved.")
         try:
             return ctypes.wstring_at(ptr)
         finally:
@@ -395,14 +403,15 @@ def _win_clipboard_get() -> Optional[str]:
         user32.CloseClipboard()
 
 
-def _win_clipboard_set(text: str) -> None:
+def _win_clipboard_set(text: str, expected: int) -> int:
     w = _win_api()
     user32, kernel32 = w["user32"], w["kernel32"]
     if not _win_clipboard_open(user32):
         raise DesktopError("Xod couldn't use the clipboard: another app is holding it.")
     h = None
     try:
-        user32.EmptyClipboard()
+        if user32.GetClipboardSequenceNumber() != expected:
+            raise DesktopError("Stopped: the clipboard changed while preparing to paste.")
         data = (str(text) + "\0").encode("utf-16-le")
         h = kernel32.GlobalAlloc(0x0002, len(data))                  # GMEM_MOVEABLE
         if not h:
@@ -414,22 +423,26 @@ def _win_clipboard_set(text: str) -> None:
             ctypes.memmove(ptr, data, len(data))
         finally:
             kernel32.GlobalUnlock(h)
-        if not user32.SetClipboardData(13, h):
+        if not user32.EmptyClipboard() or not user32.SetClipboardData(13, h):
             raise DesktopError("Xod couldn't use the clipboard.")
         h = None                                                     # Windows owns it now
+        return user32.GetClipboardSequenceNumber()
     finally:
         if h:
             kernel32.GlobalFree(h)
         user32.CloseClipboard()
 
 
-def _win_clipboard_clear() -> None:
+def _win_clipboard_clear(expected: int) -> None:
     user32 = _win_api()["user32"]
     if _win_clipboard_open(user32):
         try:
-            user32.EmptyClipboard()
+            if user32.GetClipboardSequenceNumber() == expected and not user32.EmptyClipboard():
+                raise DesktopError("Stopped: Windows could not clear the temporary clipboard text.")
         finally:
             user32.CloseClipboard()
+    else:
+        raise DesktopError("Stopped: Windows could not clear the temporary clipboard text.")
 
 
 def _win_guid(text: str):
@@ -547,7 +560,8 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             if isinstance(rect, list) and len(rect) == 4 and rect[2] > 1 and rect[3] > 1:
                 frame = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
             if frame is not None and (not tabs_hwnd or ctype == 50017):
-                if ctype in WIN_TEXT_TYPES:
+                protected = _win_uia_prop(el, 30019) is True
+                if ctype in WIN_TEXT_TYPES and not protected:
                     value = _win_uia_prop(el, 30045)                 # Value pattern value
                     text = name or (str(value).strip()[:300] if ctype == 50030 and value else "")
                     if text and len(texts) < 80:
@@ -555,14 +569,14 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                 role = WIN_CONTROL_ROLES.get(int(ctype or 0))
                 if role and len(found) < MAX_ELEMENTS:
                     label = name
-                    if not label:
+                    if not label and not protected:
                         value = _win_uia_prop(el, 30045)
                         if isinstance(value, str) and len(value) <= 80:
                             label = re.sub(r"\s+", " ", value.strip())
                     if not label:
                         label = str(_win_uia_prop(el, 30013) or "")[:80]     # HelpText
                     found.append({"n": len(found) + 1, "role": role, "label": label,
-                                  "password": _win_uia_prop(el, 30019) is True, "frame": frame, "_el": None,
+                                  "password": protected, "frame": frame, "_el": None,
                                   "enabled": _win_uia_prop(el, 30010) is not False})
             if depth < 30 and len(found) < MAX_ELEMENTS:
                 child = ctypes.c_void_p()
@@ -591,6 +605,85 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             except Exception:
                 pass
     return found, texts
+
+
+def _win_focus_handle(app: Dict[str, Any]) -> int:
+    """Identify the native control receiving input within the original window."""
+    hwnd = app.get("hwnd")
+    if not hwnd:
+        return 0
+    w = _win_api()
+    api = w["user32"]
+    pid = _wt.DWORD()
+    tid = api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    info = w["GUITHREADINFO"]()
+    info.cbSize = ctypes.sizeof(info)
+    if not tid or pid.value != app.get("pid") or not api.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        raise DesktopError("Stopped: Windows could not confirm the input window.")
+    return int(info.hwndFocus or 0)
+
+
+def _win_edit_message(hwnd, message, wparam=0, lparam=0):
+    result = ctypes.c_size_t()
+    # Bound the wait even when the application stops pumping messages.
+    if not _win_api()["user32"].SendMessageTimeoutW(
+            hwnd, message, wparam, lparam, 0x23, 600, ctypes.byref(result)):
+        raise DesktopError("Stopped: the text field did not respond. Check it before retrying.")
+    return result.value
+
+
+def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], None]]:
+    """Replace the selection in a standard Windows EDIT control. Never replay a dispatched edit."""
+    hwnd = app.get("focus")
+    if not hwnd:
+        return None
+    api = _win_api()["user32"]
+    kind = ctypes.create_unicode_buffer(64)
+    if not api.GetClassNameW(hwnd, kind, len(kind)) or kind.value.lower() != "edit":
+        return None
+    _same_front(app)
+    pid = _wt.DWORD()
+    api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value != app["pid"] or api.GetAncestor(hwnd, 2) != app["hwnd"]:
+        raise DesktopError("Stopped: the edit field belongs to another window.")
+    style = api.GetWindowLongW(hwnd, -16)
+    if style & 0x820 or not api.IsWindowEnabled(hwnd) or _win_edit_message(hwnd, 0xD2):
+        raise DesktopError("Stopped: the field is protected, read-only or disabled.")
+    if "\0" in text or (not style & 4 and ("\r" in text or "\n" in text)):
+        raise DesktopError("Stopped: the field cannot accept that text.")
+    replacement = re.sub(r"\r\n?|\n", "\r\n", text) if style & 4 else text
+
+    def read():
+        length = _win_edit_message(hwnd, 0xE)  # WM_GETTEXTLENGTH, in UTF-16 units
+        if length > 65534:
+            raise DesktopError("Stopped: this edit is too large to verify safely.")
+        buf = ctypes.create_unicode_buffer(length + 1)
+        copied = _win_edit_message(hwnd, 0xD, len(buf), ctypes.addressof(buf))
+        if copied != length:
+            raise DesktopError("Stopped: the text field changed while reading it.")
+        return buf.value.encode("utf-16-le")
+
+    before = read()
+    selection = _win_edit_message(hwnd, 0xB0)  # EM_GETSEL
+    start, end = selection & 65535, (selection >> 16) & 65535
+    if not 0 <= start <= end <= len(before) // 2:
+        raise DesktopError("Stopped: Windows could not confirm the text selection.")
+    expected = before[:start * 2] + replacement.encode("utf-16-le") + before[end * 2:]
+    if len(expected) > 65534 * 2:
+        raise DesktopError("Stopped: this edit is too large to verify safely.")
+    if before != read() or selection != _win_edit_message(hwnd, 0xB0):
+        raise DesktopError("Stopped: the field or selection changed before typing.")
+    _check_takeover()
+    _same_front(app)
+    value = ctypes.create_unicode_buffer(replacement)
+    _win_edit_message(hwnd, 0xC2, 1, ctypes.addressof(value))  # EM_REPLACESEL, undoable
+    def verify():
+        _same_front(app)
+        if read() != expected:
+            raise DesktopError("Stopped: the field did not retain the expected text. Check it before retrying.")
+
+    verify()
+    return verify
 
 
 def _win_focused_is_password() -> bool:
@@ -1225,6 +1318,8 @@ async def look(marks: bool = True) -> Dict[str, Any]:
     """What's on the screen: a screenshot (numbered controls drawn on it), the front app, its controls, windows."""
     _ready(need_screen=True, need_input=False)
     app = front_app()
+    if WIN:
+        app["focus"] = _win_focus_handle(app)
     img, scale = await asyncio.to_thread(_screenshot)
     els, texts = [], []
     if permissions()["accessibility"]:
@@ -1234,7 +1329,7 @@ async def look(marks: bool = True) -> Dict[str, Any]:
     if marks and els:
         img = _draw_marks(img, els, scale)
     _state.update(elements=els, scale=scale, shot=_uri(img, 45), shot_at=time.time(), app=app)
-    return {"success": True, "app": app["name"], "bundle": app["bundle"], "pid": app.get("pid"), "hwnd": app.get("hwnd"), "screenshot_uri": _uri(img),
+    return {"success": True, "app": app["name"], "bundle": app["bundle"], "pid": app.get("pid"), "hwnd": app.get("hwnd"), "focus": app.get("focus"), "screenshot_uri": _uri(img),
             "size": [img.width, img.height], "elements": element_lines(els, scale), "count": len(els),
             "text": " | ".join(texts)[:3000], "windows": windows(), "terminal": app["bundle"] in TERMINAL_APPS}
 
@@ -1795,12 +1890,17 @@ def _check_pointer_target(app, point):
 
 def _same_front(app: Dict[str, Any]) -> None:
     """Typing goes only into the app it was meant for: if another one came to the front, stop before a key leaves Xod."""
+    focus = app.get("focus")
     app = _input_window.get() or app
     now = front_app()
     if now.get("pid") != app.get("pid"):
         raise DesktopError(f"Stopped: {now.get('name') or 'Another app'} came to the front. Check focus before continuing.")
     if WIN and (not app.get("pid") or now.get("hwnd") != app.get("hwnd")):
         raise DesktopError("Stopped: the foreground window changed or could not be identified.")
+    pinned_focus = app.get("focus", focus)
+    if WIN and pinned_focus is not None and ((focus is not None and focus != pinned_focus)
+                                               or _win_focus_handle(app) != pinned_focus):
+        raise DesktopError("Stopped: the focused control changed. Check the field before continuing.")
 
 
 async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict[str, Any]:
@@ -1822,6 +1922,17 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
     held = _gate(app)
     if held:
         return held
+    if WIN:
+        app = {**app, "focus": _win_focus_handle(app)}
+        if app.get("hwnd") and not app["focus"]:
+            raise DesktopError("Stopped: no focused control could be confirmed.")
+        if element not in (None, "") and app["focus"]:
+            # A validation handler can redirect the click into a sibling field.
+            api = _win_api()["user32"]
+            kind = ctypes.create_unicode_buffer(64)
+            if api.GetClassNameW(app["focus"], kind, len(kind)) and kind.value.lower() == "edit":
+                if api.WindowFromPoint(_wt.POINT(round(px), round(py))) != app["focus"]:
+                    raise DesktopError("Stopped: the selected field did not receive focus.")
     if await asyncio.to_thread(_focused_is_password):
         return {"success": False, "refused": True, "error": "The cursor is in a password field: Xod doesn't type passwords. Type it yourself."}
     if app["bundle"] in TERMINAL_APPS:
@@ -1831,17 +1942,31 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
     await _wait_for_quiet()
     if WIN:
         _same_front(app)
-    how = "directly"
-    if not text or not await asyncio.to_thread(_ax_insert, text):
-        how = "by paste"
+    verified = False
+    verify = None
+    if WIN and text and app["bundle"] not in TERMINAL_APPS:
+        verify = await asyncio.to_thread(_win_edit_insert, app, text)
+        verified = verify is not None
+    elif not WIN and text:
+        verified = await asyncio.to_thread(_ax_insert, text)
+    how = "directly" if verified else "by paste"
+    if not verified:
         await asyncio.to_thread(_type_now, text, False, app)
     if enter:
-        await asyncio.sleep(0.8)          # apart from the text, or full-screen terminal agents take it as part of a paste
-        await asyncio.to_thread(_same_front, app)
-        await asyncio.to_thread(_press, ["return"])
-        _mark_left()
+        await asyncio.sleep(0.8)
+        await asyncio.to_thread(_return_to_target, app, verify)
     shown = text if len(text) <= 60 else text[:57] + "…"
-    return _did(f"typed \"{shown}\" {how}" + (" and pressed Return" if enter else ""), app)
+    return _did(f"typed \"{shown}\" {how}" + (" and pressed Return" if enter else ""), app,
+                {"verified": "read-back" if verified else "dispatch"})
+
+
+def _return_to_target(app, verify=None):
+    if verify:
+        verify()
+    _check_takeover()
+    _same_front(app)
+    _press(["return"])
+    _mark_left()
 
 
 @pooled
@@ -1850,30 +1975,53 @@ def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> N
     synthetic key events for each letter are dropped by some (Notes did) and arrive as a "paste" in others anyway.
     Return is pressed on its own afterwards, so full-screen terminal agents (Muse, Claude Code) submit instead of
     adding a new line."""
-    if text:
-        saved = _clipboard_get()
-        _clipboard_set(text)
-        time.sleep(0.05)
-        try:
-            if app:
-                _same_front(app)
-        except DesktopError:
-            if saved is not None:
-                _clipboard_set(saved)
-            elif WIN:
-                _win_clipboard_clear()
-            raise
-        _press(["ctrl", "v"] if WIN else ["cmd", "v"])
-        time.sleep(0.35)
-        if saved is not None:
-            _clipboard_set(saved)
-        elif WIN:
-            _win_clipboard_clear()
-    if enter:
-        time.sleep(0.8)          # apart from the paste, or full-screen terminal agents take it as part of it
+    if text and WIN:
+        if "\0" in text:
+            raise DesktopError("Stopped: the clipboard cannot represent an embedded null character.")
+        api = _win_api()["user32"]
+        before = api.GetClipboardSequenceNumber()
+        saved = _win_clipboard_get()
         if app:
             _same_front(app)
-        _press(["return"])
+        mine = _win_clipboard_set(text, before)
+        try:
+            time.sleep(0.05)
+            if app:
+                _same_front(app)
+            _check_takeover()
+            if api.GetClipboardSequenceNumber() != mine:
+                raise DesktopError("Stopped: the clipboard changed before paste.")
+            _press(["ctrl", "v"])
+            time.sleep(0.35)
+            if enter and api.GetClipboardSequenceNumber() != mine:
+                raise DesktopError("Stopped: clipboard changed after paste. Check the text before pressing Enter.")
+        finally:
+            # Do not overwrite a new copy made while the application was pasting.
+            if api.GetClipboardSequenceNumber() == mine:
+                if saved is None:
+                    _win_clipboard_clear(mine)
+                else:
+                    _win_clipboard_set(saved, mine)
+        _check_takeover()
+        _mark_left()
+    elif text:
+        saved = _clipboard_get()
+        _clipboard_set(text)
+        try:
+            time.sleep(0.05)
+            if app:
+                _same_front(app)
+            _press(["cmd", "v"])
+            time.sleep(0.35)
+        finally:
+            if saved is not None:
+                _clipboard_set(saved)
+    if enter:
+        time.sleep(0.8)
+        if app:
+            _return_to_target(app)
+        else:
+            _press(["return"])
     _mark_left()
 
 
@@ -1894,7 +2042,7 @@ def _clipboard_get() -> Optional[str]:
 @pooled
 def _clipboard_set(text: str) -> None:
     if WIN:
-        _win_clipboard_set(text)
+        _win_clipboard_set(text, _win_api()["user32"].GetClipboardSequenceNumber())
         return
     from AppKit import NSPasteboard, NSPasteboardTypeString
     pb = NSPasteboard.generalPasteboard()
@@ -2292,18 +2440,29 @@ async def terminal_send(text: str, app: str = "", window: Any = None, tab: Any =
     text = str(text or "")
     a, w, t = _pick(app, window, tab, sending=True)
     if WIN:
-        bundle = next((x.get("bundle") or "" for x in terminals()["terminals"] if x["window"] == w and x["tab"] == t), "")
-        held = _gate({"name": a, "bundle": bundle})
+        target = next((x for x in terminals()["terminals"] if x["window"] == w and x["tab"] == t
+                       and x["app"] == a), None)
+        if not target:
+            raise DesktopError("Stopped: the selected terminal window closed.")
+        expected = {"name": a, "bundle": target["bundle"], "pid": target["pid"], "hwnd": w}
+        held = _gate(expected)
         if held:
             return held
         no = _command_check(text)
         if no:
             return no
-        if not await asyncio.to_thread(_bring_forward, a, bundle):
-            raise DesktopError(f"{a} didn't come to the front, so Xod didn't type anything.")
-        await asyncio.sleep(0.3)
-        await asyncio.to_thread(_type_now, text, enter)
-        return _did(f"sent \"{text[:60]}\" to {a} window {w} tab {t}", {"name": a})
+        if not target["front"] and not await asyncio.to_thread(_win_focus_window, w):
+            raise DesktopError("Stopped: the selected terminal did not come to the front.")
+        _same_front(expected)
+        expected["focus"] = _win_focus_handle(expected)
+        if not expected["focus"]:
+            raise DesktopError("Stopped: the selected terminal did not receive keyboard focus.")
+        if await asyncio.to_thread(_focused_is_password):
+            raise DesktopError("Stopped: the terminal is focused on a password field.")
+        await _wait_for_quiet()
+        _same_front(expected)
+        await asyncio.to_thread(_type_now, text, enter, expected)
+        return _did(f"sent \"{text[:60]}\" to {a} window {w} tab {t}", expected)
     bundle = "com.apple.Terminal" if a == "Terminal" else "com.googlecode.iterm2"
     held = _gate({"name": a, "bundle": bundle})
     if held:

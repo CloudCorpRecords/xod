@@ -1,0 +1,169 @@
+"""Real Win32 editing in a separate hidden test process. Never takes desktop focus."""
+import asyncio
+import ctypes
+from ctypes import wintypes as wt
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+from unittest.mock import patch
+
+if sys.platform != "win32":
+    raise SystemExit("Requires Windows")
+
+
+def fixture():
+    api = ctypes.WinDLL("user32", use_last_error=True)
+    api.CreateWindowExW.argtypes = [
+        wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, ctypes.c_void_p]
+    api.CreateWindowExW.restype = wt.HWND
+    api.DestroyWindow.argtypes = [wt.HWND]
+
+    def make(kind, style=0, parent=None):
+        handle = api.CreateWindowExW(0, kind, "", style, 0, 0, 320, 100, parent, None, None, None)
+        if not handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return handle
+
+    window = make("STATIC")
+    controls = [make("EDIT", 0x40000000 | flags, window) for flags in (0, 0, 0x20, 0x800, 4)]
+    print(json.dumps([window, *controls]), flush=True)
+    msg = wt.MSG()
+    while api.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        api.TranslateMessage(ctypes.byref(msg))
+        api.DispatchMessageW(ctypes.byref(msg))
+    api.DestroyWindow(window)
+
+
+if "--fixture" in sys.argv:
+    fixture()
+    sys.exit(0)
+
+
+async def test(d, child, handles):
+    window, first, second, password, readonly, multiline = handles
+    app = dict(name="Fixture", hwnd=window, bundle="fixture.exe", pid=child.pid)
+    send = d._win_edit_message
+    focus = [first]
+
+    def read(hwnd):
+        buf = ctypes.create_unicode_buffer(2048)
+        send(hwnd, 0xD, len(buf), ctypes.addressof(buf))
+        return buf.value
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Unexpected clipboard or keyboard operation")
+
+    with patch.multiple(d, front_app=lambda: dict(app), _win_focus_handle=lambda target: focus[0],
+                        _ready=lambda **kwargs: None, _gate=lambda target: None,
+                        _user_active=lambda: False, _check_takeover=lambda: None,
+                        _focused_is_password=lambda: False, _mark_left=lambda: None,
+                        _clipboard_get=forbidden, _clipboard_set=forbidden, _press=forbidden,
+                        _type_now=forbidden):
+        result = await d.type_text("A\U0001f600BC")
+        assert result["verified"] == "read-back" and read(first) == "A\U0001f600BC"
+        send(first, 0xB1, 3, 4)  # EM_SETSEL after the surrogate pair
+        await d.type_text("caf\u00e9")
+        assert read(first) == "A\U0001f600caf\u00e9C" and read(second) == ""
+        print("PASS cross-process Unicode selection replacement with no clipboard or key events")
+        focus[0] = multiline
+        await d.type_text("one\ntwo")
+        assert read(multiline) == "one\r\ntwo"
+        print("PASS multiline edit and exact read-back")
+        for control in (password, readonly):
+            focus[0] = control
+            try:
+                with patch.object(d, "_win_edit_message", wraps=send) as messages:
+                    await d.type_text("forbidden")
+            except d.DesktopError as exc:
+                assert "protected" in str(exc)
+            else:
+                raise AssertionError("Should have rejected protected field")
+            assert not messages.called, "No reads or writes to protected native fields"
+        print("PASS native protected and read-only fields receive no reads or writes")
+        focus[0] = second
+        send(second, 0xC5, 3)  # EM_SETLIMITTEXT
+        try:
+            await d.type_text("abcdef", enter=True)
+        except d.DesktopError as exc:
+            assert "did not retain" in str(exc)
+        else:
+            raise AssertionError("Ignored truncation")
+        assert read(second) == "abc"
+        print("PASS truncated insertion never pastes again or sends Enter")
+        focus[0] = first
+
+        async def change_focus():
+            focus[0] = second
+
+        with patch.object(d, "_wait_for_quiet", change_focus):
+            try:
+                await d.type_text("unexpected")
+            except d.DesktopError as exc:
+                assert "focused control changed" in str(exc)
+            else:
+                raise AssertionError("Focus moved to another field")
+        assert read(first) == "A\U0001f600caf\u00e9C" and read(second) == "abc"
+        print("PASS same-window focus change stops input")
+        focus[0] = first
+        real_sleep = asyncio.sleep
+        async def update_field(seconds):
+            if seconds == 0.8:
+                value = ctypes.create_unicode_buffer("hand edited")
+                send(first, 0xC, 0, ctypes.addressof(value))
+            else:
+                await real_sleep(seconds)
+        with patch.object(asyncio, "sleep", update_field):
+            try:
+                await d.type_text(" end", enter=True)
+            except d.DesktopError as exc:
+                assert "did not retain" in str(exc)
+            else:
+                raise AssertionError("Enter followed an unrelated edit")
+        assert read(first) == "hand edited"
+        print("PASS intervening change in the same field prevents Enter")
+        with patch.object(d, "_win_edit_message", wraps=send) as calls:
+            token = d._input_window.set(dict(app, focus=second))
+            try:
+                try:
+                    await d.type_text("wrong field")
+                except d.DesktopError as exc:
+                    assert "focused control changed" in str(exc)
+                else:
+                    raise AssertionError("Stale observation allowed typing")
+            finally:
+                d._input_window.reset(token)
+            assert not any(call.args[1] == 0xC2 for call in calls.call_args_list)
+        print("PASS stale focus from planning blocks the actual write")
+
+
+def main():
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        os.environ.update(XOD_DATA_DIR=tmp, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
+                          PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+        sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
+        from app.services import desktop
+        print("Backend", desktop.__file__, flush=True)
+        with subprocess.Popen([sys.executable, "-B", __file__, "--fixture"], stdout=subprocess.PIPE,
+                              text=True, creationflags=subprocess.CREATE_NO_WINDOW) as child:
+            handles = []
+            try:
+                handles = json.loads(child.stdout.readline())
+                asyncio.run(test(desktop, child, handles))
+            finally:
+                if child.poll() is None:
+                    if handles:
+                        ctypes.windll.user32.PostThreadMessageW(
+                            ctypes.windll.user32.GetWindowThreadProcessId(wt.HWND(handles[0]), None), 0x12, 0, 0)
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        child.terminate()
+                        child.wait(timeout=3)
+
+
+if __name__ == "__main__":
+    main()
