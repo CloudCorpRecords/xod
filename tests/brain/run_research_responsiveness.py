@@ -40,6 +40,22 @@ async def test():
     with patch.object(web_research,"followup",read):
         task=await exercise(chat_work.followup("test","turn","Verify the findings"))
         assert await task=="saved evidence"
+    from app.services import browser_sandbox as browser
+    from unittest.mock import AsyncMock
+    import tempfile
+    with tempfile.TemporaryDirectory() as profile:
+        service=browser.BrowserSandboxService(port=40200,data_dir=profile,fresh_profile=True)
+        with patch.object(service,"_probe_devtools",return_value="refused"), \
+             patch.object(service,"_get_chrome_path",return_value="unused"), \
+             patch.object(service,"_wait_for_devtools",AsyncMock(return_value=True)), \
+             patch.object(browser,"_end_with_xod"),patch.object(browser.subprocess,"Popen"), \
+             patch.object(browser,"_kill_own_browser",return_value=0) as scan:
+            await service.ensure_browser_running()
+            scan.assert_not_called()
+            service.proc=None
+            await service.ensure_browser_running()
+            scan.assert_called_once_with(data_dir=profile,port=40200)
+    print("PASS skip process scan only for first launch of new temporary profile")
     print("PASS event loop can answer during slow mission scans and evidence lookups")
 
 asyncio.run(test())

@@ -1096,10 +1096,11 @@ class BrowserSandboxService:
     background network API snooping, and multi-step autonomous missions without interrupting the user's screen.
     """
 
-    def __init__(self, port: Optional[int] = None, data_dir: Optional[str] = None, session_id: str = "default"):
+    def __init__(self, port: Optional[int] = None, data_dir: Optional[str] = None, session_id: str = "default", *, fresh_profile: bool = False):
         self.session_id: str = session_id
         self.sandbox_port: int = int(port or DEBUG_PORT)
         self.sandbox_data_dir: str = str(data_dir or DATA_DIR)
+        self._fresh_profile = bool(fresh_profile and data_dir and port and self.sandbox_data_dir != DATA_DIR)
         self.proc: Optional[subprocess.Popen] = None
         self.last_used: Optional[float] = None   # the last browser work (check_idle closes the browser after a quiet spell)
         self.ws_url: Optional[str] = None
@@ -1513,6 +1514,11 @@ class BrowserSandboxService:
                 self.last_used = time.time()
                 return True
 
+        # A private temporary directory just allocated by web_watch cannot
+        # have a stale Chrome. Never enumerate every Windows process for it.
+        # Consume this exemption once. Relaunches retain normal cleanup.
+        fresh = self._fresh_profile and self.proc is None
+        self._fresh_profile = False
         # If not responding, clean up any stale chrome processes & singleton locks
         if self.proc:
             try:
@@ -1526,7 +1532,7 @@ class BrowserSandboxService:
             self.proc = None
 
         try:
-            if await asyncio.to_thread(_kill_own_browser, data_dir=self.sandbox_data_dir, port=self.sandbox_port):
+            if not fresh and await asyncio.to_thread(_kill_own_browser, data_dir=self.sandbox_data_dir, port=self.sandbox_port):
                 await asyncio.sleep(0.3)
         except Exception:
             pass

@@ -328,7 +328,7 @@ async def followup(sid, turn, text, *, events=None):
             AND c.reply=(SELECT id FROM messages WHERE session_id=? AND rowid <
             (SELECT rowid FROM messages WHERE id=?) ORDER BY rowid DESC LIMIT 1)""", (sid, sid, turn)).fetchone()
         status = re.fullmatch(r"(?:any (?:updates?|progress)|status|progress|how far along are you|what.s the status|how(?:'s| is) (?:it|that) going|are you done|what are you working on)[?.! ]*", text, re.I)
-        cancel = re.fullmatch(r"(?:please )?(?:stop|cancel)(?: (?:it|that|this|working|the background (?:work|job)|#([a-f0-9]{10})))?[.! ]*", text, re.I)
+        cancel = re.fullmatch(r"(?:please )?(?:stop|cancel)(?: (?:it|that|this|working|(?:the|this|that) (?:background )?(?:task|work|job)|#([a-f0-9]{10})))?[.! ]*", text, re.I)
         control = re.fullmatch(r"(?:please )?(pause|hold|resume|continue)(?: (?:it|that|this|working|the (?:job|task)|#([a-f0-9]{10})))?[.! ]*", text, re.I)
         answer = re.match(r"^(?:answer|use|my answer is|the answer is)[: ]+", text, re.I)
         targeted = re.fullmatch(r"answer #([a-f0-9]{10}):\s*(.+)", text, re.I | re.S)

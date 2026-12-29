@@ -11,6 +11,7 @@ mcp==2.3.0                   # connected apps (MCP client and Xod's MCP server)
 starlette==1.8.0
 uvicorn==0.54.0
 httpx==0.28.1
+sniffio==1.3.1               # avoid repeated optional imports during engine probes
 pydantic==2.14.0
 python-dotenv==1.2.4
 python-multipart==0.0.32

@@ -96,7 +96,8 @@ async def main():
     with patch.object(W,"observe",slow):
         work = asyncio.create_task(W.tick(m))
         await asyncio.wait_for(started.wait(), 3)
-        await chat_work.stop(mid)
+        reply = await chat_work.followup(sid,storage.add_message(sid,"user","Cancel the task")["id"],"Cancel the task")
+        assert reply and M.get_mission(mid)["state"]=="failed"
         release.set()
         assert not await work
     assert not samples(mid) and mid not in M._missions_needing_drive()

@@ -104,7 +104,7 @@ async def observe(url, *, form=None, research=False):
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        sb = BrowserSandboxService(port=port, data_dir=profile, session_id="watch-" + uuid.uuid4().hex)
+        sb = BrowserSandboxService(port=port, data_dir=profile, session_id="watch-" + uuid.uuid4().hex, fresh_profile=True)
         sb.headless = True
         try:
             if research:
