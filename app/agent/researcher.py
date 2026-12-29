@@ -3400,7 +3400,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             overall = "incomplete"
         # A terminal chat has no more browser operations. Let the next
         # conversation take the slot now, while keeping paused drafts pinned.
-        releasable = overall in ("completed", "failed") or result.get("account_return") or account_return
+        releasable = (overall in ("completed", "failed") or result.get("account_return") or account_return
+                      or (overall == "incomplete" and not result.get("pending_tab")
+                          and not result.get("signin_return") and not sandbox.claimed_tab_id))
         if (_chat and owned and releasable and not draft_turn and not export
                 and not sandbox.pending_submit and not getattr(sandbox, "pending_draft_export", None)):
             _resources.release(owned)
