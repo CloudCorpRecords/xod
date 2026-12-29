@@ -292,7 +292,7 @@ class AgenticResearcher:
         self.surface_description = user_query[len(person_query):].strip() if user_query.startswith(person_query) else ""
         if saved:
             yield {"type":"status","content":"Resuming the interrupted task in " + saved["surface"] + "…"}
-            async for event in self._stream_named_surface(saved["goal"], saved["surface"]):
+            async for event in self._stream_named_surface(saved["goal"], saved["surface"], workspace=active_workspace_path):
                 yield event
             return
 
@@ -349,7 +349,7 @@ class AgenticResearcher:
         early_mission = self._mission_request(route_query, {})
         if early_mission:
             if early_mission.get("named_surface"):
-                async for ev in self._stream_named_surface(early_mission["goal"], early_mission["named_surface"]):
+                async for ev in self._stream_named_surface(early_mission["goal"], early_mission["named_surface"], workspace=active_workspace_path):
                     yield ev
                 return
             async with aclosing(self._stream_browser_mission(
@@ -751,7 +751,7 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
         mission = self._mission_request(user_query, deliberation)
         if mission:
             if mission.get("named_surface"):
-                async for ev in self._stream_named_surface(mission["goal"], mission["named_surface"]):
+                async for ev in self._stream_named_surface(mission["goal"], mission["named_surface"], workspace=active_workspace_path):
                     yield ev
                 return
             async with aclosing(self._stream_browser_mission(
@@ -3214,7 +3214,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         _resources.release(_claim["claim_id"])
                         if not account and not pinned and selection.get("next_tool") == "desktop_task":
                             desktop_goal = goal + (f" Start at {start_url}." if start_url else "")
-                            async for ev in self._stream_named_surface(desktop_goal, "your browser"):
+                            async for ev in self._stream_named_surface(desktop_goal, "your browser", workspace=workspace):
                                 yield ev
                         else:
                             yield {"type": "content", "content": selection.get("error") or "Could not select the intended tab."}
@@ -3312,7 +3312,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     chrome_goal = f"Check desktop browsers for a matching tab. Verify the account first. {goal}"
                     if start_url:
                         chrome_goal += f" Start at {start_url}."
-                    async for ev in self._stream_named_surface(chrome_goal, "your browser"):
+                    async for ev in self._stream_named_surface(chrome_goal, "your browser", workspace=workspace):
                         yield ev
                     return
             except Exception:
@@ -3427,7 +3427,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         yield {"type": "done"}
 
     async def _stream_named_surface(
-        self, goal: str, surface: str
+        self, goal: str, surface: str, *, workspace: Optional[str] = None
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """Use the requested surface. A verified Chrome connection can drive a
         single tab without taking control of desktop input. Other named apps
@@ -3461,7 +3461,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             try:
                 async with aclosing(self._stream_browser_mission(
                         goal=goal, start_url=None, allow_submit=False, max_steps=25,
-                        resuming=False, user_request=goal)) as stream:
+                        resuming=False, user_request=goal, workspace=workspace)) as stream:
                     async for event in stream:
                         yield event
             finally:

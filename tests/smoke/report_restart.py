@@ -19,6 +19,9 @@ async def exercise(sid, workspace, query):
     assert storage.DB_PATH.parent.resolve() == Path(os.environ["XOD_DATA_DIR"]).resolve()
     storage.init_db()
     run_mode.desktop_state(True)
+    with closing(storage.get_db_connection()) as db:
+        row = db.execute("SELECT workspace FROM chat_csv_receipts WHERE session_id=?", (sid,)).fetchone()
+        assert row and row[0] == workspace, "Workspace was lost during the browser handoff"
     disabled = AsyncMock(side_effect=AssertionError("Unexpected inference or browser work"))
     with patch.object(llm.llm_service, "chat_completion", disabled), \
          patch.object(browser_sandbox.browser_sandbox_service, "run_browser_mission", disabled):
@@ -28,6 +31,7 @@ async def exercise(sid, workspace, query):
         events = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
         assert any(e.get("type")=="done" for e in events)
         disabled.assert_not_called()
+        assert "Calculated from" in storage.get_session_messages(sid)[-1]["content"]
     with closing(storage.get_db_connection()) as db:
         record = db.execute("SELECT path,metric FROM chat_csv_receipts WHERE session_id=?", (sid,)).fetchone()
         assert record and record[1] and Path(record[0]).is_file()
