@@ -76,7 +76,8 @@ def _status_json() -> Dict[str, Any]:
     if not path:
         return {}
     try:
-        r = subprocess.run([path, "status", "--json"], capture_output=True, text=True, timeout=8)
+        r = subprocess.run([path, "status", "--json"], capture_output=True, text=True, timeout=8,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return json.loads(r.stdout or "{}")
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return {}
@@ -117,7 +118,8 @@ def sign_in(open_browser: bool = True) -> Dict[str, Any]:
         return {"success": True, "signed_in": True}
     if _login_running():
         _login["proc"].terminate()
-    proc = subprocess.Popen([path, "login"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.Popen([path, "login"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     _login["proc"] = proc
     found: Dict[str, str] = {}
 
@@ -327,7 +329,8 @@ def _caller(ip: str) -> Dict[str, Any]:
     """Who Tailscale says is on the other end: {host, same_account}."""
     path = cli()
     try:
-        r = subprocess.run([path, "whois", "--json", ip], capture_output=True, text=True, timeout=8) if path else None
+        r = subprocess.run([path, "whois", "--json", ip], capture_output=True, text=True, timeout=8,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)) if path else None
         who = json.loads(r.stdout or "{}") if r and r.returncode == 0 else {}
     except (OSError, subprocess.TimeoutExpired, ValueError):
         who = {}

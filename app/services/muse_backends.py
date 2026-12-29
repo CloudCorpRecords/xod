@@ -564,6 +564,35 @@ class WinAX:
         return -1
 
 
+def _windows_image_pid(*images: str) -> Optional[int]:
+    """One native snapshot, without launching tasklist on every watcher tick."""
+    try:
+        import os
+        import win32ts
+        session = win32ts.ProcessIdToSessionId(os.getpid())
+        names = {}
+        for sid, pid, name, _ in win32ts.WTSEnumerateProcesses(None, 1, 0):
+            if sid == session and pid and name:
+                names.setdefault(name.casefold(), pid)
+        return next((names[n.casefold()] for n in images if n.casefold() in names), None)
+    except Exception:
+        # The optional pywin32 package may be absent in source installs.
+        for image in images:
+            try:
+                r = subprocess.run(
+                    ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
+                    capture_output=True, text=True, timeout=5,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                for line in (r.stdout or "").splitlines():
+                    parts = [part.strip('"') for part in line.split('","')]
+                    if len(parts)>=2 and parts[0].casefold()==image.casefold() and parts[1].isdigit():
+                        return int(parts[1])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+        return None
+
+
 _win_pid_cache: dict = {"at": 0.0, "pid": None}
 
 
@@ -572,23 +601,7 @@ def _win_pid() -> Optional[int]:
     now = time.monotonic()
     if now - _win_pid_cache["at"] < PID_CACHE_SEC:
         return _win_pid_cache["pid"]
-    pid = None
-    for image in ("Muse.Root.exe", "Muse.exe"):
-        try:
-            r = subprocess.run(
-                ["tasklist", "/FI", f"IMAGENAME eq {image}", "/FO", "CSV", "/NH"],
-                capture_output=True, text=True, timeout=5,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            for line in (r.stdout or "").splitlines():
-                parts = [p.strip('"') for p in line.split('","')]
-                if len(parts) >= 2 and parts[1].isdigit():
-                    pid = int(parts[1])
-                    break
-            if pid is not None:
-                break
-        except Exception:
-            pass
+    pid = _windows_image_pid("Muse.Root.exe", "Muse.exe")
     _win_pid_cache["at"], _win_pid_cache["pid"] = now, pid
     return pid
 

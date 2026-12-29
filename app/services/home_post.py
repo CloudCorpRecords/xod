@@ -40,7 +40,8 @@ _domain = {"value": ""}     # what addresses on it are called (set when it start
 
 def _run(cmd: List[str], timeout: float = 4.0) -> str:
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         return p.stdout.strip() if p.returncode == 0 else ""
     except Exception:
         return ""

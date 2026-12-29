@@ -45,7 +45,8 @@ def _run(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
     if not path:
         raise TaildropError("Tailscale isn't installed on this computer.")
     try:
-        return subprocess.run([path, *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run([path, *args], capture_output=True, text=True, timeout=timeout,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except subprocess.TimeoutExpired:
         raise TaildropError(f"Tailscale took longer than {timeout}s.")
     except OSError as e:

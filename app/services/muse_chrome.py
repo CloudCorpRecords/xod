@@ -42,7 +42,6 @@ import hashlib
 import json
 import logging
 import re
-import subprocess
 import time
 from typing import Any, Dict, List, Optional
 
@@ -92,19 +91,7 @@ def _ax_api():
 
 
 def _chrome_pid() -> Optional[int]:
-    try:
-        r = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=5,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        for line in (r.stdout or "").splitlines():
-            parts = [p.strip('"') for p in line.split('","')]
-            if len(parts) >= 2 and parts[1].isdigit():
-                return int(parts[1])
-    except Exception:
-        pass
-    return None
+    return _backends._windows_image_pid("chrome.exe")
 
 
 def _role(ax, el) -> str:

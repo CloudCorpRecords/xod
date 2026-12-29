@@ -1,4 +1,11 @@
-"""Paid Fireworks comparison with isolated data and headless Chrome.
+"""Paid Fireworks comparison with isolated data and headless Chrome by default.
+
+On Windows set XOD_TEST_WINDOWS_FOCUS=1 for visible Chrome and an Edge guest editor.
+Run with a new output path and case script_popup. If prompted by the terminal,
+activate the XOD focus test guest window before each chat. The observer requires
+two seconds of stable foreground focus. Use windows_focus.chat_seconds to exclude
+editor startup and teardown from elapsed times. Requires English Edge and pywin32.
+
 The profile identity is a test double. Routing, inference, CDP and pages are real.
 """
 import asyncio, io, json, os, socket, subprocess, sys, tempfile
@@ -50,13 +57,16 @@ async def run():
         sock.bind(("127.0.0.1",0))
         port=sock.getsockname()[1]
     chrome=bs.BrowserSandboxService(port=port,data_dir=tmp.name+"/chrome",fresh_profile=True)
-    chrome.headless=True
+    visible = os.environ.get("XOD_TEST_WINDOWS_FOCUS") == "1"
+    if visible:
+        from windows_focus import editor
+    chrome.headless=not visible
     sb=bs.browser_sandbox_service
     identity=sb.identify_chrome
     async def fixture(p):
         assert p==port
         info=await identity(port)
-        assert info["pid"] and info["is_headless"] and info["kind"]=="xod_sandbox"
+        assert info["pid"] and info["is_headless"] == chrome.headless and info["kind"]=="xod_sandbox"
         return dict(info,kind="user_chrome")
     os.environ["XOD_USER_CHROME_PORT"]=str(port)
     if "profile" in sys.argv[2:-1]:
@@ -70,8 +80,14 @@ async def run():
     loop=asyncio.get_running_loop()
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
         def call(endpoint,body=None):
-            req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
-            resp=asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
+            def request():
+                req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
+                return asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
+            if visible and endpoint=="chat":
+                with editor(stats,chrome.proc.pid):
+                    resp=request()
+            else:
+                resp=request()
             resp.raise_for_status()
             return io.BytesIO(resp.content) if endpoint=="chat" else resp.json()
         try:
@@ -81,7 +97,11 @@ async def run():
                 for case in sys.argv[2:-1]:
                     for model in ab.models:
                         print(case,model,flush=True)
+                        stats={}
                         row=await asyncio.to_thread(ab.run,case,model)
+                        if visible:
+                            row["windows_focus"]=stats
+                            row["passed"]=row["passed"] and stats.get("ok",False)
                         # The loopback tab is gone. Drop its test-only paused claim.
                         from app.services import resources
                         resources.release_holder("chat:"+row["session"])
