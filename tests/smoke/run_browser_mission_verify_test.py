@@ -308,7 +308,11 @@ async def scenario_e():
 
 
 async def scenario_public_form():
-    from app.services.browser_sandbox import _public_form_excerpt
+    from app.services.browser_sandbox import _public_form_excerpt, _contact_requirements
+    example = "indicates a required field\nFirst Name*\nEmail*\nPhone\nYou must complete a second form.*"
+    answer = _contact_requirements("What contact details are needed?",example)
+    check("Only required contacts and the prerequisite", "Email" in answer and "Phone" not in answer and "second form" in answer)
+    check("Unknown field requires review", not _contact_requirements("What contact information?",example+"\nEligibility*"))
     from unittest.mock import AsyncMock
     text="Role description\nApply for this job\nFirst Name*\nEmail*\n"
     goal="What does the application form ask for? Only read it."

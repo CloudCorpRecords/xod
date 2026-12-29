@@ -472,6 +472,26 @@ def _public_form_excerpt(goal, title, text):
     return excerpt.strip()
 
 
+def _contact_requirements(goal, excerpt):
+    """Report explicitly marked contact fields and any stated prerequisite verbatim."""
+    if not re.search(r"\bcontact (?:details|information|info|fields)\b",goal,re.I):
+        return ""
+    if not re.search(r"indicates a required field",excerpt,re.I):
+        return ""
+    required = [line.rstrip("*").strip() for line in excerpt.splitlines()
+                if line.endswith("*") and line.strip()!="*"]
+    contacts = [x for x in required if re.fullmatch(
+        r"(?:first name|last name|full name|e-?mail(?: address)?|phone(?: number)?)",x,re.I)]
+    conditions = [x for x in required if re.search(r"\b(?:unless|must complete|required to complete)\b",x,re.I)
+                  and re.fullmatch(r"[\w ,.'’()-]{12,240}",x)]
+    if not contacts or not conditions or len(required)!=len(contacts)+len(conditions):
+        return ""
+    conditions.extend(x for x in excerpt.splitlines()
+                      if re.fullmatch(r"You do not need to submit [\w .'-]{3,100}",x,re.I))
+    return ("The form marks these contact fields as required — " + ", ".join(contacts) +
+            ".\n\n" + "\n".join("> "+x for x in conditions) + "\n\nNothing was entered or submitted.")
+
+
 def _bot_wall(title: str, page_md: str) -> bool:
     """The page is a site's block page, not the site."""
     text = f"{title or ''}\n{page_md or ''}"
@@ -6357,6 +6377,13 @@ class BrowserSandboxService:
                 record("shield", True, said, found["targets"][:3] or None)
                 sentinel.flagged(where, found, "Ignored them" + (f"; won't use {', '.join(found['targets'][:3])}." if found["targets"] else "."))
             trap_targets = {t for f in page_traps.values() for t in f["targets"]}
+
+            if (public_form and not page_traps and not self._mission_steers and not mission_record["steers"]
+                    and not mail_request and not draft_turn and not export_fields and not self.pending_submit):
+                summary = _contact_requirements(goal, public_form)
+                if summary:
+                    record("finish", True, "Checked the required fields and instructions on the displayed form.")
+                    return await finish("completed", summary)
 
             # Think only when it helps: after a failure, or when the last steps went nowhere.
             last_failed = bool(mission_record["steps"]) and mission_record["steps"][-1]["status"] == "failed"
