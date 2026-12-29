@@ -5537,6 +5537,7 @@ class BrowserSteerRequest(BaseModel):
 class BrowserFindTabRequest(BaseModel):
     site_or_url: str
     adopt_first: Optional[bool] = True
+    open_if_missing: bool = False
 
 class BrowserObserveRequest(BaseModel):
     max_elements: Optional[int] = 60
@@ -5670,10 +5671,10 @@ async def browser_detach_endpoint():
 
 @app.post("/api/browser/find-tab")
 async def browser_find_tab_endpoint(req: BrowserFindTabRequest):
-    """Auto-adopts signed-in Chrome when available and jumps straight to an already-open tab for a site (or opens it)."""
+    """Bind an open tab without activating it. Creation is opt-in."""
     try:
-        return await browser_sandbox_service.find_or_open_site_tab(
-            site_or_url=req.site_or_url,
+        return await browser_sandbox_service.find_tab(
+            site_or_url=req.site_or_url, open_if_missing=req.open_if_missing,
             adopt_first=True if req.adopt_first is None else bool(req.adopt_first),
         )
     except Exception as e:

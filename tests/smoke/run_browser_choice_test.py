@@ -58,6 +58,25 @@ async def checks():
     assert not bc.score(target, "https://github.com/a/b?test=1#abc")
     assert bc.score(target, target[0]) == 2
     assert bc.goal_site("Go to github.com/a/b please") == "github.com/a/b"
+    from app.services.browser_sandbox import _practice_expression
+    prompt = "Solve the practice exercises"
+    question = "Write a Python expression for pairs of n items"
+    assert _practice_expression(prompt,question,"n*(n-1)//2","Coding practice")
+    for value in ("1234","z+1","n+print(5)","n+personal","n**10"):
+        assert not _practice_expression(prompt,question,value,"Coding practice")
+    for field in ("password","email","phone","salary","signature","application"):
+        assert not _practice_expression(prompt,question+" "+field,"n+2","Coding practice")
+    assert not _practice_expression("Fill my details",question,"n+2","Coding practice")
+    assert not _practice_expression(prompt,question,"n+2","Exam")
+    for name in ("codesignal","codesignal.com","https://codesignal.com","https://codesignal.com/"):
+        surface = bc.lookup_target(name)
+        home = dict(type="page",id="home",url="https://codesignal.com/")
+        work = dict(type="page",id="work",url="https://codesignal.com/example/session")
+        decoy = dict(type="page",id="wrong",url="https://codesignal.com.evil.example/example")
+        assert bc.best_tabs(surface,[home,work,decoy],prefer_page=True)[1]==[work]
+        assert len(bc.best_tabs(surface,[home,work,dict(work,id="other")],prefer_page=True)[1])==2
+        assert not bc.best_tabs(surface,[decoy],prefer_page=True)[1]
+        assert not bc.best_tabs(bc.lookup_target(work["url"]+"?x=2"),[home,work],prefer_page=True)[1]
     assert bc.goal_site("check my Google Drive") == "drive"
     assert bc.needs_session("Check my orders", "example.com")
     assert bc.needs_session("Open Facebook", "facebook")
@@ -197,7 +216,18 @@ async def live():
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
             first = await sb.find_or_open_site_tab(url + "/keep", False)
+            home = await sb.find_or_open_site_tab(url + "/",False)
+            assert home["success"]
+            before = await sb.manage_tabs("list")
+            lookup = await tools._execute_tool("browser_find_tab",{"site_or_url":url,"adopt_first":False})
+            assert lookup["reused_existing_tab"] and lookup["tab_id"]==first["tab_id"],lookup
+            miss = await sb.find_tab(url+"/absent",False)
+            assert not miss["success"] and not miss["opened"]
+            assert len((await sb.manage_tabs("list"))["tabs"])==len(before["tabs"])
             second = await sb.find_or_open_site_tab(url + "/form?q=2", False)
+            ambiguous = await sb.find_tab(url,False)
+            assert not ambiguous["success"] and len(ambiguous["matches"])==2
+            print("PASS real Chrome prefers work page, no duplicate on miss, ambiguous pages stay untouched")
             assert first["success"] and second["success"] and first["tab_id"] != second["tab_id"], (first, second)
             await sb._wait_for_page_ready()
             again = await sb.find_or_open_site_tab(url + "/form?q=2", False)

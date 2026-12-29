@@ -210,9 +210,9 @@ async def browser_sessions(
 
 
 @server.tool(annotations=ACT)
-async def browser_find_tab(site_or_url: str, adopt_first: bool = True) -> Dict[str, Any]:
-    """Auto-adopt the user's real signed-in Chrome when available and jump straight to an already-open tab for a site (e.g. facebook, x, linkedin, gmail) or open it."""
-    return await _api("POST", "/api/browser/find-tab", json={"site_or_url": site_or_url, "adopt_first": adopt_first})
+async def browser_find_tab(site_or_url: str, adopt_first: bool = True, open_if_missing: bool = False) -> Dict[str, Any]:
+    """Reuse an existing Chrome page without activating it. New tabs require open_if_missing."""
+    return await _api("POST", "/api/browser/find-tab", json={"site_or_url": site_or_url, "adopt_first": adopt_first, "open_if_missing": open_if_missing})
 
 
 @server.tool(annotations=ACT)

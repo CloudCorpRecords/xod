@@ -19,7 +19,7 @@ SITES = {
     "slides": "slides.google.com/", "meet": "meet.google.com/",
     "onedrive": "onedrive.live.com/", "teams": "teams.microsoft.com/",
     "trello": "trello.com/", "gitlab": "gitlab.com/", "dropbox": "www.dropbox.com/",
-    "figma": "www.figma.com/", "asana": "app.asana.com/",
+    "codesignal": "codesignal.com/", "figma": "www.figma.com/", "asana": "app.asana.com/",
 }
 SITES.update(fb=SITES["facebook"], twitter=SITES["x"], ig=SITES["instagram"])
 
@@ -36,6 +36,13 @@ def destination(raw):
             or p.port == 0):
         raise ValueError("Use an HTTP(S) URL, domain or known site name.")
     return url, bool(alias or ("://" not in raw and not p.path and not p.query and not p.fragment))
+
+
+def lookup_target(raw):
+    """In a tab lookup a bare origin names a site. Deep links stay exact."""
+    url, site = destination(raw)
+    p = urlsplit(url)
+    return url, site or (p.path in ("", "/") and not p.query and not p.fragment)
 
 
 def score(target, candidate):
@@ -55,8 +62,17 @@ def score(target, candidate):
         return 0
 
 
-def best_tabs(target, tabs, excluded=()):
-    ranked = [(score(target, t.get("url")), t) for t in tabs
+def best_tabs(target, tabs, excluded=(), *, prefer_page=False):
+    def rank(raw):
+        value = score(target, raw)
+        if value and prefer_page and target[1] and urlsplit(target[0]).path in ("", "/"):
+            # A newly created landing page must not mask the open work page.
+            # Two work pages tie, so the caller can ask instead of guessing.
+            p = urlsplit(raw)
+            if p.path not in ("", "/") or p.query or p.fragment:
+                return 3
+        return value
+    ranked = [(rank(t.get("url")), t) for t in tabs
               if t.get("type") == "page" and t.get("id") and t["id"] not in excluded]
     top = max((n for n, _ in ranked), default=0)
     return top, [t for n, t in ranked if n == top and n]
@@ -136,7 +152,7 @@ def goal_site(goal):
     domain = re.search(r"\b(?:[\w-]+\.)+(?:com|io|ai|co|org|net|dev|app|so)\b(?:/[^\s<>]*)?", goal, re.I)
     if domain:
         return domain.group().rstrip(").,;!?'\"]")
-    m = re.search(r"\b(google (?:drive|calendar|docs|sheets|slides|meet)|microsoft teams|onedrive|trello|gitlab|dropbox|figma|asana|gmail|facebook|instagram|linkedin|twitter|threads|reddit|youtube|github|outlook|notion|slack|tiktok)\b", goal, re.I)
+    m = re.search(r"\b(google (?:drive|calendar|docs|sheets|slides|meet)|microsoft teams|onedrive|trello|gitlab|dropbox|figma|asana|codesignal|gmail|facebook|instagram|linkedin|twitter|threads|reddit|youtube|github|outlook|notion|slack|tiktok)\b", goal, re.I)
     return m.group().lower().split()[-1] if m else ""
 
 
@@ -172,7 +188,7 @@ def ports(sandbox_port):
     return [p for p in dict.fromkeys(candidates) if p != sandbox_port]
 
 
-async def choose_chrome(sb, target):
+async def choose_chrome(sb, target, *, prefer_page=False):
     """Compare all pages (identity previews truncate both URLs and tab lists)."""
     async def inspect(port):
         try:
@@ -187,7 +203,7 @@ async def choose_chrome(sb, target):
                                for tab in tabs if tab.get("type") == "page" and tab.get("id") not in sb.reader_tabs
                                for site in INBOX_SITES))
             else:
-                rank, _ = best_tabs(target, tabs, sb.reader_tabs)
+                rank, _ = best_tabs(target, tabs, sb.reader_tabs, prefer_page=prefer_page)
             return rank, port
         except Exception:
             return None

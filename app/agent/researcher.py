@@ -3200,7 +3200,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     return
                 if use_session:
                     yield {"type": "status", "content": "Checking for a matching browser tab…"}
-                    selection = await sandbox.find_or_open_site_tab(target_hint)
+                    if re.search(r"\b(?:already open|already loaded|existing tab|open tab|tab is open|"
+                                 r"tab is ready|already in (?:my |the )?browser)\b",goal,re.I):
+                        selection = await sandbox.find_tab(target_hint)
+                    else:
+                        selection = await sandbox.find_or_open_site_tab(target_hint)
                     if not selection.get("success"):
                         _resources.release(_claim["claim_id"])
                         if not pinned and selection.get("next_tool") == "desktop_task":
@@ -3745,7 +3749,7 @@ TOOL ECOSYSTEM:
    - trustmrr_screen_deals: Screen live vetted acquisition deals. Args: {{"category": "..."}}
 
 4. Autonomous Browser & User's Signed-In Chrome:
-   - browser_find_tab: For an existing Chrome session use the exact URL or site name. Inspect the selected page with browser_observe and verify the account. Follow next_tool when the connection is unavailable. For public research prefer web_search or web_scrape. For a specific desktop browser use desktop_task. Args: {{"site_or_url": "gmail"}}
+   - browser_find_tab: Use the site name or root domain to find an existing work tab. An exact deep link requires an exact match. If the user says it is already open, never replace the tab with a homepage or open another tab. Inspect the selected page with browser_observe and verify the account. Follow next_tool when the connection is unavailable. For public research prefer web_search or web_scrape. For a specific desktop browser use desktop_task. Args: {{"site_or_url": "gmail"}}
    - browser_run: Batch known steps on the selected page. Use wait, extract and assert to verify results. Observe again on failure. Never replay a submission. Args: {{"steps":[{{"action":"wait","target":"main"}},{{"action":"extract","name":"page"}}]}}
    - browser_adopt: Safely attach to the user's real signed-in Chrome over CDP (never hijacks other agents). Args: {{}}
    - browser_tabs: List, open, switch, close, or claim any browser tab by id, index, URL, or title. Args: {{"action": "list|new|switch|close", "target_url_contains": "..."}}

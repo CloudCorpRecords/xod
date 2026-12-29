@@ -1559,11 +1559,12 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "browser_find_tab",
-            "description": "Find the matching desktop Chrome session and reuse the intended page or open a separate tab. Set adopt_first=false to stay in the current browser. Check account identity with browser_observe before acting.",
+            "description": "Find an existing Chrome tab. A site name or homepage URL prefers the open work page. Do not open a new tab when asked to use an existing one. Set adopt_first=false to stay in the current browser. Check account identity with browser_observe before acting.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "site_or_url": {"type": "string", "description": "Site alias (facebook, x, linkedin, instagram, gmail, reddit) or domain/URL."},
+                    "open_if_missing": {"type": "boolean", "description": "Default false. Only enable if asked to open a new tab when missing."},
                     "adopt_first": {"type": "boolean", "description": "Try adopting the user's real signed-in Chrome first (default true)."}
                 },
                 "required": ["site_or_url"]
@@ -5062,7 +5063,18 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return filesystem_service.organize_files(resolved_files, resolved_folder)
 
         elif name == "browser_navigate":
-            return await _with_signin_note(await browser_sandbox_service.navigate(arguments["url"]))
+            # A model may try the public homepage after a successful lookup.
+            # Do not replace a signed-in work page or an unrelated inbox.
+            sb = browser_sandbox_service
+            if sb.browser_mode == "user_chrome" and sb.current_url:
+                from urllib.parse import urlsplit
+                dest = urlsplit(arguments["url"])
+                current = urlsplit(sb.current_url)
+                if (dest.scheme in ("https", "http") and dest.hostname and
+                        dest.path in ("", "/") and not dest.query and not dest.fragment and
+                        (current.netloc != dest.netloc or current.path not in ("", "/") or current.query or current.fragment)):
+                    return await sb.find_tab(arguments["url"], adopt_first=False)
+            return await _with_signin_note(await sb.navigate(arguments["url"]))
 
         elif name == "browser_click":
             return await browser_sandbox_service.click(arguments["target"])
@@ -5140,8 +5152,9 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return result
 
         elif name == "browser_find_tab":
-            return await browser_sandbox_service.find_or_open_site_tab(
+            return await browser_sandbox_service.find_tab(
                 site_or_url=arguments["site_or_url"],
+                open_if_missing=arguments.get("open_if_missing") is True,
                 adopt_first=bool(arguments.get("adopt_first", True)),
             )
 

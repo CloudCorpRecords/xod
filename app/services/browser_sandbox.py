@@ -521,6 +521,33 @@ def _displayed_total(page: str, goal: str) -> str:
     return ""
 
 
+def _practice_expression(goal, question, value, page):
+    """An explicitly requested practice calculation is computed, not a profile fact."""
+    if not (re.search(r"\b(?:practice|exercise[s]?|tutorial)\b", goal, re.I)
+            and re.search(r"\b(?:solve|calculate|compute|work out)\b", goal, re.I)
+            and re.search(r"\b(?:practice|exercise[s]?|tutorial)\b", page, re.I)
+            and re.search(r"\b(?:formula|expression|equation|calculate|compute)\b", question, re.I)):
+        return False
+    if re.search(r"\b(?:password|pin|address|salary|email|phone|application|account|payment|"
+                 r"proctored|exam|certification|verification|identity|signature)\b",
+                 " ".join((goal, question, page)), re.I):
+        return False
+    if not re.fullmatch(r"[a-zA-Z0-9+*/().% -]{3,160}", value):
+        return False
+    import ast
+    try:
+        tree = ast.parse(value.strip(), mode="eval")
+    except (SyntaxError, ValueError):
+        return False
+    names = set(re.findall(r"\b[a-zA-Z]\b", question))
+    variables = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    return (isinstance(tree.body, ast.BinOp) and bool(variables) and variables <= names
+            and all(isinstance(node, (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Name, ast.Load,
+                                       ast.Add, ast.Sub, ast.Mult, ast.Div, ast.FloorDiv, ast.Mod, ast.USub))
+                    or (isinstance(node, ast.Constant) and type(node.value) in (int, float))
+                    for node in ast.walk(tree)))
+
+
 def _value_is_grounded(value: str, question: str, profile: Dict[str, Any], goal: str, harvested: str = "") -> bool:
     """
     True if a form value can be traced to the user's profile, request, or chat replies.
@@ -1356,9 +1383,19 @@ class BrowserSandboxService:
             "steer": entry,
         }
 
-    async def find_or_open_site_tab(self, site_or_url: str, adopt_first: bool = True) -> Dict[str, Any]:
+    async def find_tab(self, site_or_url, adopt_first=True, open_if_missing=False):
+        """Bind to a matching tab without foreground activation or implicit creation."""
+        token = background_chrome.set(background_chrome.get() or "")
+        try:
+            return await self.find_or_open_site_tab(site_or_url, adopt_first,
+                lookup=True, open_if_missing=open_if_missing)
+        finally:
+            background_chrome.reset(token)
+
+    async def find_or_open_site_tab(self, site_or_url: str, adopt_first: bool = True, *,
+                                    lookup=False, open_if_missing=True) -> Dict[str, Any]:
         """Select a site without navigating an unrelated tab or guessing a profile."""
-        from app.services.browser_choice import best_tabs, choose_chrome, destination
+        from app.services.browser_choice import best_tabs, choose_chrome, destination, lookup_target
         from app.services.surface_policy import check_browser_allowed
         if self.claimed_tab_id:
             return {"success": False, "error": "Browser has a pinned task. Wait for its release."}
@@ -1367,10 +1404,12 @@ class BrowserSandboxService:
             mailbox = background and site_or_url == "mailbox"
             if mailbox and not adopt_first:
                 return {"success": False, "error": "Select the requested mailbox first."}
-            target = None if mailbox else destination(site_or_url)
+            target = None if mailbox else (lookup_target if lookup else destination)(site_or_url)
+            if background and not mailbox and target[1]:
+                lookup = True
             adopted = False
             if adopt_first and (background or self.browser_mode != "user_chrome"):
-                port = await choose_chrome(self, target)
+                port = await choose_chrome(self, target, prefer_page=lookup)
                 if port is None:
                     return {"success": False, "error": "No verified desktop Chrome connection.",
                             "next_tool": "desktop_task", "reason": "Use the requested desktop browser and verify the account."}
@@ -1392,7 +1431,7 @@ class BrowserSandboxService:
             listed = await self.manage_tabs("list")
             if not listed.get("success"):
                 return {"success": False, "error": listed.get("error") or "Could not list tabs."}
-            _, hits = best_tabs(target, listed.get("tabs", []), self.reader_tabs)
+            _, hits = best_tabs(target, listed.get("tabs", []), self.reader_tabs, prefer_page=lookup)
             if len(hits) > 1:
                 return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
                         "next_tool": "browser_tabs", "matches": [t["id"] for t in hits]}
@@ -1404,12 +1443,16 @@ class BrowserSandboxService:
                 if blocked:
                     return {"success": False, "error": blocked}
                 result = await self.manage_tabs("switch", target_id=tab["id"])
+            elif not open_if_missing:
+                return {"success": False, "error": "No matching open tab in this browser. I did not open a new tab.",
+                        "next_tool": "browser_tabs", "opened": False}
             else:
                 result = await self.manage_tabs("new", url=target[0])
                 tab = result.get("tab") or {}
             if not result.get("success") or not tab.get("id") or self.active_tab_id != tab["id"]:
                 return {"success": False, "error": result.get("error") or "Tab selection failed. Recheck tabs."}
-            if hits and not best_tabs(target, [{"id": tab["id"], "type": "page", "url": self.current_url}])[0]:
+            if hits and ((lookup and tab.get("url") != self.current_url) or
+                         not best_tabs(target, [{"id": tab["id"], "type": "page", "url": self.current_url}])[0]):
                 return {"success": False, "error": "Tab changed during selection. Inspect again."}
             return {"success": True, "reused_existing_tab": bool(hits), "adopted_now": adopted,
                     "browser_mode": self.browser_mode, "tab_id": tab["id"], "url": self.current_url,
@@ -6894,7 +6937,9 @@ class BrowserSandboxService:
                     grounding = {**current_profile, key: value}
                     if key in sources:
                         mission_record.setdefault("application_sources", {})[key] = sources[key]
-                if not verified_total and not _value_is_grounded(value, question, grounding, goal, harvested="\n".join(harvested_parts)):
+                computed = (not job_menu and action == "type" and
+                            _practice_expression(goal, question or label or "", value, self.current_title or ""))
+                if not verified_total and not computed and not _value_is_grounded(value, question, grounding, goal, harvested="\n".join(harvested_parts)):
                     dataset_recorder.label(step_example, -1, f"invented a value for '{question[:60]}'")
                     ask = (f"The form on **{_page_name(self.current_title, self.current_url)}** asks: "
                            f"**\"{question or label or 'a field'}\"**. I don't know your answer, so I didn't fill it in. "
