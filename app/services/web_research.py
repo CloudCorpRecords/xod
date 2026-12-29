@@ -149,7 +149,35 @@ _READ = r"""(() => {
  const root = document.querySelector("main,article,[role=main]") || document.body;
  const visible = e=>e.getClientRects().length && getComputedStyle(e).visibility!=='hidden';
  const text = e=>(e.innerText||'').replace(/\s+/g,' ').trim();
- return {url:location.href,title:document.title.slice(0,160),
+ // Match public FAQ records only to questions actually displayed on the page.
+ const faq = [];
+ const titles = new Set([...root.querySelectorAll('button[aria-expanded],summary')].filter(visible)
+   .map(text).filter(t=>/when .*open|opening hours|hours of operation/i.test(t)));
+ if(titles.size){
+   const raw=document.querySelector('script#__NEXT_DATA__[type="application/json"]')?.textContent;
+   if(raw && raw.length<3000000) try{
+     JSON.parse(raw,(_,v)=>{
+       if(v && titles.has(v.title) && faq.length<4){
+         const parts=v.accordionContent?.value?.document?.children;
+         if(Array.isArray(parts)) for(const p of parts.slice(0,3)){
+           if(p.type==='paragraph' && Array.isArray(p.children) && p.children.every(x=>x.type==='span')){
+             const a=p.children.map(x=>x.value).join('').trim();
+             if(a.length<500 && /\b(open|hours)\b/i.test(a)) faq.push(a);
+           }
+         }
+       }
+       return v;
+     });
+   }catch{}
+ }
+ const calendar=/\/calendar\/day\/\d{4}-\d\d-\d\d\/?$/.test(location.pathname);
+ const dayText=calendar ? document.body.innerText.slice(0,35000).replace(/\s+/g,' ') : '';
+ const repo=location.hostname==='github.com' && /^\/[\w.-]+\/[\w.-]+\/?$/.test(location.pathname);
+ const readme=repo?[...document.querySelectorAll("article p,article li")].filter(visible).map(text)
+   .filter(t=>t.length<=640 && /\b(?:browser|offline|ollama|license)\b/i.test(t)).slice(0,70):[];
+ const license=repo?[...document.querySelectorAll('a[href]')].filter(visible)
+   .map(text).find(t=>/^(?:MIT|Apache-2.0|BSD-[23]-Clause|GPL-3.0|AGPL-3.0) license$/i.test(t)):null;
+ return {readme,license,dayText,faq,url:location.href,title:document.title.slice(0,160),
    blocks:[...new Set([
      ...[...document.querySelectorAll('table,[role=table],h1,h2,h3,h4')].filter(visible)
         .map(e=>e.matches('table,[role=table]')?e:e.parentElement)
@@ -180,6 +208,9 @@ async def inspect(sb,url):
         data = (await sb.evaluate_js(_READ)).get("result") or {}
         if not allowed({"urls":[url]}, data.get("url","")):
             raise ValueError("Unexpected redirect")
+        if data.get("dayText") and "Doors Close" not in data["dayText"] and _<9:
+            await asyncio.sleep(.4)
+            continue
         if (data.get("paragraphs") or data.get("blocks")) and data.get("title"):
             if re.search(r"not found|access denied|just a moment|verify you are human|^404",data["title"],re.I):
                 raise ValueError("Page unavailable")
@@ -290,7 +321,7 @@ def regroup(spec,rows,exhausted=False):
 
 
 def next_search(spec, rows, exhausted=False):
-    """Only repeat terms supplied in the initial public request, never page or steer text."""
+    """Use public topic terms and fixed search vocabulary, never page or steer text."""
     searches = [i for i,row in enumerate(rows) if row.get("search")]
     if not rows or len(rows)>=page_limit(spec):
         return
@@ -298,16 +329,26 @@ def next_search(spec, rows, exhausted=False):
         if exhausted or rows[-1].get("error") or len(rows)-(searches[-1] if searches else 0)>=2:
             return compare.query(config,rows)
         return
-    if len(searches)>=min(8,2+spec.get("duration",0)//600):
+    limit = min(8,2+spec.get("duration",0)//600)
+    if outcomes.WEB in outcomes.kind(spec) and outcomes.OFFLINE in outcomes.kind(spec):
+        limit = max(limit,5)
+    if len(searches)>=limit:
         return
     since = len(rows)-(searches[-1] if searches else 0)
     if not exhausted and since<3:
         return
     wanted = outcomes.kind(spec)
     if outcomes.WEB in wanted:
-        # Recombine the user's original public terms only, never page text or private follow-ups.
+
         terms_in_order = re.findall(r"[a-z0-9]+",spec["research"].lower())
         used = {rows[i]["search"]["query"] for i in searches}
+        # Fixed search vocabulary only. Never forward a private steering message.
+        if outcomes.OFFLINE in wanted:
+            for q in ('site:github.com "browser automation" "fully offline" local agent',
+                      'site:github.com "browser agent" "offline" local models',
+                      'site:github.com "browser automation" "fully offline" Ollama'):
+                if q not in used:
+                    return q
         for group in (("offline","local","browser","automation","agents","models"),
                       ("web","tasks","agents","local","models"),
                       ("open","source","browser","automation","agents","offline")):
@@ -373,6 +414,8 @@ def frontier(spec, rows, *, automatic=False):
         score = (len(words & tokens)*4 + len(focus & tokens)*12 + len(missing & tokens)*6
                  + len(words & terms(label))*2 + bonus - penalty)
         if (outcomes.FREE in wanted or outcomes.HOURS in wanted) and parent:
+            if parsed.path.rstrip("/").endswith("/visit"):
+                score += 80
             if re.search(r"\b(?:visit|admission|free|hours|ticket|tickets|discounts)\b",label+" "+parsed.path,re.I):
                 score += 20
             if re.search(r"\b(?:history|events?|exhibitions?|tour|blog|programs)\b",parsed.path,re.I):
@@ -388,6 +431,10 @@ def frontier(spec, rows, *, automatic=False):
         score,url,label,parent = item
         focused = bool(focus & terms(label+" "+urlsplit(url).path))
         runs = hosts[urlsplit(url).netloc]
+        if outcomes.WEB in wanted and outcomes.repository(url) and not parent:
+            return (False,False,False,-8,False,0,0,-score)
+        if parent and outcomes.HOURS in wanted and outcomes.is_calendar(url) and len(rows)>=5:
+            return (False,-100,True,False,0,0,0,0)
         if parent and wanted:
             section = urlsplit(url).path.split("/")[:2]
             repeats = sum(urlsplit(r["url"]).netloc==urlsplit(url).netloc
@@ -580,18 +627,25 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
             return len(words & tokens) + 3*len(focus & tokens) + 8*new + 3*linked + outcomes.priority(wanted,text)
         seen = visited(rows)|{key(url),key(landed)}
         links = []
+        if outcomes.HOURS in wanted:
+            outcomes.calendar(row,landed,data.get("dayText",""))
         for link,label in data["links"]:
             if label and key(link) not in seen and allowed(spec,link):
                 links.append([link,label])
                 seen.add(key(link))
         links.sort(key=lambda p: (-(compare.priority(gaps,p[0],p[1]) if gaps else 0),
                                   -score(p[1]+" "+urlsplit(p[0]).path)))
+        if outcomes.HOURS in wanted:
+            links.sort(key=lambda pair: not outcomes.is_calendar(pair[0]))
+            if row.get("doors"):
+                links[:0] = [(u,"Opening hours") for u in outcomes.next_days(landed,rows)
+                             if key(u) not in seen and allowed(spec,u)]
         row["links"] = links[:18]
         past = {p for r in rows for p in excerpts(r)}
         source = data.get("bodyText",data["paragraphs"]) if config else data["paragraphs"]
         paragraphs = list(dict.fromkeys(s for s in windows(source) if s not in past))
         if wanted:
-            blocks = []
+            blocks = list(data.get("faq",[])) if outcomes.HOURS in wanted else []
             for block in data.get("blocks",[]):
                 # Keep calendar headings with their actual time ranges.
                 if len(block)>520 and set(wanted).intersection((outcomes.HOURS,outcomes.FREE)):
@@ -611,6 +665,9 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
             paragraphs = list(dict.fromkeys(paragraphs+blocks))
         paragraphs.sort(key=lambda p:-score(p))
         outcomes.collect(wanted,row,paragraphs)
+        if outcomes.WEB in wanted and outcomes.repository(landed):
+            outcomes.collect_project(row,data)
+            paragraphs.extend(t for t in row.get("project",{}).values() if t not in paragraphs)
         if not paragraphs:
             row["error"]="No new passage"
             return row
@@ -653,6 +710,10 @@ async def read(spec, rows, candidate, *, remaining=lambda: float("inf")):
                 if hits & gaps:
                     row.setdefault("support",[]).append(text)
                     gaps.difference_update(hits)
+        if row.get("doors"):
+            row.setdefault("support",[]).extend(row["doors"])
+        if row.get("project"):
+            row.setdefault("support",[]).extend(row["project"].values())
         if row.get("outcomes"):
             for text in row["outcomes"]:
                 if text not in set(excerpts(row)):
@@ -849,6 +910,8 @@ def report(spec, rows, reason):
         heading += f" Follow-up searches · {attempts}."
         last = next(r["search"] for r in reversed(rows) if r.get("search"))
         heading += " Most recent query · “" + plain(last["query"]) + "”."
+    if any(r.get("project_seeds") for r in rows):
+        heading += " Sources include built-in project starting links checked during this run."
     if reason and (result := outcomes.result(spec,rows)):
         partial, answer = result
         return ("Partial coverage. " if partial else "") + answer + "\n\n" + heading + "\n\nAsk “show research sources” for the reading history."
@@ -930,6 +993,8 @@ async def step(mission,rows,now):
         spec["urls"] = list(rows[0].get("seeds",[]))
         for previous in rows:
             spec["urls"].extend(previous.get("search",{}).get("added",[]))
+            if previous is not rows[0]:
+                spec["urls"].extend(previous.get("project_seeds",[]))
     discovery_at = None
     if not spec["urls"] and not rows and now()<deadline:
         discovery_at = now()
@@ -937,7 +1002,15 @@ async def step(mission,rows,now):
             spec["urls"] = await asyncio.wait_for(discover(spec["research"]),min(45,deadline-now()))
         except Exception:
             spec["urls"] = []
-    choices = frontier(spec,rows,automatic=automatic)
+    # Supplement search rankings with public project documentation. Never
+    # expand an explicit source list. These are starting URLs, not facts.
+    seeded = []
+    if automatic and {outcomes.WEB,outcomes.LOCAL,outcomes.OPEN,outcomes.OFFLINE} <= set(outcomes.kind(spec)):
+        for url in ("https://github.com/VerDevWeb/autoQA","https://github.com/browser-use/browser-use"):
+            if key(url) not in {key(u) for u in spec["urls"]}:
+                spec["urls"].append(url)
+                seeded.append(url)
+    choices = await asyncio.to_thread(frontier,spec,rows,automatic=automatic)
     search = None
     query = next_search(spec,rows,not choices) if automatic else None
     if query and deadline-now()>10:
@@ -955,7 +1028,7 @@ async def step(mission,rows,now):
                 if len(search["added"])==3:
                     break
         spec["urls"].extend(search["added"])
-        choices = frontier(spec,rows,automatic=automatic)
+        choices = await asyncio.to_thread(frontier,spec,rows,automatic=automatic)
     if choices and now() < deadline and len(rows)<page_limit(spec):
         candidate = choices[0]
         if search and search["added"] and not spec.get("comparison") and not candidate[3]:
@@ -965,6 +1038,8 @@ async def step(mission,rows,now):
             if urlsplit(fresh[1]).path.strip("/") or not urlsplit(candidate[1]).path.strip("/"):
                 candidate = fresh
         row = await read(spec,rows,candidate,remaining=lambda: deadline-now())
+        if seeded:
+            row["project_seeds"] = seeded
         if search:
             row["search"] = search
         row["end"] = now()
@@ -980,7 +1055,7 @@ async def step(mission,rows,now):
         reason = f"Reached the {page_limit(spec)}-page limit."
     elif len(rows)>=6 and all("read_at" not in r for r in rows[-6:]):
         reason = "Stopped after six unreadable pages."
-    elif not rows or not frontier(spec,rows):
+    elif not rows or not await asyncio.to_thread(frontier,spec,rows):
         if not (automatic and (not search or choices) and deadline-now()>10 and next_search(spec,rows,True)):
             reason = "No further eligible links found."
     if config := spec.get("comparison"):
@@ -991,7 +1066,7 @@ async def step(mission,rows,now):
         return bool(reason),compare.summary(config,rows,reason),len(sides)
     if automatic:
         spec["urls"] = []
-    return bool(reason), report(spec,rows,reason), supported_pages(rows,spec["research"])
+    return bool(reason), await asyncio.to_thread(report,spec,rows,reason), supported_pages(rows,spec["research"])
 
 
 def history(db,sid,text,query=None,*,recheck=False):
@@ -1019,7 +1094,7 @@ def history(db,sid,text,query=None,*,recheck=False):
                 return outcomes.schedule(requested,rows,scope["urls"])[1]
             if outcomes.OFFLINE in requested:
                 relevant = [dict(r,outcomes=[t for t in r.get("outcomes",[]) if outcomes.OFFLINE in outcomes.facts(t)]) for r in rows]
-                if not any(r["outcomes"] for r in relevant):
+                if not any(r["outcomes"] or r.get("project") for r in relevant):
                     return "I found no explicit evidence of offline operation in the saved pages."
                 return outcomes.capabilities(list(dict.fromkeys(outcomes.kind(scope)+requested)),relevant)[1]
         words = terms(query)

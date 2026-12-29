@@ -1,6 +1,6 @@
 """Read-only, time-bounded web checks. No account, persistent browser or model required."""
 import asyncio
-from contextlib import closing
+from contextlib import closing, asynccontextmanager
 import html
 import ipaddress
 import json
@@ -79,6 +79,17 @@ def valid_url(url):
         return False
 
 
+@asynccontextmanager
+async def _watch_profile():
+    # Chrome can leave hundreds of small files. Windows cleanup may wait on
+    # file locks, so keep it away from chat streams and mission polling.
+    tmp = tempfile.TemporaryDirectory(prefix="xod-watch-", ignore_cleanup_errors=True)
+    try:
+        yield tmp.name
+    finally:
+        await asyncio.to_thread(tmp.cleanup)
+
+
 async def observe(url, *, form=None, research=False):
     """One ephemeral profile per page. Never read from, or navigate, a personal tab."""
     from app.services.browser_sandbox import BrowserSandboxService
@@ -89,7 +100,7 @@ async def observe(url, *, form=None, research=False):
     if not addresses or not all(ipaddress.ip_address(a[4][0]).is_global for a in addresses):
         raise ValueError("not a public destination")
     selector = next((v[1] for v in _FEEDS.values() if v[0] == url), _GENERIC)
-    with tempfile.TemporaryDirectory(prefix="xod-watch-", ignore_cleanup_errors=True) as profile:
+    async with _watch_profile() as profile:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]

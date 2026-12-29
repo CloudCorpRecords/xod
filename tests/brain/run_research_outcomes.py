@@ -71,3 +71,24 @@ assert o.HOURS not in o.schedule_hits("Open daily, weekdays 10 a.m. – 2 p.m. a
 assert o.HOURS not in o.schedule_hits("Open daily 9am to 6pm","https://a.org/families/play-area")
 assert o.HOURS in o.schedule_hits("Open daily 9am to 6pm","https://a.org/plan-a-visit")
 print("PASS facility hours cannot substitute for venue schedules")
+
+url="https://a.org/calendar/day/2026-12-29"
+day="December 29, 2026 Events loaded for Dec. 29, 2026 At 9:00AM Doors Open At 6:00PM Doors Close"
+row={"url":url}
+o.calendar(row,url,day.replace("29, 2026","28, 2026"))
+assert "doors" not in row
+o.calendar(row,url,day)
+assert row["doors"]==["9:00AM Doors Open","6:00PM Doors Close"]
+assert len(o.next_days(url,[]))==6 and not o.next_days(url,[row])
+assert o.HOURS in o.schedule_hits("The museum is generally open every day from 9am to 5pm.", "https://a.org/landing/visit")
+print("PASS FAQ schedules, date validation, paired doors, bounded calendar")
+project={"url":"https://github.com/test/Alpha"}
+d=dict(license="MIT license",readme=["Alpha is a browser automation agent for testing websites.",
+   "Run this agent fully offline with Ollama on your computer."])
+o.collect_project(project,d)
+assert o.documented_workflow(o.kind(spec),[project])
+assert not o.documented_workflow(o.kind(spec),[dict(project,project={})])
+other={"url":"https://github.com/test/Beta"}
+o.collect_project(other,d)
+assert not other.get("project")
+print("PASS identify one project with runtime limitations and license")

@@ -838,7 +838,7 @@ async def list_missions():
 @app.get("/api/missions/counts")
 async def missions_counts():
     from app.services import missions
-    return missions.mission_counts()
+    return await asyncio.to_thread(missions.mission_counts)
 
 
 @app.get("/api/missions/{mission_id}")

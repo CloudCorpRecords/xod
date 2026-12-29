@@ -1526,7 +1526,7 @@ class BrowserSandboxService:
             self.proc = None
 
         try:
-            if _kill_own_browser(data_dir=self.sandbox_data_dir, port=self.sandbox_port):     # only this instance's browser
+            if await asyncio.to_thread(_kill_own_browser, data_dir=self.sandbox_data_dir, port=self.sandbox_port):
                 await asyncio.sleep(0.3)
         except Exception:
             pass

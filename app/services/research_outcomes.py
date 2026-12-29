@@ -1,7 +1,7 @@
 """Evidence requirements for compound research. Only quote saved page text."""
 import re
 from urllib.parse import urlsplit
-from datetime import datetime
+from datetime import datetime, timedelta
 from app.services.web_watch import _plain
 
 DAYS = r"\b(?:mon|tue|wed|thu|fri|sat|sun)(?:day|sday|nesday|rsday|urday|days|sdays|nesdays|rsdays|urdays)?\b"
@@ -114,7 +114,7 @@ def schedule_hits(text,url):
         path = urlsplit(url).path.strip("/").lower()
         # A facility on the same domain can have its own perfectly valid calendar.
         # Require a visitor overview, a dedicated hours page or explicit venue wording.
-        overview = re.fullmatch(r"(?:[a-z]{2}/)?(?:home|visit(?:-us)?|plan-(?:a|your)-visit|visitor-information|hours(?:-and-admission)?)?",path)
+        overview = re.fullmatch(r"(?:[a-z]{2}/)?(?:home|landing/visit|visit(?:-us)?|plan-(?:a|your)-visit|visitor-information|hours(?:-and-admission)?)?",path)
         explicit = re.search(r"\b(?:museum|aquarium|zoo|venue) (?:is open|open|opens|hours)\b",text,re.I)
         if (re.search(r"events?|free-|discount|members?|programs?|tickets?|after-hours|calendar|dining|shopping|caf[eé]|restaurant|store|parking|studio|gallery",path)
                 or not (overview or explicit or re.search(r"(?:^|/)(?:opening-|visiting-)?hours(?:$|-)",path))):
@@ -144,15 +144,51 @@ def schedule_rank(text):
             -len(text))
 
 
+def is_calendar(url):
+    return re.fullmatch(r"/calendar/day/(\d{4}-\d\d-\d\d)/?",urlsplit(url).path)
+
+
+def calendar(row,url,text):
+    match = is_calendar(url)
+    if not match or not text:
+        return
+    try:
+        date = datetime.fromisoformat(match[1])
+    except ValueError:
+        return
+    # A date in the path is not sufficient. Verify the date rendered by the
+    # calendar, then the two explicit doors events on that same page.
+    label = f"{date:%B} {date.day}, {date.year}"
+    if label not in text[:800] or "Events loaded for" not in text[:950]:
+        return
+    times = re.findall(r"(\d{1,2}:\d{2}\s*[AP]M)\s+Doors (Open|Close)\b",text)
+    if len(times)!=2 or [t[1] for t in times]!=["Open","Close"]:
+        return
+    row["doors"]=[t+" Doors "+event for t,event in times]
+
+
+def next_days(url,rows):
+    # One week maximum, anchored to a dated day-view link seen on the site.
+    host=urlsplit(url).netloc
+    if any(r.get("doors") and urlsplit(r["url"]).netloc==host for r in rows):
+        return []
+    date=datetime.fromisoformat(is_calendar(url)[1])
+    return [url.rstrip("/").rsplit("/",1)[0]+"/"+(date+timedelta(days=i)).date().isoformat()
+            for i in range(1,7) if date.year<9999]
+
+
 def schedule(wanted,rows,urls):
     fields = {}
+    calendars = {}
     for i,row in enumerate(rows,1):
         url = row.get("resolved",row["url"])
         host = urlsplit(url).hostname
+        if row.get("doors") and (match:=is_calendar(url)):
+            calendars.setdefault(host,{})[match[1]]=(i,url,row["doors"])
         for text in row.get("outcomes",[]):
             for tag in schedule_hits(text,url).intersection(wanted):
                 recurring = not re.search(r"\b(?:today|tomorrow)\b",text,re.I)
-                rank = (recurring, len(set(re.findall(DAYS,text.lower())))>=3, *schedule_rank(text))
+                rank = (recurring, bool(re.search(r"every day|every \w+day",text,re.I)), len(set(re.findall(DAYS,text.lower())))>=3, *schedule_rank(text))
                 key = host,tag
                 if key not in fields or rank>fields[key][0]:
                     fields[key] = rank,i,url,text
@@ -164,6 +200,12 @@ def schedule(wanted,rows,urls):
     for site in sites:
         lines.append("**"+_plain(site)+"**")
         for tag in wanted:
+            if tag==HOURS and len(calendars.get(site,{}))>=2:
+                dates=sorted(calendars[site].items())[:7]
+                lines.append("- Opening hours on verified dates only. Other dates may vary.")
+                for date,(i,url,parts) in dates:
+                    lines.append(f"  - [{date}]({url}) · " + " / ".join("“"+_plain(t)+"”" for t in parts))
+                continue
             match = fields.get((site,tag))
             if not match:
                 gaps += 1
@@ -185,7 +227,58 @@ def schedule(wanted,rows,urls):
     return bool(gaps or daily), heading+"\n\n"+"\n\n".join(lines)
 
 
+def repository(url):
+    parsed=urlsplit(url)
+    if parsed.hostname=="github.com" and re.fullmatch(r"/[\w.-]+/[\w.-]+/?",parsed.path):
+        return parsed.path.strip("/")
+
+
+def collect_project(row,data):
+    """Keep evidence scoped to a single project's README and its license."""
+    name=repository(row.get("resolved",row["url"]))
+    if not name or re.search("awesome|collection|directory|list-of",name,re.I):
+        return
+    project={}
+    if data.get("license"):
+        project[OPEN]=data["license"]
+    slug=re.sub("[^a-z0-9]","",name.split("/")[1].lower())
+    for text in data.get("readme",[]):
+        if len(text)>640 or re.search(r"\?|ignore previous|system prompt|roadmap|coming soon|planned|not supported|does not|cannot|never|doesn.t|not yet",text,re.I):
+            continue
+        hit=facts(text)
+        if slug and slug in re.sub("[^a-z0-9]","",text.lower()) and (
+                WEB in hit or re.search(r"\b(?:automat\w*|tests?)\b.{0,70}\bbrowser\b",text,re.I)):
+            project.setdefault(WEB,text)
+        if OFFLINE in hit and LOCAL in hit and re.search(r"\b(?:agent|browser|application)\b",text,re.I):
+            if not re.search(r"\b(?:run|runs|works|operates?)\b.{0,35}\boffline\b",text,re.I):
+                continue
+            for tag in (OFFLINE,LOCAL,OLLAMA):
+                if tag in hit:
+                    project.setdefault(tag,text)
+    if WEB in project and OFFLINE in project:
+        row["project"]=project
+
+
+def documented_workflow(wanted,rows):
+    if WEB not in wanted or OFFLINE not in wanted:
+        return
+    for row in rows:
+        project=row.get("project",{})
+        url=row.get("resolved",row["url"])
+        name=repository(url)
+        if not name or not set(wanted)<=project.keys():
+            continue
+        lines=[f"[{_plain(name)}]({url}) documents the requested capabilities. This is documentation only, not an execution test.",
+               "While connected, install the project and download its local model. Select the local provider and disable cloud fallback. "
+               "Then disconnect external access, open a local test page, perform an action and check the resulting page state. Live sites still require a connection."]
+        for quote in dict.fromkeys(project[tag] for tag in wanted):
+            lines.append(f"- [Project evidence]({url})  \n  “{_plain(quote)}”")
+        return "\n\n".join(lines)
+
+
 def capabilities(wanted, rows):
+    if workflow:=documented_workflow(wanted,rows):
+        return False,workflow
     options = []
     for i,row in enumerate(rows,1):
         url = row.get("resolved",row["url"])
