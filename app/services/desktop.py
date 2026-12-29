@@ -839,18 +839,21 @@ def permissions() -> Dict[str, Any]:
     except Exception:
         _gui_access = _gui_screen = _gui_mic = None
 
-    if _gui_screen is True and _gui_access is True:
-        screen = True
-        access = True
-    else:
+    # A fresh GUI denial is authoritative. Child probes may fill only
+    # unknown readings, including when the two verdicts have different ages.
+    screen, access = _gui_screen, _gui_access
+    if screen is None:
         import Quartz
+        screen = bool(Quartz.CGPreflightScreenCaptureAccess())
+    if access is None:
         import ApplicationServices as AS
-        screen = bool(_gui_screen) or bool(Quartz.CGPreflightScreenCaptureAccess())
-        access = bool(_gui_access) or bool(AS.AXIsProcessTrusted())
-        if not (screen and access):
-            fs, fa = _fresh_check()
-            screen = screen or fs
-            access = access or fa
+        access = bool(AS.AXIsProcessTrusted())
+    if (_gui_screen is None and not screen) or (_gui_access is None and not access):
+        fs, fa = _fresh_check()
+        if _gui_screen is None:
+            screen = screen or bool(fs)
+        if _gui_access is None:
+            access = access or bool(fa)
     # Whether capture can actually run right now: the GUI capture bridge is
     # up (AGE-98). Capture moved into the GUI process, so this, not the child
     # readings, is the operational answer for screenshots.

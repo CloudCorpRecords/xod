@@ -398,6 +398,21 @@ def test_desktop_permissions_gui_authority():
         check("a GUI-process false overrides a child-process true (the GUI is the authority)",
               st["screen"] is False and st["accessibility"] is False and st["ready"] is False, repr(st))
 
+        from unittest.mock import patch
+        with patch.object(D, "_fresh_check", return_value=(True, True)):
+            sys.modules["Quartz"] = fake_quartz(False)
+            sys.modules["ApplicationServices"] = fake_as(False)
+            P.gui_trusted, P.gui_screen = lambda: None, lambda: False
+            st = D.permissions()
+            check("fresh helper only fills missing accessibility when GUI denies screen",
+                  st["screen"] is False and st["accessibility"] is True and not st["ready"], repr(st))
+            P.gui_trusted, P.gui_screen = lambda: False, lambda: None
+            st = D.permissions()
+            check("fresh helper only fills missing screen when GUI denies accessibility",
+                  st["screen"] is True and st["accessibility"] is False and not st["ready"], repr(st))
+
+        sys.modules["Quartz"] = fake_quartz(True)
+        sys.modules["ApplicationServices"] = fake_as(True)
         P.gui_trusted, P.gui_screen = lambda: None, lambda: None
         st = D.permissions()
         check("with no GUI verdict, the child readings stand as before",
