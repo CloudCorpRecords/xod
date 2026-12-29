@@ -431,6 +431,75 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--batch-race" in sys.argv:
+                opened = await sb.find_or_open_site_tab(url + "/work", False)
+                assert opened["success"], opened
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                async def setup(handler):
+                    await js("""document.body.innerHTML = '<form id="contact"><input id="city" name="city">'
+                        + '<input id="postal" value="start"><textarea id="note"></textarea>'
+                        + '<button id="save">Save draft</button></form>';
+                        window.writes = []; window.submits = 0;
+                        contact.oninput = e => writes.push(e.target.id);
+                        contact.onsubmit = e => {e.preventDefault(); submits++};
+                        """ + handler + ";true")
+
+                fields = [dict(name="city", value="Portland"), dict(selector="#postal", value="97205"),
+                          dict(selector="#note", value="last")]
+                for label, handler, expected in [
+                    ("dependent value", "city.oninput=()=>postal.value='other'", "other"),
+                    ("focus change", "postal.onfocus=()=>postal.value='other'", "other"),
+                    ("replacement", "city.oninput=()=>postal.replaceWith(postal.cloneNode())", "start"),
+                    ("redirected focus", "postal.onfocus=()=>note.focus()", "start"),
+                    ("previous edit", "postal.onfocus=()=>city.value='mine'", "start"),
+                ]:
+                    await setup(handler)
+                    result = await sb.fill_form(fields, "#save")
+                    state = await js("[postal.value,note.value,writes,submits]")
+                    assert state == [expected, "", ["city"], 0], (label, state)
+                    assert not result["success"] and not result["retryable"], label
+                    assert result["filled_summary"]["filled_count"] == 1
+                    print("PASS batch preserves", label)
+                for bad in (dict(selector="#absent", value="x"), dict(selector="#city", value="twice")):
+                    await setup("")
+                    result = await sb.fill_form(fields+[bad], "#save")
+                    assert not result["success"] and await js("[writes,submits]") == [[],0]
+                print("PASS invalid or duplicate target blocks all batch writes")
+                await setup("")
+                idx = (await sb.observe())["elements"][1]["index"]
+                await js("postal.value='mine';true")
+                result = await sb.fill_form([fields[0], dict(index=idx, value="97205")], "#save")
+                assert not result["success"] and await js("[postal.value,writes,submits]") == ["mine",[],0]
+                print("PASS indexed batch checks prior observation before starting")
+                await setup("city.oninput=()=>save.replaceWith(save.cloneNode(true))")
+                result = await sb.fill_form(fields, "#save")
+                assert not result["success"] and await js("submits") == 0
+                print("PASS replacement submit button never clicked")
+                await setup("note.oninput=()=>contact.action='/different'")
+                result = await sb.fill_form(fields, "#save")
+                assert not result["success"] and await js("submits") == 0
+                print("PASS changed form destination blocks dispatch")
+                await setup("""note.insertAdjacentHTML('beforebegin',
+                    '<select id=office><option>East</option><option>East</option></select>')""")
+                result = await sb.fill_form([fields[0],dict(selector="#office",value="East")], "#save")
+                assert not result["success"] and await js("[writes,submits]") == [[],0]
+                print("PASS ambiguous option prevents partial batch")
+                await setup("""postal.setAttribute("role","combobox");postal.setAttribute("aria-controls","options");
+                    postal.oninput=()=>{postal.value="mine";document.body.insertAdjacentHTML("beforeend",
+                    '<div id=options><div role=option onclick="postal.value=97205">97205</div></div>')}""")
+                result = await sb.fill_form(fields, "#save")
+                assert not result["success"] and await js("[postal.value,note.value,submits]") == ["mine","",0]
+                print("PASS combobox input changes survive option loading")
+                await setup("")
+                result = await sb.fill_form(fields, "#save")
+                assert result["filled_summary"]["submitted"]
+                assert await js("[city.value,postal.value,note.value,writes,submits]") == [
+                    "Portland","97205","last",["city","postal","note"],1]
+                print("PASS unchanged form fills three fields and submits exactly once")
+                return
             if "--edit-race" in sys.argv:
                 await sb.find_or_open_site_tab(url + "/work", False)
 

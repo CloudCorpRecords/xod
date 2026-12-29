@@ -3619,7 +3619,7 @@ class BrowserSandboxService:
                 "submitTarget": submit_index,
                 "receipt": receipt,
             }
-            fill_script = "(async (params) => {" + (_JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT if receipt else "") + """
+            fill_script = "(async (params) => {" + _JS_OBSERVED_FIELDS + (_JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT if receipt else "") + """
                 if (params.receipt && __xodReceipt(params.receipt))
                     return {verified:false, submitted:false, reason:'Receipt already present before filling'};
                 const fields = params.fields || [];
@@ -3682,97 +3682,142 @@ class BrowserSandboxService:
                     }
                     return fields.length > 0 && checks.length === fields.length && filled.every(r => r.verified);
                 };
+                const findSubmit = () => {
+                    const q = String(submitTarget).trim();
+                    if (!q) return null;
+                    if (/^[0-9]+$/.test(q)) return resolve({index:q});
+                    try {
+                        const matches = deepQueryAll(document, n => n.matches(q));
+                        if (matches.length) return unique(matches);
+                    } catch {}
+                    return unique(deepQueryAll(document, n =>
+                        n.matches('button,input[type=submit],[role=button],a.btn,a.button')
+                        && norm(n.innerText || n.value || n.getAttribute('aria-label')) === norm(q)));
+                };
+                const originalButton = submitTarget == null ? null : findSubmit();
+                const buttonIdentity = button => button && JSON.stringify([button.type,button.formAction,
+                    button.formMethod,button.formTarget,button.formNoValidate,button.form?.action,
+                    button.form?.method,button.form?.target,button.form?.enctype,
+                    button.href,button.innerText,button.value,button.getAttribute('aria-label')]);
+                const originalAction = buttonIdentity(originalButton);
+                const buttonMatches = () => submitTarget == null || (originalButton &&
+                    findSubmit() === originalButton && buttonIdentity(originalButton) === originalAction);
+                const stopped = reason => ({verified:false, submitted:false, reason,
+                    filled_count:filled.length, filled, unmatched});
+                const selectOption = (el, value) => {
+                    const opts = Array.from(el.options).filter(o => !o.matches(':disabled'));
+                    const values = opts.filter(o => o.value === value);
+                    return unique(values.length ? values : opts.filter(o => norm(o.label) === norm(value)));
+                };
+                const toggleTokens = ['true','false','yes','no','1','0','on','off'];
+                const planned = [];
+                const keyOf = f => f.index ?? (f.label || f.name || f.selector || f.placeholder || 'unknown');
+                // Resolve every target before the first event. A previous field may
+                // trigger autofill or a re-render that replaces a later control.
                 for (const f of fields) {
                     const el = findFieldElement(f);
-                    const key = f.index ?? (f.label || f.name || f.selector || f.placeholder || 'unknown');
-                    if (usable(el) && !checks.some(c => c.el === el)
-                        && (el.matches('input,textarea,select,[role=combobox]') || el.isContentEditable)
-                        && Object.hasOwn(f, 'value') && f.value != null
-                        && !el.matches('input:is([type=file],[type=submit],[type=button],[type=reset],[type=image])')
-                        && (!el.readOnly || el.matches('[role=combobox],[aria-haspopup=listbox]'))) {
-                        el.scrollIntoView({ behavior: 'instant', block: 'center' });
-                        el.focus();
-                        if (!usable(el) || findFieldElement(f) !== el) { unmatched.push(key); continue; }
-                        const valStr = String(f.value !== undefined ? f.value : '');
-                        const role = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase();
-                        const isCE = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
-                        const isCombobox = role === 'combobox' || (el.getAttribute && el.getAttribute('aria-haspopup') === 'listbox');
-                        let read = () => (isCE ? el.innerText : (el.value ?? el.innerText)) === valStr;
-                        if (el.tagName === 'SELECT') {
-                            const opts = Array.from(el.options).filter(o => !o.matches(':disabled'));
-                            const values = opts.filter(o => o.value === valStr);
-                            const opt = unique(values.length ? values : opts.filter(o => norm(o.label) === norm(valStr)));
-                            if (!opt) { unmatched.push(key); continue; }
-                            el.selectedIndex = opt.index;
-                            read = () => el.selectedOptions.length === 1 && el.selectedOptions[0] === opt
-                                && !opt.matches(':disabled') && (opt.value === valStr || norm(opt.label) === norm(valStr));
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                        } else if (el.type === 'checkbox' || el.type === 'radio') {
-                            const token = norm(f.value);
-                            if (!['true','false','yes','no','1','0','on','off'].includes(token)) {
-                                unmatched.push(key); continue;
-                            }
-                            const want = ['true','yes','1','on'].includes(token);
-                            if (el.checked !== want && (want || el.type !== 'radio')) el.click();
-                            read = () => el.checked === want && !el.indeterminate;
-                        } else if (isCE) {
-                            try {
-                                const r = document.createRange();
-                                r.selectNodeContents(el);
-                                const s = window.getSelection();
-                                s.removeAllRanges();
-                                s.addRange(r);
-                                document.execCommand('insertText', false, valStr);
-                            } catch (e) {}
-                            if (!(el.innerText || '').trim() && valStr) {
-                                el.innerText = valStr;
-                                el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: valStr }));
-                            }
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                        } else if (isCombobox) {
-                            el.click();
-                            if (!el.readOnly && el instanceof HTMLInputElement) {
-                                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, valStr);
-                                el.dispatchEvent(new Event('input', { bubbles: true }));
-                            }
-                            const list = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
-                            const root = list ? el.getRootNode().getElementById(list) : el.getRootNode();
-                            const option = () => root && unique(deepQueryAll(root, n =>
-                                n.matches('[role=option], [role=listbox] li') && usable(n)
-                                && norm(n.innerText) === norm(valStr)));
-                            let hit = option();
-                            for (let i = 0; !hit && i < 6; i++) {
-                                await new Promise(r => setTimeout(r, 75));
-                                hit = option();
-                            }
-                            if (!hit || !usable(el) || findFieldElement(f) !== el) { unmatched.push(key); continue; }
-                            hit.click();
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                        } else {
-                            // React & Vue controlled input value tracker reset
-                            const isInput = el instanceof HTMLInputElement;
-                            const isTextarea = el instanceof HTMLTextAreaElement;
-                            const proto = isInput ? window.HTMLInputElement.prototype : (isTextarea ? window.HTMLTextAreaElement.prototype : null);
-                            const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
-                            if (setter) {
-                                setter.call(el, valStr);
-                            } else {
-                                el.value = valStr;
-                            }
-
-                            // Focus already happened above. Let blur handlers commit the edit.
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                            el.blur();
-                        }
-                        const record = {target: key, tag: el.tagName, type: el.type || role || null,
-                                        valueLength: valStr.length, verified: false};
-                        filled.push(record);
-                        checks.push({el, f, read, record});
-                    } else {
-                        unmatched.push(key);
+                    if (!usable(el) || planned.some(c => c.el === el)
+                        || !(el.matches('input,textarea,select,[role=combobox]') || el.isContentEditable)
+                        || !Object.hasOwn(f, 'value') || f.value == null
+                        || el.matches('input:is([type=file],[type=submit],[type=button],[type=reset],[type=image])')
+                        || (el.readOnly && !el.matches('[role=combobox],[aria-haspopup=listbox]'))
+                        || (el.tagName === 'SELECT' && !selectOption(el, String(f.value)))
+                        || (['checkbox','radio'].includes(el.type) && !toggleTokens.includes(norm(f.value)))
+                        || (f.index != null && !document[fieldKey]?.get(el)?.(el, f.index))) {
+                        unmatched.push(keyOf(f));
+                        continue;
                     }
+                    planned.push({f, el, form:el.form || el.closest('form'), original:fieldState(el, f.index)});
+                }
+                if (unmatched.length || !buttonMatches() || (originalButton &&
+                    planned.some(c => c.form !== (originalButton.form || originalButton.closest('form')))))
+                    return stopped('Could not confirm all fields and the submit target. No changes made.');
+                const intact = () => checks.every(c => usable(c.el) && c.read());
+                const changed = () => stopped('The form changed during entry. I stopped before submitting. Review the partial draft.');
+                for (const {el, f, original, form} of planned) {
+                    const key = keyOf(f);
+                    const current = () => usable(el) && findFieldElement(f) === el &&
+                        (el.form || el.closest('form')) === form && fieldState(el, f.index) === original;
+                    if (!current() || !intact() || !buttonMatches()) return changed();
+                    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+                    el.focus();
+                    if (!current() || el.getRootNode().activeElement !== el || !intact() || !buttonMatches()) return changed();
+                    const valStr = String(f.value !== undefined ? f.value : '');
+                    const role = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase();
+                    const isCE = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
+                    const isCombobox = role === 'combobox' || (el.getAttribute && el.getAttribute('aria-haspopup') === 'listbox');
+                    let read = () => (isCE ? el.innerText : (el.value ?? el.innerText)) === valStr;
+                    if (el.tagName === 'SELECT') {
+                        const opt = selectOption(el, valStr);
+                        if (!opt) return changed();
+                        el.selectedIndex = opt.index;
+                        read = () => el.selectedOptions.length === 1 && el.selectedOptions[0] === opt
+                            && !opt.matches(':disabled') && (opt.value === valStr || norm(opt.label) === norm(valStr));
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    } else if (el.type === 'checkbox' || el.type === 'radio') {
+                        const token = norm(f.value);
+                        const want = ['true','yes','1','on'].includes(token);
+                        if (el.checked !== want && (want || el.type !== 'radio')) el.click();
+                        read = () => el.checked === want && !el.indeterminate;
+                    } else if (isCE) {
+                        try {
+                            const r = document.createRange();
+                            r.selectNodeContents(el);
+                            const s = window.getSelection();
+                            s.removeAllRanges();
+                            s.addRange(r);
+                            document.execCommand('insertText', false, valStr);
+                        } catch (e) {}
+                        if (!(el.innerText || '').trim() && valStr) {
+                            el.innerText = valStr;
+                            el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: valStr }));
+                        }
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    } else if (isCombobox) {
+                        el.click();
+                        if (!current() || !intact()) return changed();
+                        let pendingValue = el.value;
+                        if (!el.readOnly && el instanceof HTMLInputElement) {
+                            pendingValue = valStr;
+                            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, valStr);
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                        }
+                        const list = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+                        const root = list ? el.getRootNode().getElementById(list) : el.getRootNode();
+                        const option = () => root && unique(deepQueryAll(root, n =>
+                            n.matches('[role=option], [role=listbox] li') && usable(n)
+                            && norm(n.innerText) === norm(valStr)));
+                        let hit = option();
+                        for (let i = 0; !hit && i < 6; i++) {
+                            await new Promise(r => setTimeout(r, 75));
+                            hit = option();
+                        }
+                        if (!hit || !usable(el) || findFieldElement(f) !== el || el.value !== pendingValue
+                            || !intact() || !buttonMatches()) return changed();
+                        hit.click();
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    } else {
+                        // React & Vue controlled input value tracker reset
+                        const isInput = el instanceof HTMLInputElement;
+                        const isTextarea = el instanceof HTMLTextAreaElement;
+                        const proto = isInput ? window.HTMLInputElement.prototype : (isTextarea ? window.HTMLTextAreaElement.prototype : null);
+                        const setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+                        if (setter) {
+                            setter.call(el, valStr);
+                        } else {
+                            el.value = valStr;
+                        }
+
+                        // Focus already happened above. Let blur handlers commit the edit.
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.blur();
+                    }
+                    const record = {target: key, tag: el.tagName, type: el.type || role || null,
+                                    valueLength: valStr.length, verified: false};
+                    filled.push(record);
+                    checks.push({el, f, read, record});
                 }
 
                 let submitted = false;
@@ -3781,29 +3826,17 @@ class BrowserSandboxService:
                 await new Promise(r => setTimeout(r, submitTarget == null ? 500 : 200));
                 let verified = ready();
                 if (submitTarget != null && verified) {
-                    const findSubmit = () => {
-                        const q = String(submitTarget).trim();
-                        if (!q) return null;
-                        if (/^[0-9]+$/.test(q)) return resolve({index:q});
-                        try {
-                            const matches = deepQueryAll(document, n => n.matches(q));
-                            if (matches.length) return unique(matches);
-                        } catch {}
-                        return unique(deepQueryAll(document, n =>
-                            n.matches('button,input[type=submit],[role=button],a.btn,a.button')
-                            && norm(n.innerText || n.value || n.getAttribute('aria-label')) === norm(q)));
-                    };
-                    const button = findSubmit();
+                    const button = originalButton;
                     if (button && button.matches('button,input[type=submit],input[type=button],[role=button],a.btn,a.button')) {
                         for (let i = 0; i < 6 && !usable(button); i++) await new Promise(r => setTimeout(r, 100));
                         submitDisabled = !usable(button);
-                        if (!submitDisabled && findSubmit() === button) {
+                        if (!submitDisabled && buttonMatches()) {
                             button.scrollIntoView({behavior:'instant', block:'center'});
                             button.focus();
                             await new Promise(r => setTimeout(r, 100));
                             verified = ready();
                             const form = button.form || button.closest('form');
-                            if (verified && usable(button) && findSubmit() === button
+                            if (verified && usable(button) && buttonMatches()
                                 && checks.every(c => (c.el.form || c.el.closest('form')) === form)
                                 && !(form && form.matches(':invalid'))) {
                                 if (params.receipt && __xodReceipt(params.receipt))
