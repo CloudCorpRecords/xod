@@ -556,6 +556,8 @@ async def live():
                              "<header>Signed in as riley@example.test</header><nav>Logged in as sam@example.test</nav>",
                              "<p>Shared with riley@example.test</p>"):
                     await label(html)
+                    marker = await bc.visible_account(sb, sb.active_port(), {"id":found["tab_id"], "url":found["url"]})
+                    assert marker == (None if "<nav>" in html else ""), (html,marker)
                     rejected = await sb.find_tab(url, False, account=email)
                     assert not rejected["success"] and not rejected["opened"], rejected
                 await label('<header><button aria-label="Account: riley@example.test">Profile</button></header>')

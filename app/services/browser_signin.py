@@ -145,11 +145,15 @@ def remember_account(saved):
     prior = saved["previous"]
     owner, turn, goal = prior["chat_owner"], activity.chat_turn.get(), prior["goal"]
     port, tab, _, address = saved["target"]
+    requested = browser_choice.requested_account(goal)
     if (not turn or not saved["instance"] or not saved["form"] or saved["write_attempted"]
-            or activity.origin.get() != "chat:"+owner or browser_choice.requested_account(goal) != address):
+            or activity.origin.get() != "chat:"+owner or not address or (requested and requested != address)):
         return
     token = secrets.token_hex(16)
-    proof = _proof(token, tab, port, [owner, turn, saved["instance"], saved["url"]], goal)
+    binding = [owner, turn, saved["instance"], saved["url"]]
+    if not requested:
+        binding.append(address)
+    proof = _proof(token, tab, port, binding, goal)
     form = hashlib.sha256((token+saved["form"]).encode()).hexdigest()
     now = time.time()
     with closing(storage.get_db_connection()) as db, db:
@@ -215,7 +219,7 @@ async def recover_account(browser, token, goal):
         return
     port, tab, owner = item["port"], item["tab"], item["session_id"]
     address = browser_choice.requested_account(goal)
-    if not address or port not in await asyncio.to_thread(browser_choice.ports, browser.sandbox_port):
+    if port not in await asyncio.to_thread(browser_choice.ports, browser.sandbox_port):
         return
     info = await browser.identify_chrome(port)
     instance = info.get("browser_instance")
@@ -223,7 +227,15 @@ async def recover_account(browser, token, goal):
         return
     pages = json.loads(await browser._devtools(f"http://127.0.0.1:{port}/json", 2))
     url = next((p.get("url") for p in pages if p.get("type")=="page" and p.get("id")==tab), None)
-    if not url or item["proof"] != _proof(token, tab, port, [owner, item["turn"], instance, url], goal):
+    if not url:
+        return
+    binding = [owner, item["turn"], instance, url]
+    if not address:
+        address = await browser_choice.visible_account(browser, port, {"id":tab, "url":url})
+        if not address:
+            return
+        binding.append(address)
+    if item["proof"] != _proof(token, tab, port, binding, goal):
         return
     parsed = urlsplit(url)
     if (not await browser_choice.account_matches(browser, port, {"id":tab,"url":url}, address)

@@ -156,7 +156,7 @@ async def run():
                                 target=expected.proc.pid
                                 expected_ids=([profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
                                               [target,None,target] if case=="site_retry" else
-                                              [target,None] if case in {"site_moved","site_still_wrong"} else [target,target])
+                                              [target,None] if case in {"site_moved","site_still_wrong","site_implicit_wrong"} else [target,target])
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]

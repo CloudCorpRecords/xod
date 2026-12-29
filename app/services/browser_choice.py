@@ -83,9 +83,17 @@ async def form_stamp(sb, port, tab, url):
 
 async def account_matches(sb, port, tab, expected, *, referrer=None):
     """Match a visible marker. None indicates an unreliable read, never a mismatch."""
-    import websockets
-    if not tab.get("id") or not tab.get("url") or not expected:
+    if not expected or referrer=="":
         return False
+    address = await visible_account(sb, port, tab, referrer=referrer)
+    return None if not address else address == expected.casefold()
+
+
+async def visible_account(sb, port, tab, *, referrer=None):
+    """Return the marker, empty string when absent, or None for conflicting or unreadable evidence."""
+    import websockets
+    if not tab.get("id") or not tab.get("url"):
+        return None
     script = r"""
     ((address) => {
         if (location.href !== address || document.readyState === 'loading') return false;
@@ -106,29 +114,22 @@ async def account_matches(sb, port, tab, expected, *, referrer=None):
                         ids.add(match[0].toLowerCase());
             }
         }
-        return ids.size === 1 ? [...ids][0] : false;
+        return ids.size === 1 ? [...ids][0] : ids.size === 0 ? "" : false;
     })
     """ + "(" + json.dumps(tab["url"]) + ")"
     try:
         async with asyncio.timeout(3):
             async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
                                           open_timeout=2, close_timeout=.5) as ws:
-                params = {"expression": script, "returnByValue": True}
+                tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
+                world = await sb._send_cdp(ws, "Page.createIsolatedWorld", {
+                    "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-account-check"}, timeout=2)
                 if referrer is not None:
-                    # A noopener link can omit openerId. Check the browser's referrer
-                    # in a separate JS world, away from page-defined properties.
-                    if not referrer:
-                        return False
-                    tree = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
-                    world = await sb._send_cdp(ws, "Page.createIsolatedWorld", {
-                        "frameId": tree["frameTree"]["frame"]["id"], "worldName": "xod-account-check"}, timeout=2)
-                    params["contextId"] = world["executionContextId"]
-                    params["expression"] = "document.referrer === " + json.dumps(referrer) + " && " + script
-                result = await sb._send_cdp(ws, "Runtime.evaluate", params, timeout=2)
+                    script = "document.referrer === " + json.dumps(referrer) + " && " + script
+                result = await sb._send_cdp(ws, "Runtime.evaluate", {
+                    "contextId": world["executionContextId"], "expression": script, "returnByValue": True}, timeout=2)
                 value = result["result"]["value"]
-                if value is False:  # URL changed, document is loading, or referrer failed.
-                    return None
-                return value == expected.casefold()
+                return value if isinstance(value, str) else None
     except Exception:
         return None
 

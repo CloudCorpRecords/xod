@@ -6531,6 +6531,20 @@ class BrowserSandboxService:
                 return await finish("needs_input", ACCOUNT_STOP)
             if return_form and not await unchanged_form():
                 return await finish("needs_input", browser_choice.FORM_STOP)
+            # Capture a visible account before the planner sees the form.
+            # Ordinary navigation can legitimately change sites or profiles.
+            observed_target = None
+            account_unclear = False
+            if (account_target is None and self.browser_mode == "user_chrome" and mission_claimed
+                    and not mail_request and not draft_turn and not allow_submit and export_fields is None
+                    and self.active_tab_id == self.claimed_tab_id and elements):
+                observed_port = self.active_port()
+                observed_page = {"id": self.active_tab_id, "url": self.current_url}
+                marker = await browser_choice.visible_account(self, observed_port, observed_page)
+                account_unclear = marker is None
+                if marker:
+                    parsed = urllib.parse.urlsplit(observed_page["url"])
+                    observed_target = (observed_port, observed_page["id"], (parsed.scheme, parsed.netloc), marker)
             expected = _sp.expected_account_for(self.current_url, profile, goal)
             if returning:
                 saved = self._signin_return
@@ -7411,6 +7425,16 @@ class BrowserSandboxService:
             if batch and (plan != batch.pending[0] or not await batch.valid(self, goal, guard=draft_guard)
                           or self.pending_submit or self._mission_steers or mission_record["steers"]):
                 return await finish("needs_input", batch_stop)
+            editing = (watch_write or action in ("select", "choose", "check", "uncheck", "upload")
+                       or (action == "type" and not _looks_like_search_box(element))
+                       or (action == "click" and element and
+                           (element.get("type") in ("checkbox", "radio")
+                            or element.get("role") in ("checkbox", "switch", "radio"))))
+            if editing and account_unclear:
+                return await finish("needs_input", "I couldn't determine which account is active on this form. "
+                                    "Check the account and try again.")
+            if editing and observed_target:
+                account_target = observed_target
             if account_target and not await same_account():
                 return await finish("needs_input", ACCOUNT_STOP)
             # The user may have edited while the planner was deciding.
