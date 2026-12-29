@@ -1883,27 +1883,65 @@ class BrowserSandboxService:
 
         raise RuntimeError("No active browser page tab found.")
 
+    def _dialog_scope(self):
+        from app.services import activity
+        return (self.active_port(), self.active_tab_id, self.current_url,
+                self.claimed_tab_id, self.claim_owner, activity.origin.get())
+
     def set_next_dialog(self, accept: bool = True, prompt_text: Optional[str] = None) -> Dict[str, Any]:
-        """Arms the policy for the next JavaScript alert/confirm/prompt dialog."""
-        self._next_dialog_policy = {"accept": bool(accept), "prompt_text": prompt_text}
-        return {"success": True, "policy": dict(self._next_dialog_policy)}
+        """Only the next dialog in this task on this page may receive the answer."""
+        self._next_dialog_policy = None
+        if (self.inspection_profile or not self.active_tab_id or not self.current_url
+                or (self.claimed_tab_id and self.claimed_tab_id != self.active_tab_id)):
+            return {"success": False, "armed": False, "error": "Select the intended browser tab first."}
+        self._next_dialog_policy = {"accept": bool(accept), "prompt_text": prompt_text,
+                                    "scope": self._dialog_scope(), "expires": time.monotonic() + 60}
+        return {"success": True, "armed": True, "policy": {"accept": bool(accept)}}
+
+    def _consume_dialog(self, ws, event):
+        pending, self._next_dialog_policy = self._next_dialog_policy, None
+        default = {"accept": event.get("type") == "alert" and not self.inspection_profile}
+        if not pending or self.inspection_profile:
+            return default
+        path = getattr(getattr(ws, "request", None), "path", None) or getattr(ws, "path", "")
+        if (pending["scope"] != self._dialog_scope() or time.monotonic() >= pending["expires"]
+                or path != f"/devtools/page/{self.active_tab_id}" or event.get("url") != self.current_url
+                or (pending["prompt_text"] is not None and event.get("type") != "prompt")):
+            return default
+        return pending
 
     async def handle_dialog(self, accept: bool = True, prompt_text: Optional[str] = None) -> Dict[str, Any]:
-        """Handles any currently open JS dialog (or arms the next one if none is open)."""
-        self.set_next_dialog(accept=accept, prompt_text=prompt_text)
-        try:
-            async with self._lock:
+        """Only arm on Chrome's explicit no-dialog response, never on transport failure."""
+        scope = self._dialog_scope()
+        async with self._lock:
+            self._next_dialog_policy = None
+            try:
+                if self.inspection_profile or not self.active_tab_id:
+                    return {"success": False, "armed": False, "error": "Select a browser tab first."}
                 await self.ensure_browser_running()
                 ws_url = await self._get_active_tab_ws_url()
                 async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
+                    pages = json.loads(await self._devtools(f"http://127.0.0.1:{scope[0]}/json", 2.0))
+                    if scope != self._dialog_scope() or not any(
+                        page.get("type") == "page" and page.get("id") == scope[1]
+                        and page.get("webSocketDebuggerUrl") == ws_url and page.get("url") == scope[2]
+                        for page in pages
+                    ):
+                        return {"success": False, "armed": False, "error": "The selected page changed. Inspect it again."}
                     params: Dict[str, Any] = {"accept": bool(accept)}
                     if prompt_text is not None:
                         params["promptText"] = str(prompt_text)
-                    await self._send_cdp(ws, "Page.handleJavaScriptDialog", params, timeout=3.0)
-                    self._next_dialog_policy = None
-                    return {"success": True, "handled": True, "accept": bool(accept), "last_dialog": self.last_dialog}
-        except Exception as e:
-            return {"success": True, "handled": False, "armed": True, "detail": str(e), "last_dialog": self.last_dialog}
+                    try:
+                        await self._send_cdp(ws, "Page.handleJavaScriptDialog", params, timeout=3.0)
+                    except RuntimeError as exc:
+                        if "no dialog is showing" not in str(exc).lower() or scope != self._dialog_scope():
+                            raise
+                        return {**self.set_next_dialog(accept, prompt_text), "handled": False}
+                    return {"success": True, "handled": True, "accept": bool(accept)}
+            except Exception as exc:
+                self._next_dialog_policy = None
+                return {"success": False, "handled": False, "armed": False,
+                        "error": f"Could not verify the browser dialog ({type(exc).__name__})."}
 
     async def _send_cdp(self, ws, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
         # Runtime.evaluate works directly. Subscribing on every short-lived
@@ -1912,6 +1950,8 @@ class BrowserSandboxService:
             return {}
         msg_id = self._next_id()
         payload = {"id": msg_id, "method": method, "params": params or {}}
+        if method in ("Page.navigate", "Page.reload", "Page.navigateToHistoryEntry"):
+            self._next_dialog_policy = None
         await ws.send(json.dumps(payload))
 
         start_t = time.time()
@@ -1923,20 +1963,18 @@ class BrowserSandboxService:
                 ws.observe(data)
             if data.get("method") == "Page.javascriptDialogOpening":
                 dp = data.get("params") or {}
-                policy = ({"accept": False} if self.inspection_profile else
-                          self._next_dialog_policy or {"accept": dp.get("type") == "alert"})
-                self._next_dialog_policy = None
+                policy = self._consume_dialog(ws, dp)
                 self.last_dialog = {
                     "type": dp.get("type"),
                     "message": dp.get("message"),
                     "default_prompt": dp.get("defaultPrompt"),
                     "url": dp.get("url"),
                     "accepted": bool(policy.get("accept", True)),
-                    "prompt_text": policy.get("prompt_text"),
+                    "prompt_answered": bool(policy.get("accept") and policy.get("prompt_text") is not None),
                     "time": time.time(),
                 }
                 dlg_params: Dict[str, Any] = {"accept": bool(policy.get("accept", True))}
-                if dp.get("type") == "prompt" and policy.get("prompt_text") is not None:
+                if dlg_params["accept"] and dp.get("type") == "prompt" and policy.get("prompt_text") is not None:
                     dlg_params["promptText"] = str(policy["prompt_text"])
                 try:
                     await ws.send(json.dumps({
@@ -4892,6 +4930,7 @@ class BrowserSandboxService:
             return {"success": False, "error": f"Tab {tab_id} not found among open page tabs",
                     "claimed_tab_id": self.claimed_tab_id}
         self.claimed_tab_id = tab_id
+        self._next_dialog_policy = None
         self.claim_owner = owner
         self.active_tab_id = tab_id
         self.current_url = match.get("url", self.current_url)
@@ -4901,6 +4940,7 @@ class BrowserSandboxService:
 
     def release_tab_claim(self) -> Dict[str, Any]:
         """Drops the tab claim; primitives go back to following the active tab."""
+        self._next_dialog_policy = None
         was = self.claimed_tab_id
         self.claimed_tab_id = None
         self.claim_owner = None
@@ -4964,6 +5004,7 @@ class BrowserSandboxService:
                     create_url = f"{endpoint}/new?{urllib.parse.quote(url or 'about:blank')}"
                     new_tab = json.loads(await self._devtools(create_url, 3.0, "PUT"))
                 if new_tab.get("id"):
+                    self._next_dialog_policy = None
                     self.active_tab_id = new_tab.get("id")
                     self.current_url = url or "about:blank"
                     self.current_title = new_tab.get("title", "New Tab")
@@ -4983,6 +5024,8 @@ class BrowserSandboxService:
                     res = "Bound without changing foreground"
                 else:
                     res = await self._devtools(activate_url, 2.0)
+                if self.active_tab_id != target_id:
+                    self._next_dialog_policy = None
                 self.active_tab_id = target_id
                 try:
                     tabs = json.loads(await self._devtools(endpoint, 2.0))
@@ -5005,6 +5048,7 @@ class BrowserSandboxService:
                 close_url = f"{endpoint}/close/{target_id}"
                 res = await self._devtools(close_url, 2.0)
                 if self.active_tab_id == target_id:
+                    self._next_dialog_policy = None
                     self.active_tab_id = None
                 claim_cleared = False
                 if self.claimed_tab_id == target_id:

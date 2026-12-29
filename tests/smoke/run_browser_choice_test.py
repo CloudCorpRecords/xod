@@ -253,6 +253,80 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--dialogs-only" in sys.argv:
+                async def page():
+                    await sb.evaluate_js("""(() => {
+                        document.body.innerHTML='<button id="ask">Prompt</button><button id="ok">Confirm</button>';
+                        window.responses=[];
+                        document.querySelector('#ask').onclick=()=>responses.push(prompt('Project name?'));
+                        document.querySelector('#ok').onclick=()=>responses.push(confirm('Apply changes?'));
+                    })()""")
+
+                async def answer(selector):
+                    result = await sb.click(selector)
+                    assert result.get("success"), result.get("error")
+                    return (await sb.evaluate_js("responses.splice(0)"))["result"]
+
+                first = await sb.find_or_open_site_tab(url + "/first", False)
+                await page()
+                assert sb.set_next_dialog(True, "first only")["success"]
+                other = await sb.find_or_open_site_tab(url + "/second", False)
+                assert first["tab_id"] != other["tab_id"]
+                await page()
+                assert await answer("#ask") == [None], "prompt response reached a different tab"
+                await sb.manage_tabs("switch", target_id=first["tab_id"])
+                assert await answer("#ask") == [None], "old policy survived a tab switch"
+                assert sb.set_next_dialog(True, "first only")["success"]
+                assert await answer("#ask") == ["first only"]
+                assert "first only" not in str(sb.last_dialog)
+                assert await answer("#ask") == [None]
+                print("PASS prompt text stays in its selected tab and applies once")
+                assert sb.set_next_dialog(True)["success"]
+                for tab in (other, first):
+                    assert (await sb.manage_tabs("switch", target_id=tab["tab_id"]))["success"]
+                assert await answer("#ok") == [False]
+                assert sb.set_next_dialog(True)["success"]
+                await sb.evaluate_js("history.pushState({}, '', '/next')")
+                assert await answer("#ok") == [False], "same-tab route change reused a confirmation"
+                assert sb.set_next_dialog(True)["success"]
+                sb._next_dialog_policy["expires"] = 0
+                assert await answer("#ok") == [False]
+                from app.services import activity
+                token = activity.origin.set("chat:original")
+                try:
+                    assert sb.set_next_dialog(True)["success"]
+                finally:
+                    activity.origin.reset(token)
+                assert await answer("#ok") == [False]
+                print("PASS tab round trip, in-page navigation, expiration and chat changes clear stale responses")
+                assert sb.set_next_dialog(True, "not a confirmation")["success"]
+                assert await answer("#ok") == [False]
+                assert await answer("#ask") == [None]
+                await sb.evaluate_js("history.pushState({}, '', '/outside')")
+                stale = await sb.handle_dialog(accept=True)
+                assert not stale["success"] and not stale.get("armed"), stale
+                assert await answer("#ok") == [False]
+                assert sb.set_next_dialog(True)["success"]
+                await sb.navigate(url + "/replacement")
+                await page()
+                assert await answer("#ok") == [False], "navigation carried confirmation to a new page"
+                assert (await sb.claim_tab(owner="one"))["success"]
+                assert sb.set_next_dialog(True)["success"]
+                sb.release_tab_claim()
+                assert (await sb.claim_tab(owner="two"))["success"]
+                assert await answer("#ok") == [False]
+                sb.release_tab_claim()
+                print("PASS wrong dialog type, changed page and changed task do not inherit confirmation")
+                result = await sb.handle_dialog(accept=True)
+                assert result.get("armed"), str(result)[:160]
+                assert await answer("#ok") == [True]
+                assert await answer("#ok") == [False]
+                with patch.object(sb, "_get_active_tab_ws_url", side_effect=TimeoutError("tab lost")):
+                    failed = await sb.handle_dialog(accept=True)
+                    assert not failed["success"] and not failed.get("armed")
+                assert await answer("#ok") == [False]
+                print("PASS explicit dialog request arms once, connection failure never arms")
+                return
             if "--overlays-only" in sys.argv:
                 await sb.find_or_open_site_tab(url + "/overlay", False)
                 async def inspect(expression):
