@@ -1,5 +1,6 @@
 """Opt-in model-driven navigation in a throwaway browser, using public documentation."""
 import asyncio
+import re
 import socket
 import sys
 import json
@@ -45,11 +46,29 @@ async def exercise(provider):
         ]
         destinations = {"https://pypi.org/project/requests/": "requests.readthedocs.io",
                         "https://pypi.org/project/httpx/": "www.python-httpx.org"}
+    if "--job-board" in sys.argv:
+        # Snapshot assertions for public postings. Check expiry if these fail.
+        board = "https://www.python.org/jobs/"
+        destinations = {board:"www.python.org"}
+        cases = [
+            (board, "Find the full-stack internship. How long is it, where would I work and what do they pay? Just check the listing.",
+             "/jobs/8228/", ("hyderabad","6 month","12000")),
+            (board, "That Berlin data pipelines job looks interesting. Which coding assistants do they mention and how much experience do they want? Just read the listing.",
+             "/jobs/8239/", ("claude code","codex","cursor")),
+        ]
     if "--case" in sys.argv:
         index = int(sys.argv[sys.argv.index("--case") + 1])
         assert 1 <= index <= len(cases)
         cases = [cases[index - 1]]
     deadline = 720 if "--extended-local" in sys.argv and provider == "underkeel" else 190
+    def matches(text):
+        text = text.casefold()
+        if "--job-board" in sys.argv:
+            text = re.sub(r"\b(six|6)[ -]months?\b", "6 month", text.replace("12,000","12000"))
+            if target=="/jobs/8239/" and not re.search(r"\b(?:3|three)\s*\+?\s*(?:years?|yrs?)\b",text):
+                return False
+        return all(k in text for k in expected)
+
     for start, goal, target, expected in cases:
         print("Testing", start, provider, "deadline", deadline, flush=True)
         destination = destinations.get(start, "docs.python.org")
@@ -96,15 +115,22 @@ async def exercise(provider):
                     from app import main
                     from app.services import storage
                     prompt = f"Go to {start} and help me with this. {goal}"
+                    comparison = {}
+                    if "--model" in sys.argv:
+                        comparison["fireworks_model"]=sys.argv[sys.argv.index("--model")+1]
                     with patch.object(bs, "browser_sandbox_service", browser):
                         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),
                                                     base_url="http://127.0.0.1") as client:
                             res = await asyncio.wait_for(client.post("/api/chat", json={
-                                "messages":[{"role":"user", "content":prompt}]}), deadline)
+                                "messages":[{"role":"user", "content":prompt}], **comparison}), deadline)
                     events = [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
+                    if comparison:
+                        usage=next(e["models"] for e in events if e["type"]=="model_usage")
+                        print("Served",usage,flush=True)
+                        assert set(usage)=={"accounts/fireworks/models/"+comparison["fireworks_model"]}
                     sid = next(e["session_id"] for e in events if e["type"]=="session_info")
                     reply = storage.get_session_messages(sid)[-1]
-                    assert reply["role"] == "assistant" and all(k in reply["content"].lower() for k in expected), reply["content"][:160]
+                    assert reply["role"] == "assistant" and matches(reply["content"]), reply["content"][:600]
                     rec = browser.latest_mission
                     from app.services import resources
                     probe = resources.acquire("browser", "test-next-chat", ttl=2)
@@ -122,7 +148,7 @@ async def exercise(provider):
                            and urlsplit(s.get("url") or "").hostname == destination]
                 print("Verified navigation steps", visited, flush=True)
                 ok = (rec["status"] == "completed" and visited and url.hostname == destination
-                      and url.path.removesuffix("index.html").endswith(target) and set(decisions).intersection({"click","navigate","open_tab","menu"}) and all(k in text for k in expected))
+                      and url.path.removesuffix("index.html").endswith(target) and set(decisions).intersection({"click","navigate","open_tab","menu"}) and matches(text))
                 passed += int(bool(ok))
             finally:
                 await asyncio.to_thread(browser.close)

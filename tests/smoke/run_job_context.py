@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
 LOCAL = "--underkeel" in sys.argv
 CLOUD = "--fireworks" in sys.argv
 if CLOUD and "--child" not in sys.argv:

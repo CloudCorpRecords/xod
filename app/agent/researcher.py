@@ -3126,7 +3126,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 yield {"type": "content", "content": f"{target.name} already exists. Choose a new filename. I left the browser and file untouched."}
                 yield {"type": "done"}
                 return
-        from app.services.browser_choice import goal_site, needs_session
+        from app.services.browser_choice import goal_site, needs_session, existing_tab_request
         prefer_chrome = get_setting("prefer_live_chrome", "1") != "0"
         target_hint = start_url or goal_site(goal)
         personal = needs_session(goal, target_hint)
@@ -3186,8 +3186,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     return
                 if use_session:
                     yield {"type": "status", "content": "Checking for a matching browser tab…"}
-                    if (target_hint or "").startswith("title:") or re.search(r"\b(?:already open|already loaded|existing tab|open tab|tab is open|"
-                                 r"tab is ready|already in (?:my |the )?browser)\b",goal,re.I):
+                    if (target_hint or "").startswith("title:") or existing_tab_request(goal):
                         selection = await sandbox.find_tab(target_hint)
                     else:
                         selection = await sandbox.find_or_open_site_tab(target_hint)

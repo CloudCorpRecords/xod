@@ -94,3 +94,10 @@ for wrong in ("http://jobs.example.com/", "https://jobs.example.com.other.org/",
     assert not requested(goal,wrong)
 assert not requested(goal.replace(".com",".com/other"), "https://jobs.example.com/role/123")
 assert not requested(goal+" https://example.net", "https://jobs.example.com/role/123")
+
+assert browser_choice.named_tab("in Chrome use the Training desk 42 tab")=="title:Training desk 42"
+assert not browser_choice.named_tab("use the last tab")
+assert not browser_choice.named_tab("use my first tab or the last tab")
+for turn in ("I've got it open", "it’s open in Chrome", "don't open another tab", "the tab is ready"):
+    assert browser_choice.existing_tab_request(turn)
+assert not browser_choice.existing_tab_request("open a new tab")

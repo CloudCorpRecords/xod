@@ -139,9 +139,24 @@ def mailbox_target(goal):
     return "mailbox"
 
 
+def existing_tab_request(goal):
+    """An existing-tab instruction must not silently fall back to creating one."""
+    return bool(re.search(
+        r"\b(?:already (?:open|loaded|in (?:my |the )?browser)|existing tab|open tab|"
+        r"tab(?: is|['’]s)? (?:open|ready)|(?:it|that|the page)(?:['’]s| is) (?:already )?open|"
+        r"(?:have|got) (?:it|that|the page|the tab) (?:already )?open|"
+        r"(?:don't|don’t|do not|never) (?:open|create|make) (?:another|a new) tab)\b",
+        goal,re.I))
+
+
 def named_tab(goal):
-    # Only explicit quoted tab names. Never guess from generic nouns in a prompt.
+    # Unquoted titles still need explicit tab wording and an exact live match.
     titles = re.findall(r"""["“']([^"”'\n]{2,100})["”']\s+tab\b""", goal, re.I)
+    if not titles and len(re.findall(r"\btabs?\b",goal,re.I))==1:
+        titles = re.findall(
+            r"\b(?:my|the|that) (?:already open |existing )?([\w-]+(?: (?!my |the |that )[\w-]+){0,5}) tab\b",goal,re.I)
+        if titles and re.search(r"\b(?:current|active|other|first|next|previous|any|new|blank|last|open|chrome|browser|or)\b", titles[0],re.I):
+            return ""
     if len(titles)==1 and titles[0].strip():
         return "title:" + titles[0].strip()
     return ""

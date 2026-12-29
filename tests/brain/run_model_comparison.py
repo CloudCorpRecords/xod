@@ -64,7 +64,7 @@ def run(case,model):
         sid=p.call("sessions",dict(title="XOD benchmark "+case+" "+model))["id"]
         prompt=f"In my Chrome browser use the already open practice tab at {p.origin}. "+goal
         if case=="vague":
-            prompt=f'In my Chrome browser on the "{title}" tab. '+goal
+            prompt=f'In my Chrome browser on the {title} tab. '+goal
         start=time.monotonic()
         output=""
         usage={}
