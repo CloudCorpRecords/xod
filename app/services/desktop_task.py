@@ -338,7 +338,7 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
             for attempt in range(LOOK_TRIES):
                 try:
                     desktop._check_takeover()
-                    seen = await desktop.look()
+                    seen, observation = await desktop.task_look()
                     break
                 except DesktopError as e:
                     if "taken over" in str(e) or str(e).startswith("Stopped:") or attempt == LOOK_TRIES - 1:
@@ -442,6 +442,7 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
                     target = {"pid": seen.get("pid"), "hwnd": seen.get("hwnd"), "name": seen["app"]}
                     if (act == "key" or act == "type" and a.get("element") in (None, "")) and seen.get("focus") is not None:
                         target["focus"] = seen["focus"]
+                        target.update(observation)
                     desktop._same_front(target)
                     token = desktop._input_window.set(target)
                     try:

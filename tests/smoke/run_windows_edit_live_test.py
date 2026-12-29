@@ -30,7 +30,9 @@ def fixture():
 
     window = make("STATIC")
     controls = [make("EDIT", 0x40000000 | flags, window) for flags in (0, 0, 0x20, 0x800, 4)]
-    print(json.dumps([window, *controls]), flush=True)
+    other = make("STATIC")
+    other_edit = make("EDIT", 0x40000000, other)
+    print(json.dumps([window, *controls, other, other_edit]), flush=True)
     msg = wt.MSG()
     while api.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         api.TranslateMessage(ctypes.byref(msg))
@@ -44,7 +46,7 @@ if "--fixture" in sys.argv:
 
 
 async def test(d, child, handles):
-    window, first, second, password, readonly, multiline = handles
+    window, first, second, password, readonly, multiline, other, other_edit = handles
     app = dict(name="Fixture", hwnd=window, bundle="fixture.exe", pid=child.pid)
     send = d._win_edit_message
     focus = [first]
@@ -138,6 +140,81 @@ async def test(d, child, handles):
                 d._input_window.reset(token)
             assert not any(call.args[1] == 0xC2 for call in calls.call_args_list)
         print("PASS stale focus from planning blocks the actual write")
+
+        async def switch_window():
+            app["hwnd"] = other
+            focus[0] = other_edit
+
+        with patch.object(d, "_wait_for_quiet", switch_window):
+            try:
+                await d.type_text("wrong window")
+            except d.DesktopError as exc:
+                assert "window changed" in str(exc)
+            else:
+                raise AssertionError("Switched to a different document")
+        assert read(other_edit) == "" and read(first) == "hand edited"
+        print("PASS two windows in one process, no edits after foreground switch")
+        app["hwnd"] = window
+        focus[0] = first
+
+        async def replace_document():
+            value = ctypes.create_unicode_buffer("replacement")
+            send(first, 0xC, 0, ctypes.addressof(value))
+
+        async def move_caret():
+            send(first, 0xB1, 0, 4)
+
+        for change in (replace_document, move_caret):
+            send(first, 0xB1, 0, 0)
+            with patch.object(d, "_wait_for_quiet", change), patch.object(d, "_win_edit_message", wraps=send) as calls:
+                try:
+                    await d.type_text("STALE")
+                except d.DesktopError as exc:
+                    assert "changed" in str(exc)
+                else:
+                    raise AssertionError(f"Edited after {change.__name__}: {read(first)}")
+                assert not any(c.args[1] == 0xC2 for c in calls.call_args_list)
+            assert read(first) == "replacement"
+            print("PASS no stale write after", change.__name__)
+
+
+        from types import SimpleNamespace
+        with patch.multiple(d, _screenshot=lambda: (SimpleNamespace(width=100, height=50), 1),
+                            permissions=lambda: {"accessibility": False}, windows=lambda: [],
+                            _uri=lambda *args: "", check_app=lambda target: None):
+            seen, observation = await d.task_look()
+            assert observation["edit_stamp"] and "edit_stamp" not in seen
+            assert "edit_stamp" not in d._state["app"] and d._edit_observer.get() is None
+            token = d._input_window.set(dict(app, focus=seen["focus"], **observation))
+            try:
+                send(first, 0xB1, 1, 1)
+                for action in (d.key("backspace"), d.type_text("STALE")):
+                    try:
+                        await action
+                    except d.DesktopError as exc:
+                        assert "selection changed" in str(exc)
+                    else:
+                        raise AssertionError("Used the old selection after planning")
+            finally:
+                d._input_window.reset(token)
+            assert read(first) == "replacement"
+            print("PASS private observation prevents stale key and type after planning")
+
+        async def select_before_enter(seconds):
+            if seconds == 0.8:
+                await move_caret()
+            else:
+                await real_sleep(seconds)
+
+        with patch.object(asyncio, "sleep", select_before_enter):
+            try:
+                await d.type_text("!", enter=True)
+            except d.DesktopError as exc:
+                assert "selection changed" in str(exc)
+            else:
+                raise AssertionError("Enter followed a changed selection")
+        assert read(first) == "r!eplacement"
+        print("PASS selection change alone prevents delayed Enter")
 
 
 def main():

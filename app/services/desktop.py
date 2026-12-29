@@ -632,8 +632,7 @@ def _win_edit_message(hwnd, message, wparam=0, lparam=0):
     return result.value
 
 
-def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], None]]:
-    """Replace the selection in a standard Windows EDIT control. Never replay a dispatched edit."""
+def _win_edit_style(app):
     hwnd = app.get("focus")
     if not hwnd:
         return None
@@ -649,29 +648,61 @@ def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], No
     style = api.GetWindowLongW(hwnd, -16)
     if style & 0x820 or not api.IsWindowEnabled(hwnd) or _win_edit_message(hwnd, 0xD2):
         raise DesktopError("Stopped: the field is protected, read-only or disabled.")
+    return style
+
+
+def _win_edit_read(hwnd):
+    length = _win_edit_message(hwnd, 0xE)  # WM_GETTEXTLENGTH, in UTF-16 units
+    if length > 65534:
+        raise DesktopError("Stopped: this edit is too large to verify safely.")
+    buf = ctypes.create_unicode_buffer(length + 1)
+    copied = _win_edit_message(hwnd, 0xD, len(buf), ctypes.addressof(buf))
+    if copied != length:
+        raise DesktopError("Stopped: the text field changed while reading it.")
+    return buf.value.encode("utf-16-le")
+
+
+def _edit_stamp(data, selection):
+    # Process-local comparison only. Keep the field contents out of task state.
+    return hash(data), len(data), selection
+
+
+def _win_edit_snapshot(app, observing=False):
+    if app.get("bundle") in TERMINAL_APPS or _win_edit_style(app) is None:
+        return None
+    if observing and (check_app(app) or _focused_is_password()):
+        raise DesktopError("Stopped: cannot inspect this field.")
+    _same_front(app)
+    hwnd = app["focus"]
+    return _edit_stamp(_win_edit_read(hwnd), _win_edit_message(hwnd, 0xB0))
+
+
+def _check_edit_snapshot(target, current):
+    if "edit_stamp" in target and target["edit_stamp"] != current:
+        raise DesktopError("Stopped: the field or selection changed before input.")
+
+
+def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], None]]:
+    """Replace the selection in a standard Windows EDIT control. Never replay a dispatched edit."""
+    hwnd = app.get("focus")
+    style = _win_edit_style(app)
+    if style is None:
+        _check_edit_snapshot(app, None)
+        return None
     if "\0" in text or (not style & 4 and ("\r" in text or "\n" in text)):
         raise DesktopError("Stopped: the field cannot accept that text.")
     replacement = re.sub(r"\r\n?|\n", "\r\n", text) if style & 4 else text
 
-    def read():
-        length = _win_edit_message(hwnd, 0xE)  # WM_GETTEXTLENGTH, in UTF-16 units
-        if length > 65534:
-            raise DesktopError("Stopped: this edit is too large to verify safely.")
-        buf = ctypes.create_unicode_buffer(length + 1)
-        copied = _win_edit_message(hwnd, 0xD, len(buf), ctypes.addressof(buf))
-        if copied != length:
-            raise DesktopError("Stopped: the text field changed while reading it.")
-        return buf.value.encode("utf-16-le")
-
-    before = read()
+    before = _win_edit_read(hwnd)
     selection = _win_edit_message(hwnd, 0xB0)  # EM_GETSEL
+    _check_edit_snapshot(app, _edit_stamp(before, selection))
     start, end = selection & 65535, (selection >> 16) & 65535
     if not 0 <= start <= end <= len(before) // 2:
         raise DesktopError("Stopped: Windows could not confirm the text selection.")
     expected = before[:start * 2] + replacement.encode("utf-16-le") + before[end * 2:]
     if len(expected) > 65534 * 2:
         raise DesktopError("Stopped: this edit is too large to verify safely.")
-    if before != read() or selection != _win_edit_message(hwnd, 0xB0):
+    if before != _win_edit_read(hwnd) or selection != _win_edit_message(hwnd, 0xB0):
         raise DesktopError("Stopped: the field or selection changed before typing.")
     _check_takeover()
     _same_front(app)
@@ -679,9 +710,14 @@ def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], No
     _win_edit_message(hwnd, 0xC2, 1, ctypes.addressof(value))  # EM_REPLACESEL, undoable
     def verify():
         _same_front(app)
-        if read() != expected:
+        if _win_edit_read(hwnd) != expected:
             raise DesktopError("Stopped: the field did not retain the expected text. Check it before retrying.")
 
+        if _win_edit_message(hwnd, 0xB0) != caret:
+            raise DesktopError("Stopped: the selection changed after typing.")
+
+    pos = start + len(replacement.encode("utf-16-le")) // 2
+    caret = pos | (pos << 16)
     verify()
     return verify
 
@@ -1317,12 +1353,32 @@ def element_lines(els: List[Dict[str, Any]], scale: float) -> str:
     return "\n".join(rows)
 
 
+_edit_observer = ContextVar("desktop_edit_observer", default=None)
+
+
+async def task_look():
+    # Keep the comparison private to this planning step, outside the API response.
+    observation = {}
+    token = _edit_observer.set(observation)
+    try:
+        return await look(), observation
+    finally:
+        _edit_observer.reset(token)
+
+
 async def look(marks: bool = True) -> Dict[str, Any]:
     """What's on the screen: a screenshot (numbered controls drawn on it), the front app, its controls, windows."""
     _ready(need_screen=True, need_input=False)
     app = front_app()
     if WIN:
         app["focus"] = _win_focus_handle(app)
+        observer = _edit_observer.get()
+        if observer is not None:
+            try:
+                observer["edit_stamp"] = await asyncio.to_thread(_win_edit_snapshot, app, True)
+            except DesktopError:
+                # Still allow navigation, but don't act on an unverifiable selection.
+                observer["edit_stamp"] = False
     img, scale = await asyncio.to_thread(_screenshot)
     els, texts = [], []
     if permissions()["accessibility"]:
@@ -1942,6 +1998,10 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
         no = _command_check(text)
         if no:
             return no
+    if WIN and app["bundle"] not in TERMINAL_APPS:
+        stamp = await asyncio.to_thread(_win_edit_snapshot, app)
+        _check_edit_snapshot(_input_window.get() or {}, stamp)
+        app["edit_stamp"] = stamp
     await _wait_for_quiet()
     if WIN:
         _same_front(app)
@@ -1966,6 +2026,8 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
 def _return_to_target(app, verify=None):
     if verify:
         verify()
+    elif WIN and "edit_stamp" in app:
+        _check_edit_snapshot(app, _win_edit_snapshot(app))
     _check_takeover()
     _same_front(app)
     _press(["return"])
@@ -2135,7 +2197,20 @@ async def key(keys: str, asked: str = "") -> Dict[str, Any]:
         return held
     if combo in (WIN_RISKY_KEYS if WIN else RISKY_KEYS) and not re.search(r"\b(quit|close|force|log ?out|empty|delete|lock|sign ?out|task ?manager)\b", asked or "", re.I):
         return {"success": False, "refused": True, "error": f"{combo} quits or deletes things; Xod presses it only when you ask for that."}
-    await asyncio.to_thread(lambda: (_same_front(app) if WIN else None, _press(parts), _mark_left()))
+
+    def send_key():
+        if WIN:
+            _same_front(app)
+            target = _input_window.get() or {}
+            if "edit_stamp" in target:
+                current = _win_edit_snapshot({**app, "focus": target["focus"]}, True)
+                _check_edit_snapshot(target, current)
+                _same_front(app)
+        _check_takeover()
+        _press(parts)
+        _mark_left()
+
+    await asyncio.to_thread(send_key)
     return _did(f"pressed {combo}", app)
 
 
