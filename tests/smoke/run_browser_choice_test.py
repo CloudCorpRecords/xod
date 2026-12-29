@@ -428,9 +428,91 @@ async def live():
         port = sock.getsockname()[1]
     sb = BrowserSandboxService(port=port, data_dir=root + "/xod_ai_browser_sandbox")
     try:
-        with patch.object(tools, "browser_sandbox_service", sb):
+        with (patch.object(tools, "browser_sandbox_service", sb),
+              patch("app.services.browser_sandbox.browser_sandbox_service", sb)):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--scan-race" in sys.argv:
+                page = await sb.find_or_open_site_tab(url + "/work", False)
+                assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                async def rescan(change):
+                    await js(change + ";true")
+                    return await sb.observe()
+
+                token = bc.background.set("Edit the original form")
+                try:
+                    for label, change, action in [
+                        ("reordered fields", "b.before(a);a.before(b)", "type"),
+                        ("same field edited", "a.value='manual'", "type"),
+                        ("field replaced", "a.replaceWith(a.cloneNode(true))", "type"),
+                        ("batch reorder", "a.before(b)", "batch"),
+                        ("button reorder", "save.before(removeBtn)", "click"),
+                        ("changed action", "save.innerText='Delete'", "click"),
+                        ("substitute button", "save.replaceWith(save.cloneNode(true))", "click"),
+                    ]:
+                        await js("""document.body.innerHTML='<input id=a><input id=b>'
+                            +'<button id=save>Save</button><button id=removeBtn>Delete</button>';
+                            window.actions=[];document.oninput=e=>actions.push(e.target.id);
+                            document.onclick=e=>actions.push(e.target.id);true""")
+                        original = await sb._page_read(sb.observe)
+                        idx = original["elements"][2 if action == "click" else 0]["index"]
+                        await asyncio.create_task(rescan(change))
+                        state = "[a.value,b.value,actions]"
+                        before = await js(state)
+                        if action == "batch":
+                            result = await sb.fill_form([dict(index=idx, value="stale")])
+                        else:
+                            result = await sb.interact_by_index(index=idx, action=action, text="stale")
+                        after = await js(state)
+                        assert after == before, (label, after)
+                        assert not result["success"] and result.get("retryable") is False, label
+                        print("PASS concurrent scan preserved", label)
+                    original = await sb._page_read(sb.observe)
+                    idx = original["elements"][0]["index"]
+                    await asyncio.create_task(rescan("b.value='unrelated'"))
+                    result = await sb.interact_by_index(index=idx, action="type", text="intended")
+                    assert result["success"] and await js("[a.value,b.value]") == ["intended","unrelated"]
+                    print("PASS unrelated rescan permits unchanged intended field")
+                    from app.services import activity
+                    async def tool(chat, name, **args):
+                        owner = activity.origin.set("chat:" + chat)
+                        try:
+                            return await tools._execute_tool(name, args)
+                        finally:
+                            activity.origin.reset(owner)
+
+                    await js("document.body.innerHTML='<input id=first><input id=second>';true")
+                    first = await asyncio.create_task(tool("alpha", "browser_observe"))
+                    idx = first["elements"][0]["index"]
+                    await js("first.before(second);true")
+                    await asyncio.create_task(tool("beta", "browser_observe"))
+                    stale = await asyncio.create_task(tool("alpha", "browser_interact", index=idx,
+                                                           action="type", text="wrong"))
+                    assert await js("[first.value,second.value]") == ["",""]
+                    assert not stale["success"] and stale.get("retryable") is False
+                    unseen = await asyncio.create_task(tool("gamma", "browser_interact", index=idx,
+                                                            action="type", text="unseen"))
+                    assert not unseen["success"] and await js("second.value") == ""
+                    print("PASS chat without a read cannot borrow another chat's field")
+                    fresh = await asyncio.create_task(tool("beta", "browser_interact", index=idx,
+                                                           action="type", text="right"))
+                    assert fresh["success"] and await js("[first.value,second.value]") == ["","right"]
+                    print("PASS separate tool tasks retain each chat's observation")
+                    await sb.observe()
+                    for _ in range(8):
+                        await asyncio.create_task(sb.observe())
+                    expired = await sb.interact_by_index(index=idx, action="type", text="expired")
+                    assert not expired["success"] and expired.get("retryable") is False
+                    assert await js("second.value") == "right"
+                    print("PASS expired observation cannot borrow the latest index")
+                finally:
+                    bc.background.reset(token)
+                    sb.release_tab_claim()
+                return
             if "--batch-race" in sys.argv:
                 opened = await sb.find_or_open_site_tab(url + "/work", False)
                 assert opened["success"], opened
@@ -1206,6 +1288,11 @@ async def live():
                 denied = await tools.execute_tool("browser_fill_form", {**args, **extra})
                 assert denied.get("invalid_arguments") and await js("batchClicks") == 5, str(denied)[:260]
             args["expect"] = {"selector":"#batch[data-chat=confirmed]"}
+            stale = await tools.execute_tool("browser_fill_form", args)
+            assert not stale.get("submit_verified") and await js("batchClicks") == 5
+            print("PASS fabricated submit index is not an observation")
+            observed = await sb.observe()
+            args["submit_index"] = next(e["index"] for e in observed["elements"] if e["text"] == "Save")
             result = await tools.execute_tool("browser_fill_form", args)
             assert result.get("submit_verified") and not result["retryable"], str(result)[:340]
             assert await js("batchClicks") == 6 and not sb.claimed_tab_id

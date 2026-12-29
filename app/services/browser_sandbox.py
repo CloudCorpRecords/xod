@@ -1,4 +1,6 @@
 import asyncio
+from contextvars import ContextVar
+import secrets
 import base64
 import glob
 import json
@@ -1029,6 +1031,26 @@ def browser_idle_minutes() -> int:
 # unabridged draft inside a closure, out of the public observation and model.
 _JS_OBSERVED_FIELDS = """
 const fieldKey = Symbol.for('xod.observedFields');
+const scanKey = Symbol.for('xod.controlScans');
+function startScan(token) {
+    const scans = document[scanKey] ??= new Map();
+    const controls = new WeakMap();
+    scans.set(token, controls);
+    // A stale task must re-read the page if its observation has expired.
+    if (scans.size > 8) scans.delete(scans.keys().next().value);
+    return controls;
+}
+function rememberControl(controls, el, index) {
+    const signature = () => JSON.stringify([fieldState(el, index), el.href, el.formAction,
+        el.getAttribute('title'), el.getAttribute('placeholder'),
+        Array.from(el.labels || [], label => label.innerText),
+        el.matches('button,a,[role=button],[role=link],[role=menuitem]') ? el.innerText : null]);
+    const original = signature();
+    controls.set(el, id => String(index) === String(id) && original === signature());
+}
+function sameControl(token, el, index) {
+    return token == null || document[scanKey]?.get(token)?.get(el)?.(index) === true;
+}
 function rememberField(el, index) {
     if (!el.matches('input,textarea,select,[contenteditable],[role=checkbox],[role=switch],[role=radio]')) return;
     const original = fieldState(el, index);
@@ -1397,6 +1419,9 @@ class BrowserSandboxService:
         self._account_pauses = {}
         self.pending_draft_export = None
         self.indexed_elements: List[Dict[str, Any]] = []
+        # Readers may share a Chrome tab but never the planner's last observation.
+        self._scan = ContextVar("browser_control_scan", default=None)
+        self._chat_scans = {}
         self.active_workspace_path: Optional[str] = None
         self.active_tab_id: Optional[str] = None
         # Tab claim (AGE-99): while a claim is held, the primitives drive the claimed tab only.
@@ -1960,14 +1985,17 @@ class BrowserSandboxService:
         tab = self.claimed_tab_id
         url = self.current_url
         try:
-            return await asyncio.wait_for(read(**kwargs), timeout=8)
+            # Keep task-local observation bindings in the caller's context.
+            async with asyncio.timeout(8):
+                return await read(**kwargs)
         except (TimeoutError, ConnectionError, websockets.ConnectionClosed):
             if self.claimed_tab_id != tab or self.active_tab_id != tab:
                 raise
             listed = await self.manage_tabs("list")
             if not any(t.get("id")==tab and t.get("url")==url for t in listed.get("tabs",[])):
                 raise RuntimeError("The background page changed during the read. Please check the tab.")
-            return await asyncio.wait_for(read(**kwargs), timeout=12)
+            async with asyncio.timeout(12):
+                return await read(**kwargs)
 
     async def _get_active_tab_ws_url(self) -> str:
         port = self.active_port()
@@ -2854,6 +2882,7 @@ class BrowserSandboxService:
                     return self._navigation_failed("lost document", retried)
 
                 # Fast perceptual grounding scan: headings, forms, top interactive elements
+                scan_token = secrets.token_hex(12)
                 perception_script = """
                 (() => {
                     const headings = Array.from(document.querySelectorAll('h1, h2, h3'))
@@ -2876,6 +2905,7 @@ class BrowserSandboxService:
                     const raw = Array.from(document.querySelectorAll(selectors.join(',')));
                     const elements = [];
                     """ + _JS_OBSERVED_FIELDS + """
+                    const scanControls = startScan(""" + json.dumps(scan_token) + """);
                     document[fieldKey] = new WeakMap();
                     let idx = 1;
                     for (const el of raw) {
@@ -2885,6 +2915,7 @@ class BrowserSandboxService:
                             if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
                                 el.setAttribute('data-xod-idx', String(idx));
                                 rememberField(el, idx);
+                                rememberControl(scanControls, el, idx);
                                 const txt = (el.innerText || el.textContent || el.value || el.placeholder || el.getAttribute('aria-label') || '').trim().replace(/\\s+/g, ' ');
                                 elements.push({
                                     index: idx,
@@ -2915,6 +2946,7 @@ class BrowserSandboxService:
                 percept_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": perception_script, "returnByValue": True})
                 percept_data = percept_res.get("result", {}).get("value") or {}
                 self.indexed_elements = percept_data.get("interactive_elements", [])
+                self._bind_scan(scan_token, self.indexed_elements)
 
                 if inspect_only:
                     self.latest_screenshot_uri = None
@@ -2971,13 +3003,16 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Runtime.enable")
 
                 if overlay_som:
+                    scan_token = secrets.token_hex(12)
                     som_script = """
                     (() => {
                         document.getElementById('__xod_som_overlay__')?.remove();
 
                         let tagged = Array.from(document.querySelectorAll('[data-xod-idx]'));
-                        if (tagged.length === 0) {
+                        const generated = tagged.length === 0;
+                        if (generated) {
                             """ + _JS_OBSERVED_FIELDS + """
+                            const scanControls = startScan(""" + json.dumps(scan_token) + """);
                             document[fieldKey] = new WeakMap();
                             const selectors = [
                                 'a[href]', 'button', 'input', 'textarea', 'select', 'summary',
@@ -2991,7 +3026,8 @@ class BrowserSandboxService:
                                     const style = window.getComputedStyle(el);
                                     if (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0') {
                                         el.setAttribute('data-xod-idx', String(nextIdx));
-                                        rememberField(el, nextIdx++);
+                                        rememberField(el, nextIdx);
+                                        rememberControl(scanControls, el, nextIdx++);
                                         tagged.push(el);
                                     }
                                 }
@@ -3029,9 +3065,12 @@ class BrowserSandboxService:
                             container.appendChild(badge);
                         });
                         document.body.appendChild(container);
+                        return generated;
                     })()
                     """
-                    await self._send_cdp(ws, "Runtime.evaluate", {"expression": som_script})
+                    overlay = await self._send_cdp(ws, "Runtime.evaluate", {"expression": som_script})
+                    if overlay.get("result", {}).get("value") is True:
+                        self._bind_scan(scan_token)
 
                 ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": format, "quality": quality})
 
@@ -3135,6 +3174,7 @@ class BrowserSandboxService:
                 target = pending[4]
                 if target.get("tab") == self.active_tab_id and target.get("url") == self.current_url:
                     reserved = target.get("index")
+            scan_token = secrets.token_hex(12)
             scan_result = "results"
             if draft_guard is not None:
                 from app.services.browser_draft import DOM_STATE
@@ -3145,6 +3185,7 @@ class BrowserSandboxService:
                 const filter = {json.dumps(filt)}.toLowerCase();
                 const maxCount = {int(max_cnt)};
                 {_JS_OBSERVED_FIELDS}
+                const controls = startScan({json.dumps(scan_token)});
                 document[fieldKey] = new WeakMap();
 
                 let selectors = [
@@ -3244,6 +3285,7 @@ class BrowserSandboxService:
                     const scanId = pinned ? reserved : idx++;
                     if (!pinned) el.setAttribute('data-xod-idx', String(scanId));
                     rememberField(el, scanId);
+                    rememberControl(controls, el, scanId);
 
                     results.push({{
                         index: scanId,
@@ -3280,6 +3322,7 @@ class BrowserSandboxService:
                     elements, state = elements
                     draft_guard.update(state=state, tab=self.active_tab_id)
                 self.indexed_elements = elements
+                self._bind_scan(scan_token, elements)
 
                 # Build token-dense text map for LLM consumption
                 text_map_lines = [
@@ -3434,11 +3477,13 @@ class BrowserSandboxService:
                 }}
 
                 {_JS_OBSERVED_FIELDS}
+                const scanToken = {json.dumps(self._scan_token())};
                 const guarded = targetIdx && (['type','select','check','uncheck'].includes(act) ||
                     (act === 'click' && el.matches('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch],[role=radio]')));
                 const matches = guarded && document[fieldKey]?.get(el);
-                const observedFieldChanged = () => guarded && (!el.isConnected ||
-                    el.getAttribute('data-xod-idx') !== targetIdx || !matches?.(el, targetIdx));
+                const observedFieldChanged = () => targetIdx && (!el.isConnected ||
+                    el.getAttribute('data-xod-idx') !== targetIdx || !sameControl(scanToken, el, targetIdx) ||
+                    (guarded && !matches?.(el, targetIdx)));
                 const stale = {{found:false, stale:true}};
                 if (observedFieldChanged()) return stale;
 
@@ -3446,7 +3491,7 @@ class BrowserSandboxService:
                 const rect = act === 'click' ? clickRect(el) : el.getBoundingClientRect();
                 if (!rect) return {{found:false, error:'No visible part of the control is clickable.'}};
                 bindTarget(el);
-                if (guarded && ['click','check','uncheck'].includes(act)) {{
+                if (targetIdx && ['click','check','uncheck'].includes(act)) {{
                     const originalCheck = check;
                     check = (...args) => !observedFieldChanged() && originalCheck(...args);
                 }}
@@ -3539,9 +3584,10 @@ class BrowserSandboxService:
                     val, ref = await self._bound_input(ws, script)
                 if val.get("stale"):
                     return {"success": False, "retryable": False,
-                            "error": "The field changed after I read it. I left the current value alone."}
+                            "error": "The control changed after I read the page. I stopped before acting on it."}
                 if not val.get("found"):
-                    return {"success": False, "error": val.get("error", "Element not found")}
+                    return {"success": False, "error": val.get("error", "Element not found"),
+                            **({"retryable": False} if idx_str else {})}
 
                 x = val.get("x", 0)
                 y = val.get("y", 0)
@@ -3617,6 +3663,7 @@ class BrowserSandboxService:
             fill_params = {
                 "fields": fields,
                 "submitTarget": submit_index,
+                "scanToken": self._scan_token(),
                 "receipt": receipt,
             }
             fill_script = "(async (params) => {" + _JS_OBSERVED_FIELDS + (_JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT if receipt else "") + """
@@ -3699,6 +3746,9 @@ class BrowserSandboxService:
                     button.formMethod,button.formTarget,button.formNoValidate,button.form?.action,
                     button.form?.method,button.form?.target,button.form?.enctype,
                     button.href,button.innerText,button.value,button.getAttribute('aria-label')]);
+                if (originalButton && /^[0-9]+$/.test(String(submitTarget).trim())
+                    && !sameControl(params.scanToken, originalButton, String(submitTarget).trim()))
+                    return {verified:false, submitted:false, reason:'The observed submit control changed.'};
                 const originalAction = buttonIdentity(originalButton);
                 const buttonMatches = () => submitTarget == null || (originalButton &&
                     findSubmit() === originalButton && buttonIdentity(originalButton) === originalAction);
@@ -3723,7 +3773,8 @@ class BrowserSandboxService:
                         || (el.readOnly && !el.matches('[role=combobox],[aria-haspopup=listbox]'))
                         || (el.tagName === 'SELECT' && !selectOption(el, String(f.value)))
                         || (['checkbox','radio'].includes(el.type) && !toggleTokens.includes(norm(f.value)))
-                        || (f.index != null && !document[fieldKey]?.get(el)?.(el, f.index))) {
+                        || (f.index != null && (!sameControl(params.scanToken, el, f.index)
+                            || !document[fieldKey]?.get(el)?.(el, f.index)))) {
                         unmatched.push(keyOf(f));
                         continue;
                     }
@@ -6633,6 +6684,7 @@ class BrowserSandboxService:
                                         "I couldn't verify matching results after searching. Please check the inbox or give me another clue.")
                 self.current_url = mail_state["url"]
                 elements = mail_state["elements"]
+                self._bind_scan(None)
                 self.indexed_elements = [{k: v for k, v in el.items() if k not in ("href", "message_id")}
                                          for el in elements]
             else:
@@ -7275,7 +7327,7 @@ class BrowserSandboxService:
                 # ask, with the screenshot and the Approve button, instead of a plain question.
                 if re.search(r"\b(submit|send|proceed|apply|place (the )?order|confirm)\b", question, re.I) and \
                         re.search(r"\?|\b(shall|should|may|can|ready|ok(ay)?|want)\b", question, re.I):
-                    final = next((el for el in (self.indexed_elements or []) if _looks_like_final_submit(el.get("text", ""), el)), None)
+                    final = next((el for el in (self._planning_elements() or []) if _looks_like_final_submit(el.get("text", ""), el)), None)
                     if final is not None:
                         plan = {**plan, "action": "click", "index": final.get("index"),
                                 "reasoning": f"The form is complete; pressing \"{final.get('text', 'Submit')}\" (the system asks the user first)."}
@@ -7296,7 +7348,7 @@ class BrowserSandboxService:
             last_typed_el = self._element_by_index(last_typed["target"]) if last_typed else None
             page_has_final_submit = any(
                 _looks_like_final_submit(el.get("text", ""), el)
-                for el in (self.indexed_elements or [])
+                for el in (self._planning_elements() or [])
             )
             distinct_typed_here = len({
                 s.get("target") for s in mission_record["steps"]
@@ -8448,7 +8500,7 @@ class BrowserSandboxService:
                 if action == "type" and element and _is_password_field(element):
                     return None
                 sig = _element_sig(element)
-                if self.indexed_elements and _match_element(self.indexed_elements, sig, index) is None:
+                if self._planning_elements() and _match_element(self._planning_elements(), sig, index) is None:
                     return None
                 obs = await self.observe(max_results=70)
                 match = _match_element(obs.get("elements") or [], sig, index)
@@ -8605,7 +8657,7 @@ class BrowserSandboxService:
             return {"success": False, "error": "no password field on this page"}
         # A sign-in form isn't a sign-up form: a new password typed into "Sign in" only fails, again and again, and
         # then the person gets asked for a password that doesn't exist. Point at the way to make the account instead.
-        els = self.indexed_elements or []
+        els = self._planning_elements() or []
         buttons = [e for e in els if (e.get("tag") or "").lower() == "button" or (e.get("type") or "").lower() == "submit"]
         signs_in = any(re.search(r"\b(sign ?in|log ?in)\b", _label(b)) for b in buttons) or re.search(r"/(login|signin|sign-in|log-in)\b", self.current_url or "", re.I)
         signs_up = any(re.search(r"\b(sign ?up|create|register|join|get started)\b", _label(b)) for b in buttons)
@@ -8638,11 +8690,11 @@ class BrowserSandboxService:
 
     def _signup_link(self) -> Optional[Dict[str, Any]]:
         """A "Create an account" / "Sign up" link or button on this page, if there is one."""
-        return next((e for e in (self.indexed_elements or []) if (e.get("tag") or "").lower() in ("a", "button")
+        return next((e for e in (self._planning_elements() or []) if (e.get("tag") or "").lower() in ("a", "button")
                      and re.search(r"\b(create (an |your )?account|sign ?up|register|join( now)?|new here)\b", _label(e))), None)
 
     def _password_field_indexes(self) -> List[int]:
-        return [el["index"] for el in (self.indexed_elements or []) if _is_password_field(el) and not el.get("is_disabled")]
+        return [el["index"] for el in (self._planning_elements() or []) if _is_password_field(el) and not el.get("is_disabled")]
 
     def _resolve_login_fields(self, plan: Dict[str, Any]) -> Tuple[Optional[int], Optional[int]]:
         """Finds the username and password boxes, preferring what's on the page over the model's guess."""
@@ -8655,18 +8707,46 @@ class BrowserSandboxService:
         if str(user_guess).isdigit() and not _is_password_field(self._element_by_index(user_guess)):
             return int(user_guess), pw_idx
         # Otherwise: the nearest text/email input before the password box.
-        candidates = [el for el in (self.indexed_elements or [])
+        candidates = [el for el in (self._planning_elements() or [])
                       if (el.get("tag") or "").lower() == "input"
                       and (el.get("type") or "text").lower() in ("text", "email", "tel", "")
                       and el["index"] < pw_idx]
         return (candidates[-1]["index"] if candidates else None), pw_idx
+
+    def _bind_scan(self, token, elements=None):
+        from app.services.activity import origin
+        owner = origin.get()
+        self._scan.set((owner, token, elements))
+        # Tool calls from one chat can run in separate asyncio tasks. Only
+        # retain an opaque reference here, never a global copy of its fields.
+        if owner.startswith("chat:"):
+            self._chat_scans.pop(owner, None)
+            if token:
+                self._chat_scans[owner] = token
+                if len(self._chat_scans) > 128:
+                    self._chat_scans.pop(next(iter(self._chat_scans)))
+
+    def _scan_token(self):
+        from app.services.activity import origin
+        owner = origin.get()
+        scan = self._scan.get()
+        if scan and scan[0] == owner and scan[1]:
+            return scan[1]
+        return self._chat_scans.get(owner, "" if owner.startswith("chat:") else None)
+
+    def _planning_elements(self):
+        from app.services.activity import origin
+        scan = self._scan.get()
+        if scan and scan[0] == origin.get() and scan[2] is not None:
+            return scan[2]
+        return self.indexed_elements
 
     def _element_by_index(self, index: Any) -> Optional[Dict[str, Any]]:
         try:
             idx = int(index)
         except (TypeError, ValueError):
             return None
-        for el in self.indexed_elements or []:
+        for el in self._planning_elements() or []:
             if el.get("index") == idx:
                 return el
         return None
