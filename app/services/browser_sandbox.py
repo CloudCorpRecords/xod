@@ -3459,18 +3459,6 @@ class BrowserSandboxService:
                 const submitTarget = params.submitTarget;
                 const filled = [];
 
-                function deepQuery(root, predicate) {
-                    const allNodes = Array.from(root.querySelectorAll('*'));
-                    for (const node of allNodes) {
-                        if (predicate(node)) return node;
-                        if (node.shadowRoot) {
-                            const shadowFound = deepQuery(node.shadowRoot, predicate);
-                            if (shadowFound) return shadowFound;
-                        }
-                    }
-                    return null;
-                }
-
                 function deepQueryAll(root, predicate, out = []) {
                     const allNodes = Array.from(root.querySelectorAll('*'));
                     for (const node of allNodes) {
@@ -3482,113 +3470,85 @@ class BrowserSandboxService:
                     return out;
                 }
 
+                const unique = items => items.length === 1 ? items[0] : null;
+                const norm = text => String(text ?? '').trim().toLowerCase();
+                function resolve(target) {
+                    if (target.index != null)
+                        return unique(deepQueryAll(document, n => n.getAttribute('data-xod-idx') === String(target.index)));
+                    try {
+                        return unique(deepQueryAll(document, n => n.matches(target.selector)));
+                    } catch { return null; }
+                }
                 function findFieldElement(f) {
-                    let el = null;
-
-                    // 1. By Set-of-Marks index
-                    if (f.index !== undefined && f.index !== null) {
-                        el = deepQuery(document, node => node.getAttribute && node.getAttribute('data-xod-idx') === String(f.index));
-                        if (el) return el;
+                    if (f.index != null || f.selector) return resolve(f);
+                    const controls = deepQueryAll(document, n => n.matches(
+                        'input,textarea,select,[contenteditable],[role="combobox"]'));
+                    const byText = (query, texts) => {
+                        const q = norm(query);
+                        if (!q) return [];
+                        const exact = controls.filter(n => texts(n).some(t => norm(t) === q));
+                        return exact.length ? exact : controls.filter(n => texts(n).some(t => norm(t).includes(q)));
+                    };
+                    for (const [query, texts] of [
+                        [f.name, n => [n.name, n.id]],
+                        [f.label || f.name, n => [n.getAttribute('aria-label'), n.title,
+                            ...Array.from(n.labels || [], l => l.innerText),
+                            ...(n.getAttribute('aria-labelledby') || '').split(' ').filter(Boolean)
+                                .map(id => n.getRootNode().getElementById(id)?.innerText)]],
+                        [f.placeholder, n => [n.placeholder]],
+                        [f.autocomplete, n => [n.autocomplete]],
+                    ]) {
+                        const hits = byText(query, texts);
+                        if (hits.length) return unique(hits);
                     }
-
-                    // 2. By CSS Selector
-                    if (f.selector) {
-                        try {
-                            el = document.querySelector(f.selector);
-                            if (!el) el = deepQuery(document, node => {
-                                try { return node.matches && node.matches(f.selector); } catch(e) { return false; }
-                            });
-                            if (el) return el;
-                        } catch(e) {}
-                    }
-
-                    // 3. By Name or ID
-                    if (f.name) {
-                        const nLower = f.name.toLowerCase();
-                        el = deepQuery(document, node => {
-                            if (!node.getAttribute) return false;
-                            const nameVal = (node.getAttribute('name') || '').toLowerCase();
-                            const idVal = (node.getAttribute('id') || '').toLowerCase();
-                            return nameVal === nLower || idVal === nLower || nameVal.includes(nLower) || idVal.includes(nLower);
-                        });
-                        if (el) return el;
-                    }
-
-                    // 4. By Label text or aria-label / aria-labelledby
-                    const lblQuery = (f.label || f.name || '').toLowerCase();
-                    if (lblQuery) {
-                        const labels = Array.from(document.querySelectorAll('label'));
-                        for (const lbl of labels) {
-                            if ((lbl.innerText || '').toLowerCase().includes(lblQuery)) {
-                                if (lbl.htmlFor) {
-                                    el = document.getElementById(lbl.htmlFor);
-                                    if (el) return el;
-                                }
-                                const nested = lbl.querySelector('input, textarea, select');
-                                if (nested) return nested;
-                            }
-                        }
-                        el = deepQuery(document, node => {
-                            const aria = (node.getAttribute('aria-label') || node.getAttribute('title') || '').toLowerCase();
-                            return aria && aria.includes(lblQuery);
-                        });
-                        if (el) return el;
-                    }
-
-                    // 5. By Placeholder
-                    if (f.placeholder) {
-                        const pLower = f.placeholder.toLowerCase();
-                        el = deepQuery(document, node => {
-                            const p = (node.getAttribute('placeholder') || '').toLowerCase();
-                            return p && p.includes(pLower);
-                        });
-                        if (el) return el;
-                    }
-
-                    // 6. By Autocomplete attribute
-                    if (f.autocomplete) {
-                        const acLower = f.autocomplete.toLowerCase();
-                        el = deepQuery(document, node => (node.getAttribute('autocomplete') || '').toLowerCase().includes(acLower));
-                        if (el) return el;
-                    }
-
-                    // 7. By Type (e.g. 'email', 'password', 'tel', 'search')
-                    if (f.type) {
-                        el = deepQuery(document, node => node.tagName === 'INPUT' && (node.type || '').toLowerCase() === f.type.toLowerCase());
-                        if (el) return el;
-                    }
-
-                    return null;
+                    return f.type ? unique(controls.filter(n => n.type === norm(f.type))) : null;
                 }
 
                 const unmatched = [];
+                const checks = [];
+                const usable = el => el && el.isConnected && !el.matches(':disabled,[aria-disabled=true]')
+                    && el.checkVisibility({visibilityProperty: true, opacityProperty: true});
+                const ready = () => {
+                    for (const {el, f, read, record} of checks) {
+                        record.verified = usable(el) && findFieldElement(f) === el && read()
+                            && (!el.willValidate || el.validity.valid);
+                    }
+                    return fields.length > 0 && checks.length === fields.length && filled.every(r => r.verified);
+                };
                 for (const f of fields) {
                     const el = findFieldElement(f);
-                    if (el) {
+                    const key = f.index ?? (f.label || f.name || f.selector || f.placeholder || 'unknown');
+                    if (usable(el) && !checks.some(c => c.el === el)
+                        && (el.matches('input,textarea,select,[role=combobox]') || el.isContentEditable)
+                        && Object.hasOwn(f, 'value') && f.value != null
+                        && !el.matches('input:is([type=file],[type=submit],[type=button],[type=reset],[type=image])')
+                        && (!el.readOnly || el.matches('[role=combobox],[aria-haspopup=listbox]'))) {
                         el.scrollIntoView({ behavior: 'instant', block: 'center' });
                         el.focus();
-
+                        if (!usable(el) || findFieldElement(f) !== el) { unmatched.push(key); continue; }
                         const valStr = String(f.value !== undefined ? f.value : '');
                         const role = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase();
                         const isCE = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
                         const isCombobox = role === 'combobox' || (el.getAttribute && el.getAttribute('aria-haspopup') === 'listbox');
-                        let actual = '';
-
+                        let read = () => (isCE ? el.innerText : (el.value ?? el.innerText)) === valStr;
                         if (el.tagName === 'SELECT') {
-                            const opts = Array.from(el.options || []);
-                            const opt = opts.find(o => (o.text || '').toLowerCase().includes(valStr.toLowerCase()) || (o.value || '').toLowerCase() === valStr.toLowerCase());
-                            if (opt) el.value = opt.value;
-                            else el.value = valStr;
+                            const opts = Array.from(el.options).filter(o => !o.matches(':disabled'));
+                            const values = opts.filter(o => o.value === valStr);
+                            const opt = unique(values.length ? values : opts.filter(o => norm(o.label) === norm(valStr)));
+                            if (!opt) { unmatched.push(key); continue; }
+                            el.selectedIndex = opt.index;
+                            read = () => el.selectedOptions.length === 1 && el.selectedOptions[0] === opt
+                                && !opt.matches(':disabled') && (opt.value === valStr || norm(opt.label) === norm(valStr));
                             el.dispatchEvent(new Event('input', { bubbles: true }));
                             el.dispatchEvent(new Event('change', { bubbles: true }));
-                            actual = el.value || '';
                         } else if (el.type === 'checkbox' || el.type === 'radio') {
-                            const want = Boolean(f.value);
-                            if (el.checked !== want) el.click();
-                            el.checked = want;
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                            actual = String(el.checked);
+                            const token = norm(f.value);
+                            if (!['true','false','yes','no','1','0','on','off'].includes(token)) {
+                                unmatched.push(key); continue;
+                            }
+                            const want = ['true','yes','1','on'].includes(token);
+                            if (el.checked !== want && (want || el.type !== 'radio')) el.click();
+                            read = () => el.checked === want && !el.indeterminate;
                         } else if (isCE) {
                             try {
                                 const r = document.createRange();
@@ -3603,28 +3563,24 @@ class BrowserSandboxService:
                                 el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: valStr }));
                             }
                             el.dispatchEvent(new Event('change', { bubbles: true }));
-                            actual = (el.innerText || el.textContent || '').trim();
                         } else if (isCombobox) {
-                            // Job-application custom dropdowns (Greenhouse, Workday, Ashby, React-Select)
                             el.click();
-                            if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-                                const proto = el instanceof HTMLInputElement ? window.HTMLInputElement.prototype : window.HTMLTextAreaElement.prototype;
-                                const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                                if (setter) setter.call(el, valStr); else el.value = valStr;
+                            if (!el.readOnly && el instanceof HTMLInputElement) {
+                                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, valStr);
                                 el.dispatchEvent(new Event('input', { bubbles: true }));
                             }
-                            const opts = Array.from(document.querySelectorAll('[role="option"], [role="listbox"] li, [class*="option"]'));
-                            const q = valStr.toLowerCase();
-                            const hitOpt = opts.find(o => {
-                                const t = (o.innerText || o.textContent || '').trim().toLowerCase();
-                                return t === q || (q && t.includes(q));
-                            });
-                            if (hitOpt) {
-                                hitOpt.click();
-                                actual = (hitOpt.innerText || hitOpt.textContent || '').trim();
-                            } else {
-                                actual = (el.value || el.innerText || '').trim();
+                            const list = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+                            const root = list ? el.getRootNode().getElementById(list) : el.getRootNode();
+                            const option = () => root && unique(deepQueryAll(root, n =>
+                                n.matches('[role=option], [role=listbox] li') && usable(n)
+                                && norm(n.innerText) === norm(valStr)));
+                            let hit = option();
+                            for (let i = 0; !hit && i < 6; i++) {
+                                await new Promise(r => setTimeout(r, 75));
+                                hit = option();
                             }
+                            if (!hit || !usable(el) || findFieldElement(f) !== el) { unmatched.push(key); continue; }
+                            hit.click();
                             el.dispatchEvent(new Event('change', { bubbles: true }));
                         } else {
                             // React & Vue controlled input value tracker reset
@@ -3638,106 +3594,64 @@ class BrowserSandboxService:
                                 el.value = valStr;
                             }
 
-                            // Dispatch complete realistic input lifecycle
-                            el.dispatchEvent(new Event('focus', { bubbles: true }));
-                            el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Unidentified', bubbles: true }));
+                            // Focus already happened above. Let blur handlers commit the edit.
                             el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new KeyboardEvent('keyup', { key: 'Unidentified', bubbles: true }));
                             el.dispatchEvent(new Event('change', { bubbles: true }));
-                            el.dispatchEvent(new Event('blur', { bubbles: true }));
-                            actual = String(el.value || '');
+                            el.blur();
                         }
-
-                        const verified = (el.type === 'checkbox' || el.type === 'radio')
-                            ? (actual === String(Boolean(f.value)))
-                            : (!valStr || actual.toLowerCase().includes(valStr.toLowerCase().slice(0, 20)));
-                        filled.push({
-                            target: f.index || f.label || f.name || f.selector || el.tagName,
-                            tag: el.tagName,
-                            type: el.type || role || null,
-                            valueLength: valStr.length,
-                            verified: verified,
-                            actual: actual.slice(0, 80)
-                        });
+                        const record = {target: key, tag: el.tagName, type: el.type || role || null,
+                                        valueLength: valStr.length, verified: false};
+                        filled.push(record);
+                        checks.push({el, f, read, record});
                     } else {
-                        unmatched.push(f.index || f.label || f.name || f.selector || f.placeholder || 'unknown');
+                        unmatched.push(key);
                     }
                 }
 
                 let submitted = false;
-                let submitBox = null;
                 let submitDisabled = false;
-                if (submitTarget !== null && submitTarget !== undefined) {
+                // Give debounced handlers time to reset dependent fields, even on background tabs.
+                await new Promise(r => setTimeout(r, submitTarget == null ? 500 : 200));
+                let verified = ready();
+                if (submitTarget != null && verified) {
                     const findSubmit = () => {
-                        let subEl = null;
-                        if (String(submitTarget).match(/^\\d+$/)) {
-                            subEl = deepQuery(document, n => n.getAttribute && n.getAttribute('data-xod-idx') === String(submitTarget));
-                        }
-                        if (!subEl && typeof submitTarget === 'string') {
-                            try {
-                                subEl = document.querySelector(submitTarget) || deepQuery(document, n => {
-                                    try { return n.matches && n.matches(submitTarget); } catch(e) { return false; }
-                                });
-                            } catch(e) {}
-                            if (!subEl) {
-                                const btns = deepQueryAll(document, n => {
-                                    if (!n.matches) return false;
-                                    try { return n.matches('button, input[type="submit"], [role="button"], a.btn, a.button'); } catch(e) { return false; }
-                                });
-                                const q = submitTarget.toLowerCase();
-                                subEl = btns.find(b => (b.innerText || b.value || b.getAttribute('aria-label') || '').toLowerCase().includes(q));
-                            }
-                        }
-                        if (!subEl) {
-                            subEl = deepQuery(document, n => n.matches && (n.matches('button[type="submit"]') || n.matches('input[type="submit"]')));
-                        }
-                        return subEl;
+                        const q = String(submitTarget).trim();
+                        if (!q) return null;
+                        if (/^[0-9]+$/.test(q)) return resolve({index:q});
+                        try {
+                            const matches = deepQueryAll(document, n => n.matches(q));
+                            if (matches.length) return unique(matches);
+                        } catch {}
+                        return unique(deepQueryAll(document, n =>
+                            n.matches('button,input[type=submit],[role=button],a.btn,a.button')
+                            && norm(n.innerText || n.value || n.getAttribute('aria-label')) === norm(q)));
                     };
-
-                    // Let async frameworks (React/Vue/Next.js) flush state updates and enable submit buttons.
-                    let subEl = findSubmit();
-                    const isDis = (el) => Boolean(el && (el.disabled || el.getAttribute('aria-disabled') === 'true'));
-                    for (let waitStep = 0; waitStep < 6 && (!subEl || isDis(subEl)); waitStep++) {
-                        await new Promise(r => setTimeout(r, 100));
-                        subEl = findSubmit();
-                    }
-
-                    if (subEl) {
-                        subEl.scrollIntoView({ behavior: 'instant', block: 'center' });
-                        const rect = subEl.getBoundingClientRect();
-                        if (rect && rect.width > 0 && rect.height > 0) {
-                            submitBox = { cx: rect.left + rect.width / 2, cy: rect.top + rect.height / 2 };
-                        }
-                        submitDisabled = isDis(subEl);
-                        if (!submitDisabled) {
-                            subEl.focus();
-                            subEl.click();
-                            submitted = true;
-                        }
-                    } else if (filled.length > 0) {
-                        // Fallback: try form requestSubmit on the first filled element's parent form
-                        const firstInput = findFieldElement(fields[0]);
-                        if (firstInput && firstInput.form) {
-                            try {
-                                if (typeof firstInput.form.requestSubmit === 'function') {
-                                    firstInput.form.requestSubmit();
-                                    submitted = true;
-                                } else {
-                                    firstInput.form.submit();
-                                    submitted = true;
-                                }
-                            } catch(e) {}
+                    const button = findSubmit();
+                    if (button && button.matches('button,input[type=submit],input[type=button],[role=button],a.btn,a.button')) {
+                        for (let i = 0; i < 6 && !usable(button); i++) await new Promise(r => setTimeout(r, 100));
+                        submitDisabled = !usable(button);
+                        if (!submitDisabled && findSubmit() === button) {
+                            button.scrollIntoView({behavior:'instant', block:'center'});
+                            button.focus();
+                            await new Promise(r => setTimeout(r, 100));
+                            verified = ready();
+                            const form = button.form || button.closest('form');
+                            if (verified && usable(button) && findSubmit() === button
+                                && checks.every(c => (c.el.form || c.el.closest('form')) === form)
+                                && !(form && form.matches(':invalid'))) {
+                                button.click();
+                                submitted = true;
+                            }
                         }
                     }
                 }
-
                 return {
+                    verified,
                     filled_count: filled.length,
                     filled: filled,
                     unmatched: unmatched,
                     submitted: submitted,
-                    submit_disabled: submitDisabled,
-                    submit_box: submitBox
+                    submit_disabled: submitDisabled
                 };
             })""" + f"({json.dumps(fill_params)})"
 
@@ -3753,31 +3667,11 @@ class BrowserSandboxService:
                 })
                 val = res.get("result", {}).get("value") or {}
 
-                await asyncio.sleep(1.5)
+                if val.get("submitted"):
+                    await asyncio.sleep(1.5)
                 snap_after = await self._snapshot_page(ws)
                 from app.services.browser_state import diff_page_snapshots
                 delta = diff_page_snapshots(snap_before, snap_after)
-
-                # If JS .click() was ignored by a site requiring trusted mouse events,
-                # fall back to a real CDP mouse click at the submit button's coordinates.
-                used_cdp_fallback = False
-                if (submit_index is not None
-                        and val.get("submitted")
-                        and not delta.get("url_changed")
-                        and not delta.get("title_changed")
-                        and not delta.get("new_validation_errors")
-                        and not delta.get("modal_opened")
-                        and not delta.get("text_delta")
-                        and isinstance(val.get("submit_box"), dict)):
-                    box = val["submit_box"]
-                    try:
-                        await self._dispatch_human_mouse_move_and_click(ws, float(box["cx"]), float(box["cy"]))
-                        used_cdp_fallback = True
-                        await asyncio.sleep(1.5)
-                        snap_after = await self._snapshot_page(ws)
-                        delta = diff_page_snapshots(snap_before, snap_after)
-                    except Exception:
-                        pass
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
@@ -3790,25 +3684,18 @@ class BrowserSandboxService:
                     self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
 
                 validation_errors = list(delta.get("new_validation_errors") or [])
-                submit_verified = None
-                if submit_index is not None:
-                    submit_verified = bool(
-                        val.get("submitted")
-                        and not validation_errors
-                        and (
-                            delta.get("url_changed")
-                            or delta.get("title_changed")
-                            or bool(delta.get("modal_opened"))
-                            or bool(delta.get("text_delta"))
-                            or delta.get("summary") not in (None, "", "no visible change")
-                        )
-                    )
-
+                # A click only proves dispatch. Only the caller can verify a site-specific receipt.
+                dispatched = bool(val.get("submitted"))
+                ok = bool(val.get("verified")) and (submit_index is None or dispatched)
                 return {
-                    "success": (not fields or int(val.get("filled_count") or 0) > 0) and (submit_index is None or bool(val.get("submitted"))),
+                    "success": ok,
+                    "retryable": False,
+                    "outcome": ("UNKNOWN" if dispatched or not val else "FILLED" if ok else "INCOMPLETE"),
+                    "detail": ("Submit clicked once. Check the receipt before continuing." if dispatched
+                               else "All fields verified." if ok else "Could not verify every field or submit target."),
                     "filled_summary": val,
-                    "submit_verified": submit_verified,
-                    "used_cdp_fallback": used_cdp_fallback,
+                    "submit_verified": False if submit_index is not None else None,
+                    "used_cdp_fallback": False,
                     "validation_errors": validation_errors,
                     "delta": delta,
                     "url": self.current_url,

@@ -103,15 +103,27 @@ async def page_text(sb) -> str:
     return ""
 
 
-async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bool, str):
-    """Verify an expect dict against live state. Returns (landed, detail)."""
+def _expect_error(expect) -> str:
     if not isinstance(expect, dict) or not expect:
-        return False, "a check needs an expectation"
+        return "a check needs an expectation"
     allowed = {"url_contains", "title_contains", "text_contains", "selector", "value_equals"}
     if set(expect) - allowed:
-        return False, "unsupported expectation"
+        return "unsupported expectation"
     if any(not isinstance(v, str) or not v.strip() for k, v in expect.items() if k != "value_equals"):
-        return False, "empty expectation"
+        return "empty expectation"
+    if "value_equals" in expect:
+        ve = expect["value_equals"]
+        if (not isinstance(ve, dict) or not isinstance(ve.get("selector"), str)
+                or not ve["selector"].strip() or not isinstance(ve.get("value"), str)):
+            return "invalid field expectation"
+    return ""
+
+
+async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bool, str):
+    """Verify an expect dict against live state. Returns (landed, detail)."""
+    error = _expect_error(expect)
+    if error:
+        return False, error
     if "url_contains" in expect and expect["url_contains"] not in (state.get("url") or ""):
         return False, f"url {state.get('url')!r} does not contain {expect['url_contains']!r}"
     if "title_contains" in expect and expect["title_contains"] not in (state.get("title") or ""):
@@ -178,6 +190,10 @@ async def _default_check(sb, step: Dict[str, Any], before: Dict[str, Any],
             return False, f"field holds {val!r}, typed {step.get('text')!r}"
         return True, "field value read back"
     if action == "fill":
+        if step.get("submit_index") is not None:
+            return False, "Submit dispatched without a verified receipt."
+        if (result.get("filled_summary") or {}).get("verified"):
+            return True, "all field values verified together"
         for f in step.get("fields", []):
             if f.get("selector") and "value" in f:
                 val = await _field_value(sb, f["selector"])
@@ -423,6 +439,19 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                     t.get("id") == selected and t.get("url") == observed_url for t in state["tabs"]):
                 rec["retryable"] = False
                 raise StepFailed("The selected tab changed before dispatch.")
+            if step["action"] == "fill":
+                # Replaying the batch can repeat a submission, even after a transport error.
+                rec["retryable"] = False
+                if step.get("submit_index") is not None:
+                    expect = step.get("expect")
+                    if not expect:
+                        raise StepFailed("Specify a receipt to verify after submitting the form.")
+                    error = _expect_error(expect)
+                    if error:
+                        raise StepFailed(error)
+                    present, _ = await check_expect(sb, expect, state)
+                    if present:
+                        raise StepFailed("Receipt already present before submission.")
             result = await _do_action(sb, step, state, extracts, strategy)
         except StepFailed as e:
             rec["attempts"].append({"strategy": strategy, "error": str(e)})

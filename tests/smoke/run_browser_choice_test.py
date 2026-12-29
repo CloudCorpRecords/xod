@@ -301,6 +301,50 @@ async def live():
             assert (await sb.click("#deep"))["success"]
             assert await js("eventsSeen") == ["search:Enter", "deep"]
             print("PASS normal Enter, rich editor replace and append, same-origin frame and shadow DOM")
+            await js("""(() => {
+                window.batchClicks = 0;
+                const form = document.createElement('form');
+                form.id = 'batch';
+                form.innerHTML = `<input id="other" name="otherCity"><input id="town" name="city">
+                    <input id="zip"><input type="checkbox" checked id="agree">
+                    <select id="country"><option>United Kingdom</option><option value="US">United States</option></select>
+                    <button id="save">Save</button>`;
+                form.onsubmit = e => {e.preventDefault(); window.batchClicks++};
+                document.body.appendChild(form);
+            })()""")
+            fields = [{"name": "city", "value": "Cambridge"}, {"selector": "#zip", "value": "02139"}]
+            partial = await sb.fill_form(fields + [{"selector": "#gone", "value": "missing"}], "#save")
+            assert not partial["success"] and await js("batchClicks") == 0, "partial submission"
+            await js("zip.oninput = () => setTimeout(() => town.value = '', 30)")
+            drift = await sb.fill_form(fields, "#save")
+            assert not drift["success"] and await js("batchClicks") == 0
+            await js("zip.oninput = null")
+            for target in ("#missing", "#batch button, #batch input"):
+                assert not (await sb.fill_form(fields, target))["success"]
+                assert await js("batchClicks") == 0
+            await js("document.querySelector('#save').onfocus = () => town.value = 'reset'")
+            assert not (await sb.fill_form(fields, "#save"))["success"]
+            assert await js("batchClicks") == 0
+            await js("document.querySelector('#save').onfocus = null")
+            print("PASS partial, delayed reset, missing or ambiguous button and focus reset block submit")
+            all_fields = fields + [{"selector": "#agree", "value": "false"},
+                                   {"selector": "#country", "value": "United States"}]
+            saved = await sb.fill_form(all_fields, "#save")
+            assert await js("batchClicks") == 1 and saved["retryable"] is False
+            assert saved["filled_summary"]["submitted"] and not saved["submit_verified"]
+            assert await js("[other.value,town.value,agree.checked,country.value]") == ["", "Cambridge", False, "US"]
+            from app.services.browser_run import run_browser_steps
+            batch = {"action":"fill", "fields":fields, "submit_index":"#save"}
+            for expect in ({}, {"typo":"ignored"}, {"value_equals":{}}, {"selector":"#save"}, {"selector":"#receiptAbsent"}):
+                res = await run_browser_steps(sb, [{**batch, "expect":expect}])
+                assert res["status"] == "incomplete", str(res)[:360]
+            assert await js("batchClicks") == 2
+            await js("document.querySelector('#save').onclick = () => document.querySelector('#batch').dataset.sent='yes'")
+            res = await run_browser_steps(sb, [{**batch, "expect":{"selector":"#batch[data-sent=yes]"}}])
+            assert res["status"] == "completed" and await js("batchClicks") == 3, str(res)[:360]
+            print("PASS browser run requires a new receipt and never repeats an unconfirmed submit")
+            await js("document.querySelector('#batch').remove(); eventsSeen.splice(2)")
+            print("PASS exact field, checkbox false, option label and one dispatch without a receipt")
             original_cdp = sb._send_cdp
             async def lose_receipt(ws, method, params=None, **kwargs):
                 data = await original_cdp(ws, method, params, **kwargs)
