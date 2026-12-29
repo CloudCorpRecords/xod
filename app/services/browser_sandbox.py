@@ -670,6 +670,16 @@ def _receipt_ids(text):
     return {v for v in candidates if any(c.isdigit() for c in v)}
 
 
+def _lookup_receipt(goal, label, before, after):
+    """A fresh lookup result is read evidence. It does not imply a save or submission."""
+    if (not before or not after or not re.search(r"\b(?:receipt|(?:reference|confirmation) (?:code|number|id))\b", goal, re.I)
+            or not re.fullmatch(r"\s*(?:look ?up|search|track|check)(?: (?:order|status|shipment|package))?\s*",
+                                label or "", re.I)):
+        return None
+    fresh = [code for code in _receipt_ids(after) if code.casefold() not in before.casefold()]
+    return fresh[0] if len(fresh) == 1 else None
+
+
 def _describe_effect(url_before: str, url_after: str, text_before: str, text_after: str) -> str:
     """Short summary of what changed on screen after an action."""
     parts = []
@@ -6202,6 +6212,7 @@ class BrowserSandboxService:
         self._steer_event = asyncio.Event()
         mission_record["steers"] = []
         consecutive_stuck = 0
+        lookup_result = None
         saved_receipts = {}
         verified_saves = set()
         blocked_replays = set()
@@ -6696,6 +6707,12 @@ class BrowserSandboxService:
                     f"Only blank input indices {remaining} are eligible. Return one type action for a "
                     "requested field with evidence for its value, without Enter or chained actions. "
                     "If uncertain, ask the user. Do not navigate, click or submit.")})
+            if lookup_result and lookup_result[:2] != (self.active_tab_id, self.current_url):
+                lookup_result = None
+            if lookup_result and not choices and not plan and not mission_record["steers"]:
+                messages.append({"role": "user", "content": (
+                    f"The lookup just returned receipt {lookup_result[2]}. Keep it visible. "
+                    "If this answers the request, finish now with that receipt. Only continue for remaining work.")})
             if (saved_receipts or verified_saves) and not choices and not plan and not mission_record["steers"]:
                 proof = ("New receipt identifiers: " + ", ".join(saved_receipts.values())
                          if saved_receipts else "The page confirmed the save.")
@@ -6975,7 +6992,8 @@ class BrowserSandboxService:
             wait_receipt = action == "click" and _receipt_requested(goal, label)
             plain_save = action == "click" and _save_button(label) and not wait_receipt
             same_page = any(key[:2] == receipt_key[:2] for key in (*verified_saves, *saved_receipts))
-            reload_page = (same_page and not mission_record["steers"]
+            lookup_here = lookup_result and lookup_result[:2] == (self.active_tab_id, self.current_url)
+            reload_page = ((same_page or lookup_here) and not mission_record["steers"]
                            and not re.search(r"\b(?:reload|refresh|reopen)\b", goal, re.I)
                            and ((action == "navigate" and (plan.get("url") or plan.get("target")) == self.current_url)
                                 or (action == "press_key" and str(plan.get("key")).lower() in
@@ -6983,7 +7001,8 @@ class BrowserSandboxService:
             repeat_write = action == "click" and (receipt_key in verified_saves or receipt_key in saved_receipts)
             if reload_page or repeat_write:
                 queued.clear()
-                proof = ("The page showed receipt " + ", ".join(saved_receipts.values())
+                proof = (f"The lookup returned receipt {lookup_result[2]}" if reload_page and lookup_here else
+                         "The page showed receipt " + ", ".join(saved_receipts.values())
                          if saved_receipts else "The page confirmed the save")
                 blocked = (receipt_key[:2], action)
                 if blocked in blocked_replays:
@@ -7510,8 +7529,17 @@ class BrowserSandboxService:
             if action == "extract":
                 history.append(f"   result: {('noted: ' + step_res['found'][:200]) if step_res.get('found') else 'nothing relevant on this page'}")
             elif action not in ("read_more", "wait"):
-                effect = write_effect or _describe_effect(
-                    url_before, self.current_url, text_before, await self._page_text_snapshot())
+                after_text = "" if write_effect else await self._page_text_snapshot()
+                effect = write_effect or _describe_effect(url_before, self.current_url, text_before, after_text)
+                if ok and action in ("type", "click", "select", "choose", "check", "uncheck", "press_key"):
+                    lookup_result = None
+                    if (action == "click" and origin_tab == self.active_tab_id == self.claimed_tab_id
+                            and url_before == self.current_url and not mission_record["steers"]):
+                        found_code = _lookup_receipt(goal, label, text_before, after_text)
+                        if found_code:
+                            lookup_result = (origin_tab, url_before, found_code)
+                            mission_record["steps"][-1]["lookup_receipt"] = found_code
+                            queued.clear()
                 if ok and action in ("type", "select", "choose", "check", "uncheck") and self.current_url == url_before:
                     # Typing doesn't change the page text, so say what the field holds now: otherwise the model
                     # sees "no visible change" and types the same thing again.

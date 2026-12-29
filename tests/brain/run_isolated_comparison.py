@@ -98,7 +98,20 @@ async def run():
                     for model in ab.models:
                         print(case,model,flush=True)
                         stats={}
-                        row=await asyncio.to_thread(ab.run,case,model)
+                        if case=="script_popup":
+                            observed=[]
+                            identify_receipt=bs._lookup_receipt
+                            def capture(*args):
+                                value=identify_receipt(*args)
+                                if value:
+                                    observed.append(value)
+                                return value
+                            with patch.object(bs,"_lookup_receipt",capture):
+                                row=await asyncio.to_thread(ab.run,case,model)
+                            row["lookup_verified"]=observed==ab.p.receipts and len(observed)==1
+                            row["passed"]=row["passed"] and row["lookup_verified"]
+                        else:
+                            row=await asyncio.to_thread(ab.run,case,model)
                         if visible:
                             row["windows_focus"]=stats
                             row["passed"]=row["passed"] and stats.get("ok",False)

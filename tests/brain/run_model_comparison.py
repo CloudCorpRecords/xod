@@ -163,6 +163,7 @@ def run(case,model):
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
         return dict(passed=passed,followup=followup,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
+                    review_loads=len(audit) if case=="script_popup" else None,
                     writes=len(writes),rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:
         try:

@@ -24,7 +24,7 @@ def page(url, key="a"):
 async def checks():
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
-    from app.services.browser_sandbox import _receipt_requested, _receipt_ids
+    from app.services.browser_sandbox import _receipt_requested, _receipt_ids, _lookup_receipt
     from app.services.browser_sandbox import _save_signal, _save_button
     assert all(_save_button(label) for label in ("Save", "Save draft", "SAVE AS DRAFT", "Save changes"))
     assert not any(_save_button(label) for label in ("View saved", "Save as PDF", "Saved", "Save and continue"))
@@ -36,6 +36,11 @@ async def checks():
     assert _save_signal(old, "Saved\nChanges were not saved.") == "rejected"
     assert _save_signal(old, "Save failed. Project locked.") == "rejected"
     print("PASS save evidence excludes stale, pending, negative and offline status messages")
+    assert _lookup_receipt("Tracking receipt?", "Look up", "Order", "Success. Receipt ABC123") == "ABC123"
+    assert not _lookup_receipt("Tracking receipt?", "Look up", "Receipt abc123", "Receipt ABC123")
+    assert not _lookup_receipt("Tracking receipt?", "Search", "Order", "Receipt A89 and receipt B51")
+    assert not _lookup_receipt("Tracking receipt?", "Submit", "Order", "Receipt ABC123")
+    assert not _lookup_receipt("Find my order", "Look up", "Order", "Receipt ABC123")
     assert _receipt_requested("Save and get the confirmation code", "Save draft")
     assert not _receipt_requested("Show my receipt", "Download receipt")
     assert not _receipt_requested("Read this document", "Save")
