@@ -1212,19 +1212,57 @@ const __xodWalkRoots = (fn) => {
     };
     return visit(document, window, []);
 };
+// Keep a frame path with each node. A selector in a child document
+// cannot be resolved against the parent, and its coordinates are local.
+const __xodCollect = selector => {
+    const hits = [];
+    __xodWalkRoots((root, win, frames) => {
+        for (const el of root.querySelectorAll(selector)) hits.push({el, win, frames, root});
+        return null;
+    });
+    return hits;
+};
+// Read rendered text only. A ShadowRoot's textContent includes scripts
+// and hidden templates, which cannot serve as evidence of a receipt.
+const __xodEmbeddedText = (limit = 16000) => {
+    let result = '';
+    const visible = el => el.checkVisibility({visibilityProperty:true, opacityProperty:true});
+    const append = el => {
+        if (!el || !visible(el) || result.length >= limit) return;
+        const text = el.innerText?.trim();
+        if (text) result += '\\n' + text.slice(0, limit - result.length);
+    };
+    __xodWalkRoots((root, win, frames) => {
+        if (root === document || !frames.every(visible)) return null;
+        if (root.host) {
+            if (visible(root.host)) for (const child of root.children) append(child);
+        } else append(root.body);
+        return result.length >= limit;
+    });
+    return result.trim();
+};
+const __xodPageText = () => [document.body?.innerText || '', __xodEmbeddedText()].join('\\n').trim().slice(0, 20000);
+const __xodIndex = id => {
+    const hits = __xodCollect('[data-xod-idx="' + id + '"]');
+    return hits.length === 1 ? hits[0] : null;
+};
+const __xodOffset = frames => {
+    let x = 0, y = 0;
+    for (const frame of frames) {
+        const r = frame.getBoundingClientRect();
+        const style = frame.ownerDocument.defaultView.getComputedStyle(frame);
+        x += r.left + frame.clientLeft + (parseFloat(style.paddingLeft) || 0);
+        y += r.top + frame.clientTop + (parseFloat(style.paddingTop) || 0);
+    }
+    return {x, y};
+};
 const __xodViewportPoint = (hit, clicking = false) => {
     const frames = hit.frames || [];
     for (const f of frames) {
         try { f.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (e) {}
     }
     try { hit.el.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'center' }); } catch (e) {}
-    let ox = 0, oy = 0;
-    for (const f of frames) {
-        const fr = f.getBoundingClientRect();
-        const fs = (f.ownerDocument?.defaultView || window).getComputedStyle(f);
-        ox += fr.left + (parseFloat(fs?.borderLeftWidth) || 0) + (parseFloat(fs?.paddingLeft) || 0);
-        oy += fr.top + (parseFloat(fs?.borderTopWidth) || 0) + (parseFloat(fs?.paddingTop) || 0);
-    }
+    const {x:ox, y:oy} = __xodOffset(frames);
     const rect = clicking ? clickRect(hit.el) : hit.el.getBoundingClientRect();
     if (!rect) return null;
     return {
@@ -1253,6 +1291,11 @@ const __xodCssEscape = (s) => {
 };
 const __xodLabelText = (inp, root) => {
     try {
+        const ids = inp.getAttribute('aria-labelledby');
+        if (ids) {
+            const text = ids.trim().split(/\\s+/).map(id => root.getElementById(id)?.innerText || '').join(' ').trim();
+            if (text) return text;
+        }
         if (inp.labels && inp.labels.length) {
             return Array.from(inp.labels).map(l => (l.innerText || l.textContent || '').trim()).join(' ');
         }
@@ -3079,7 +3122,10 @@ class BrowserSandboxService:
                     (() => {
                         document.getElementById('__xod_som_overlay__')?.remove();
 
-                        let tagged = Array.from(document.querySelectorAll('[data-xod-idx]'));
+                        """ + _JS_DEEP_QUERY_HELPERS + """
+                        const indexed = __xodCollect('[data-xod-idx]');
+                        let tagged = indexed.map(hit => hit.el);
+                        const offsets = new Map(indexed.map(hit => [hit.el, __xodOffset(hit.frames)]));
                         const generated = tagged.length === 0;
                         if (generated) {
                             """ + _JS_OBSERVED_FIELDS + """
@@ -3111,8 +3157,10 @@ class BrowserSandboxService:
 
                         tagged.forEach(el => {
                             const idx = el.getAttribute('data-xod-idx');
-                            const rect = el.getBoundingClientRect();
-                            if (rect.width <= 2 || rect.height <= 2 || rect.bottom < 0 || rect.top > window.innerHeight) return;
+                            const local = el.getBoundingClientRect();
+                            const shift = offsets.get(el) || {x:0,y:0};
+                            const rect = {left:local.left + shift.x, top:local.top + shift.y};
+                            if (local.width <= 2 || local.height <= 2 || local.bottom + shift.y < 0 || rect.top > window.innerHeight) return;
 
                             const badge = document.createElement('div');
                             badge.innerText = idx;
@@ -3255,6 +3303,7 @@ class BrowserSandboxService:
             (() => {{
                 const filter = {json.dumps(filt)}.toLowerCase();
                 const maxCount = {int(max_cnt)};
+                {_JS_DEEP_QUERY_HELPERS}
                 {_JS_OBSERVED_FIELDS}
                 const controls = startScan({json.dumps(scan_token)});
                 document[fieldKey] = new WeakMap();
@@ -3274,41 +3323,29 @@ class BrowserSandboxService:
                     selectors = ['a[href]', '[role="link"]'];
                 }}
 
-                const rawElements = Array.from(document.querySelectorAll(selectors.join(',')));
-                
-                // Add clickable divs/spans
-                if (filter === 'all' || filter === 'buttons') {{
-                    const clickableDivs = Array.from(document.querySelectorAll('div[onclick], span[onclick], div[role="button"]'));
-                    for (const el of clickableDivs) {{
-                        if (!rawElements.includes(el)) rawElements.push(el);
-                    }}
-                }}
-
-                const isVisible = (el) => {{
-                    if (!el.isConnected) return false;
-                    const style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                    const rect = el.getBoundingClientRect();
-                    if (rect.width <= 3 || rect.height <= 3) return false;
-                    if (rect.bottom < -50 || rect.top > window.innerHeight + 800) return false;
-                    return true;
-                }};
+                if (filter === 'all' || filter === 'buttons') selectors.push('div[onclick]', 'span[onclick]');
+                const rawElements = __xodCollect(selectors.join(','));
+                const isVisible = el => el.isConnected &&
+                    __xodIsVisible(el, el.ownerDocument.defaultView) &&
+                    el.checkVisibility({{visibilityProperty:true, opacityProperty:true}});
 
                 const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
 
                 const results = [];
                 let idx = 1;
                 const reserved = {json.dumps(reserved)};
-                for (const old of document.querySelectorAll('[data-xod-idx]')) {{
+                for (const {{el:old}} of __xodCollect('[data-xod-idx]')) {{
                     if (reserved === null || old.getAttribute('data-xod-idx') !== String(reserved))
                         old.removeAttribute('data-xod-idx');
                 }}
 
-                for (const el of rawElements) {{
-                    if (!isVisible(el)) continue;
+                for (const {{el, win, frames, root}} of rawElements) {{
                     if (results.length >= maxCount) break;
-
+                    if (!isVisible(el) || !frames.every(isVisible)) continue;
                     const rect = el.getBoundingClientRect();
+                    const offset = __xodOffset(frames);
+                    const top = rect.top + offset.y, bottom = rect.bottom + offset.y;
+                    if (rect.width <= 3 || rect.height <= 3 || bottom < -50 || top > window.innerHeight + 800) continue;
                     const tag = el.tagName.toLowerCase();
                     const role = el.getAttribute('role') || tag;
                     let text = clean(el.innerText || el.textContent || '');
@@ -3323,7 +3360,7 @@ class BrowserSandboxService:
                             labelled = copy.textContent;
                         }} else if (el.labels && el.labels.length) labelled = el.labels[0].innerText;
                         else if (el.getAttribute('aria-labelledby')) labelled = el.getAttribute('aria-labelledby').split(/\\s+/)
-                            .map(id => (document.getElementById(id) || {{}}).innerText || '').join(' ');
+                            .map(id => (root.getElementById(id) || {{}}).innerText || '').join(' ');
                     }} catch (e) {{}}
                     labelled = clean(labelled);
                     if (labelled.length > 80) labelled = labelled.slice(0, 77) + '...';
@@ -3369,9 +3406,9 @@ class BrowserSandboxService:
                         href: href,
                         is_checked: el.checked || el.getAttribute('aria-checked') === 'true',
                         is_disabled: el.disabled || el.getAttribute('aria-disabled') === 'true',
-                        is_in_viewport: rect.top >= 0 && rect.bottom <= window.innerHeight,
-                        x: Math.round(rect.left + rect.width / 2),
-                        y: Math.round(rect.top + rect.height / 2),
+                        is_in_viewport: top >= 0 && bottom <= window.innerHeight && rect.top >= 0 && rect.bottom <= win.innerHeight,
+                        x: Math.round(offset.x + rect.left + rect.width / 2),
+                        y: Math.round(top + rect.height / 2),
                         w: Math.round(rect.width),
                         h: Math.round(rect.height)
                     }});
@@ -3388,6 +3425,8 @@ class BrowserSandboxService:
                     "expression": scan_script,
                     "returnByValue": True
                 })
+                if res.get("exceptionDetails"):
+                    raise RuntimeError("Chrome could not read the page controls. Inspect the tab before continuing.")
                 elements = res.get("result", {}).get("value") or []
                 if draft_guard is not None and len(elements) == 2:
                     elements, state = elements
@@ -3522,8 +3561,8 @@ class BrowserSandboxService:
                 const resolveDirect = () => resolveAction(targetSel || targetTxt, act === 'type', !targetSel);
                 const direct = targetIdx ? null : resolveDirect();
                 if (direct?.blocked) return direct;
-                const hits = targetIdx ? document.querySelectorAll('[data-xod-idx="' + targetIdx + '"]') : [];
-                const el = targetIdx ? (hits.length === 1 ? hits[0] : null) : direct?.el;
+                const hit = targetIdx ? __xodIndex(targetIdx) : direct;
+                const el = hit?.el;
                 if (!el) {{
                     if (targetIdx) return {{ found: false, error: 'Missing or ambiguous control. Observe the page again.' }};
                     return {{ found: false, error: 'Target element not found by index [' + targetIdx + '], selector, or text.' }};
@@ -3547,8 +3586,9 @@ class BrowserSandboxService:
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
                 const rect = act === 'click' ? clickRect(el) : el.getBoundingClientRect();
                 if (!rect) return {{found:false, error:'No visible part of the control is clickable.'}};
-                const directPoint = direct && __xodViewportPoint(direct, act === 'click');
-                bindTarget(el, direct?.frames || []);
+                const embedded = hit.frames.length || hit.root !== document;
+                const directPoint = (direct || embedded) ? __xodViewportPoint(hit, act === 'click') : null;
+                bindTarget(el, hit.frames);
                 if (['click','check','uncheck'].includes(act)) {{
                     const originalCheck = check;
                     check = (...args) => !observedFieldChanged() && originalCheck(...args);
@@ -3564,7 +3604,7 @@ class BrowserSandboxService:
                         const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
                         const top = (rect.width > 0 && rect.height > 0) ? document.elementFromPoint(cx, cy) : null;
                         const reachable = top && (top === el || el.contains(top) || top.contains(el) || (el.labels && Array.from(el.labels).some(l => l.contains(top))));
-                        if (direct || reachable) {{
+                        if (direct || embedded || reachable) {{
                             needsMouseClick = true;
                         }} else {{
                             el.focus();
@@ -4952,6 +4992,7 @@ class BrowserSandboxService:
 
             script = """
             (() => {
+                """ + _JS_DEEP_QUERY_HELPERS + """
                 const mainCand = document.querySelector('main, article, [role="main"], #mw-content-text, #content');
                 const mainTextLen = mainCand ? (mainCand.innerText || mainCand.textContent || '').trim().length : 0;
                 const rootNode = (mainCand && mainTextLen >= 200) ? mainCand : document.body;
@@ -5031,6 +5072,8 @@ class BrowserSandboxService:
                     }
                 }
                 let md = nodeToMarkdown(clone);
+                const extra = __xodEmbeddedText();
+                if (extra) md += '\\n\\n' + extra;
                 // Collapse excessive blank lines
                 md = md.replace(/\\n{3,}/g, '\\n\\n').trim();
 
@@ -5072,6 +5115,7 @@ class BrowserSandboxService:
 
             script = """
             (() => {
+                """ + _JS_DEEP_QUERY_HELPERS + """
                 const getCleanText = (el) => (el.innerText || el.textContent || '').trim();
                 const title = document.title || '';
                 const url = window.location.href;
@@ -5087,7 +5131,7 @@ class BrowserSandboxService:
                 const elements = [];
                 document.querySelectorAll('a[href], button, input, textarea, select').forEach((el, idx) => {
                     if (elements.length >= 45) return;
-                    const text = getCleanText(el) || el.placeholder || el.value || el.name || el.getAttribute('aria-label') || '';
+                    const text = el.type === 'password' ? '[password field]' : getCleanText(el) || el.placeholder || el.value || el.name || el.getAttribute('aria-label') || '';
                     const tag = el.tagName.toLowerCase();
                     const href = el.href || '';
                     if (text || tag === 'input') {
@@ -5104,25 +5148,7 @@ class BrowserSandboxService:
                 });
 
                 // Body main text (including open Shadow DOM and reachable same-origin iframes)
-                const collectDeepText = (root, chunks, visited) => {
-                    if (!root || visited.has(root)) return;
-                    visited.add(root);
-                    const base = root === document ? (document.body ? getCleanText(document.body) : '') : getCleanText(root);
-                    if (base) chunks.push(base);
-                    let nodes = [];
-                    try { nodes = root.querySelectorAll('*'); } catch (e) {}
-                    for (const n of nodes) {
-                        if (n.shadowRoot) collectDeepText(n.shadowRoot, chunks, visited);
-                        if (n.tagName === 'IFRAME') {
-                            try {
-                                const fdoc = n.contentDocument;
-                                if (fdoc && fdoc.body) collectDeepText(fdoc.body, chunks, visited);
-                            } catch (e) {}
-                        }
-                    }
-                };
-                const deepChunks = [];
-                collectDeepText(document, deepChunks, new Set());
+                const deepChunks = [document.body?.innerText || '', __xodEmbeddedText()];
                 let bodyText = deepChunks.join(' ').replace(/\\s+/g, ' ').trim().slice(0, 16000);
 
                 return {
@@ -8213,9 +8239,10 @@ class BrowserSandboxService:
             return ""
         try:
             res = await self.evaluate_js(f"""(() => {{
-                const el = document.querySelector('[data-xod-idx="{int(index)}"]');
+                {_JS_DEEP_QUERY_HELPERS}
+                const el = __xodIndex({int(index)})?.el;
                 if (!el) return null;
-                const lab = (el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute('aria-label') || el.placeholder || el.name || '';
+                const lab = __xodLabelText(el, el.getRootNode()) || el.getAttribute('aria-label') || el.placeholder || el.name || '';
                 if (el.type === 'checkbox' || el.type === 'radio') return {{lab, checked: el.checked}};
                 let v = el.tagName === 'SELECT' ? (el.selectedOptions[0] ? el.selectedOptions[0].text : '') : (el.value ?? el.innerText ?? '');
                 if (el.type === 'password') v = v ? '[password entered]' : '';
@@ -8256,13 +8283,14 @@ class BrowserSandboxService:
         """The human-readable question/label for a form field (label, aria-label, placeholder...)."""
         js = f"""
         (() => {{
-            const el = document.querySelector('[data-xod-idx="{int(index) if str(index).isdigit() else -1}"]');
+            {_JS_DEEP_QUERY_HELPERS}
+            const el = __xodIndex({int(index) if str(index).isdigit() else -1})?.el;
             if (!el) return '';
             const pick = s => (s || '').replace(/\\s+/g, ' ').trim();
             if (el.labels && el.labels.length) return pick(el.labels[0].innerText);
             if (el.getAttribute('aria-label')) return pick(el.getAttribute('aria-label'));
             const lb = el.getAttribute('aria-labelledby');
-            if (lb && document.getElementById(lb)) return pick(document.getElementById(lb).innerText);
+            if (lb && el.getRootNode().getElementById(lb)) return pick(el.getRootNode().getElementById(lb).innerText);
             let p = el.previousElementSibling;
             for (let i = 0; i < 3 && p; i++, p = p.previousElementSibling) {{
                 const t = pick(p.innerText);
@@ -8280,11 +8308,12 @@ class BrowserSandboxService:
         """Fields the browser's own form validation is blocking on (e.g. an empty required upload)."""
         js = """
         (() => {
+            """ + _JS_DEEP_QUERY_HELPERS + """
             const out = [];
-            for (const el of document.querySelectorAll('input:invalid, select:invalid, textarea:invalid')) {
-                if (el.type === 'hidden') continue;
+            for (const {el, win, frames} of __xodCollect('input:invalid, select:invalid, textarea:invalid')) {
+                if (!__xodIsVisible(el, win) || frames.some(f => !__xodIsVisible(f, f.ownerDocument.defaultView))) continue;
                 const r = el.getBoundingClientRect();
-                let label = (el.labels && el.labels[0] && el.labels[0].innerText) || el.getAttribute('aria-label') || el.placeholder || el.name || el.type;
+                let label = __xodLabelText(el, el.getRootNode()) || el.getAttribute('aria-label') || el.placeholder || el.name || el.type;
                 label = (label || '').replace(/\\s+/g, ' ').trim().slice(0, 60);
                 const idx = el.getAttribute('data-xod-idx');
                 out.push(label + (idx ? ` [${idx}]` : '') + (el.validationMessage ? ` (${el.validationMessage})` : ''));
@@ -8348,7 +8377,7 @@ class BrowserSandboxService:
 
     async def _page_text_snapshot(self) -> str:
         try:
-            res = await self.evaluate_js("(document.body && document.body.innerText || '').slice(0, 20000)")
+            res = await self.evaluate_js("(() => {" + _JS_DEEP_QUERY_HELPERS + "return __xodPageText();})()")
             return res.get("result") or ""
         except Exception:
             return ""

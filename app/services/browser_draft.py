@@ -100,10 +100,10 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=Fals
 # Same synchronous DOM check at observation, before focus, and after focus.
 # This transient state stays out of the mission history and model messages.
 DOM_STATE = r"""() => {
-    const inputs = Array.from(document.querySelectorAll('input:not([type=hidden])'));
+    const inputs = __xodCollect('input:not([type=hidden])').map(hit => hit.el);
     if (inputs.length > 16 || inputs.some(e => e.type === 'password')) return null;
-    return [location.href, document.body.innerText.slice(0, 20000), inputs.map(e => [
-        e.getAttribute('data-xod-idx'), e.id, e.name, e.type, e.value, e.disabled, e.readOnly,
+    return [location.href, __xodPageText(), inputs.map(e => [
+        e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name, e.type, e.value, e.disabled, e.readOnly,
         e.getAttribute('aria-disabled'), e.getAttribute('aria-label'), e.getAttribute('aria-labelledby'),
         e.placeholder, e.title, Array.from(e.labels || [], l => l.innerText),
         e.form && [e.form.id, e.form.name, e.form.action, e.form.method]
@@ -117,19 +117,19 @@ def guard_script(guard):
         const expected = """ + json.dumps(guard["state"]) + r""";
         const snapshot = """ + DOM_STATE + r""";
         const safe = () => {
-            const hits = document.querySelectorAll('[data-xod-idx="' + targetIdx + '"]');
-            if (hits.length !== 1 || hits[0] !== el || !(el instanceof HTMLInputElement)
+            if (__xodIndex(targetIdx)?.el !== el || !(el instanceof el.ownerDocument.defaultView.HTMLInputElement)
                 || !['text','number'].includes(el.type) || el.value !== '' || el.matches(':disabled')
                 || el.readOnly || el.getAttribute('aria-disabled') === 'true'
                 || JSON.stringify(snapshot()) !== JSON.stringify(expected)) return false;
             const r = el.getBoundingClientRect();
-            return r.width > 3 && r.height > 3 && document.elementFromPoint(
-                r.left + r.width / 2, r.top + r.height / 2) === el;
+            const shift = __xodOffset(hit.frames);
+            return r.width > 3 && r.height > 3 && check('click',
+                shift.x + r.left + r.width / 2, shift.y + r.top + r.height / 2);
         };
         const changed = {found:false, error:'Draft changed before entry.'};
         if (!safe()) return changed;
         el.focus();
-        if (document.activeElement !== el || !safe()) return changed;
+        if (!check('focus') || !safe()) return changed;
     """
 
 

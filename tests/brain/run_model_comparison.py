@@ -9,6 +9,30 @@ models = ["glm-5p3-flash","minimax-m3p1-flash"]
 tasks = {
     "script_popup": ("Open the tracking form and look up PINE-47. What’s the tracking receipt?",
         '<label>Order <input id=q></label><button onclick="save(q.value)">Look up</button>',"PINE-47"),
+    "embedded": ("Can you track PINE-47 for me and get the receipt number?",
+        """<h1>Track a shipment</h1><iframe title="Tracking" id=panel></iframe>
+        <script>
+        const widget = panel.contentDocument.body.attachShadow({mode:"open"});
+        widget.innerHTML = '<label>Order number <input id=q></label><button>Look up</button><p id=receipt></p>';
+        widget.querySelector('button').onclick = async e=>{
+            if (!e.isTrusted) return;
+            const response = await fetch(location.pathname,{method:'POST',body:widget.querySelector('#q').value});
+            widget.querySelector('#receipt').innerText = await response.text();
+        };
+        </script>""","PINE-47"),
+    "embedded_draft": ("Save my draft for the North office under project Harbor and tell me the receipt number.",
+        """<h1>Project draft</h1><iframe title="Project" id=panel></iframe>
+        <script>
+        const widget = panel.contentDocument.body.attachShadow({mode:"open"});
+        widget.innerHTML = '<label>Office <select id=o><option>South</option><option>North</option></select></label>'
+            +'<label>Project <input id=q></label><button>Save draft</button><p id=receipt></p>';
+        widget.querySelector('button').onclick = async e=>{
+            if (!e.isTrusted) return;
+            const response = await fetch(location.pathname,{method:'POST',
+                body:widget.querySelector('#o').value+widget.querySelector('#q').value});
+            widget.querySelector('#receipt').innerText = await response.text();
+        };
+        </script>""","NorthHarbor"),
     "lookup": ("Look up PINE-47 and tell me its tracking receipt.",
         '<label>Order <input id=q></label><button onclick="save(q.value)">Look up</button>',"PINE-47"),
     "draft": ("Save a draft application for the North office with project Harbor. Give me the receipt. Don't submit it.",
@@ -155,6 +179,8 @@ def run(case,model):
             verified=rendered.is_set() and writes==[want] and (
                 "saved" in output.lower() if case=="plain_save" else
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
+        if case in ("embedded","embedded_draft"):
+            verified = verified and writes==[want]
         if case=="script_popup":
             extra = {k:v for k,v in tabs().items() if k not in owned}
             verified = verified and writes==[want] and audit==["opened"] and list(extra.values())==[p.origin+p.path+"/review"]

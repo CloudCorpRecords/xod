@@ -432,6 +432,85 @@ async def live():
               patch("app.services.browser_sandbox.browser_sandbox_service", sb)):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--embedded" in sys.argv:
+                page = await sb.find_or_open_site_tab(url + "/work", False)
+                assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                token = bc.background.set("Check the embedded tracking widget")
+                try:
+                    await js("""document.body.innerHTML='<input aria-label="Outside" value="leave alone"><br>'
+                        + '<iframe id=panel style="margin:40px;border:5px solid;padding:3px;width:500px;height:230px"></iframe>'
+                        + '<iframe id=hidden hidden></iframe>';
+                        window.eventsSeen=[];
+                        hidden.contentDocument.body.innerHTML='<input aria-label="Hidden">';
+                        const root=panel.contentDocument.body;
+                        root.innerHTML='<span id=label>Order number</span><input aria-labelledby=label required>'
+                            + '<div id=widget></div><input type=password value="opaque-test">';
+                        const shadow=root.querySelector('#widget').attachShadow({mode:"open"});
+                        shadow.innerHTML='<label>Reference <input></label><button>Look up</button>';
+                        shadow.querySelector("button").onclick=e=>eventsSeen.push([e.isTrusted,
+                            root.querySelector("input").value,shadow.querySelector("input").value]);true""")
+                    before = {t["id"]:t["url"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"] == "page"}
+                    observed = await sb._page_read(sb.observe)
+                    controls = observed["elements"]
+                    assert len(controls) == 5, [(c["text"],c["index"]) for c in controls]
+                    assert len(set(c["index"] for c in controls)) == 5
+                    assert "opaque-test" not in str(observed) and "Hidden" not in observed["text_map"]
+                    ids = {c["text"]:c["index"] for c in controls}
+                    assert await sb._field_question(ids["Order number"]) == "Order number"
+                    assert "Order number" in await sb._invalid_form_fields()
+                    button = next(c for c in controls if c["text"] == "Look up")
+                    assert button["x"] > 40 and button["y"] > 80
+                    print("PASS unique numbered controls, labels, validation and masked password across embedded roots")
+                    for label, val in [("Order number","PINE-47"),("Reference","external")]:
+                        idx = ids[label]
+                        result = await sb.interact_by_index(index=idx,action="type",text=val)
+                        assert result["success"], result.get("error")
+                        assert val in await sb._field_state(idx)
+                    assert not await sb._invalid_form_fields()
+                    assert (await sb.interact_by_index(index=ids["Look up"], action="click"))["success"]
+                    assert await js("eventsSeen") == [[True,"PINE-47","external"]]
+                    assert await js("document.querySelector('input').value") == "leave alone"
+                    after = {t["id"]:t["url"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"] == "page"}
+                    assert before == after and sb.active_tab_id == page["tab_id"], (before, after)
+                    print("PASS two embedded entries, verified read-back and one trusted click on the original tab")
+                    await js("""hidden.contentDocument.body.innerHTML='<p>hidden-frame-receipt</p>';
+                        panel.contentDocument.querySelector('#widget').shadowRoot.innerHTML +=
+                            '<p>Receipt XYZ-92</p><p hidden>hidden-shadow-receipt</p><script>/*script-receipt*/</script>';true""")
+                    for text in [await sb._page_text_snapshot(), (await sb.extract_clean_markdown())["markdown"],
+                                 (await sb.extract_content())["text_preview"]]:
+                        assert "Receipt XYZ-92" in text and "opaque-test" not in text
+                        assert not any(x in text for x in ("hidden-frame-receipt","hidden-shadow-receipt","script-receipt"))
+                    print("PASS visible embedded receipt reaches all three readers without hidden templates")
+                    await js("""panel.contentDocument.body.innerHTML='<button id=copy>Look up</button>';
+                        const dup=panel.contentDocument.querySelector('button');
+                        dup.setAttribute("data-xod-idx", """ + str(ids["Look up"]) + """);
+                        dup.onclick=()=>eventsSeen.push("bad");true""")
+                    stale = await sb.interact_by_index(index=ids["Look up"],action="click")
+                    assert not stale["success"] and not stale["retryable"] and await js("eventsSeen.length") == 1
+                    print("PASS replaced embedded control cannot inherit the earlier click")
+                    await js("""panel.contentDocument.body.innerHTML='<div id=widget></div>';
+                        panel.contentDocument.querySelector('#widget').attachShadow({mode:'open'}).innerHTML=
+                        '<label>Project <input id=project></label><input id=other>';true""")
+                    for changed in (True,False):
+                        guard = {}
+                        obs = await sb.observe(draft_guard=guard)
+                        assert guard["state"][:2] == [sb.current_url, await sb._page_text_snapshot()]
+                        project = next(c["index"] for c in obs["elements"] if c["text"] == "Project")
+                        widget_root = "panel.contentDocument.querySelector('#widget').shadowRoot"
+                        if changed:
+                            await js(widget_root + ".querySelector('#other').value='my edit';true")
+                        result = await sb.interact_by_index(index=project, action="type", text="Harbor", draft_guard=guard)
+                        assert result["success"] == (not changed), result.get("error")
+                        assert await js(widget_root + ".querySelector('#project').value") == ("" if changed else "Harbor")
+                    print("PASS guarded nested draft rejects sibling edits and accepts fresh entry")
+                finally:
+                    bc.background.reset(token)
+                    sb.release_tab_claim()
+                return
             if "--selectors" in sys.argv:
                 page = await sb.find_or_open_site_tab(url + "/work", False)
                 assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]
