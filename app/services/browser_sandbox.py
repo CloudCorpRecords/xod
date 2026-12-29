@@ -5720,6 +5720,7 @@ class BrowserSandboxService:
         approval: Optional[Dict[str, Any]] = None,
         signin_receipt: Optional[str] = None,
         account_target=None, account_return=None,
+        download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
         if self._mission_lock is None:
@@ -5795,6 +5796,7 @@ class BrowserSandboxService:
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
+                    **({"download_workspace": download_workspace} if download_workspace else {}),
                     **({"return_url": saved["url"], "return_record": previous,
                         "return_form": saved["form"]} if account_return else {}),
                     **({"account_target": account_target} if account_target else {}),
@@ -5837,6 +5839,7 @@ class BrowserSandboxService:
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
         account_target=None, return_url=None, return_record=None, return_form=None,
+        download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Closed-loop browser agent: look at the page (numbered elements + text, a numbered screenshot when it
@@ -5999,7 +6002,16 @@ class BrowserSandboxService:
         from app.services import browser_choice
         account_write_attempted = False
 
+        from app.services import browser_download
+        download_ext = browser_download.requested(goal) if self.browser_mode == "sandbox" else ""
+        download_receipt = None
+
         async def finish(status: str, answer: str) -> Dict[str, Any]:
+            if download_ext and status == "completed":
+                if not download_receipt:
+                    status, answer = "incomplete", browser_download.STOP
+                elif download_receipt not in answer:
+                    answer = f"{answer}\n\n{download_receipt}"
             if export_fields is not None and status == "completed" and not allow_submit:
                 try:
                     await browser_draft.completed_fields(self, goal, mission_record["steps"], checkpoint=export_fields)
@@ -7490,6 +7502,21 @@ class BrowserSandboxService:
                     step_res = {"success": True}
                     approval = None
                     bound_click = True
+                elif (action == "click" and download_ext and not mail_step
+                      and browser_download.control(element, label, download_ext)):
+                    if download_receipt:
+                        return await finish("needs_input", f"{download_receipt} I stopped before repeating the download.")
+                    download_receipt = await browser_download.click(self, index, element, download_ext, download_workspace)
+                    record(action, bool(download_receipt), download_receipt or browser_download.STOP, index)
+                    if not download_receipt:
+                        return await finish("incomplete", browser_download.STOP)
+                    mission_record["steps"][-1]["verified"] = "download"
+                    queued.clear()
+                    if (not self._mission_steers and not mission_record["steers"]
+                            and browser_download.receipt_only(goal, download_ext)):
+                        return await finish("completed", download_receipt)
+                    history.append(f"{download_receipt} Verified on disk. Do not download again.")
+                    continue
                 elif action == "click":
                     step_res = await self.interact_by_index(index=index, action="click",
                         **({"mail_state": mail_state} if mail_step == "results" else {}))

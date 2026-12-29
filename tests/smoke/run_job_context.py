@@ -149,6 +149,9 @@ async def run():
                 assert LOCAL or CLOUD
                 from live_signin import exercise as signin
                 await signin(main.app)
+            elif "--download-chat" in sys.argv:
+                from download_chat import exercise as download
+                await download(main.app)
             elif "--live-navigation" in sys.argv:
                 from live_navigation import exercise as navigate
                 await navigate("underkeel" if LOCAL else "fireworks" if CLOUD else None)

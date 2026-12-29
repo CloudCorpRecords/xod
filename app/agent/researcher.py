@@ -3241,6 +3241,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             previous_record = sandbox.latest_mission
             task = asyncio.create_task(sandbox.run_browser_mission(
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
+                **({"download_workspace": workspace} if workspace else {}),
                 **({"account_target": account_target} if account_target else {}),
                 **({"account_return": account_return} if account_return else {}),
                 **({"signin_receipt": signin_receipt} if signin_receipt else {}),
