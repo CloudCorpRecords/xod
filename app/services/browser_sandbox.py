@@ -1001,7 +1001,9 @@ def browser_idle_minutes() -> int:
 _INPUT_BINDING = r"""
 let check, expectedValue;
 function bindTarget(el, frames = []) {
+    const link = el.closest('a[href]');
     const identity = () => [el.id, el.name, el.type, el.href, el.form?.action,
+        el.closest('a[href]'), link?.href, link?.target, link?.download,
         el.getAttribute('aria-label'), el.isContentEditable ? null : el.textContent];
     const prior = identity();
     const url = location.href;
@@ -1029,9 +1031,15 @@ function bindTarget(el, frames = []) {
             doc = frame.contentDocument;
         }
         const actual = deepest();
-        if (mode === 'click')
-            return !!actual && (actual === el || el.contains(actual) ||
-                Array.from(el.labels || []).some(label => label.contains(actual)));
+        if (mode === 'click') {
+            if (!actual || !(actual === el || el.contains(actual) ||
+                Array.from(el.labels || []).some(label => label.contains(actual)))) return false;
+            if (link && actual.closest('a[href]') === link && link.target?.toLowerCase() === '_blank'
+                && !link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)
+                && !actual.closest('button,input,textarea,select,[contenteditable=true]'))
+                return 'new-tab-link';
+            return true;
+        }
         if (actual !== el) return false;
         if (mode === 'enter' && expectedValue !== undefined &&
             (el.isContentEditable ? el.innerText : el.value) !== expectedValue) return false;
@@ -3219,6 +3227,18 @@ class BrowserSandboxService:
         except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
             return False  # navigation can destroy the original execution context
 
+    async def _press_bound_control(self, ws, ref, x, y):
+        hit = await self._check_input(ws, ref, "click", x, y)
+        if not hit:
+            return False
+        params = {"button": "left", "clickCount": 1, "x": x, "y": y}
+        if background_chrome.get() is not None and hit == "new-tab-link":
+            # Chrome's background link gesture, scoped to these two CDP events.
+            params["modifiers"] = 4 if sys.platform == "darwin" else 2
+        for event in ("mousePressed", "mouseReleased"):
+            await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": event, **params})
+        return True
+
     @staticmethod
     def _target_changed():
         return {"success": False, "retryable": False,
@@ -3401,14 +3421,8 @@ class BrowserSandboxService:
                     try:
                         await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                         if act_str in ("click", "check", "uncheck") and val.get("needs_mouse_click"):
-                            if not await self._check_input(ws, ref, "click", x, y):
+                            if not await self._press_bound_control(ws, ref, x, y):
                                 return self._target_changed()
-                            await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                                "type": "mousePressed", "button": "left", "clickCount": 1, "x": x, "y": y
-                            })
-                            await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                                "type": "mouseReleased", "button": "left", "clickCount": 1, "x": x, "y": y
-                            })
                     except Exception as cdp_err:
                         if val.get("needs_mouse_click"):
                             return {"success": False, "outcome": "UNKNOWN",
@@ -4046,12 +4060,9 @@ class BrowserSandboxService:
                 if x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y):
                     return {"success": False, "error": "Control is covered or outside the viewport."}
                 await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
-                if not await self._check_input(ws, ref, "click", x, y):
-                    return self._target_changed()
                 try:
-                    for event in ("mousePressed", "mouseReleased"):
-                        await self._send_cdp(ws, "Input.dispatchMouseEvent", {
-                            "type": event, "button": "left", "clickCount": 1, "x": x, "y": y})
+                    if not await self._press_bound_control(ws, ref, x, y):
+                        return self._target_changed()
                 except Exception:
                     return {"success": False, "outcome": "UNKNOWN",
                             "error": "Click dispatch uncertain. Check the page before retrying."}

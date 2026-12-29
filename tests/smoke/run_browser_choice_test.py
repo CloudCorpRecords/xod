@@ -284,6 +284,82 @@ async def live():
         with patch.object(tools, "browser_sandbox_service", sb):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--popup-only" in sys.argv:
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                task = await sb.find_or_open_site_tab(url + "/work", False)
+                await js("""document.body.innerHTML='<a id="link" href="/review" target="_blank"><span>Review</span></a>';
+                    window.clicks=0;link.addEventListener('click',()=>clicks++);true""")
+                front = await sb.find_or_open_site_tab(url + "/typing", False)
+                await js("""item.focus();item.value='draft';window.losses=0;
+                    document.addEventListener('visibilitychange',()=>losses++);true""")
+                import websockets
+                with socket.socket() as sock:
+                    sock.bind(("127.0.0.1", 0))
+                    other_port = sock.getsockname()[1]
+                other = BrowserSandboxService(port=other_port, data_dir=root + "/extra/xod_ai_browser_sandbox")
+                done = asyncio.Event()
+                typed = []
+                async def concurrent_typing():
+                    async with websockets.connect(await other._get_active_tab_ws_url()) as ws:
+                        while not done.is_set():
+                            char = str(len(typed) % 10)
+                            await other._send_cdp(ws, "Input.insertText", {"text":char})
+                            typed.append(char)
+                            await asyncio.sleep(.08)
+                try:
+                    assert (await other.find_or_open_site_tab(url + "/other",False))["success"]
+                    assert (await other.evaluate_js("item.focus();item.value='';true"))["result"]
+                except BaseException:
+                    other.close()
+                    raise
+                writer = asyncio.create_task(concurrent_typing())
+                token = bc.background.set("Open review in background")
+                try:
+                    for indexed in (True, False):
+                        assert (await sb.claim_tab(task["tab_id"]))["success"]
+                        assert await js("document.visibilityState") == "hidden"
+                        pages = (await sb.manage_tabs("list"))["tabs"]
+                        if indexed:
+                            link = next(t for t in (await sb.observe())["elements"] if t.get("href","").endswith("/review"))
+                            result = await sb.interact_by_index(index=link["index"],action="click")
+                        else:
+                            result = await sb.click("#link span")
+                        assert result["success"], result
+                        for _ in range(30):
+                            updated = (await sb.manage_tabs("list"))["tabs"]
+                            matches = bc.popup_matches(updated, [t["id"] for t in pages], task["tab_id"], url+"/review")
+                            if matches and matches[0]["url"] == url+"/review":
+                                break
+                            await asyncio.sleep(.1)
+                        assert len(matches)==1 and matches[0]["url"] == url+"/review", updated
+                        assert await js("clicks") == (1 if indexed else 2)
+                        assert (await sb.manage_tabs("switch", target_id=matches[0]["id"]))["success"]
+                        await sb._wait_for_page_ready()
+                        value = "first" if indexed else "second"
+                        assert (await sb.type_text("#item",value))["success"]
+                        assert (await sb.click("#go"))["success"]
+                        assert await js("document.querySelector('output').textContent") == value
+                        assert await js("document.visibilityState") == "hidden"
+                        sb.release_tab_claim()
+                        assert (await sb.manage_tabs("switch",target_id=front["tab_id"]))["success"]
+                        actual = await js("[document.visibilityState,document.activeElement.id,item.value,losses]")
+                        assert actual == ["visible","item","draft",0], actual
+                    done.set()
+                    await writer
+                    assert len(typed) >= 3
+                    assert (await other.evaluate_js("[document.activeElement.id,item.value]"))["result"] == [
+                        "item", "".join(typed)]
+                    print("PASS background review links, foreground visibility and draft, second browser characters", len(typed))
+                finally:
+                    done.set()
+                    try:
+                        await writer
+                    finally:
+                        other.close()
+                        sb.release_tab_claim()
+                        bc.background.reset(token)
+                return
             if "--accounts-only" in sys.argv:
                 email = "riley@example.test"
                 async def label(html):
