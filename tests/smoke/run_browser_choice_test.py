@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
-root = tempfile.mkdtemp(prefix="xod_choice_")
+sandbox_dir = tempfile.TemporaryDirectory(prefix="xod_choice_", ignore_cleanup_errors=True)
+root = sandbox_dir.name
 os.environ.update(XOD_DATA_DIR=root, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off",
                   PYTHON_KEYRING_BACKEND="tests.support.filekeyring.FileKeyring",
                   XOD_TEST_KEYRING_FILE=root + "/keys.json")
@@ -478,6 +479,16 @@ async def live():
                 assert idx and (await sb.interact_by_index(index=idx, action="type", text="fresh"))["success"]
                 assert await js("q.value") == "fresh"
                 print("PASS screenshot-generated indices still allow fresh edits")
+                await js("document.body.innerHTML='<form><label>Project <input id=q></label></form>';true")
+                assert (await sb.claim_tab(sb.active_tab_id))["success"]
+                try:
+                    guard = {}
+                    idx = (await sb.observe(draft_guard=guard))["elements"][0]["index"]
+                    result = await sb.interact_by_index(index=idx, action="type", text="Harbor", draft_guard=guard)
+                    assert result["success"] and await js("q.value") == "Harbor", result.get("error")
+                    print("PASS draft and observed field checks compose")
+                finally:
+                    sb.release_tab_claim()
                 return
             if "--script-popup" in sys.argv:
                 async def js(expr):

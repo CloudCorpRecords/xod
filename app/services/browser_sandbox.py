@@ -3437,10 +3437,10 @@ class BrowserSandboxService:
                 const guarded = targetIdx && (['type','select','check','uncheck'].includes(act) ||
                     (act === 'click' && el.matches('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch],[role=radio]')));
                 const matches = guarded && document[fieldKey]?.get(el);
-                const changed = () => guarded && (!el.isConnected ||
+                const observedFieldChanged = () => guarded && (!el.isConnected ||
                     el.getAttribute('data-xod-idx') !== targetIdx || !matches?.(el, targetIdx));
                 const stale = {{found:false, stale:true}};
-                if (changed()) return stale;
+                if (observedFieldChanged()) return stale;
 
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
                 const rect = act === 'click' ? clickRect(el) : el.getBoundingClientRect();
@@ -3448,7 +3448,7 @@ class BrowserSandboxService:
                 bindTarget(el);
                 if (guarded && ['click','check','uncheck'].includes(act)) {{
                     const originalCheck = check;
-                    check = (...args) => !changed() && originalCheck(...args);
+                    check = (...args) => !observedFieldChanged() && originalCheck(...args);
                 }}
 
                 // Exactly one click per action: a real mouse click (done from Python via CDP)
@@ -3465,13 +3465,13 @@ class BrowserSandboxService:
                             needsMouseClick = true;
                         }} else {{
                             el.focus();
-                            if (changed()) return stale;
+                            if (observedFieldChanged()) return stale;
                             el.click();
                         }}
                     }}
                 }} else if (act === 'type') {{
                     {focus}
-                    if (changed()) return stale;
+                    if (observedFieldChanged()) return stale;
 
                     const isInput = el instanceof HTMLInputElement;
                     const isTextarea = el instanceof HTMLTextAreaElement;
