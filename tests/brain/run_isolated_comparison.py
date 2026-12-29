@@ -1,0 +1,91 @@
+"""Paid Fireworks comparison with isolated data and headless Chrome.
+The profile identity is a test double. Routing, inference, CDP and pages are real.
+"""
+import asyncio, io, json, os, socket, subprocess, sys, tempfile
+from pathlib import Path
+from unittest.mock import patch
+import httpx
+
+sys.path[:0]=[str(Path(__file__).resolve().parent),os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2]))]
+if "--child" not in sys.argv:
+    from app.config import settings
+    assert settings.llm_provider=="fireworks" and settings.fireworks_api_key and not settings.inference_paused
+    raise SystemExit(subprocess.run([sys.executable,"-B","-X","utf8",__file__,*sys.argv[1:],"--child"],
+        input=json.dumps([settings.llm_model,settings.fireworks_api_key]),text=True).returncode)
+
+tmp=tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+os.environ.update(XOD_DATA_DIR=tmp.name,XOD_SPEECH="off",XOD_NO_UPDATE_CHECK="1",
+                  PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+from app import paths
+paths.DEV_ENV_PATH=Path(tmp.name)/"absent.env"
+from app import main
+from app.config import settings
+from app.services import storage,run_mode,browser_choice as bc,browser_sandbox as bs,desktop_task
+import run_model_comparison as ab
+
+# Only available in disposable data. Never write simulated facts to a user's history.
+ab.tasks["profile"]=("Fill this job application from my earlier chats and leave it open for review.",
+    """<h1>Job application</h1><form onsubmit="event.preventDefault();save('submitted')">
+    <label>Full name<input name="name"></label>
+    <label>Email<input type=email name=email></label>
+    <label>Location<input name=location></label>
+    <label>Years of experience<input name=years></label>
+    <label>Work authorization<input name=authorization></label>
+    <button>Submit application</button></form>
+    <script>document.addEventListener('input',()=>{
+        const v=Array.from(document.querySelectorAll('input'),i=>i.value);
+        fetch(location.pathname+'?audit',{method:'POST',body:JSON.stringify(v)})})</script>""","submitted")
+
+
+async def run():
+    storage.init_db()
+    run_mode.desktop_state(True)
+    settings.llm_provider="fireworks"
+    settings.llm_model,settings.fireworks_api_key=json.loads(sys.stdin.read())
+    settings.llm_base_url="https://api.fireworks.ai/inference/v1"
+    settings.fixed_inference=True
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    chrome=bs.BrowserSandboxService(port=port,data_dir=tmp.name+"/chrome",fresh_profile=True)
+    chrome.headless=True
+    sb=bs.browser_sandbox_service
+    identity=sb.identify_chrome
+    async def fixture(p):
+        assert p==port
+        info=await identity(port)
+        assert info["pid"] and info["is_headless"] and info["kind"]=="xod_sandbox"
+        return dict(info,kind="user_chrome")
+    os.environ["XOD_USER_CHROME_PORT"]=str(port)
+    if "profile" in sys.argv[2:-1]:
+        from app.services import user_memory
+        a=storage.create_session("Profile")["id"]
+        b=storage.create_session("Experience")["id"]
+        storage.add_message(a,"user","My full name is Riley Park.")
+        storage.add_message(a,"user","My email is riley@example.test")
+        storage.add_message(b,"user","I have 7 years of professional experience.")
+        user_memory.add("Lives in Portland",key="city",source="you said")
+    loop=asyncio.get_running_loop()
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
+        def call(endpoint,body=None):
+            req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
+            resp=asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
+            resp.raise_for_status()
+            return io.BytesIO(resp.content) if endpoint=="chat" else resp.json()
+        try:
+            await chrome.ensure_browser_running()
+            with patch.object(bc,"ports",return_value=[port]),patch.object(sb,"identify_chrome",fixture), \
+                    patch.object(ab.p,"call",call),patch.object(desktop_task,"run",side_effect=AssertionError("desktop access")):
+                for case in sys.argv[2:-1]:
+                    for model in ab.models:
+                        print(case,model,flush=True)
+                        row=await asyncio.to_thread(ab.run,case,model)
+                        # The loopback tab is gone. Drop its test-only paused claim.
+                        from app.services import resources
+                        resources.release_holder("chat:"+row["session"])
+                        print(row,flush=True)
+                        with Path(sys.argv[1]).open("a",encoding="utf8") as f:
+                            f.write(json.dumps(row)+"\n")
+        finally:
+            await asyncio.to_thread(chrome.close)
+asyncio.run(run())

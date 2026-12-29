@@ -193,6 +193,7 @@ from app.services.memory_service import memory_service
 
 
 class ChatRequest(BaseModel):
+    fireworks_model: Optional[str] = None  # Per-turn comparison on an already configured Fireworks account.
     messages: List[Dict[str, Any]]
     route: Optional[str] = None   # "cloud": run this turn on the stronger cloud model (llm_routing)
     persona: Optional[str] = "ultimate_researcher"
@@ -2778,6 +2779,13 @@ async def chat_work_progress(session_id: str, work_id: str):
 @app.post("/api/chat")
 async def chat_endpoint(request: ChatRequest):
     """Streaming chat endpoint using Server-Sent Events (SSE) with persistent DB storage."""
+    comparison_ep = None
+    if request.fireworks_model:
+        ep = llm_service.get_endpoint_info()
+        if (request.source or request.route or ep.get("provider") != "fireworks"
+                or request.fireworks_model not in ("glm-5p3-flash","minimax-m3p1-flash")):
+            raise HTTPException(400, "Model comparison requires a desktop Fireworks chat.")
+        comparison_ep = {**ep,"model":"accounts/fireworks/models/"+request.fireworks_model}
     # Ensure session exists or create new
     session_id = request.session_id
     is_new_session = False
@@ -2856,7 +2864,10 @@ async def chat_endpoint(request: ChatRequest):
                     yield f"data: {json.dumps(chat_work.event(mid))}\n\n"
                 yield 'data: {"type":"done"}\n\n'
                 return
+        from app.services import execution_context
         cloud_ep = llm_routing.cloud_endpoint() if request.route == "cloud" else None
+        if comparison_ep:
+            cloud_ep = comparison_ep
         if request.route == "cloud" and not cloud_ep:
             yield f"data: {json.dumps({'type': 'error', 'content': 'No cloud model is set up. Add an API key in Settings first.'})}\n\n"
             return
@@ -2933,6 +2944,9 @@ async def chat_endpoint(request: ChatRequest):
                 chat_messages = request.messages[-1:]
             else:
                 researcher.thread_reference = longform_context.window_reference(request.messages)
+                if not request.source and not request.voice:
+                    researcher.thread_reference += await asyncio.to_thread(
+                        execution_context.reference, session_id, chat_turn_id, last_msg)
                 chat_messages = await longform_context.prepare_chat(session_id, request.messages)
                 if session_id and isinstance(last_msg, str):
                     try:
@@ -2989,6 +3003,11 @@ async def chat_endpoint(request: ChatRequest):
                             yield f"data: {json.dumps({'type':'content','content':notice})}\n\n"
                             break
 
+            note = execution_context.footer(tool_events)
+            if note:
+                assistant_content += note
+                yield f"data: {json.dumps({'type':'content','content':note})}\n\n"
+
             # A finished answer leaves a little stardust (js/joy.js: give it back to Xod as a treat).
             if assistant_content.strip():
                 try:
@@ -3021,6 +3040,9 @@ async def chat_endpoint(request: ChatRequest):
             # this answer rides back as the final event; the same record is
             # already appended to the local telemetry store.
             try:
+                if request.fireworks_model:
+                    usage = execution_context.usage(route.call_records or tele_collector["records"])
+                    yield f"data: {json.dumps({'type':'model_usage','models':usage})}\n\n"
                 served = telemetry.last_record(tele_collector)
                 if served:
                     yield f"data: {json.dumps({'type': 'telemetry', 'record': served})}\n\n"

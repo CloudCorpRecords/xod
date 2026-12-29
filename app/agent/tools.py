@@ -3647,6 +3647,67 @@ _PHONE_REQUIRED = {"app", "x", "y", "text", "question", "to", "do"}
 _ARG_ALIASES = {"computer_open_item": {"target": ("path", "url", "file", "app", "app_name", "item")}}
 
 
+def _browser_args(name, args):
+    """Repair unambiguous spellings only. Never invent a field or a submit action."""
+    if name not in {"browser_select", "browser_fill_form"}:
+        return args
+    a = dict(args)
+
+    def alias(obj, key, *others):
+        for alt in others:
+            if alt in obj:
+                if key in obj:
+                    raise ValueError("Ambiguous " + key)
+                obj[key] = obj.pop(alt)
+
+    if name == "browser_select":
+        alias(a, "selector", "css", "target")
+        alias(a, "value", "option", "selected_value")
+        if set(a) != {"selector", "value"} or not all(isinstance(v, str) and v.strip() for v in a.values()):
+            raise ValueError("Use selector and value strings")
+        return a
+    alias(a, "fields", "inputs", "values")
+    locators = {"label", "placeholder", "name", "selector", "index"}
+    if "fields" not in a and locators.intersection(a):
+        a["fields"] = [{k:a.pop(k) for k in list(a) if k != "submit_index"}]
+    if set(a) - {"fields", "submit_index"} or ("submit_index" in a and
+            (type(a["submit_index"]) is not int or a["submit_index"] < 0)):
+        raise ValueError("Use fields and optionally an explicit numeric submit_index")
+    fields = a.get("fields")
+    if isinstance(fields, str):
+        fields = json.loads(fields)
+    if not isinstance(fields, list) or not fields:
+        raise ValueError("Provide a non-empty fields array")
+    a["fields"] = []
+    for item in fields:
+        if not isinstance(item, dict):
+            raise ValueError("Expected a field object")
+        field = dict(item)
+        alias(field, "value", "text")
+        if (set(field) - locators - {"value"} or not isinstance(field.get("value"), str)
+                or not locators.intersection(field)
+                or any((type(v) is not int or v < 0) if k == "index" else
+                       (not isinstance(v,str) or not v.strip()) for k,v in field.items() if k in locators)):
+            raise ValueError("Each field needs a locator such as label or index and a string value")
+        a["fields"].append(field)
+    return a
+
+
+async def _dispatch_with_recovery(name, args, workspace):
+    if name not in {"fs_list_workspace_files", "fs_read_workspace_file", "computer_read_file"}:
+        return await _execute_tool(name, args, workspace)
+    try:
+        result = await _execute_tool(name, args, workspace)
+        if not isinstance(result, dict) or result.get("success") is not False or not any(
+                word in str(result.get("error","")).lower() for word in ("timed out","connection reset","temporarily unavailable")):
+            return result
+    except (TimeoutError, ConnectionError):
+        pass
+    await asyncio.sleep(0.2)
+    result = await _execute_tool(name, args, workspace)
+    return {**result, "recovery_attempts": 1} if isinstance(result, dict) else result
+
+
 def _alias_args(name: str, arguments: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     args = dict(arguments or {})
     for key, alts in _ARG_ALIASES.get(name, {}).items():
@@ -3763,7 +3824,12 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
     import time
     _obs_t0 = time.time()          # the tool call's wall clock, for the observability step log
     from app.services import activity, sentinel
-    arguments = _expand_path_args(_alias_args(name, arguments))
+    try:
+        arguments = _browser_args(name, _alias_args(name, arguments))
+    except ValueError as exc:
+        return {"success": False, "invalid_arguments": True,
+                "error": f"{name}: {exc}. Nothing was done. Recheck the page with browser_observe and correct the call."}
+    arguments = _expand_path_args(arguments)
     # Bind file operations to this chat's selected folder before policy checks and logging.
     # Never change the process working directory, which other chats share.
     if name in {"computer_read_file", "computer_write_file", "computer_edit_file", "fs_write_workspace_file"} and active_workspace_path:
@@ -3868,7 +3934,7 @@ async def execute_tool(name: str, arguments: Dict[str, Any], active_workspace_pa
     if conflict is not None:
         return conflict
     try:
-        result = await _execute_tool(name, arguments, active_workspace_path)
+        result = await _dispatch_with_recovery(name, arguments, active_workspace_path)
     except asyncio.CancelledError:
         _outcomes.settle(_origin, name, arguments or {}, error=asyncio.CancelledError("cancelled mid-call"), ticket=ticket)
         raise

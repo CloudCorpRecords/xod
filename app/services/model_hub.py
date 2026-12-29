@@ -32,6 +32,9 @@ CLOUD_SEES = {"anthropic", "openai", "gemini", "openrouter", "fireworks"}
 FIREWORKS_FEATURED = (
     "accounts/fireworks/models/minimax-m3p1-flash",
     "accounts/fireworks/models/glm-5p3-flash",
+    "accounts/fireworks/models/minimax-m4",
+    "accounts/fireworks/models/glm-5p4",
+    "accounts/fireworks/models/kimi-k3",
 )
 CLOUD_ENDPOINTS = {
     "openai": "https://api.openai.com/v1",

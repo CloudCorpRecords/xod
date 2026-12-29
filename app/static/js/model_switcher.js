@@ -293,9 +293,24 @@ const connectionPicker = (() => {
     $("note").textContent=message;
     $("note").classList.toggle("cp-error",bad);
   }
+  function fireworksNote() {
+    if(chosen?.provider!=="fireworks") return;
+    const label=chosen.models.get($("model").value);
+    if(!label) return;
+    const rates=label.split(" · ")[1];
+    note("Fireworks serverless · "+(rates?.includes("out per 1M") ? rates+" tokens (USD)" : "price unknown")+
+      ". Uncensored status unverified. Hosted models may refuse requests.");
+  }
   function showModels(group) {
     if (!group || group!==chosen) return;
-    const rows=[...group.models.entries()].sort((a,b)=>a[1].localeCompare(b[1]));
+    const rows=[...group.models.entries()].sort((a,b)=>{
+      if(group.provider==="fireworks"){
+        const rate=row=>Number(row[1].match(/\$([\d.]+) out per 1M/)?.[1] || Infinity);
+        const delta=rate(a)-rate(b);
+        if(delta) return delta;
+      }
+      return a[1].localeCompare(b[1]);
+    });
     options($("model"),rows);
     const saved=state.providers.find(p=>p.provider===group.provider)?.model;
     const preferred=group.selected || saved;
@@ -328,6 +343,8 @@ const connectionPicker = (() => {
     } catch {fallback=true;}
     if(ticket!==turn) return;
     showModels(group);
+    $("model").onchange=fireworksNote;
+    fireworksNote();
     if(fallback) note("Live list unavailable. Showing configured models.",true);
   }
   function pick(id) {
@@ -721,6 +738,7 @@ function renderModelSwitcher(keepFocus = false) {
           ${stateBadge(c)}
         </div>
         <div class="mt-0.5 pl-3 text-[11px] text-zinc-400 leading-snug">${escapeHtml(m.hint)}</div>
+        ${fireworksRateLine(c)}
         <div class="mt-0.5 pl-3 flex items-center gap-1.5 flex-wrap text-[10px] text-zinc-500">
           <span>${escapeHtml(primaryEngine)}</span>
           ${rtBadge}
@@ -954,7 +972,7 @@ function renderComposerModelMenu() {
       </div>
     </div>`;
 
-  const rows = choices.slice(0, 14).map((c) => {
+  const rows = choices.map((c) => {
     const idx = (r.choices || []).indexOf(c);
     const active = !!c.current;
     const isCloud = c.group === "Online" || c.provider === "custom" || c.provider === "openai" || c.provider === "anthropic" || c.provider === "gemini" || c.provider === "fireworks" || c.provider === "openrouter" || c.provider === "groq";
@@ -967,6 +985,7 @@ function renderComposerModelMenu() {
         <i data-lucide="${icon}" class="size-3.5 ${iconCol} shrink-0"></i>
         <span class="flex-1 min-w-0">
           <span class="block text-[12.5px] font-medium text-white truncate">${escapeHtml(c.label || c.model)}</span>
+          ${fireworksRateLine(c)}
           ${sub ? `<span class="block text-[10.5px] text-zinc-400 truncate">${escapeHtml(sub)}${c.loaded ? " · loaded" : ""}</span>` : ""}
         </span>
         ${active ? `<i data-lucide="check" class="size-3.5 text-brand-400 shrink-0"></i>` : `<i data-lucide="chevron-right" class="size-3 text-zinc-600 shrink-0"></i>`}
@@ -1023,3 +1042,10 @@ _syncTopBrainPill = function (r) {
 };
 
 loadComposerThinkingLevel();
+
+function fireworksRateLine(choice) {
+  if (choice.provider !== "fireworks") return "";
+  const terms = choice.rate_note || "Price and uncensored status unverified";
+  return '<span class="block text-[11px] leading-snug whitespace-normal text-zinc-300">' +
+    escapeHtml(terms) + '</span>';
+}

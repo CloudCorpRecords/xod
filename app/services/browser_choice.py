@@ -38,6 +38,24 @@ def destination(raw):
     return url, bool(alias or ("://" not in raw and not p.path and not p.query and not p.fragment))
 
 
+def requested_application_page(goal, url):
+    """A user-specified origin can identify an existing draft on that origin.
+    A path, query or fragment in the request is always an exact constraint.
+    """
+    if not re.search(r"\b(?:already open|open tab|existing tab)\b", goal, re.I):
+        return False
+    links = re.findall(r"https?://[^\s<>]+", goal, re.I)
+    if len(links) != 1:
+        return False
+    try:
+        wanted = urlsplit(destination(links[0].rstrip(").,;!?'\""))[0])
+        page = urlsplit(destination(url)[0])
+    except (ValueError, TypeError):
+        return False
+    return (wanted.path in ("", "/") and not wanted.query and not wanted.fragment
+            and (wanted.scheme, wanted.hostname, wanted.port) == (page.scheme, page.hostname, page.port))
+
+
 def lookup_target(raw):
     """In a tab lookup a bare origin names a site. Deep links stay exact."""
     url, site = destination(raw)
@@ -121,13 +139,26 @@ def mailbox_target(goal):
     return "mailbox"
 
 
+def named_tab(goal):
+    # Only explicit quoted tab names. Never guess from generic nouns in a prompt.
+    titles = re.findall(r"""["“']([^"”'\n]{2,100})["”']\s+tab\b""", goal, re.I)
+    if len(titles)==1 and titles[0].strip():
+        return "title:" + titles[0].strip()
+    return ""
+
+
+def title_tabs(title, tabs, excluded):
+    return [t for t in tabs if t.get("type")=="page" and t.get("id")
+            and t["id"] not in excluded and (t.get("title") or "").strip().casefold()==title.casefold()]
+
+
 def background_site(goal, surface):
     if surface not in ("your Chrome profile", "Google Chrome", "your email inbox"):
         return ""
     if re.search(r"\b(?:current tab|active tab|this tab|incognito|private window|default profile|"
                  r"work profile|personal profile|switch profile|foreground|firefox|edge|safari)\b", goal, re.I):
         return ""
-    return mailbox_target(goal) or goal_site(goal)
+    return mailbox_target(goal) or goal_site(goal) or named_tab(goal)
 
 
 INBOX_SITES = ("gmail", "outlook", "outlook.office.com", "outlook.office365.com")
@@ -198,7 +229,9 @@ async def choose_chrome(sb, target, *, prefer_page=False):
                     or exe not in ("chrome", "chrome.exe", "google chrome", "google chrome.app", "google-chrome")):
                 return None
             tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1.5))
-            if target is None:
+            if isinstance(target,str) and target.startswith("title:"):
+                rank = int(bool(title_tabs(target[6:],tabs,sb.reader_tabs)))
+            elif target is None:
                 rank = int(any(score(destination(site), tab.get("url"))
                                for tab in tabs if tab.get("type") == "page" and tab.get("id") not in sb.reader_tabs
                                for site in INBOX_SITES))
@@ -214,6 +247,8 @@ async def choose_chrome(sb, target, *, prefer_page=False):
         return None
     rank = max(results)[0]
     best = [p for n, p in results if n == rank]
+    if isinstance(target,str) and target.startswith("title:") and len(best)>1:
+        raise ValueError("Multiple Chrome profiles. Give the exact page URL.")
     configured = os.getenv("XOD_USER_CHROME_PORT", "")
     if configured.isdigit() and int(configured) in best:
         return int(configured)

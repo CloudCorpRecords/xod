@@ -162,8 +162,6 @@ BOOTSTRAP_SCRIPT = """
             wasNpnNegotiated: false
         });
 
-        // Mock realistic macOS / Chrome platform parameters
-        Object.defineProperty(navigator, 'platform', { get: () => 'MacIntel', configurable: true });
         Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'], configurable: true });
         Object.defineProperty(navigator, 'hardwareConcurrency', { get: () => 8, configurable: true });
         Object.defineProperty(navigator, 'deviceMemory', { get: () => 8, configurable: true });
@@ -1404,7 +1402,9 @@ class BrowserSandboxService:
             mailbox = background and site_or_url == "mailbox"
             if mailbox and not adopt_first:
                 return {"success": False, "error": "Select the requested mailbox first."}
-            target = None if mailbox else (lookup_target if lookup else destination)(site_or_url)
+            by_title = background and adopt_first and not open_if_missing and site_or_url.startswith("title:")
+            target = (site_or_url if by_title else None if mailbox else
+                      (lookup_target if lookup else destination)(site_or_url))
             if background and not mailbox and target[1]:
                 lookup = True
             adopted = False
@@ -1413,6 +1413,14 @@ class BrowserSandboxService:
                 if port is None:
                     return {"success": False, "error": "No verified desktop Chrome connection.",
                             "next_tool": "desktop_task", "reason": "Use the requested desktop browser and verify the account."}
+                if by_title:
+                    from app.services.browser_choice import title_tabs
+                    candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
+                    matches = title_tabs(site_or_url[6:],candidates,self.reader_tabs)
+                    if len(matches)!=1:
+                        return {"success":False,"error":"I need one matching tab. Give the page URL. No tab was opened."}
+                    selected = matches[0]
+                    target = destination(selected["url"])
                 if mailbox:
                     from app.services.browser_choice import inbox_tab
                     candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
@@ -1435,6 +1443,8 @@ class BrowserSandboxService:
             if len(hits) > 1:
                 return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
                         "next_tool": "browser_tabs", "matches": [t["id"] for t in hits]}
+            if by_title and (len(hits)!=1 or hits[0]["id"]!=selected["id"] or hits[0]["url"]!=selected["url"]):
+                return {"success":False,"error":"The named tab changed. Please check its URL."}
             if mailbox and (len(hits)!=1 or hits[0]["id"]!=inbox["id"]):
                 return {"success":False,"error":"The inbox tab changed. Please select the mailbox again."}
             if hits:
@@ -1623,7 +1633,6 @@ class BrowserSandboxService:
             "--disable-infobars",
             "--disable-features=IsolateOrigins,site-per-process",
             "--lang=en-US,en",
-            "--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
         ]
 
         if self.headless:
@@ -2525,15 +2534,7 @@ class BrowserSandboxService:
                     except Exception:
                         pass
 
-                    # Set realistic User-Agent override
-                    try:
-                        await self._send_cdp(ws, "Network.setUserAgentOverride", {
-                            "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
-                            "acceptLanguage": "en-US,en;q=0.9",
-                            "platform": "MacIntel"
-                        })
-                    except Exception:
-                        pass
+                    # Keep the native Chrome platform and user agent.
 
                 ws = _DocumentResponses(ws)
                 ws.target = url
@@ -3248,6 +3249,9 @@ class BrowserSandboxService:
                                 "type": "mouseReleased", "button": "left", "clickCount": 1, "x": x, "y": y
                             })
                     except Exception as cdp_err:
+                        if val.get("needs_mouse_click"):
+                            return {"success": False, "outcome": "UNKNOWN",
+                                    "error": f"Mouse dispatch uncertain ({type(cdp_err).__name__}). Check the page before retrying."}
                         logger.warning(f"CDP mouse dispatch warning: {cdp_err}")
 
                 if act_str == "type" and press_enter:
@@ -3268,10 +3272,17 @@ class BrowserSandboxService:
                 self.current_title = title_res.get("result", {}).get("value") or self.current_title
                 self.current_url = url_res.get("result", {}).get("value") or self.current_url
 
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                # Background Chrome may never paint a hidden tab. A missing preview
+                # is not a failed click. Observe the DOM for the actual outcome.
+                self.latest_screenshot_uri = None
+                if background_chrome.get() is None:
+                    try:
+                        preview = await self._send_cdp(ws, "Page.captureScreenshot",
+                                                       {"format": "jpeg", "quality": 75}, timeout=2.0)
+                        if preview.get("data"):
+                            self.latest_screenshot_uri = "data:image/jpeg;base64," + preview["data"]
+                    except (TimeoutError, OSError, RuntimeError, websockets.exceptions.ConnectionClosed):
+                        logger.debug("Interaction preview unavailable", exc_info=True)
 
                 action_record = {
                     "action": f"interact_{act_str}",
@@ -5699,6 +5710,14 @@ class BrowserSandboxService:
         job_page = None
         contact_checked = False
         job_application = job_context.application(goal) and not allow_submit and not draft_turn
+        # Bind an explicitly requested existing draft to its original tab and URL.
+        # Never extend this permission to a navigation, new tab or submit.
+        from app.services.browser_choice import requested_application_page
+        draft_target = None
+        if (job_application and resume_here and background_chrome.get() is not None
+                and self.browser_mode == "user_chrome" and self.active_tab_id
+                and requested_application_page(goal, self.current_url)):
+            draft_target = self.active_tab_id, self.current_url
         if job_application:
             job_extra, _, job_quote = await asyncio.to_thread(job_context.draft_details, profile, goal)
         # AGE-115: page text this mission has actually read, kept so the
@@ -6483,7 +6502,8 @@ class BrowserSandboxService:
             job_eligible = (job_application and not mail_request and not page_traps and not walled and not plan
                             and not self._mission_steers and not mission_record["steers"]
                             and not self.pending_submit and not last_failed and not last_no_change)
-            job_eligible = job_eligible and self.current_url == _policy_target and self.current_url in goal
+            job_eligible = job_eligible and self.current_url == _policy_target and (
+                self.current_url in goal or (draft_target == observed_page and self.claimed_tab_id == self.active_tab_id))
             if job_page and (not job_eligible or observed_page != job_page):
                 return await finish("needs_input", "The application changed. Check the open draft before continuing.")
             if job_eligible:
@@ -7101,7 +7121,7 @@ class BrowserSandboxService:
                 if action in ("click", "choose", "navigate", "back", "forward", "open_tab", "press_key", "switch_tab", "close_tab"):
                     await self._wait_for_page_ready()
             except Exception as e:
-                step_res = {"success": False, "error": str(e)}
+                step_res = {"success": False, "error": str(e) or type(e).__name__}
 
             # Other people and workers can open tabs during this click.
             if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:

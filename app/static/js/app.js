@@ -922,6 +922,7 @@ function setFireworksModel(modelId) {
   const mInput = document.getElementById("inputLlmModel");
   if (mInput) {
     mInput.value = modelId;
+    updateLlmModelPriceLine();
     showToast(`Selected Fireworks model: ${modelId.split('/').pop()}`);
   }
 }
@@ -1076,6 +1077,12 @@ async function updateLlmModelPriceLine() {
   }
   const row = lookupModelPrice(table, provider, modelId);
   line.classList.remove("hidden");
+  if (provider === "fireworks") {
+    const rate = row ? formatUsd(row.input) + " in / $" + row.cached + " cached / " +
+      formatUsd(row.output) + " out per 1M tokens" : "Price unknown";
+    line.textContent = rate + " · Uncensored status unverified · " + (table.provider_dates?.fireworks || table.as_of);
+    return;
+  }
   line.textContent = row
     ? `Reference price: ${formatUsd(row.input)} in / ${formatUsd(row.output)} out per 1M tokens (table dated ${table.as_of})`
     : `No reference price for this model (table dated ${table.as_of})`;

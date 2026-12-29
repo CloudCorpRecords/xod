@@ -670,8 +670,17 @@ async def quick() -> Dict[str, Any]:
 
     for p in s["cloud_keys"]:
         m = CLOUD_DEFAULTS[p]
-        add("Online", p, m, f"{PROVIDER_NAMES.get(p, p)} · {m.split('/')[-1]}")
-        if p == cur_p and cur_m and cur_m != m:
+        offered = {m}
+        if p == "fireworks":
+            from app.services.llm import _fireworks_presets
+            offered = set()
+            for item in _fireworks_presets():
+                name, _, terms = item["name"].partition(" · ")
+                offered.add(item["id"])
+                add("Online", p, item["id"], "Fireworks · " + name, rate_note=terms)
+        else:
+            add("Online", p, m, f"{PROVIDER_NAMES.get(p, p)} · {m.split('/')[-1]}")
+        if p == cur_p and cur_m and cur_m not in offered:
             # The active model is not the provider default (an upgrader on
             # gpt-4o, a custom pick): it gets its own current row. Without
             # this it fell to the "In use" stand-in below and rendered as

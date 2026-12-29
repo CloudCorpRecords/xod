@@ -716,6 +716,9 @@ def plain_error(info: Dict[str, Any], status: Optional[int] = None, body: str = 
     return f"{who} answered with an error ({status}): {detail[:200]}"
 
 
+from app.services.execution_context import host_messages
+
+
 def reconcile_tool_transcript(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Ensure every assistant tool_call_id has exactly one following tool response
     and drop any orphaned/duplicate tool messages before sending to the model API."""
@@ -1758,26 +1761,15 @@ class LLMService:
                             data = res.json()
                             models = data.get("data", [])
                             if models:
-                                pinned = [
-                                    {"id": "accounts/fireworks/models/minimax-m3p1-flash", "name": "MiniMax M3.1 Flash (1M Ctx, $0.15/1M, Fast Agent) - Recommended", "is_loaded": True},
-                                    {"id": "accounts/fireworks/models/glm-5p3-flash", "name": "GLM 5.3 Flash (1M Ctx, $0.15/1M, Vision & Code) - Recommended", "is_loaded": True},
-                                ]
+                                pinned = _fireworks_presets()
                                 pinned_ids = {p["id"] for p in pinned}
-                                rest = [{"id": m.get("id"), "name": m.get("id"), "is_loaded": True} for m in models if m.get("id") not in pinned_ids]
+                                rest = [{"id": m.get("id"), "name": str(m.get("id")) + " · price and uncensored status unverified", "is_loaded": True} for m in models if m.get("id") not in pinned_ids]
                                 return pinned + rest
                 except Exception as e:
                     logger.warning(f"Could not fetch Fireworks models: {e}")
 
             # Return curated serverless catalog if offline or pre-key
-            return [
-                {"id": "accounts/fireworks/models/minimax-m3p1-flash", "name": "MiniMax M3.1 Flash (1M Ctx, $0.15/1M, Fast Agent) - Recommended", "is_loaded": True},
-                {"id": "accounts/fireworks/models/glm-5p3-flash", "name": "GLM 5.3 Flash (1M Ctx, $0.15/1M, Vision & Code) - Recommended", "is_loaded": True},
-                {"id": "accounts/fireworks/models/llama-v3p3-70b-instruct", "name": "Llama 3.3 70B Instruct", "is_loaded": True},
-                {"id": "accounts/fireworks/models/deepseek-v3", "name": "DeepSeek V3 (671B MoE)", "is_loaded": True},
-                {"id": "accounts/fireworks/models/deepseek-r1", "name": "DeepSeek R1 (Reasoning)", "is_loaded": True},
-                {"id": "accounts/fireworks/models/qwen2p5-72b-instruct", "name": "Qwen 2.5 72B Instruct", "is_loaded": True},
-                {"id": "accounts/fireworks/models/llama-v3p2-11b-vision-instruct", "name": "Llama 3.2 11B Vision", "is_loaded": True}
-            ]
+            return _fireworks_presets()
 
         info = self._build_endpoint(active_provider, key_profile_id=key_profile_id)
         headers = {
@@ -1886,7 +1878,7 @@ class LLMService:
         }
         payload: Dict[str, Any] = {
             "model": info["model"],
-            "messages": reconcile_tool_transcript(messages),
+            "messages": host_messages(reconcile_tool_transcript(messages)),
             **({"temperature": temperature} if _temperature_ok(info) else {}),
             _budget_key(info): max_tokens
         }
@@ -2056,7 +2048,7 @@ class LLMService:
                     return False
             except Exception:
                 pass
-        payload: Dict[str, Any] = {"model": info["model"], "messages": messages, "temperature": 0.0, "max_tokens": 1}
+        payload: Dict[str, Any] = {"model": info["model"], "messages": host_messages(messages), "temperature": 0.0, "max_tokens": 1}
         if info["provider"] == "ollama":
             payload["model"] = await ollama_context.long_context_model(info["base_url"], info["model"])
         if info["provider"] in ("lm_studio", "ollama"):
@@ -2198,7 +2190,7 @@ class LLMService:
             max_tokens = 4096
         payload = {
             "model": info["model"],
-            "messages": reconcile_tool_transcript(messages),
+            "messages": host_messages(reconcile_tool_transcript(messages)),
             **({"temperature": temperature} if _temperature_ok(info) else {}),
             _budget_key(info): max_tokens,
             "stream": True
@@ -2463,7 +2455,7 @@ class LLMService:
         }
         payload: Dict[str, Any] = {
             "model": info["model"],
-            "messages": reconcile_tool_transcript(messages),
+            "messages": host_messages(reconcile_tool_transcript(messages)),
             **({"temperature": temperature} if _temperature_ok(info) else {}),
             _budget_key(info): max_tokens,
             "stream": True
@@ -2713,3 +2705,15 @@ class LLMService:
         return calls, clean_text
 
 llm_service = LLMService()
+
+
+def _fireworks_presets():
+    from app.services import pricing
+    rows = (pricing.table() or {}).get("providers", {}).get("fireworks", {})
+    presets = []
+    for model, row in rows.items():
+        rates = (f"${row['input']:.2f} in / ${row['cached']:g} cached / ${row['output']:.2f} out per 1M"
+                 " · uncensored status unverified")
+        presets.append({"id": model, "name": f"{row['name']} · {rates}",
+                        "is_loaded": True, "uncensored": row["uncensored"]})
+    return presets

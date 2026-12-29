@@ -37,7 +37,6 @@ PRICES: Dict[str, tuple] = {
     "o3": (2.0, 8.0), "o4-mini": (1.1, 4.4),
     "gemini-2.5-pro": (1.25, 10.0), "gemini-2.5-flash": (0.3, 2.5),
     "llama-3.3-70b": (0.59, 0.79), "meta-llama/llama-3.3-70b": (0.13, 0.4),
-    "accounts/fireworks": (0.9, 0.9),
 }
 
 
@@ -46,6 +45,7 @@ class TurnRoute:
     endpoint: Optional[Dict[str, Any]] = None   # set when this turn runs on the cloud model
     failures: int = 0
     escalated_reason: str = ""
+    call_records: List[Dict[str, Any]] = field(default_factory=list)
     cloud_calls: int = 0
     cost_usd: float = 0.0
     notes: List[str] = field(default_factory=list)
@@ -144,6 +144,10 @@ def _conn() -> sqlite3.Connection:
 def price_for(model: str) -> Optional[tuple]:
     over = settings().get("price_overrides") or {}
     for table in (over, PRICES):
+        if table is PRICES and (model or "").startswith("accounts/fireworks/"):
+            from app.services import pricing
+            row = pricing.price_for("fireworks", model)
+            return (row["input"], row["output"]) if row else None
         for prefix in sorted(table, key=len, reverse=True):
             if (model or "").startswith(prefix) or prefix in (model or ""):
                 v = table[prefix]
@@ -226,6 +230,10 @@ def record(provider: str, model: str, usage: Optional[Dict[str, Any]], prompt_ch
         logger.warning(f"usage not recorded: {e}")
     r = current()
     if r:
+        from app.services.telemetry import usage_fields
+        details = (usage or {}).get("prompt_tokens_details") or {}
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        r.call_records.append({"model": model, "cached_tokens": cached, **usage_fields(usage)})
         r.cloud_calls += 1
         r.cost_usd += c_usd or 0.0
 

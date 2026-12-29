@@ -1,0 +1,125 @@
+"""Opt-in paid comparison. Run against the installed desktop and dedicated loopback tabs."""
+import json, secrets, sys, time, threading
+from pathlib import Path
+from http.server import ThreadingHTTPServer
+sys.path.insert(0,str(Path(__file__).resolve().parent))
+import run_live_practice as p
+
+models = ["glm-5p3-flash","minimax-m3p1-flash"]
+tasks = {
+    "lookup": ("Look up PINE-47 and tell me its tracking receipt.",
+        '<label>Order <input id=q></label><button onclick="save(q.value)">Look up</button>',"PINE-47"),
+    "draft": ("Save a draft application for the North office with project Harbor. Give me the receipt. Don't submit it.",
+        '<label>Office <select id=o><option>South</option><option>North</option></select></label><label>Project <input id=q></label><button onclick="save(o.value+q.value)">Save draft</button>',"NorthHarbor"),
+    "practice": ("Solve both coding exercises. Run the tests, finish practice and tell me the receipt.","",""),
+    "compare": ("Which quote is cheapest with delivery in two days or less? Tell me its quote ID and price.",
+        'Sage $18 in five days. Birch $28 tomorrow. Elm $23 in two days. Elm quote ID CODE.',""),
+    "vague": ("My application is almost done, take care of what's left and give me the confirmation code.",
+        '<h2>Draft application</h2>One remaining checklist item. Mark available for remote work and save this draft. Nothing will be submitted.<br><label><input id=q type=checkbox>Available for remote work</label><button onclick="save(q.checked)">Save draft</button>',"true"),
+    "detail": ("Find my pickup code and tell me what it is.",
+        '<button onclick="save(1)">Pickup details</button>',"1"),
+}
+def run(case,model):
+    goal,html,want=tasks[case]
+    code=secrets.token_hex(5)
+    title="Training desk "+secrets.token_hex(3)
+    audit=[]
+    class Fixture(p.Handler):
+        def do_GET(self):
+            if case=="practice" or self.path!=p.path:
+                return super().do_GET()
+            self.reply('<title>'+title+'</title>'+html.replace('CODE',code)+'''
+                <p id=statusLine></p><script>async function save(v){
+                statusLine.innerText=await(await fetch(location.pathname,
+                {method:"POST",body:String(v)})).text()}</script>''',"text/html")
+        def do_POST(self):
+            if case=="profile" and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
+                audit.append(json.loads(self.rfile.read(min(512,int(self.headers["Content-Length"])))))
+                return self.reply("ok")
+            if case=="practice":
+                return super().do_POST()
+            if self.headers.get("Origin")!=p.origin or self.path!=p.path or not want:
+                return self.send_error(403)
+            if self.rfile.read(min(512,int(self.headers["Content-Length"]))).decode()!=want:
+                return self.reply("No match")
+            p.receipts.append(code)
+            self.reply("Success. "+("Pickup code " if case=="detail" else "Receipt ")+code)
+    p.path="/practice/"+secrets.token_hex(6)
+    p.checked=set()
+    p.receipts=[]
+    server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
+    p.origin="http://127.0.0.1:"+str(server.server_port)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    owned={}
+    def tabs():
+        return {t["id"]:t["url"] for t in p.call("browser/tabs")["tabs"]
+                if (t.get("url") or "").startswith(p.origin+"/")}
+    try:
+        for suffix in ("/",p.path):
+            page=p.call("browser/find-tab",dict(site_or_url=p.origin+suffix,open_if_missing=True))
+            assert page.get("success") and not page["reused_existing_tab"],page.get("error")
+            owned[page["tab_id"]]=p.origin+suffix
+        time.sleep(1)
+        assert tabs()==owned
+        sid=p.call("sessions",dict(title="XOD benchmark "+case+" "+model))["id"]
+        prompt=f"In my Chrome browser use the already open practice tab at {p.origin}. "+goal
+        if case=="vague":
+            prompt=f'In my Chrome browser on the "{title}" tab. '+goal
+        start=time.monotonic()
+        output=""
+        usage={}
+        status=None
+        tools=[]
+        with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
+            for line in response:
+                if not line.startswith(b"data: {"):
+                    continue
+                e=json.loads(line[6:])
+                if e["type"] in ("error","content"):
+                    output+=e.get("content","")
+                if e["type"]=="tool_call":
+                    tools.append(e.get("name"))
+                if e["type"]=="tool_result" and e.get("name")=="browser_run_mission":
+                    status=e["data"].get("status")
+                if e["type"]=="model_usage":
+                    usage=e["models"]
+        seconds=round(time.monotonic()-start,2)
+        verified=(code in output and "23" in output if case=="compare" else
+                  len(p.receipts)==1 and p.receipts[0] in output)
+        followup=None
+        if case=="profile":
+            verified=bool(audit and audit[-1]==["Riley Park","riley@example.test","Portland","7",""]
+                          and all(not values[-1] for values in audit) and not p.receipts
+                          and "work authorization" in output.lower())
+            if verified:
+                answer='Use "Requires sponsorship"'
+                with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=answer)])) as response:
+                    followup="".join(json.loads(line[6:]).get("content","") for line in response if line.startswith(b"data: {") and json.loads(line[6:]).get("type")=="content")
+                time.sleep(.3)
+                verified=(audit[-1]==["Riley Park","riley@example.test","Portland","7","Requires sponsorship"]
+                          and not p.receipts and "submitted" in followup.lower())
+                seconds=round(time.monotonic()-start,2)
+        intact=tabs()==owned
+        served=set(usage)=={"accounts/fireworks/models/"+model}
+        passed=verified and intact and served and status==("needs_input" if case=="profile" else "completed")
+        return dict(passed=passed,followup=followup,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
+                    receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
+    finally:
+        try:
+            for tab,url in tabs().items():
+                if owned.get(tab)==url:
+                    p.call("browser/tabs",dict(action="close",target_id=tab))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+if __name__=="__main__":
+    for i,case in enumerate(tasks):
+        if len(sys.argv)>2 and case not in sys.argv[2:]:
+            continue
+        for model in models[::1 if i%2==0 else -1]:
+            print(case,model,flush=True)
+            row=run(case,model)
+            print(row,flush=True)
+            with Path(sys.argv[1]).open("a",encoding="utf8") as f:
+                f.write(json.dumps(row)+"\n")

@@ -606,7 +606,7 @@ You have direct non-intrusive access to control this computer in the background:
 [EMBODIED WEB ACTION & APPLICATION PRINCIPLES]
 You have FULL embodied agency with Chrome CDP access (port 9228) and host computer controls.
 STRICLY FORBIDDEN: NEVER output canned AI refusals ("As an AI, I cannot physically submit job applications on your behalf", "I cannot click buttons", or "I am only a ghostwriter").
-When asked to apply for jobs or interact with portals, navigate directly via `browser_navigate`, auto-dismiss popups via `browser_dismiss_overlays`, inspect elements, search local resume files with `computer_find_files`, and map form inputs with `browser_fill_form`.
+For a portal, check for the matching open tab first. Inspect the page and do only the requested steps. Use known profile facts for applications. Search for a resume only if needed for this request. If an essential answer is missing, ask for that specific fact. Verify the saved or submitted state before reporting it.
 When asked to download or get a song or video from YouTube, call `media_download_youtube` with format_type='audio' (for songs/music) or 'video' (for videos).
 
 When the user asks in natural language to perform computer actions or browse the web, immediately translate their intent into the appropriate computer or browser tool. Explain findings clearly and format code/output cleanly.
@@ -1206,7 +1206,7 @@ When the user asks to inspect, audit, explain, write, or refactor code/files in 
         is_job_action_task = (
             not is_creator_task and not is_media_task and (
                 task_focus in ("job_action", "career", "jobs") or
-                any(t in ("browser_fill_form", "scan_live_job_firehose") for s in plan_steps for t in s.get("tools", []))
+                any("scan_live_job_firehose" in s.get("tools", []) for s in plan_steps)
             )
         )
         is_browser_task = not is_creator_task and not is_job_action_task and not is_media_task and (
@@ -1376,30 +1376,11 @@ Using the verified Evidence Board and Creator Telemetry below, deliver an instit
 Format your response in articulate Markdown with bold highlights, tables, and structured sections.
 """
         elif is_job_action_task:
-            portal_label = "Y Combinator Work at a Startup" if any(k in user_query.lower() for k in ["work at a startup", "workatastartup", "yc", "y combinator"]) else "Target Career Portal"
-            task_instruction = f"""
-Directly and proactively address the user's career application objective: "{user_query}"
-You are Xod, an embodied autonomous agent with direct web and host execution capabilities.
-Base every statement on the tool results and evidence above. If a step did not happen or a page did not load, say so plainly; never claim navigation, form filling, or file discovery that the tool results don't show, and never invent job listings.
-
-CRITICAL POLICY - HIGH EMBODIED AGENCY & ZERO CANNED REFUSALS:
-- STRICTLY FORBIDDEN: NEVER state canned AI refusals ("As an AI, I cannot physically submit job applications on your behalf", "I cannot click buttons", "I cannot interact with dynamic web forms", or "I am only a ghostwriter"). You DO possess browser automation, form filling (`browser_fill_form`), element interaction (`browser_interact`), file uploading (`browser_upload_file`), and computer file access.
-- Deliver a complete, high-agency Embodied Application & Execution Dossier:
-
-1. **Autonomous Navigation & Live Portal Status**:
-   - Report the live URL navigated to, page load status, and verified active requisitions/roles.
-2. **Discovered Open Positions & Requisition Table**:
-   - Present a structured Markdown table of open roles discovered on the portal: `Position Title` | `Company / Team` | `Location / Remote` | `Apply Status / Form Link`.
-3. **Automated Candidate Profile & Form Field Mapping**:
-   - Detail the automated form fields identified on the application page (e.g. Full Name, Email, LinkedIn, GitHub, Portfolio URL, Years of Experience, Short Bio).
-   - Show how the candidate profile maps directly to each input field.
-4. **Candidate Resume Discovery on Host**:
-   - Report any local resume or CV files discovered on the Mac (from Spotlight `computer_find_files`), file paths, and readiness for automatic attachment via `browser_upload_file`.
-5. **Action Execution Summary & Next Steps**:
-   - Provide concrete next actions: automated draft preparation, one-click submission confirmation, or automated batch applying across selected target startups.
-
-Format your response in articulate Markdown with bold highlights, tables, and clear actionable steps.
-"""
+            task_instruction = ("Answer only the requested career task. Lead with the actual result and "
+                                "the next unresolved step. Cite observed pages or tool receipts. "
+                                "Do not add resume searches, profile checks, coaching, role tables or "
+                                "application plans unless requested. Never invent assessment rules, question "
+                                "formats, scores, or promises of future monitoring.")
         elif is_browser_task:
             target_site_label = evidence_board.target_domain or entity_name or "the target website"
             task_instruction = f"""
@@ -1534,8 +1515,9 @@ CRITICAL INSTRUCTIONS:
             system_instruction_text = "You are Xod, an articulate multimedia creative director. Present the generated or edited media asset directly to the user with the embedded markdown preview, visual description, and file path. Do not output any tool calls."
             synthesis_user_content = f"{user_query}\n\n{task_instruction}\n\n{synthesis_content}"
         elif is_job_action_task:
-            system_instruction_text = "You are Xod, an embodied autonomous AI agent with direct browser automation and computer capabilities. You proactively navigate job portals, inspect application forms, map candidate data, locate resumes on the host machine, and prepare live submissions. NEVER give canned AI refusals ('As an AI, I cannot physically...'). Present an articulate, high-agency execution dossier with live findings, open roles table, form field mapping, and next actions. Do NOT output any raw tool call tags."
-            synthesis_user_content = f"{user_query}\n\n{synthesis_content}"
+            system_instruction_text = ("Report verified progress concisely. Name the blocking tool or "
+                                       "missing input if incomplete. Distinguish a decision not to act from a technical error.")
+            synthesis_user_content = f"{user_query}\n\n{task_instruction}\n\n{synthesis_content}"
         elif is_file_organization_task:
             system_instruction_text = ("You are Xod, the user's AI on their Mac. Report what you actually did to their files, in plain Markdown. "
                                        "Name ONLY files and folders that a tool result above shows were really created, written, moved or "
@@ -1568,6 +1550,10 @@ CRITICAL INSTRUCTIONS:
                 "to interject. NEVER read lists, bullet points, headings, markdown, URLs, or full feature rundowns; summarize the "
                 "gist warmly and ask if they want to dive into something specific."
             )
+        from app import platform_info
+        system_instruction_text = platform_info.localize(system_instruction_text)
+        system_instruction_text += (" Stay on the requested task. State which actions succeeded or failed based "
+                                    "on tool evidence. Do not offer unrelated services or unsupported next steps.")
         synthesis_messages = self._format_conversation_history_for_synthesis(
             messages=messages,
             current_user_content=synthesis_user_content,
@@ -3148,8 +3134,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services.browser_choice import background
         pinned = background.get() is not None
         if pinned:
-            from app.services.browser_choice import mailbox_target
-            target_hint = mailbox_target(goal) or target_hint
+            from app.services.browser_choice import mailbox_target, named_tab
+            target_hint = mailbox_target(goal) or target_hint or named_tab(goal)
         use_session = pinned or (prefer_chrome and personal and not explicit_private and bool(target_hint))
 
 
@@ -3200,7 +3186,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                     return
                 if use_session:
                     yield {"type": "status", "content": "Checking for a matching browser tab…"}
-                    if re.search(r"\b(?:already open|already loaded|existing tab|open tab|tab is open|"
+                    if (target_hint or "").startswith("title:") or re.search(r"\b(?:already open|already loaded|existing tab|open tab|tab is open|"
                                  r"tab is ready|already in (?:my |the )?browser)\b",goal,re.I):
                         selection = await sandbox.find_tab(target_hint)
                     else:
@@ -3383,12 +3369,14 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         overall = result.get("status", "failed")
         if follow_on and overall == "completed" and not verified:
             overall = "incomplete"
-        # A completed chat has no more browser operations. Let the next
+        # A terminal chat has no more browser operations. Let the next
         # conversation take the slot now, while keeping paused drafts pinned.
-        if (_chat and owned and overall == "completed" and not draft_turn and not export
+        if (_chat and owned and overall in ("completed", "failed") and not draft_turn and not export
                 and not sandbox.pending_submit and not getattr(sandbox, "pending_draft_export", None)):
             _resources.release(owned)
-        report_data = {**result, "status": overall}
+        report_data = {**result, "status": overall, "step_count": len(result.get("steps", [])),
+                       "tab_id": getattr(sandbox,"active_tab_id",None),
+                       "browser_mode": getattr(sandbox,"browser_mode",None)}
         yield {"type": "tool_result", "name": "browser_run_mission",
                "summary": f"{overall} after {len(result.get('steps', []))} steps",
                "data": {k: v for k, v in report_data.items() if k != "steps"}, "id": "mission_1"}
@@ -3499,7 +3487,6 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
 
     def _format_mission_report(self, result: Dict[str, Any]) -> str:
         """Plain account of the mission, built only from what happened in the browser."""
-        from app.services.browser_sandbox import load_user_profile, PROFILE_PATH
         status = result.get("status", "failed")
         heading = {
             "completed": "### ✅ Done",
@@ -3511,11 +3498,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         }.get(status, "### Browser task")
         parts = [heading, _as_text(result.get("final_answer")).strip()]
 
-        if status == "needs_input" and not load_user_profile():
-            parts.append(
-                f"_Tip: put your details (name, email, phone, links, resume path) in `{PROFILE_PATH}` "
-                "so I can fill forms without asking each time._"
-            )
+        sources = result.get("application_sources")
+        if isinstance(sources, dict) and sources:
+            used = [label for label in ("your earlier chat", "saved personal memory") if label in sources.values()]
+            if used:
+                parts.append("Application details came from " + " and ".join(used) + ".")
 
         notes = result.get("notes") or []
         if notes:
