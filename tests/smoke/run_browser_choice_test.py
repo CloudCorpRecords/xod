@@ -1352,4 +1352,21 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    try:
+        asyncio.run(main())
+    finally:
+        # Wait for the executor and its thread-local DB readers to exit before
+        # cleaning up. Chrome children may also briefly hold files on Windows.
+        import gc
+        import time
+        from app.services import storage
+        storage._close_settings_reader()
+        gc.collect()
+        for delay in (0, .25, .75, 1.5, 3):
+            time.sleep(delay)
+            sandbox_dir.cleanup()
+            if not Path(root).exists():
+                print("PASS temporary browser profile removed")
+                break
+        else:
+            print("WARNING temporary profile remained locked:", root, file=sys.stderr)
