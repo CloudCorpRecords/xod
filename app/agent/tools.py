@@ -3505,7 +3505,27 @@ def _localize_tools() -> None:
             return [walk(x) for x in o]
         return o
     kept = [walk(t) for t in TOOL_DEFINITIONS if t["function"]["name"] not in plat.MAC_ONLY_TOOLS]
+    desktop_descriptions = {
+        "desktop_task": "Performs a task on the Windows desktop with the real mouse and keyboard. Give it the whole goal. It checks the screen after each step and stops on user takeover.",
+        "desktop_look": "Reads the Windows desktop, foreground window and numbered controls. Use the latest control numbers from this chat for desktop_click or desktop_type.",
+        "desktop_click": "Clicks a numbered Windows control from desktop_look or a point on its screenshot using the real pointer. Look again if the target changes.",
+        "desktop_open_app": "Opens a Windows application or brings it to the foreground.",
+        "terminal_list": "Lists open Windows Terminal, PowerShell and Command Prompt windows and their window IDs.",
+        "terminal_read": "Exact terminal text is unavailable on Windows. Use desktop_look for visible text.",
+        "terminal_send": "Types into the selected Windows terminal window. Use its window ID from terminal_list. Check visible output with desktop_look.",
+    }
     for t in kept:
+        fn = t["function"]
+        if fn["name"] in desktop_descriptions:
+            fn["description"] = desktop_descriptions[fn["name"]]
+            props = fn["parameters"]["properties"]
+            if fn["name"] == "desktop_click":
+                props.pop("prefer_ax", None)
+            elif fn["name"] == "desktop_open_app":
+                props["name"]["description"] = "e.g. Notepad, Calculator"
+            elif fn["name"] in ("terminal_send", "terminal_read"):
+                props.pop("app", None)
+                props.pop("tab", None)
         if t["function"]["name"] in ("computer_run_command", "computer_start_job"):
             t["function"]["description"] += " " + plat.SHELL_NOTE
     TOOL_DEFINITIONS[:] = kept
@@ -4454,7 +4474,7 @@ async def _desktop(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             from app.services import vision
             desc = None
             if await vision.model():
-                desc = await vision.describe(res["screenshot_uri"], "Describe what's on this Mac's screen: the apps and windows, "
+                desc = await vision.describe(res["screenshot_uri"], "Describe the current screen, including the apps and windows, "
                                              "what each shows, and anything that needs attention. Numbered boxes mark controls.")
             res = {"success": True, "app": res["app"], "controls": res["elements"][:2600], "text": res["text"][:700],
                    "windows": [f"{w['app']}: {w['title']}" for w in res["windows"][:10]], "screen": (desc or "")[:1200],

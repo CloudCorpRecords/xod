@@ -540,6 +540,8 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
                     if (act == "key" or act == "type" and a.get("element") in (None, "")) and seen.get("focus") is not None:
                         target["focus"] = seen["focus"]
                         target.update(observation)
+                    if "pointer_view" in observation:
+                        target["pointer_view"] = observation["pointer_view"]
                     desktop._same_front(target)
                     token = desktop._input_window.set(target)
                     try:

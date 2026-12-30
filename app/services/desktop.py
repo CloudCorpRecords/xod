@@ -343,6 +343,11 @@ def _win_hwnd_for_pid(pid: int) -> int:
 
 def _win_hwnd_for_app(app: Optional[Dict[str, Any]] = None) -> int:
     app = app or front_app()
+    if app.get("hwnd"):
+        hwnd = int(app["hwnd"])
+        pid = _wt.DWORD(0)
+        _win_api()["user32"].GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return hwnd if pid.value and pid.value == app.get("pid") else 0
     fg = _win_api()["user32"].GetForegroundWindow()
     if fg:
         pid = _wt.DWORD(0)
@@ -541,7 +546,7 @@ def _win_uia_prop(el, prop_id: int):
             pass
 
 
-def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None, document_check=None) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None, document_check=None, target_id=None) -> Tuple[List[Dict[str, Any]], List[str]]:
     # The front window's controls from UI Automation, in the same shape elements() returns on a Mac.
     # Any failure degrades to no controls: the screenshot and window list still work.
     found: List[Dict[str, Any]] = []
@@ -618,7 +623,10 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                         label = str(_win_uia_prop(el, 30013) or "")[:80]     # HelpText
                     found.append({"n": len(found) + 1, "role": role, "label": label,
                                   "password": protected, "frame": frame, "_el": None,
+                                  "_runtime_id": _win_uia_prop(el, 30000),
                                   "enabled": _win_uia_prop(el, 30010) is not False})
+                    if target_id and found[-1]["_runtime_id"] == target_id:
+                        break
             if depth < 30 and len(found) < MAX_ELEMENTS:
                 child = ctypes.c_void_p()
                 _win_vcall(walker, 4, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
@@ -1564,9 +1572,13 @@ async def look(marks: bool = True) -> Dict[str, Any]:
         els, texts = await asyncio.to_thread(elements, app)
     if WIN:
         _same_front(app)
+        if observer is not None:
+            observer["pointer_view"] = {"elements": els, "scale": scale, "app": dict(app)}
     if marks and els:
         img = _draw_marks(img, els, scale)
-    _state.update(elements=els, scale=scale, shot=_uri(img, 45), shot_at=time.time(), app=app)
+    from app.services.activity import origin
+    _state.update(elements=els, scale=scale, shot=_uri(img, 45), shot_at=time.time(),
+                  app=dict(app), pointer_owner=origin.get())
     return {"success": True, "app": app["name"], "bundle": app["bundle"], "pid": app.get("pid"), "hwnd": app.get("hwnd"), "focus": app.get("focus"), "screenshot_uri": _uri(img),
             "size": [img.width, img.height], "elements": element_lines(els, scale), "count": len(els),
             "text": " | ".join(texts)[:3000], "windows": windows(), "terminal": app["bundle"] in TERMINAL_APPS}
@@ -1833,9 +1845,21 @@ def _mark_left() -> None:
     _state["left_at"], _state["left_time"] = _cursor(), time.time()
 
 
+def _pointer_view():
+    # Another chat may refresh the public screenshot while this step is planning.
+    if WIN:
+        pinned = (_input_window.get() or {}).get("pointer_view")
+        if pinned is not None:
+            return pinned
+        from app.services.activity import origin
+        if _state.get("pointer_owner") not in (None, origin.get()):
+            raise DesktopError("Stopped: the latest desktop observation belongs to another task. Look again.")
+    return _state
+
+
 def _to_points(x: float, y: float) -> Tuple[float, float]:
     d = _display()
-    s = _state.get("scale") or 1.0
+    s = _pointer_view().get("scale") or 1.0
     return (d["x"] + float(x) * s, d["y"] + float(y) * s)
 
 
@@ -1845,7 +1869,11 @@ def _target(element: Any = None, x: Any = None, y: Any = None) -> Tuple[float, f
             n = int(element)
         except (TypeError, ValueError):
             raise DesktopError(f"Element {element} isn't a number from the last look.")
-        e = next((e for e in _state["elements"] if e["n"] == n), None)
+        view = _pointer_view()
+        e = next((e for e in view["elements"] if e["n"] == n), None)
+        if WIN and e:
+            observed = view.get("app") or {}
+            e = dict(e, _window=(observed.get("pid"), observed.get("hwnd")))
         if not e:
             raise DesktopError(f"There's no element {n} on the last look: look again.")
         fx, fy, fw, fh = e["frame"]
@@ -2025,6 +2053,7 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
     _check_takeover()
     px, py, e = _target(element, x, y)
     app = _app_at((px, py))
+    _check_numbered_window(app, e)
     held = _gate(app)
     if held:
         return held
@@ -2037,7 +2066,9 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
         def go():
             _glide((px, py))
             for i in range(1, max(1, min(int(clicks), 3)) + 1):
+                _check_numbered_control(app, e)
                 _check_pointer_target(app, (px, py))
+                _check_motion((px, py), exact=True)
                 _post_mouse("down", (px, py), button, i)
                 _post_mouse("up", (px, py), button, i)
                 time.sleep(0.04)
@@ -2053,15 +2084,22 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
 async def drag(from_element: Any = None, to_element: Any = None, x1: Any = None, y1: Any = None, x2: Any = None, y2: Any = None) -> Dict[str, Any]:
     _ready()
     _check_takeover()
-    ax, ay, _ = _target(from_element, x1, y1)
-    bx, by, _ = _target(to_element, x2, y2)
+    ax, ay, source = _target(from_element, x1, y1)
+    bx, by, dest = _target(to_element, x2, y2)
     app = _app_at((ax, ay))
+    _check_numbered_window(app, source)
+    _check_numbered_window(app, dest)
     held = _gate(app)
     if held:
         return held
     def go():
         _glide((ax, ay))
+        _check_numbered_control(app, source)
+        _check_numbered_control(app, dest)
+        if WIN and dest:
+            _check_numbered_window(_app_at((bx, by)), dest)
         _check_pointer_target(app, (ax, ay))
+        _check_motion((ax, ay), exact=True)
         step = (ax, ay)
         _post_mouse("down", step)
         try:
@@ -2082,10 +2120,12 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
     _ready()
     _check_takeover()
     if element not in (None, "") or (x is not None and y is not None):
-        px, py, _ = _target(element, x, y)
+        px, py, target = _target(element, x, y)
     else:
+        target = None
         px, py = _cursor()
     app = _app_at((px, py))
+    _check_numbered_window(app, target)
     held = _gate(app)
     if held:
         return held
@@ -2094,6 +2134,7 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
     dx = {"left": n, "right": -n}.get(direction, 0)
     def go():
         _glide((px, py), 6)
+        _check_numbered_control(app, target)
         _check_pointer_target(app, (px, py))
         _check_motion((px, py), exact=True)
         _post_scroll(dy, dx)
@@ -2177,6 +2218,26 @@ async def _wait_for_quiet() -> None:
 
 # asyncio.to_thread propagates the observation to the actual input thread.
 _input_window = ContextVar("desktop_input_window", default=None)
+
+
+def _check_numbered_window(app, element):
+    if not WIN or not element:
+        return
+    if not app.get("pid") or element["_window"] != (app["pid"], app.get("hwnd")):
+        raise DesktopError("Stopped: this numbered control belongs to another window. Look again.")
+    if not element.get("enabled"):
+        raise DesktopError("Stopped: this numbered control is disabled.")
+
+
+def _check_numbered_control(app, element):
+    if not WIN or not element:
+        return
+    _check_numbered_window(app, element)
+    runtime = element.get("_runtime_id")
+    current, _ = _win_elements(app, **({"target_id": runtime} if runtime else {}))
+    keys = ("_runtime_id", "frame", "role", "label", "password", "enabled")
+    if sum(all(row.get(k) == element.get(k) for k in keys) for row in current) != 1:
+        raise DesktopError("Stopped: the numbered control changed or disappeared. Look again.")
 
 
 def _check_pointer_target(app, point):

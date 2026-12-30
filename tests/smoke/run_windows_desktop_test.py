@@ -137,6 +137,11 @@ async def main() -> None:
     from app.services.desktop import DesktopError
     from app.agent import tools
 
+    definitions = {t["function"]["name"]:t["function"] for t in tools.TOOL_DEFINITIONS}
+    check("desktop tools describe Windows", all("Windows" in definitions[k]["description"]
+          for k in ("desktop_task","desktop_look","desktop_click","desktop_open_app","terminal_list","terminal_send")))
+    check("Windows schemas omit Mac-only options", "prefer_ax" not in definitions["desktop_click"]["parameters"]["properties"]
+          and "app" not in definitions["terminal_send"]["parameters"]["properties"])
     print("W1 off until its add-on is on; the setup card speaks Windows")
     check("off by default", not desktop.enabled())
     check("supported on Windows", desktop.SUPPORTED and desktop.WIN and not desktop.MAC)
@@ -188,6 +193,69 @@ async def main() -> None:
     check("screenshot scaled to SHOT_WIDTH", seen["size"] == [1280, 720], str(seen["size"]))
     lines = desktop.element_lines(desktop._state["elements"], desktop._state["scale"])
     check("element centres are in screenshot pixels", "[1] Button \"Save\" at (313,80)" in lines, lines)
+
+    from unittest.mock import patch
+    original_front = fake.front
+    try:
+        first = dict(original_front, hwnd=441)
+        second = dict(original_front, hwnd=442)
+        fake.front = first
+        with patch.object(desktop, "_win_focus_handle", return_value=0):
+            _, observation = await desktop.task_look()
+            from app.services.activity import origin
+            outsider = origin.set("chat:another")
+            try:
+                for args in ((1,None,None),(None,100,100)):
+                    try:
+                        desktop._target(*args)
+                    except desktop.DesktopError:
+                        refused = True
+                    else:
+                        refused = False
+                    check("another chat cannot reuse a screenshot "+str(args[0]), refused)
+            finally:
+                origin.reset(outsider)
+            for scenario in ("sibling window", "relabel", "replaced", "disabled", "overlap"):
+                fake.front = first
+                await desktop.look()
+                api.events.clear()
+                desktop._state.update(stop=False, left_at=None)
+                def later(app=None,budget=2.0):
+                    rows, text = fake.elements()
+                    if scenario=="relabel":
+                        rows[0]["label"]="Delete"
+                    if scenario=="replaced":
+                        rows[0]["_runtime_id"]=(77,99)
+                    if scenario=="disabled":
+                        rows[0]["enabled"]=False
+                    if scenario=="overlap":
+                        rows[0]["frame"]=(-1200.0,100.0,100.0,40.0)
+                    return rows,text
+                with patch.object(desktop, "_win_elements", later):
+                    if scenario=="sibling window":
+                        fake.front = second
+                    if scenario=="overlap":
+                        await desktop.look()
+                token = desktop._input_window.set({**first, **observation}) if scenario=="overlap" else None
+                try:
+                    with patch.object(desktop, "_win_elements", fake.elements if scenario=="overlap" else later):
+                        try:
+                            await desktop.click(element=1)
+                        except desktop.DesktopError:
+                            pass
+                    hits = [e for e in api.events if e[0]=="mouse_event" and e[1]==2]
+                    if scenario=="overlap":
+                        check("concurrent look keeps original button coordinates", len(hits)==1 and
+                              ("cursor",-1450,120) in api.events, str(api.events[-4:]))
+                    else:
+                        check("stale numbered control blocked "+scenario, not hits, str(hits))
+                finally:
+                    if token is not None:
+                        desktop._input_window.reset(token)
+    finally:
+        fake.front = original_front
+        desktop._state.update(stop=False, left_at=None)
+        await desktop.look()
 
     print("W5 click, drag, scroll at the Win32 boundary")
     api.events.clear()
