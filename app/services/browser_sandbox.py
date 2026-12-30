@@ -6404,6 +6404,17 @@ class BrowserSandboxService:
                 self.current_title = ""
                 self.latest_screenshot_uri = None
             saved = self._account_pauses.get(owner)
+            if saved and saved["previous"].get("mail_results") and mail_choice and not account_return:
+                # This is a result choice on a verified account, not a new
+                # search. Restore through the same account and form checks.
+                from app.services import activity
+                paused = saved["previous"]
+                if (mail_choice.get("mission") != saved["mission"]
+                        or mail_choice.get("digest") != paused["mail_results"]["digest"]
+                        or not await asyncio.to_thread(browser_choice.next_chat_turn,owner,
+                                                       paused.get("mail_turn"),activity.chat_turn.get())):
+                    return dict(status="needs_input",steps=[],final_answer="Please repeat the inbox search. I didn't open a message.")
+                account_return = saved["mission"]
             if (account_return and not saved and start_url=="current" and not allow_submit
                     and not draft_turn and not mail_choice and not approval and export_fields is None):
                 try:
@@ -6427,6 +6438,9 @@ class BrowserSandboxService:
                     "I couldn't verify the original Chrome tab, page and account. Return to the same "
                     "page and account and say Continue within 15 minutes of the pause. "
                     "If the pause expired, repeat the request."))
+                if mail_choice and not mail_choice.get("popup"):
+                    stop["final_answer"] = ("I couldn't verify the original inbox and account. "
+                                            "Please check the account and repeat the search. I didn't open a message.")
                 if (not previous or not saved or not account_return or account_return != previous.get("mission_id")
                         or account_return != saved["mission"] or start_url != "current"
                         or not browser_draft.owner() or previous.get("chat_owner") != browser_draft.owner()
@@ -6830,6 +6844,9 @@ class BrowserSandboxService:
                         answer += " Return to this page in the same tab and say Continue within 15 minutes."
                 chat = mission_record["chat_owner"]
                 prior = {k: mission_record[k] for k in ("mission_id", "goal", "chat_owner", "account_return")}
+                if mission_record.get("mail_results"):
+                    prior.update(mail_results=mission_record["mail_results"],mail_turn=activity.chat_turn.get(),
+                                 status=status)
                 prior.update(log=history[-10:], notes=list(mission_record["notes"]), plan=list(mission_record["plan"]))
                 self._account_pauses[chat] = dict(mission=mission_record["mission_id"], target=account_target,
                     previous=prior, form=form,
@@ -7819,6 +7836,7 @@ class BrowserSandboxService:
                         question = mail_results.question(found)
                         if question.startswith("Which message") and mission_record["chat_owner"]:
                             mission_record["mail_results"] = mail_results.pending(found, digest)
+                            mission_record["mail_turn"] = activity.chat_turn.get()
                             if export_fields is not None and browser_part:
                                 question += f"\n\nTo also save the draft, add “and save as {browser_part[1]}”."
                         record("ask_user", True, question)
@@ -8158,6 +8176,9 @@ class BrowserSandboxService:
                 else:
                     fresh = await self.observe(max_results=70)
                 if mail_step:
+                    if (mail_choice and prev.get("mail_turn") and not await asyncio.to_thread(
+                            browser_choice.next_chat_turn, browser_draft.owner(), prev["mail_turn"], activity.chat_turn.get())):
+                        return await finish("needs_input", changed)
                     current = fresh.get("elements") or []
                     matches = mail_results.candidates(self.current_url, current, mail_request) if mail_step == "results" else []
                     now = fresh if mail_step == "results" else await mail_results.snapshot(self)

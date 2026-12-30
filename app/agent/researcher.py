@@ -2982,6 +2982,13 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if last.get("popup_handoff"):
                 last = {}
         paused = getattr(sandbox, "_account_pauses", {}).get(browser_draft.owner())
+        if paused and paused["previous"].get("mail_results"):
+            prior = paused["previous"]
+            if browser_signin.confirmation(query):
+                return dict(goal=prior["goal"],mail_choice={"reprompt":True},start_url="current",
+                            allow_submit=False,max_steps=0,resuming=True)
+            if mail_results.reply(query,prior) is not None:
+                last = prior
         if paused and browser_signin.confirmation(query):
             last = paused["previous"]
         if not paused and not last and not pending and browser_signin.confirmation(query):
@@ -3120,8 +3127,26 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             return
         resume_name = browser_export.resume_destination(user_request or "")
         if mail_choice:
-            from app.services import browser_draft, mail_results
+            from app.services import activity, browser_choice, browser_draft, browser_signin, mail_results
             last = sandbox.latest_mission or {}
+            owner = browser_draft.owner()
+            paused = getattr(sandbox,"_account_pauses",{}).get(owner)
+            prior = (paused or {}).get("previous",{})
+            if prior.get("mail_results"):
+                last = prior
+                if mail_choice.get("reprompt"):
+                    turn = activity.chat_turn.get()
+                    info = prior["mail_results"]
+                    answer = "Please repeat the inbox search. I didn't open a message."
+                    if (not allow_submit and resuming and prior["goal"]==goal and prior["chat_owner"]==owner
+                            and browser_signin.confirmation(user_request or "")
+                            and 0 <= time.time()-info["time"] <= 600
+                            and await asyncio.to_thread(browser_choice.next_chat_turn,owner,prior.get("mail_turn"),turn)):
+                        prior["mail_turn"] = turn
+                        answer = f"Which message should I open? Pick a number from 1 to {info['count']} in the previous list."
+                    yield {"type":"content","content":answer}
+                    yield {"type":"done"}
+                    return
             name = mail_choice.get("destination")
             if (not resuming or allow_submit or draft_turn or last.get("chat_owner") != browser_draft.owner()
                     or last.get("goal") != goal or mail_results.reply(user_request or "", last) != mail_choice

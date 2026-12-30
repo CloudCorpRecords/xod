@@ -185,6 +185,12 @@ class Mail(unittest.TestCase):
                     mail_results=dict(count=2, time=time.time(), digest="digest"))
         self.assertIsNone(mail.reply("continue", last))
         self.assertEqual(mail.reply("2", last)["number"], 2)
+        for phrase in ("the second one","Open the second email","second please","please read the second message"):
+            self.assertEqual(mail.reply(phrase,last)["number"],2)
+            self.assertIsNone(mail.reply(phrase,{}))
+        self.assertEqual(mail.reply("the third one",last),{})
+        for phrase in ("not the second one","the second one and send it","first or second"):
+            self.assertFalse(mail.reply(phrase,last))
         self.assertIsNone(mail.reply("2", {}))
         self.assertEqual(mail.reply("Open result 2 and save as data.csv", last)["destination"], "data.csv")
         for bad in ("Open result 0", "Open result 3", "Open result 2 and send", "Open result 2 and save as ../data.csv"):

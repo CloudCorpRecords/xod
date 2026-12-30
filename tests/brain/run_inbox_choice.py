@@ -12,7 +12,7 @@ from websockets.sync.client import connect
 from visible_profiles import pair
 
 
-def fixture(profile, url, title):
+def fixture(profile, url, title, body="<p>Fixture only</p>"):
     tab, = profile.tabs()
     with connect(tab["webSocketDebuggerUrl"]) as ws:
         ws.send(json.dumps(dict(id=1,method="Fetch.enable",params={})))
@@ -23,7 +23,7 @@ def fixture(profile, url, title):
             if event.get("method")=="Fetch.requestPaused":
                 request=event["params"]
                 assert request["request"]["url"]==url
-                page=f"<title>{title}</title><p>Fixture only</p>"
+                page=f"<title>{title}</title>{body}"
                 ws.send(json.dumps(dict(id=3,method="Fetch.fulfillRequest",params=dict(
                     requestId=request["requestId"],responseCode=200,
                     responseHeaders=[dict(name="Content-Type",value="text/html")],

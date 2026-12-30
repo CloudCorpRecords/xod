@@ -9,6 +9,9 @@ from urllib.parse import urljoin, urlsplit
 from app.services import surface_policy
 
 _REPLY = re.compile(r"(?:please )?(?:open|use|pick) (?:mail )?result #?([1-9])(?: and save (?:it )?as ([\w.-]+\.(?:csv|json)))?[.!]?", re.I)
+_ORDINALS = ("first","second","third","fourth","fifth","sixth","seventh","eighth","ninth")
+_ORDINAL = re.compile(r"(?:please )?(?:(?:open|use|pick|choose|read) )?(?:the )?("
+                      + "|".join(_ORDINALS) + r")(?: one| result| email| message)?(?: please)?[.!]?",re.I)
 _KIND = re.compile(r"\b(survey|questionnaire|invoice|receipt|itinerary|invitation|statement|booking|reservation|confirmation)s?\b", re.I)
 _UNCERTAIN = re.compile(r"\b(?:can['’]?t remember|don['’]?t remember|forgot|not sure|think it|might (?:be|have)|something (?:about|like)|only remember|roughly)\b", re.I)
 _SKIP = {"the", "a", "an", "and", "for", "from", "my", "about", "was", "is", "it", "that", "invitation", "invite",
@@ -217,6 +220,9 @@ def reply(query, last):
     if last.get("mail_results") and re.fullmatch(r"(?:number |#)?[1-9][.!]?", query.strip(), re.I):
         query = "Open result " + re.search(r"[1-9]", query)[0]
     if last.get("mail_results"):
+        ordinal = _ORDINAL.fullmatch(query.strip())
+        if ordinal:
+            query = f"Open result {_ORDINALS.index(ordinal[1].lower()) + 1}"
         sender = _SENDER_REPLY.fullmatch(query.strip())
         if sender:
             keys = last["mail_results"].get("sender_keys") or []
