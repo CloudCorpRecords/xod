@@ -6151,6 +6151,13 @@ class BrowserSandboxService:
                 stop = dict(status="needs_input", steps=[], final_answer=(
                     "I couldn't verify the original tab and unchanged form. I left it alone. "
                     "Please repeat the request with the tab you want me to use."))
+                if (not popup and start_url=="current" and not allow_submit and not approval
+                        and not draft_turn and not signin_receipt and not account_return
+                        and not account_target and not mail_choice and export_fields is None):
+                    try:
+                        popup = await asyncio.wait_for(browser_signin.recover_popup(self, popup_return, goal), 12)
+                    except Exception:
+                        logger.warning("Could not restore a paused browser form")
                 if (not popup or start_url!="current" or allow_submit or approval or draft_turn
                         or signin_receipt or account_return or account_target or mail_choice or export_fields is not None
                         or self.claimed_tab_id or self.pending_submit or self.pending_draft_export
@@ -6163,6 +6170,8 @@ class BrowserSandboxService:
                                                            bind_document=True)!=popup["form"]):
                     return stop
                 if self.claimed_tab_id or self.active_port()!=popup["port"]:
+                    return stop
+                if not browser_signin.consume_popup(popup):
                     return stop
                 self.active_tab_id, self.current_url = popup["tab"], popup["url"]
                 self.current_title = ""
@@ -6986,6 +6995,11 @@ class BrowserSandboxService:
                     self._popup_pauses[chat] = dict(previous=prior, turn=turn, form=form, tab=expected_tab,
                         instance=instance, port=self.active_port(), url=self.current_url,
                         context=background_chrome.get(),until=time.monotonic()+900)
+                    try:
+                        from app.services import browser_signin
+                        await asyncio.to_thread(browser_signin.remember_popup, self._popup_pauses[chat])
+                    except Exception:
+                        logger.warning("Popup continuation available in memory only")
                     def expire():
                         if self._popup_pauses.get(chat,{}).get("turn")==turn:
                             self._popup_pauses.pop(chat,None)

@@ -157,8 +157,63 @@ def tab_followup():
     print("PASS stale, unrelated, ambiguous and cross-chat replies cannot resume tab selection")
 
 
+async def popup_restart():
+    from app.services import activity, browser_signin as signin, storage
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+    owner = storage.create_session("Popup restart")["id"]
+    goal, url = "Use the open tracking form", "https://example.test/secret-url"
+    origin = activity.origin.set("chat:"+owner)
+    turn = activity.chat_turn.set(storage.add_message(owner,"user",goal)["id"])
+    try:
+        data = dict(mission_id="mission", chat_owner=owner, goal=goal, status="needs_input",
+                    popup_handoff=True, tab_id="target")
+        saved = dict(previous=data, turn=activity.chat_turn.get(), tab="target", port=9222,
+                     instance="instance-A", url=url, form=("loader","fingerprint"))
+        signin.remember_popup(saved)
+        with closing(storage.get_db_connection()) as db:
+            row = db.execute("SELECT * FROM chat_popup_wait WHERE session_id=?",(owner,)).fetchone()
+            assert all(v not in str(dict(row)) for v in (goal,url,"instance-A","loader","fingerprint"))
+        storage.add_message(owner,"assistant","Paused",tool_events=[
+            dict(type="tool_result",name="browser_run_mission",data=data)])
+        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        assert signin.waiting_popup()["goal"]==goal
+        other = activity.origin.set("chat:other")
+        assert not signin.waiting_popup()
+        activity.origin.reset(other)
+        print("PASS popup receipt is scoped to its chat and omits raw goal, URL and form values")
+        sb=BrowserSandboxService()
+        sb.identify_chrome=AsyncMock(return_value=dict(kind="user_chrome",browser_instance="instance-A"))
+        sb.adopt_user_chrome=AsyncMock(return_value=dict(success=True))
+        sb._devtools=AsyncMock(return_value=json.dumps([page(url,"target")]))
+        with patch.object(bc,"ports",return_value=[9222]), patch.object(bc,"form_stamp",new_callable=AsyncMock) as stamp:
+            sb.identify_chrome.return_value["browser_instance"]="instance-B"
+            assert not await signin.recover_popup(sb,"mission",goal)
+            sb.identify_chrome.return_value["browser_instance"]="instance-A"
+            sb._devtools.return_value=json.dumps([page(url,"different")])
+            assert not await signin.recover_popup(sb,"mission",goal)
+            sb._devtools.return_value=json.dumps([page(url+"/changed","target")])
+            assert not await signin.recover_popup(sb,"mission",goal)
+            sb.adopt_user_chrome.assert_not_awaited()
+            print("PASS changed Chrome instance, tab or URL rejected before adoption")
+            sb._devtools.return_value=json.dumps([page(url,"target")])
+            for stamp.return_value in [("new","fingerprint"),("loader","changed"),None]:
+                assert not await signin.recover_popup(sb,"mission",goal)
+            stamp.return_value=saved["form"]
+            recovered=await signin.recover_popup(sb,"mission",goal)
+            assert recovered and recovered["tab"]=="target"
+            print("PASS only the original document and unchanged form can resume")
+        results=await asyncio.gather(*(asyncio.to_thread(signin.consume_popup,s) for s in [saved,recovered]))
+        assert sorted(results)==[False,True] and not signin.waiting_popup()
+        print("PASS live and restarted workers cannot both consume a popup continuation")
+    finally:
+        activity.origin.reset(origin)
+        activity.chat_turn.reset(turn)
+
+
 async def checks():
     await account_restart()
+    await popup_restart()
     tab_followup()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock

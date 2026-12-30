@@ -93,19 +93,27 @@ async def run():
         workers = []
         def call(endpoint,body=None):
             if restart and endpoint=="chat":
-                assert real
+                popup_test = not real and case in ab.CONTINUATIONS
+                assert real or popup_test
                 cmd=[sys.executable,"-B","-X","utf8",str(Path(__file__).with_name("restart_chat.py"))]
                 payload=dict(root=tmp.name,key=settings.fireworks_api_key,model=settings.llm_model,
-                             ports=list(allowed),request=body,
-                             profiles={str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
+                             ports=[port] if popup_test else list(allowed),request=body,
+                             popup_test=popup_test, select_url=ab.p.origin+ab.p.path+"/review" if popup_test and not workers else None,
+                             profiles={str(port):chrome.proc.pid} if popup_test else
+                                      {str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
                              interrupt=case=="site_report_timeout" and not workers)
                 proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=True)
                 response=json.loads(proc.stdout.splitlines()[-1])
+                if popup_test:
+                    if payload["select_url"]:
+                        assert response["selected"]
+                        takeover.append(response["selected"])
+                    observed.extend(response["lookups"])
                 if payload["interrupt"]:
                     assert response["interruptions"]==1, "not interrupted after receipt"
                 workers.append((response["worker"],response["chrome"]))
                 return io.BytesIO(response["events"].encode())
-            if restart and endpoint=="browser/tabs" and body and body.get("action")=="close":
+            if restart and real and endpoint=="browser/tabs" and body and body.get("action")=="close":
                 target=body["target_id"]
                 return profiles["red"].call("Target.closeTarget",target=target,targetId=target)
 
@@ -202,6 +210,7 @@ async def run():
                             from public_search import run_search
                             row = await run_search(ab.p, chrome, case, model)
                         elif case in ab.POPUPS:
+                            workers.clear()
                             observed=[]
                             identify_receipt=bs._lookup_receipt
                             def capture(*args):
@@ -285,6 +294,10 @@ async def run():
                                             row["notes_preserved"]=note["result"].get("value") is True
                                             await sb._send_cdp(ws,"Target.closeTarget",{"targetId":noise[0]})
                                     row["passed"]=row["passed"] and row["notes_preserved"]
+                            if restart:
+                                row["workers"]=list(workers)
+                                row["passed"]=row["passed"] and (len(workers)==2 and workers[0][0]!=workers[1][0]
+                                    and all(pid==chrome.proc.pid for _,pid in workers))
                             row["lookup_verified"]=observed==ab.p.receipts and len(observed)==1
                             if case=="edited_popup":
                                 row["draft_preserved"]=proof==["my edit","my edit"]

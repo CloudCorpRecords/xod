@@ -2952,6 +2952,13 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services import mail_results
         from app.services import browser_signin
         popup = getattr(sandbox, "_popup_pauses", {}).get(browser_draft.owner())
+        if not popup and not last and not pending:
+            from app.services.desktop_resume import CONTINUE
+            if CONTINUE.fullmatch(query):
+                item = browser_signin.waiting_popup()
+                if item:
+                    return dict(goal=item["goal"], start_url="current", allow_submit=False,
+                                popup_return=item["mission_id"], max_steps=25, resuming=True)
         if (popup or last.get("popup_handoff")) and not pending:
             from app.services.desktop_resume import CONTINUE
             if CONTINUE.fullmatch(query):
@@ -3440,6 +3447,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         # A terminal chat has no more browser operations. Let the next
         # conversation take the slot now, while keeping paused drafts pinned.
         releasable = (overall in ("completed", "failed") or result.get("account_return") or account_return
+                      or result.get("popup_handoff") or popup_return
                       or (overall == "incomplete" and not result.get("pending_tab")
                           and not result.get("signin_return") and not sandbox.claimed_tab_id))
         if (_chat and owned and releasable and not draft_turn and not export

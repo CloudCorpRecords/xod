@@ -325,3 +325,101 @@ async def recover_account(browser, token, goal, *, diagnostic=None):
     return dict(token=token, mission=token, target=(port, tab, (parsed.scheme, parsed.netloc), address),
                 previous=prior, form=form, instance=instance, url=url, context="", write_attempted=False,
                 until=time.monotonic()+item["expires"]-time.time())
+
+
+def remember_popup(saved):
+    """Bind the next chat reply to the surviving tab without storing its URL or values."""
+    from app.services import storage
+    prior = saved["previous"]
+    owner, turn, goal = prior["chat_owner"], saved["turn"], prior["goal"]
+    token = secrets.token_hex(16)
+    binding = [owner, turn, prior["mission_id"], saved["instance"], saved["url"]]
+    page = _proof(token, saved["tab"], saved["port"], binding, goal)
+    proof = page + ":" + _proof(token, saved["tab"], saved["port"], saved["form"], page)
+    now = time.time()
+    with closing(storage.get_db_connection()) as db, db:
+        row = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+                         (owner,)).fetchone()
+        if not row or row["id"] != turn or row["role"] != "user" or row["content"].strip() != goal:
+            return
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_popup_wait (
+            session_id TEXT PRIMARY KEY, turn TEXT, token TEXT, tab TEXT, port INTEGER,
+            proof TEXT, expires REAL)""")
+        db.execute("DELETE FROM chat_popup_wait WHERE expires<=?", (now,))
+        db.execute("INSERT OR REPLACE INTO chat_popup_wait VALUES(?,?,?,?,?,?,?)",
+                   (owner, turn, token, saved["tab"], saved["port"], proof, now+900))
+    saved["popup_token"] = token
+
+
+def waiting_popup():
+    from app.services import activity, browser_draft, desktop_resume, storage
+    owner, turn = browser_draft.owner(), activity.chat_turn.get()
+    if not owner or not turn:
+        return
+    with closing(storage.get_db_connection()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_popup_wait'").fetchone():
+            return
+        item = db.execute("SELECT * FROM chat_popup_wait WHERE session_id=?", (owner,)).fetchone()
+        if not item:
+            return
+        rows = db.execute("SELECT id,role,content,tool_events FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 3",
+                          (owner,)).fetchall()
+    if len(rows)!=3:
+        return
+    request, reply, previous = rows
+    if (request["id"]!=turn or request["role"]!="user" or reply["role"]!="assistant"
+            or not desktop_resume.CONTINUE.fullmatch(request["content"].strip())
+            or previous["id"]!=item["turn"] or previous["role"]!="user"):
+        return
+    try:
+        pause, = [e["data"] for e in json.loads(reply["tool_events"] or "[]")
+                  if e.get("type")=="tool_result" and e.get("name")=="browser_run_mission"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return
+    if (isinstance(pause,dict) and pause.get("popup_handoff") and pause.get("mission_id")
+            and pause.get("status")=="needs_input" and pause.get("chat_owner")==owner
+            and pause.get("tab_id")==item["tab"] and pause.get("goal")==previous["content"].strip()):
+        return dict(item, goal=pause["goal"], mission_id=pause["mission_id"])
+
+
+def consume_popup(saved):
+    if not saved.get("popup_token"):
+        return True
+    from app.services import storage
+    with closing(storage.get_db_connection()) as db, db:
+        return db.execute("DELETE FROM chat_popup_wait WHERE session_id=? AND token=? AND expires>?",
+                          (saved["previous"]["chat_owner"], saved["popup_token"], time.time())).rowcount==1
+
+
+async def recover_popup(browser, mission, goal):
+    from app.services import browser_choice
+    item = await asyncio.to_thread(waiting_popup)
+    if (not item or item["mission_id"]!=mission or item["goal"]!=goal or browser.claimed_tab_id
+            or browser.pending_submit or browser.pending_draft_export or browser._mission_steers
+            or not time.time() < item["expires"] <= time.time()+900):
+        return
+    port, tab, owner = item["port"], item["tab"], item["session_id"]
+    if port not in await asyncio.to_thread(browser_choice.ports, browser.sandbox_port):
+        return
+    info = await browser.identify_chrome(port)
+    instance = info.get("browser_instance")
+    if not instance or info.get("kind")!="user_chrome":
+        return
+    pages = json.loads(await browser._devtools(f"http://127.0.0.1:{port}/json", 2))
+    url = next((p.get("url") for p in pages if p.get("type")=="page" and p.get("id")==tab), None)
+    binding = [owner, item["turn"], mission, instance, url]
+    page, _, expected = item["proof"].partition(":")
+    if (not url or not expected or browser.claimed_tab_id
+            or page != _proof(item["token"], tab, port, binding, goal)):
+        return
+    result = await browser.adopt_user_chrome(port=port, expected_instance=instance)
+    if not result.get("success"):
+        return
+    form = await browser_choice.form_stamp(browser, port, tab, url, bind_document=True)
+    if not form or expected!=_proof(item["token"], tab, port, form, page):
+        return
+    prior = dict(mission_id=mission, chat_owner=owner, goal=goal,
+                 log=["Already opened the linked form. Continue here without reopening it."])
+    return dict(previous=prior, popup_token=item["token"], turn=item["turn"], tab=tab, port=port,
+                instance=instance, url=url, form=form, context="",
+                until=time.monotonic()+item["expires"]-time.time())

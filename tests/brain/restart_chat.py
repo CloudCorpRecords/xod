@@ -28,12 +28,37 @@ async def run():
     settings.fixed_inference=True
     sb=browser_sandbox.browser_sandbox_service
     assert not sb.latest_mission and not getattr(sb,"_account_pauses",{})
+    selected=[]
+    lookups=[]
+    if data.get("popup_test"):
+        assert not sb._popup_pauses
+        receipt=browser_sandbox._lookup_receipt
+        def capture(*args):
+            value=receipt(*args)
+            if value:
+                lookups.append(value)
+            return value
+        browser_sandbox._lookup_receipt=capture
+        tabs=sb._tabs_block
+        async def select_child(*args,**kwargs):
+            view=await tabs(*args,**kwargs)
+            if data.get("select_url") and sb.current_url==data["select_url"] and not selected:
+                import websockets
+                child=sb.active_tab_id
+                async with websockets.connect(f"ws://127.0.0.1:{sb.active_port()}/devtools/page/{child}") as conn:
+                    await sb._send_cdp(conn,"Page.bringToFront")
+                    state=await sb._send_cdp(conn,"Runtime.evaluate",{
+                        "expression":"document.visibilityState","returnByValue":True})
+                    assert state["result"]["value"]=="visible"
+                    selected.append(child)
+            return view
+        sb._tabs_block=select_child
     if data.get("profiles"):
         identify = sb.identify_chrome
         async def fixture(port):
             assert str(port) in data["profiles"]
             info=await identify(port)
-            assert info["kind"]=="other_agent_chrome" and info["is_headless"] and info["pid"]==data["profiles"][str(port)]
+            assert info["kind"]==("xod_sandbox" if data.get("popup_test") else "other_agent_chrome") and info["is_headless"] and info["pid"]==data["profiles"][str(port)]
             return dict(info,kind="user_chrome")
         sb.identify_chrome=fixture
     from app.services.llm import BrowserPlanExpired, llm_service
@@ -57,6 +82,7 @@ async def run():
             response=await client.post("/api/chat",json=data["request"])
             response.raise_for_status()
     print(json.dumps(dict(worker=os.getpid(),chrome=(sb.attached_identity or {}).get("pid"),
+                          selected=selected[0] if selected else None,lookups=lookups,
                           interruptions=len(interruptions),events=response.text)),flush=True)
     if sb.browser_mode=="sandbox":
         sb.close()
