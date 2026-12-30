@@ -99,6 +99,11 @@ def check():
                     assert "Private" not in messages and "Unrelated" not in messages
                     action.assert_not_awaited()
                     print("PASS desktop planner receives native browser counts without raw tab titles")
+                for partial in ([],[dict(role="TabItem",label="Notes",set_size=2)],
+                                [dict(role="TabItem",label="Gmail",incomplete=True)]):
+                    with patch.object(desktop,"_win_elements",return_value=(partial,[])):
+                        assert "incomplete" in hint("Search my email")
+                print("PASS empty, short and interrupted scans warn against duplicate tabs")
             assert front==gui.GetForegroundWindow()
             print("PASS native tab discovery, browser scope, title privacy and foreground preservation")
         finally:

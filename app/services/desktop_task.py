@@ -130,22 +130,30 @@ def _windows_tab_hint(goal):
     if requested in ("Safari","Chromium"):
         return ""
     hits = []
+    incomplete = False
     deadline = time.monotonic() + 1.6
-    for win in desktop._win_windows_raw():
-        name = win.get("app")
-        if name not in WIN_BROWSERS or (requested in WIN_BROWSERS and name != requested):
-            continue
+    windows = [win for win in desktop._win_windows_raw() if win.get("app") in WIN_BROWSERS
+               and (requested not in WIN_BROWSERS or win["app"] == requested)]
+    for index, win in enumerate(windows):
+        name = win["app"]
         remaining = deadline - time.monotonic()
         if remaining <= 0:
+            incomplete = True
             break
-        labels, _ = desktop._win_elements(tabs_hwnd=win["_hwnd"], budget=min(.55, remaining))
+        # Share the existing deadline across eligible windows. A crowded tab
+        # strip can use any time left by earlier, faster scans.
+        labels, _ = desktop._win_elements(tabs_hwnd=win["_hwnd"], budget=remaining / (len(windows)-index))
+        if not labels or any(el.get("incomplete") or el.get("set_size",0)>len(labels) for el in labels):
+            incomplete = True
         for el in labels:
             if el.get("role") == "TabItem" and title.search(el.get("label", "")):
                 hits.append(name)
+    warning = ("\nThe Windows tab scan was incomplete. Do not infer a tab is absent or unique. "
+               "Check the browser's tab search before opening another tab." if incomplete else "")
     if not hits:
-        return ""
+        return warning
     counts = ", ".join(f"{name} ({hits.count(name)})" for name in dict.fromkeys(hits))
-    return (f"\nPossible {host} tabs by title: {counts}. Respect the requested browser and profile. "
+    return (warning + f"\nPossible {host} tabs by title: {counts}. Respect the requested browser and profile. "
             "Use open_app and inspect its TabItem controls. Verify the address and account before acting. "
             "If several accounts fit, ask which to use.")
 

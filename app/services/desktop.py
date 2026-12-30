@@ -548,8 +548,10 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             return found, texts
         owned.append(root)
         walker = ctypes.c_void_p()
-        hr = _win_vcall(uia, 14, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], [ctypes.byref(walker)])
-        if hr != 0 or not walker:                                    # ControlViewWalker (index verified live)
+        # RawViewWalker includes overflow tabs omitted from ControlViewWalker.
+        walker_slot = 16 if tabs_hwnd else 14
+        hr = _win_vcall(uia, walker_slot, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], [ctypes.byref(walker)])
+        if hr != 0 or not walker:
             return found, texts
         deadline = time.time() + budget
         stack = [(root, 0)]
@@ -557,17 +559,23 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
         while stack and seen < 4000 and time.time() < deadline:
             el, depth = stack.pop()
             seen += 1
-            if el != root and _win_uia_prop(el, 30022) is True:      # IsOffscreen
+            if not tabs_hwnd and el != root and _win_uia_prop(el, 30022) is True:  # IsOffscreen
                 continue
             ctype = _win_uia_prop(el, 30003)                         # ControlType
             if tabs_hwnd and ctype == 50030:  # Do not search page content for browser tabs.
                 continue
-            # A tab scan needs no other control names. Keep the provider suffix
-            # on long titles locally, while the desktop prompt stays bounded.
-            inspect_control = not tabs_hwnd or ctype == WIN_TAB_ITEM
-            rect = _win_uia_prop(el, 30001) if inspect_control else None
-            name = (_win_uia_prop(el, 30005) or "") if inspect_control else ""
-            name = re.sub(r"\s+", " ", str(name).strip())[:512 if tabs_hwnd else 80]
+            # Overflow tabs can be offscreen or have no rectangle. In discovery
+            # mode expose only their labels, never a target for mouse input.
+            if tabs_hwnd and ctype == WIN_TAB_ITEM:
+                label = re.sub(r"\s+", " ", str(_win_uia_prop(el, 30005) or "").strip())
+                if label and len(found) < MAX_ELEMENTS:
+                    size = _win_uia_prop(el, 30153)  # UIA_SizeOfSetPropertyId
+                    found.append({"role": "TabItem", "label": label[:512],
+                                  "set_size": size if type(size) is int and size > 0 else 0})
+                continue
+            rect = None if tabs_hwnd else _win_uia_prop(el, 30001)
+            name = "" if tabs_hwnd else _win_uia_prop(el, 30005) or ""
+            name = re.sub(r"\s+", " ", str(name).strip())[:80]
             frame = None
             if isinstance(rect, list) and len(rect) == 4 and rect[2] > 1 and rect[3] > 1:
                 frame = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
@@ -581,11 +589,11 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                 role = WIN_CONTROL_ROLES.get(int(ctype or 0))
                 if role and len(found) < MAX_ELEMENTS:
                     label = name
-                    if not label and not protected and not tabs_hwnd:
+                    if not label and not protected:
                         value = _win_uia_prop(el, 30045)
                         if isinstance(value, str) and len(value) <= 80:
                             label = re.sub(r"\s+", " ", value.strip())
-                    if not label and not tabs_hwnd:
+                    if not label:
                         label = str(_win_uia_prop(el, 30013) or "")[:80]     # HelpText
                     found.append({"n": len(found) + 1, "role": role, "label": label,
                                   "password": protected, "frame": frame, "_el": None,
@@ -604,6 +612,8 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                     child = nxt
                 for kid in reversed(kids):
                     stack.append((kid, depth + 1))
+        if tabs_hwnd and found and (stack or len(found) >= MAX_ELEMENTS):
+            found[-1]["incomplete"] = True
     except Exception:
         return [], []
     finally:

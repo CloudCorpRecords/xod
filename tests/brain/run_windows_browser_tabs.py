@@ -1,0 +1,132 @@
+"""Read real tab strips through XOD on a separate, never activated Windows desktop."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+if sys.platform != "win32":
+    raise SystemExit(0)
+
+
+def desktop_name():
+    import ctypes as ct
+    user=ct.windll.user32
+    user.GetThreadDesktop.restype=ct.c_void_p
+    desktop=user.GetThreadDesktop(ct.windll.kernel32.GetCurrentThreadId())
+    name=ct.create_unicode_buffer(256)
+    assert user.GetUserObjectInformationW(ct.c_void_p(desktop),2,name,ct.sizeof(name),None)
+    return name.value
+
+
+def check():
+    from urllib.parse import quote
+    import socket
+    from visible_profiles import profile
+    backend=Path(os.environ.get("XOD_BENCH_BACKEND",Path(__file__).resolve().parents[2])).resolve()
+    sys.path.insert(0,str(backend))
+    from app.services import desktop as d,desktop_task as task
+    assert Path(d.__file__).resolve().parents[2]==backend
+    failures=[]
+    for browser,exe in [("Google Chrome",Path(os.environ["ProgramFiles"])/"Google/Chrome/Application/chrome.exe"),
+                        ("Microsoft Edge",Path(os.environ["ProgramFiles(x86)"])/"Microsoft/Edge/Application/msedge.exe")]:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1",0))
+            port=s.getsockname()[1]
+        with profile(str(exe),port,regular=True) as p:
+            page,=p.tabs()
+            editor=page["id"]
+            def url(title):
+                return "data:text/html,"+quote("<title>"+title+"</title><textarea>unfinished</textarea>")
+            p.call("Page.navigate",target=editor,url=url("Notes"))
+            other=p.call("Target.createTarget",target=editor,url=url("Sample - Gmail"),background=True)["targetId"]
+            def js(tab,expr):
+                return p.call("Runtime.evaluate",target=tab,expression=expr,returnByValue=True)["result"].get("value")
+            for _ in range(60):
+                if js(other,"document.title")=="Sample - Gmail" and js(editor,"document.title")=="Notes":
+                    break
+                time.sleep(.1)
+            assert js(other,"document.title")=="Sample - Gmail"
+            if os.environ.get("XOD_TEST_MANY_TABS"):
+                for i in range(22):
+                    p.call("Target.createTarget",target=editor,url="about:blank",background=True)
+                long_title="Private "+"a"*110+" - Outlook"
+                last=p.call("Target.createTarget",target=editor,url=url(long_title),background=True)["targetId"]
+                for _ in range(50):
+                    if js(last,"document.title")==long_title:
+                        break
+                    time.sleep(.1)
+                assert js(last,"document.title")==long_title
+                assert js(editor,"document.body.insertAdjacentHTML('beforeend','<div role=tab>Decoy - Gmail</div>');true")
+                assert len(p.tabs())==25
+            assert js(editor,"document.visibilityState")== "visible"
+            assert js(other,"document.hidden")
+            assert js(editor,"document.querySelector('textarea').focus();window.losses=0;document.onvisibilitychange=()=>losses++;true")
+            windows=[w for w in d._win_windows_raw() if w["app"]==browser]
+            print(browser,"windows",len(windows),flush=True)
+            for w in windows:
+                controls,_=d._win_elements(tabs_hwnd=w["_hwnd"],budget=1.5)
+                assert len(controls)==len(p.tabs())
+                assert all("frame" not in e and "Decoy" not in e["label"] for e in controls)
+                print("Tab count",len(controls),flush=True)
+            with p.watch_pages() as events:
+                start=time.monotonic() # native scan only
+                hint=task._windows_tab_hint("Search my email for a survey")
+                print(browser,"hint",hint[:90],round(time.monotonic()-start,3),flush=True)
+                if os.environ.get("XOD_TEST_MANY_TABS"):
+                    assert "Private" not in hint
+                    outlook=task._windows_tab_hint("Check my Outlook inbox")
+                    gmail=task._windows_tab_hint("Check my Gmail inbox")
+                    assert browser+" (1)" in outlook and browser+" (1)" in gmail
+                    assert js(last,"document.hidden")
+            assert not any(events.values()) and js(other,"document.hidden")
+            assert js(editor,"!losses && document.activeElement.value==='unfinished'")
+            count=2 if os.environ.get("XOD_TEST_MANY_TABS") else 1
+            if f"{browser} ({count})" not in hint:
+                failures.append(browser)
+            else:
+                print("PASS",browser,"found inactive tab without changing selection or draft",flush=True)
+    assert not failures,failures
+
+
+def run():
+    import uuid,win32process,win32service,win32con,win32event,win32gui
+    name="XodTabCheck"+uuid.uuid4().hex
+    original=win32gui.GetForegroundWindow()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        desk=win32service.CreateDesktop(name,0,win32con.GENERIC_ALL,None)
+        try:
+            info=win32process.STARTUPINFO()
+            info.lpDesktop=name
+            log=Path(tmp)/"check.txt"
+            cmd=subprocess.list2cmdline([sys.executable,"-B","-X","utf8",str(Path(__file__).resolve()),name,str(log)])
+            proc,thread,_,_=win32process.CreateProcess(None,cmd,None,None,False,subprocess.CREATE_NO_WINDOW,None,None,info)
+            thread.Close()
+            try:
+                assert win32event.WaitForSingleObject(proc,90000)==0
+                print(log.read_text(encoding="utf8"))
+                assert win32process.GetExitCodeProcess(proc)==0
+            finally:
+                proc.Close()
+        finally:
+            desk.CloseDesktop()
+    assert original==win32gui.GetForegroundWindow()
+    print("PASS Windows foreground preserved")
+
+
+if __name__=="__main__":
+    if len(sys.argv)==1:
+        run()
+    else:
+        import traceback
+        log=Path(sys.argv[2])
+        with log.open("w",encoding="utf8") as out:
+            sys.stdout=sys.stderr=out
+            try:
+                assert desktop_name()==sys.argv[1]
+                os.environ.update(XOD_DATA_DIR=str(log.parent),XOD_NO_UPDATE_CHECK="1",XOD_SPEECH="off")
+                check()
+            except Exception:
+                traceback.print_exc()
+                sys.exit(1)
