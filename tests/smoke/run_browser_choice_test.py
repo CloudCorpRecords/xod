@@ -221,11 +221,14 @@ async def previous_chrome_tab():
     goal = "In that same tab, search for the new report"
     address = "https://example.org/search"
     pick = dict(port=9224,account=None,document="d"*64,stamp=bc.tab_stamp("chrome-A",dict(id="origin",url=address)))
-    def request(age=0,goal=goal,field=None,source="Read the site in Chrome",cart=None):
+    def request(age=0,goal=goal,field=None,source="Read the site in Chrome",cart=None,sandbox=False):
         owner=storage.create_session("Previous Chrome page")["id"]
         old=storage.add_message(owner,"user",source)["id"]
         data=dict(status="completed",browser_mode="user_chrome",goal=source,latest_screenshot_uri="x"*150000,
                   chrome_followup=dict(pick,turn=old,at=time.time()-age,draft_field=field,cart_digest=cart))
+        if sandbox:
+            data["browser_mode"]="sandbox"
+            data["sandbox_followup"]=data.pop("chrome_followup")
         storage.add_message(owner,"assistant","Done",tool_events=[
             dict(type="tool_result",name="browser_run_mission",data=data)])
         current=storage.add_message(owner,"user",goal)["id"]
@@ -298,6 +301,7 @@ async def previous_chrome_tab():
     sb.adopt_user_chrome=AsyncMock(return_value=dict(success=True))
     sb._devtools=AsyncMock()
     sb.manage_tabs=AsyncMock(return_value=dict(success=True))
+    sb.browser_mode="user_chrome"
     sb.attached_identity=sb.identify_chrome.return_value
     sb.active_tab_id="origin"
     sb.current_url=address
@@ -318,6 +322,56 @@ async def previous_chrome_tab():
         assert not (await bc.select_previous(sb,entry))["success"]
         sb.manage_tabs.assert_awaited_once_with("switch",target_id="origin")
     print("PASS same-tab follow-up checks chat, age, newer turns, exact URL, browser and original tab ID")
+    from app.services.browser_sandbox import _browser_instance
+    sb=BrowserSandboxService(port=9224)
+    sb.active_tab_id="origin"
+    sb.current_url=address
+    version={"webSocketDebuggerUrl":"ws://127.0.0.1:9224/devtools/browser/test"}
+    pick["stamp"]=bc.tab_stamp("sandbox:"+_browser_instance(version),dict(id="origin",url=address))
+    entry=bc.tab_reply(*request(sandbox=True))["prior_tab"]
+    assert entry["mode"]=="sandbox"
+    assert bc.tab_reply(*request(901,sandbox=True))["notice"]==bc.SAME_TAB_STOP
+    tabs=[page(address,"origin")]
+    async def endpoint(url,*args):
+        return json.dumps(version if url.endswith("/version") else tabs)
+    sb._devtools=endpoint
+    sb.manage_tabs=AsyncMock(return_value=dict(success=True))
+    with (patch.object(bc,"ports",side_effect=AssertionError("scanned personal profiles")),
+          patch.object(sb,"adopt_user_chrome",side_effect=AssertionError("adopted Chrome")),
+          patch.object(bc,"document_proof",return_value="d"*64) as proof):
+        sb.browser_mode="user_chrome"
+        assert not (await bc.select_previous(sb,entry))["success"]
+        sb.browser_mode="sandbox"
+        assert not (await bc.select_previous(sb,dict(entry,port=9225)))["success"]
+        tabs[0]["id"]="other"
+        assert not (await bc.select_previous(sb,entry))["success"]
+        tabs[0]["id"]="origin"
+        original=version["webSocketDebuggerUrl"]
+        version["webSocketDebuggerUrl"]+="-replaced"
+        assert not (await bc.select_previous(sb,entry))["success"]
+        version["webSocketDebuggerUrl"]=original
+        proof.return_value="e"*64
+        assert not (await bc.select_previous(sb,entry))["success"]
+        sb.manage_tabs.assert_not_called()
+        proof.return_value="d"*64
+        assert (await bc.select_previous(sb,entry))["success"]
+        sb.manage_tabs.assert_awaited_once_with("switch",target_id="origin")
+    print("PASS sandbox tab continuity rejects changed profile, port, tab, browser and document without Chrome discovery")
+    from app.services.browser_labels import record_value
+    sb.claimed_tab_id=sb.active_tab_id
+    query="Visit https://example.org/projects and find the desk number for project A-337."
+    snapshot=dict(url=address,heads=["Workspace", "Project A-337"],fields=["Desk number: G16"])
+    sb.evaluate_js=AsyncMock(return_value=dict(result=snapshot))
+    assert "G16" in await record_value(sb,query)
+    assert not await record_value(sb,query.replace("example.org","other.org"))
+    assert not await record_value(sb,query+" Then export it.")
+    for change in (dict(heads=["Project A-337", "Project B-337"]),dict(heads=["Project B-337"]),
+                   dict(fields=["Desk number: Z11","Desk number: G16"]),dict(fields=["Desk number: pending"])):
+        sb.evaluate_js=AsyncMock(return_value=dict(result={**snapshot,**change}))
+        assert not await record_value(sb,query)
+    sb.evaluate_js=AsyncMock(side_effect=[dict(result=snapshot),dict(result={**snapshot,"fields":["Desk number: B17"]})])
+    assert not await record_value(sb,query)
+    print("PASS named record requires a stable field, one matching record, same origin and no remaining task")
 
 
 async def selected_tab_checks():

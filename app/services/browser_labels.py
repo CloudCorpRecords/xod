@@ -20,6 +20,65 @@ _SNAPSHOT = r"""(() => {
 })()"""
 
 
+_RECORD = re.compile(
+    r"(?:please )?(?:go to|open|visit|navigate to) (https?://\S+)"
+    r"(?: in (?:xod['’]s|your|the built-in) browser)?(?: and |, (?:then )?|\. )"
+    r"(?:find|read|tell me|show me|get|look up|give me) (?:the )?"
+    r"([a-z][\w-]*(?: [\w-]+){0,4}) for (?:the )?"
+    r"([a-z][\w-]*(?: [\w-]+){0,2}) #?([a-z0-9][a-z0-9_-]{2,47})[.!?]?", re.I)
+
+_RECORD_VIEW = r"""(() => {
+    if(document.readyState!=='complete') return null;
+    const root=document.querySelector('main,[role=main]') || document.body;
+    const shown=e=>e.getClientRects().length && !e.closest('nav,footer,aside,[hidden],[aria-hidden=true]') &&
+        e.checkVisibility({visibilityProperty:true,opacityProperty:true});
+    const clean=t=>t.trim().replace(/\s+/g,' ');
+    const heads=[...root.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')].filter(shown);
+    const fields=[...root.querySelectorAll('p,li,dd,tr,output,[role=status],div,span')]
+      .filter(e=>shown(e) && !e.querySelector('p,li,dd,tr,output,[role=status],div,input,button,select,a'))
+      .filter(e=>!e.closest('a,button,form,textarea,[contenteditable=true]'))
+      .map(e=>clean(e.innerText)).filter(t=>t && t.length<=200);
+    if(heads.length>30 || fields.length>150) return null;
+    return {url:location.href, heads:heads.map(e=>clean(e.innerText)),fields};
+})()"""
+
+
+async def record_value(browser, goal):
+    """An exact record heading and one unambiguous labelled scalar on the same origin."""
+    from urllib.parse import urlsplit
+    match = _RECORD.fullmatch(" ".join(goal.split()))
+    if not match:
+        return
+    start, label, kind, key = match.groups()
+    if re.search(r"\b(?:and|then|or|not|except|compare|all|every|send|delete|save|change|update)\b", label+" "+kind, re.I):
+        return
+    tab, url = browser.claimed_tab_id, browser.current_url
+    src, dst = urlsplit(start), urlsplit(url)
+    if not tab or tab!=browser.active_tab_id or (src.scheme,src.netloc)!=(dst.scheme,dst.netloc):
+        return
+    async def sample():
+        data=(await browser.evaluate_js(_RECORD_VIEW)).get("result")
+        if (not isinstance(data,dict) or tab!=browser.active_tab_id or tab!=browser.claimed_tab_id
+                or data.get("url")!=url or browser.current_url!=url):
+            return
+        ids=[h for h in data["heads"] if re.match(re.escape(kind)+r" #?[\w-]+$",h,re.I)]
+        if len(ids)!=1 or not re.fullmatch("(?i:"+re.escape(kind)+") #?"+re.escape(key),ids[0]):
+            return
+        lines=[t for t in data["fields"] if re.match(re.escape(label)+r"\s*:",t,re.I)]
+        if len(lines)!=1:
+            return
+        value=lines[0].split(":",1)[1].strip()
+        if re.fullmatch(r"[\w][\w./-]{1,62}",value) and not re.fullmatch(
+                r"unknown|pending|loading|missing|none|null|unavailable|n/a", value,re.I):
+            return value
+    value=await sample()
+    if value:
+        await asyncio.sleep(.2)
+        if await sample()==value:
+            from app.services.web_watch import _plain
+            return _plain(f"{label.capitalize()} for {kind} {key}: {value}")
+
+
 def requested_url(goal):
     match = _REQUEST.fullmatch(" ".join(goal.split()))
     return match[1] if match else None

@@ -85,14 +85,14 @@ async def same_browser_context(sb, port, *pages):
         return False
 
 
-async def form_stamp(sb, port, tab, url, *, bind_document=False):
+async def form_stamp(sb, port, tab, url, *, bind_document=False, record=False, headings_only=False):
     """Compare draft controls without sending their contents over CDP or to the planner."""
     import websockets
     if not tab or not url or port != sb.active_port():
         return None
     from app.services.browser_sandbox import _JS_BROWSING_TARGET
     script = r"""
-    (async expected => {
+    (async (expected, record, headingsOnly) => {
         """ + _JS_BROWSING_TARGET + r"""
         if (location.href !== expected || document.readyState === 'loading') return null;
         const state = [];
@@ -104,6 +104,15 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False):
                     if (el.contentDocument) scan(el.contentDocument, depth+1);
                     continue;
                 }
+                // A single-page app can switch records under the same URL,
+                // loader and form. Keep visible identifiers inside the digest.
+                if (record && el.matches('h1,h2,h3,h4,h5,h6,[role=heading],legend,[aria-current=page],[role=tab][aria-selected=true]')
+                        && !el.closest('[hidden],[aria-hidden=true]') && el.getClientRects().length
+                        && el.checkVisibility({visibilityProperty:true,opacityProperty:true})) {
+                    state.push(['heading',el.localName,(el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g,' ')]);
+                    if (state.length>512) throw Error();
+                }
+                if (headingsOnly) continue;
                 if (el.matches('button,input') && el.form && ['submit','image'].includes(el.type)) {
                     state.push(['submitter',el.id,submissionRoute(el)]);
                     if (state.length > 512) throw Error();
@@ -132,7 +141,7 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False):
         const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(data));
         return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
     })
-    """ + "(" + json.dumps(url) + ")"
+    """ + "(" + json.dumps(url) + "," + json.dumps(record or headings_only) + "," + json.dumps(headings_only) + ")"
     try:
         async with asyncio.timeout(3):
             async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}",
@@ -875,7 +884,7 @@ def _tab_clue(text):
     return None
 
 
-SAME_TAB_STOP = "I couldn't verify the previous Chrome tab. Please name the open tab or give its exact URL. I didn't open another tab."
+SAME_TAB_STOP = "I couldn't verify the previous browser tab. Please name the open tab or give its exact URL. I didn't open another tab."
 _SAME_TAB = re.compile(r"^(?:now[,\s]+)?(?:(?:in|on|from|use|using|stay (?:in|on))\s+)(?:that (?:same )?|the same |this same )tab[,.:\s]+(?=\S)",re.I)
 
 
@@ -948,7 +957,7 @@ def page_question(text):
 
 
 def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None, reading=False):
-    """Resolve a reference only against the immediately preceding Chrome turn."""
+    """Resolve a reference only against the immediately preceding browser turn."""
     import time
     from contextlib import closing
     from app.services.storage import get_db_connection
@@ -961,7 +970,9 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None, reading=
                                     'status',json_extract(value,'$.data.status'),
                                     'mode',json_extract(value,'$.data.browser_mode'),
                                     'goal',substr(json_extract(value,'$.data.goal'),1,801),
-                                    'prior',json_extract(value,'$.data.chrome_followup')))
+                                    'prior',CASE WHEN json_extract(value,'$.data.browser_mode')='sandbox'
+                                        THEN json_extract(value,'$.data.sandbox_followup')
+                                        ELSE json_extract(value,'$.data.chrome_followup') END))
                                  FROM json_each(tool_events) WHERE json_extract(value,'$.type')='tool_result')
                             END
                             FROM messages WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 3""",
@@ -992,7 +1003,7 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None, reading=
             return stop
         data = results[0]
         saved = data["prior"]
-        if (data["status"]!="completed" or data["mode"]!="user_chrome"
+        if (data["status"]!="completed" or data["mode"] not in ("user_chrome", "sandbox")
                 or saved["turn"]!=rows[2][0] or not 0<=time.time()-saved["at"]<900
                 or not re.fullmatch("[0-9a-f]{64}",saved["stamp"])
                 or not re.fullmatch("[0-9a-f]{64}",saved["document"])):
@@ -1012,19 +1023,39 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None, reading=
             if edit["receipt"]:
                 goal += " and tell me the new receipt number"
             goal += "."
-        return dict(goal=goal,content=text,surface="your Chrome profile",
-                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid,"repeat_lookup":bool(term),"cart_edit":cart,"page_question":reading})
+        surface = "Xod's browser" if data["mode"] == "sandbox" else "your Chrome profile"
+        return dict(goal=goal,content=text,surface=surface,
+                    prior_tab={**saved,"mode":data["mode"],"account":account or prior,"current":turn,"owner":sid,"repeat_lookup":bool(term),"cart_edit":cart,"page_question":reading})
     except (ValueError,TypeError,KeyError,AttributeError):
         return stop
 
 
+async def followup_instance(sb, port):
+    """Never discover or attach another browser to resume an Xod-owned tab."""
+    if sb.active_port() != port:
+        return None
+    if sb.browser_mode == "user_chrome":
+        return (sb.attached_identity or {}).get("browser_instance")
+    if sb.browser_mode != "sandbox" or port != sb.sandbox_port:
+        return None
+    from app.services.browser_sandbox import _browser_instance
+    try:
+        version = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json/version", 1))
+        identity = _browser_instance(version)
+        if identity and sb.browser_mode == "sandbox" and sb.active_port() == port:
+            return "sandbox:" + identity
+    except Exception:
+        logging.getLogger(__name__).debug("Sandbox follow-up identity unavailable", exc_info=True)
+    return None
+
+
 async def document_proof(sb, port, tab, url):
     """Tie the form and loader to the browser and tab without retaining field values."""
-    instance = (sb.attached_identity or {}).get("browser_instance")
-    if not instance or sb.active_port()!=port:
+    instance = await followup_instance(sb, port)
+    if not instance:
         return None
-    state = await form_stamp(sb, port, tab, url, bind_document=True)
-    if not state or sb.active_port()!=port or (sb.attached_identity or {}).get("browser_instance")!=instance:
+    state = await form_stamp(sb, port, tab, url, bind_document=True,record=True)
+    if not state or await followup_instance(sb, port) != instance:
         return None
     return tab_stamp(instance,dict(id=tab,url=url,title=state))
 
@@ -1036,19 +1067,30 @@ async def select_previous(sb, pick):
     stop = {"success":False,"opened":False,"error":SAME_TAB_STOP}
     try:
         port = pick["port"]
-        if sb.claimed_tab_id or port not in await asyncio.to_thread(ports,sb.sandbox_port):
+        mode = pick.get("mode", "user_chrome")
+        if sb.claimed_tab_id or mode not in ("sandbox", "user_chrome"):
             return stop
-        info = await sb.identify_chrome(port)
-        instance = info.get("browser_instance")
-        if not instance or info.get("kind")!="user_chrome" or not info.get("pid"):
-            return stop
+        if mode == "sandbox":
+            if sb.browser_mode != mode or port != sb.sandbox_port:
+                return stop
+            instance = await followup_instance(sb, port)
+            if not instance:
+                return stop
+        else:
+            if port not in await asyncio.to_thread(ports,sb.sandbox_port):
+                return stop
+            info = await sb.identify_chrome(port)
+            instance = info.get("browser_instance")
+            if not instance or info.get("kind")!="user_chrome" or not info.get("pid"):
+                return stop
         tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json",2))
         matches = [t for t in tabs if t.get("type")=="page" and t["id"] not in sb.reader_tabs
                    and tab_stamp(instance,dict(id=t["id"],url=t["url"]))==pick["stamp"]]
-        if len(matches)!=1 or check_browser_allowed(matches[0]["url"],"user_chrome"):
+        if len(matches)!=1 or check_browser_allowed(matches[0]["url"],mode):
             return stop
         tab = matches[0]
-        if sb.claimed_tab_id or not (await sb.adopt_user_chrome(port=port,expected_instance=instance)).get("success"):
+        if sb.claimed_tab_id or (mode == "user_chrome" and not (
+                await sb.adopt_user_chrome(port=port,expected_instance=instance)).get("success")):
             return stop
         if await document_proof(sb,port,tab["id"],tab["url"])!=pick["document"]:
             return stop
@@ -1059,7 +1101,7 @@ async def select_previous(sb, pick):
             return stop
         result = await sb.manage_tabs("switch",target_id=tab["id"])
         if (not result.get("success") or sb.active_port()!=port or sb.active_tab_id!=tab["id"]
-                or sb.current_url!=tab["url"] or (sb.attached_identity or {}).get("browser_instance")!=instance):
+                or sb.current_url!=tab["url"] or await followup_instance(sb, port)!=instance):
             return stop
         return dict(success=True,tab_id=tab["id"],url=tab["url"],reused_existing_tab=True)
     except Exception:

@@ -8204,24 +8204,27 @@ class BrowserSandboxService:
                 if self.claimed_tab_id == self.active_tab_id == tab:
                     form = await browser_choice.form_stamp(self, port, tab, self.current_url,
                         bind_document=mission_record.get("linked_handoff", False))
-            if (status=="completed" and self.browser_mode=="user_chrome" and mission_record.get("chat_owner")
+            if (status=="completed" and self.browser_mode in ("user_chrome", "sandbox") and mission_record.get("chat_owner")
                     and activity.chat_turn.get() and self.active_tab_id and self.active_tab_id == self.claimed_tab_id
-                    and self.current_url
-                    and (self.attached_identity or {}).get("browser_instance") and not mission_record.get("steers")):
+                    and self.current_url and not mission_record.get("steers")):
                 tab, port, url = self.active_tab_id, self.active_port(), self.current_url
-                proof = await browser_choice.document_proof(self,port,tab,url)
-                if proof and self.claimed_tab_id==self.active_tab_id==tab and self.current_url==url:
-                    mission_record["chrome_followup"] = dict(
+                mode = self.browser_mode
+                instance = await browser_choice.followup_instance(self, port)
+                proof = instance and await browser_choice.document_proof(self,port,tab,url)
+                if (proof and self.claimed_tab_id==self.active_tab_id==tab and self.current_url==url
+                        and self.browser_mode == mode and instance == await browser_choice.followup_instance(self, port)):
+                    key = "sandbox_followup" if mode == "sandbox" else "chrome_followup"
+                    mission_record[key] = dict(
                         turn=activity.chat_turn.get(), at=time.time(), port=port, document=proof,
                         draft_field=(saved_field[2] if saved_field and len(draft_entries)==1
                                      and saved_field[:2]==(tab,url) and len(saved_receipts)+len(verified_saves)==1 else None),
                         account=account_target[3] if account_target and isinstance(account_target[3],str) else None,
-                        stamp=browser_choice.tab_stamp(self.attached_identity["browser_instance"],dict(id=tab,url=url)))
+                        stamp=browser_choice.tab_stamp(instance,dict(id=tab,url=url)))
                     if cart_view:
                         from app.services import browser_catalog
                         if cart_view == await browser_catalog.cart_state(self):
-                            mission_record["chrome_followup"]["cart_digest"] = cart_view[2].hex()
-                    if browser_choice._LOOKUP.search(goal):
+                            mission_record[key]["cart_digest"] = cart_view[2].hex()
+                    if mode == "user_chrome" and browser_choice._LOOKUP.search(goal):
                         from app.agent import lookup_export
                         mission_record["chrome_followup"].update(lookup_url=lookup_export.source(url),
                                                               lookup_parent=lookup_parent)
@@ -8562,6 +8565,8 @@ class BrowserSandboxService:
         if return_record and return_record.get("linked_handoff"):
             selected_link = return_url
         return_url = None
+
+        edited_record = None
 
         async def same_previous():
             tab, url = self.claimed_tab_id, self.current_url
@@ -9278,6 +9283,11 @@ class BrowserSandboxService:
                     mission_record["notes"] = []
                     record("finish", True, "Read the module's own version note twice on the same page.")
                     return await finish("completed", version)
+                record_answer = await browser_labels.record_value(self,goal)
+                if record_answer and not self._mission_steers:
+                    mission_record["verified_read"] = "record"
+                    record("finish",True,"Checked the record heading and field twice on the same tab.")
+                    return await finish("completed", record_answer)
                 label_answer = await browser_labels.read(self,goal)
                 if label_answer is False and not self._mission_steers:
                     return await finish("needs_input", "I couldn't find a visible heading in the main content of the requested page.")
@@ -10552,6 +10562,16 @@ class BrowserSandboxService:
                     return await finish("needs_input", "I couldn't safely track this save. I didn't click Save.")
             if account_target and not await same_account(editing=editing):
                 return await finish("needs_input", ACCOUNT_STOP)
+            # A follow-up may type and save in different planner steps. Form values
+            # should change, but the identity of the record being edited must not.
+            if (prior_tab and action in ("type","select","check","uncheck","choose")) or (
+                    edited_record and (watch_write or gated or action in ("type","select","check","uncheck","choose"))):
+                binding = (self.active_port(), self.claimed_tab_id, self.current_url)
+                identity = await browser_choice.form_stamp(self, *binding, bind_document=True, headings_only=True)
+                if (not identity or self.active_tab_id != binding[1]
+                        or (edited_record and edited_record != (binding, identity))):
+                    return await stop_changed_form()
+                edited_record = binding, identity
             if prior_tab:
                 if not await same_previous():
                     account_target = None
@@ -11169,6 +11189,7 @@ class BrowserSandboxService:
                 ok, landing_kind, landing_detail = True, "read-back", write_effect
             record(action, ok, detail, target)
             if ok and (plain_save or wait_receipt or gated):
+                edited_record = None
                 verified_edits.pop(edit_page, None)
                 edit_conflicts.pop(edit_page, None)
             if plain_save:
