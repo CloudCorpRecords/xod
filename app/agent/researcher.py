@@ -2955,7 +2955,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if paused and browser_signin.confirmation(query):
             last = paused["previous"]
         if not paused and not last and not pending and browser_signin.confirmation(query):
-            item = browser_signin.waiting_account()
+            item = browser_signin.waiting_write() or browser_signin.waiting_account()
             if item:
                 return dict(goal=item["goal"], start_url="current", allow_submit=False,
                             account_return=item["token"], max_steps=25, resuming=True)

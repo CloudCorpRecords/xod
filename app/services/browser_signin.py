@@ -139,6 +139,56 @@ async def restore(browser, record, previous):
     return None
 
 
+def waiting_write():
+    """Recover only a result from this chat's last tool event. Never replay a write."""
+    from app.services import activity, browser_draft, storage
+    owner, turn = browser_draft.owner(), activity.chat_turn.get()
+    if not owner or not turn:
+        return
+    with closing(storage.get_db_connection()) as db:
+        rows = db.execute("""SELECT id,role,content,tool_events,created_at FROM messages
+            WHERE session_id=? ORDER BY rowid DESC LIMIT 3""", (owner,)).fetchall()
+    if len(rows) != 3:
+        return
+    request, reply, previous = rows
+    if (request["id"] != turn or request["role"] != "user" or not confirmation(request["content"])
+            or reply["role"] != "assistant" or previous["role"] != "user"):
+        return
+    try:
+        events = json.loads(reply["tool_events"] or "[]")
+        results = [e for e in events if e.get("type") == "tool_result"]
+        if len(results) != 1 or results[0].get("name") != "browser_run_mission":
+            return
+        data = results[0]["data"]
+        proof = data["confirmed_write"]
+        if (data.get("chat_owner") != owner or data.get("status") != "needs_input"
+                or not isinstance(proof, str) or proof not in reply["content"]
+                or not re.fullmatch(r"The page confirmed (?:the save|receipt [a-zA-Z0-9_, -]+)\.", proof)):
+            return
+        if data.get("account_return"):
+            if data.get("goal") != previous["content"].strip():
+                return
+            expires = reply["created_at"] + 900
+        elif data.get("write_report") and confirmation(previous["content"]):
+            expires = float(data["write_expires"])
+        else:
+            return
+        now = time.time()
+        if now < expires <= now+900:
+            # Route a read-only report, never the original task or browser target.
+            return dict(goal="Report the confirmed write.", token="write_"+reply["id"],
+                        confirmed_write=proof, expires=expires)
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return
+
+
+def write_report(proof, expires):
+    from app.services import browser_draft
+    return dict(status="needs_input", steps=[], chat_owner=browser_draft.owner(),
+                write_report=True, confirmed_write=proof, write_expires=expires,
+                final_answer=proof + " I did not repeat the action. Tell me which remaining steps to work on.")
+
+
 def remember_account(saved):
     """Only store opaque checks and routing IDs. Recover the goal from chat history."""
     from app.services import activity, browser_choice, storage

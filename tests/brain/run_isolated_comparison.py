@@ -96,9 +96,13 @@ async def run():
                 assert real
                 cmd=[sys.executable,"-B","-X","utf8",str(Path(__file__).with_name("restart_chat.py"))]
                 payload=dict(root=tmp.name,key=settings.fireworks_api_key,model=settings.llm_model,
-                             ports=list(allowed),request=body)
+                             ports=list(allowed),request=body,
+                             profiles={str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
+                             interrupt=case=="site_report_timeout" and not workers)
                 proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=True)
                 response=json.loads(proc.stdout.splitlines()[-1])
+                if payload["interrupt"]:
+                    assert response["interruptions"]==1, "not interrupted after receipt"
                 workers.append((response["worker"],response["chrome"]))
                 return io.BytesIO(response["events"].encode())
             if restart and endpoint=="browser/tabs" and body and body.get("action")=="close":
@@ -124,7 +128,7 @@ async def run():
                     from account_pages import CROSS_SITE, run_accounts
                     assert set(sys.argv[2:-1]) <= CROSS_SITE | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
                     headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
-                    assert not headless_pair or not (restart or visible)
+                    assert not headless_pair or not visible
                     profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair))
                     if headless_pair:
                         owned = {p.port:p.proc.pid for p in profiles.values()}
@@ -186,6 +190,7 @@ async def run():
                                 target=expected.proc.pid
                                 expected_ids=([profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
                                               [target,None,target] if case=="site_retry" else
+                                              [target,None,None] if case=="site_report_timeout" else
                                               [target,None] if case in {"site_moved","site_still_wrong","site_implicit_wrong"} else [target,target])
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)

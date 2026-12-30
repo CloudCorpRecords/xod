@@ -28,16 +28,36 @@ async def run():
     settings.fixed_inference=True
     sb=browser_sandbox.browser_sandbox_service
     assert not sb.latest_mission and not getattr(sb,"_account_pauses",{})
+    if data.get("profiles"):
+        identify = sb.identify_chrome
+        async def fixture(port):
+            assert str(port) in data["profiles"]
+            info=await identify(port)
+            assert info["kind"]=="other_agent_chrome" and info["is_headless"] and info["pid"]==data["profiles"][str(port)]
+            return dict(info,kind="user_chrome")
+        sb.identify_chrome=fixture
+    from app.services.llm import BrowserPlanExpired, llm_service
+    interruptions=[]
+    if data.get("interrupt"):
+        normal=llm_service.chat_completion
+        async def lose_report(**kwargs):
+            if kwargs.get("task")=="browser_step" and any(
+                    str(m.get("content")).startswith("Verified browser result. New receipt identifiers:")
+                    for m in kwargs["messages"]):
+                interruptions.append(True)
+                raise BrowserPlanExpired("interrupted after verified save")
+            return await normal(**kwargs)
+        llm_service.chat_completion=lose_report
     for port in data["ports"]:
         info=await sb.identify_chrome(port)
-        assert info["kind"]=="user_chrome" and info["profile_mode"]=="guest"
+        assert info["kind"]=="user_chrome" and (data.get("profiles") or info["profile_mode"]=="guest")
     with patch.object(browser_choice,"ports",return_value=data["ports"]), patch.object(
             desktop_task,"run",side_effect=AssertionError("desktop access")):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
             response=await client.post("/api/chat",json=data["request"])
             response.raise_for_status()
     print(json.dumps(dict(worker=os.getpid(),chrome=(sb.attached_identity or {}).get("pid"),
-                          events=response.text)),flush=True)
+                          interruptions=len(interruptions),events=response.text)),flush=True)
     if sb.browser_mode=="sandbox":
         sb.close()
 

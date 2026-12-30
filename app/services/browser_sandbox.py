@@ -5966,6 +5966,11 @@ class BrowserSandboxService:
             if (account_return and not saved and start_url=="current" and not allow_submit
                     and not draft_turn and not mail_choice and not approval and export_fields is None):
                 try:
+                    if str(account_return).startswith("write_"):
+                        report = browser_signin.waiting_write()
+                        if report and report["token"] == account_return and report["goal"] == goal:
+                            return browser_signin.write_report(report["confirmed_write"], report["expires"])
+                        return dict(status="needs_input", steps=[], final_answer="I couldn't verify the earlier receipt. I did not repeat the action.")
                     saved = await asyncio.wait_for(browser_signin.recover_account(self, account_return, goal), 12)
                 except Exception:
                     logger.warning("Could not restore Chrome after restart")
@@ -5986,9 +5991,8 @@ class BrowserSandboxService:
                     return stop
                 if saved["write_attempted"]:
                     if saved.get("confirmed_write"):
-                        return dict(status="needs_input", steps=[], final_answer=(
-                            saved["confirmed_write"] + " I did not repeat the action. "
-                            "Tell me which remaining steps to work on."))
+                        return browser_signin.write_report(saved["confirmed_write"],
+                                                           time.time() + saved["until"] - time.monotonic())
                     return dict(status="needs_input", steps=[], final_answer=(
                         "A save may have gone through before the pause. Check the account and the saved "
                         "result on the original page. I did not repeat the action."))

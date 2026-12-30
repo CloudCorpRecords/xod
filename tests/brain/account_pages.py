@@ -196,10 +196,12 @@ def run_accounts(p, case, model, profiles=None):
             assert key in renewals
 
         if case=="site_report_timeout":
+            import os
             from app.services.llm import BrowserPlanExpired, llm_service
             from unittest.mock import patch
             normal = llm_service.chat_completion
             interrupted = []
+            restarted = os.getenv("XOD_TEST_RESTART")=="1"
             async def lose_report(**kwargs):
                 if saves and kwargs.get("task")=="browser_step":
                     interrupted.append(True)
@@ -210,6 +212,10 @@ def run_accounts(p, case, model, profiles=None):
                 partial = (status=="needs_input" and receipt in answer and "retry" not in answer.lower())
                 if partial:
                     chat("continue")
+                    if restarted:
+                        partial = status=="needs_input" and receipt in answer and "did not repeat" in answer
+                        if partial:
+                            chat("continue")
         else:
             chat(prompt)
         paused = status=="needs_input" and "account" in answer.lower() and len(edits)==1 and not saves
@@ -291,7 +297,7 @@ def run_accounts(p, case, model, profiles=None):
                       and "✓ Text entry" in answer and "save" not in answer.partition("What I did")[2].lower()) if flip else
                      (saves==[("riley@example.test","Harbor")] and receipt in answer and status=="completed")))
         if case=="site_report_timeout":
-            verified = (partial and interrupted==[True] and status=="needs_input" and receipt in answer
+            verified = (partial and (restarted or interrupted==[True]) and status=="needs_input" and receipt in answer
                         and "did not repeat" in answer and edits==[("red","Harbor")]
                         and saves==[(accounts["red"],"Harbor")])
         if case=="site_save401":
