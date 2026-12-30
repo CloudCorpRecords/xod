@@ -31,7 +31,7 @@ def fixture():
     def count(hwnd, msg, wp, lp, ident, index):
         if msg==0x111 and wp>>16==0 and lp==windows[index][1]:  # WM_COMMAND, BN_CLICKED
             hits[index]+=1
-            api.SetWindowTextW(wt.HWND(windows[index][2]),"Reviewed")
+            api.SetWindowTextW(wt.HWND(windows[index][2]),"Reviewed" if hits[index]==1 else "Archived")
         return controls.DefSubclassProc(hwnd,msg,wp,lp)
     for n in range(2):
         # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP
@@ -182,6 +182,40 @@ def run(d):
             assert not wrong["success"] and not wrong["outcome_verified"] and not wrong["retryable"],wrong
             assert counts()==[1,1]
             print("PASS unmatched result remains unverified and never retries")
+            from app.agent.researcher import AgenticResearcher
+            from app.services import desktop_task
+            async def chat(query):
+                agent = AgenticResearcher()
+                events = [ev async for ev in agent.run_research_stream([{"role":"user","content":query}])]
+                assert events[-1]["type"]=="done"
+                return next(ev["data"] for ev in events if ev["type"]=="tool_result")
+            assert desktop_task.background_press('In the background, click "Sign in now" in "Demo"') == {
+                "label":"Sign in now", "title":"Demo", "expect":None}
+            assert not desktop_task.background_press("How can I click Review in Queue in the background?")
+            assert not desktop_task.background_press("Don't press Review in Queue in the background")
+            assert not desktop_task.background_press("Click Review in Queue in the background and close it")
+            with patch.object(d,"_post_mouse",forbidden),patch.object(d,"_press",forbidden),patch.object(d,"_screenshot",forbidden):
+                missing=asyncio.run(chat(f"Click Review in {title_b} in the background"))
+                assert not missing["success"] and counts()==[1,1],missing
+                rows=d._win_elements
+                def partial(*args,**kwargs):
+                    data=rows(*args,**kwargs)
+                    kwargs["text_probe"]["complete"]=False
+                    return data
+                with patch.object(d,"_win_elements",partial):
+                    uncertain=asyncio.run(chat(f"In the background, press Replaced in {title_a}"))
+                    assert not uncertain["success"] and counts()==[1,1],uncertain
+                print("PASS partial accessibility scan stops before pressing")
+                result=asyncio.run(chat(f'Can you click "Replaced" in "{title_a}" without switching windows?'))
+                assert result.get("method")=="uia_invoke" and not result["outcome_verified"],result
+                assert "unverified" in result["summary"] and counts()==[2,1]
+                print("PASS ordinary chat finds a changed button and distinguishes acceptance from verification")
+                verified=asyncio.run(chat(f'Please click Review {child.pid} in {title_b} in the background and verify it says Archived.'))
+                assert verified["success"] and verified["outcome_verified"] and counts()==[2,2],verified
+                assert "Archived" in verified["summary"]
+                replay=asyncio.run(chat(f'Press Review {child.pid} in {title_b} without taking focus and check it shows Archived'))
+                assert not replay["success"] and counts()==[2,2],replay
+                print("PASS chat verifies a new status and stops before replaying the same request")
             assert api.GetForegroundWindow()==prior, "Foreground changed during test"
             print("PASS unaffected sibling and foreground preserved")
         finally:

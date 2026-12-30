@@ -576,6 +576,7 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
         stack = [(root, 0)]
         tab_nodes = []
         seen = 0
+        truncated = False
         while stack and seen < 4000 and time.time() < deadline:
             el, depth = stack.pop()
             seen += 1
@@ -630,21 +631,25 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                         if on_target:
                             on_target(found[-1], el)
                         break
+            if depth >= 30:
+                truncated = True
             if depth < 30 and len(found) < MAX_ELEMENTS:
                 child = ctypes.c_void_p()
-                _win_vcall(walker, 4, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                hr = _win_vcall(walker, 4, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
                            [el, ctypes.byref(child)])
+                truncated |= hr != 0
                 kids = []
                 while child:
                     kids.append(child)
                     owned.append(child)
                     nxt = ctypes.c_void_p()
-                    _win_vcall(walker, 6, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                    hr = _win_vcall(walker, 6, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
                                [child, ctypes.byref(nxt)])
+                    truncated |= hr != 0
                     child = nxt
                 for kid in reversed(kids):
                     stack.append((kid, depth + 1))
-        if text_probe is not None and not stack and len(found) < MAX_ELEMENTS and len(texts) < 80:
+        if text_probe is not None and not truncated and not stack and len(found) < MAX_ELEMENTS and len(texts) < 80:
             text_probe["complete"] = True
         if tabs_hwnd and found and (stack or len(found) >= MAX_ELEMENTS):
             found[-1]["incomplete"] = True
@@ -1596,7 +1601,8 @@ async def look_window(title, app_name=None):
         return held
     if not _window_still_matches(app):
         raise DesktopError("The window changed, is minimized or cannot be inspected.")
-    rows, texts = await asyncio.to_thread(_win_elements, app)
+    probe = {}
+    rows, texts = await asyncio.to_thread(_win_elements, app, text_probe=probe)
     if not _window_still_matches(app):
         raise DesktopError("The window changed while reading its controls.")
     buttons = [dict(e, n=next(_window_numbers), _window=(app["pid"],app["hwnd"]))
@@ -1610,7 +1616,7 @@ async def look_window(title, app_name=None):
         if len(_window_views) >= 16:
             del _window_views[next(iter(_window_views))]
         _window_views[owner] = dict(app=app, elements=buttons, expires=now+90)
-    return {"success": True, "app": app["name"], "window_title": app["observed_title"],
+    return {"success": True, "app": app["name"], "window_title": app["observed_title"], "complete": bool(probe.get("complete")),
             "controls": [{"element": e["n"], "label": e["label"]} for e in buttons],
             "text": " | ".join(texts)[:700], "background": True,
             "note": "Use desktop_click with background=true and one element number. Refresh after acting."}

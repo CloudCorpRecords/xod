@@ -334,6 +334,44 @@ def _short(res: Dict[str, Any]) -> str:
     return res.get("did") or res.get("error") or json.dumps(res, default=str)[:300]
 
 
+def background_press(goal):
+    """Recognize explicit single-button requests. Never infer an action from screen text."""
+    if not desktop.WIN or not isinstance(goal, str) or len(goal) > 500:
+        return None
+    goal = goal.strip()
+    prefix = re.match(r"^(?:in the background|without switching windows|without taking focus),? +", goal, re.I)
+    if prefix:
+        goal = goal[prefix.end():] + " in the background"
+    match = re.fullmatch(
+        r'(?:(?:can|could|would) you )?(?:please )?(?:click|press|tap) (?:on )?'
+        r'(?P<label>"[^"]+"|“[^”]+”|.+?) (?:in|on) (?P<title>.+?) (?:in the background|without switching windows|without taking focus)'
+        r'(?:,? (?:and |then )?(?:verify|check|make sure|confirm) (?:that )?(?:it says |it shows )?(?P<expect>.+?))?[.?!]?',
+        goal.strip(), re.I)
+    if not match:
+        return None
+    def clean(s):
+        if s and len(s) >= 2 and (s[0],s[-1]) in [('"','"'),("'", "'"),("“","”")]:
+            return s[1:-1]
+        return s
+    fields = {key: clean(value) for key,value in match.groupdict().items()}
+    return fields if fields["title"] and fields["label"] else None
+
+
+async def _press_in_window(label, title, expect):
+    view = await desktop.look_window(title)
+    if not view.get("success"):
+        return view
+    matches = [c for c in view["controls"] if c["label"].casefold() == label.casefold()]
+    if not view["complete"] or len(matches) != 1:
+        raise DesktopError("I couldn't identify one enabled button with that name in the window. Nothing was pressed.")
+    receipt = await desktop.click(element=matches[0]["element"], background=True, expect=expect)
+    if receipt.get("success"):
+        receipt.update(count=1, summary=f'Pressed “{label}” in “{title}”. ' + (
+            f'Confirmed “{expect}”.' if receipt.get("outcome_verified")
+            else "Windows accepted the press. The resulting change is unverified."))
+    return receipt
+
+
 async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Dict[str, Any]:
     """Works on the goal until it's done or something stops it. Returns what it did."""
     from app.services import vision, sentinel
@@ -397,6 +435,13 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
     prev_sig: Optional[tuple] = None
     no_change_streak = 0
     try:
+        target = background_press(goal)
+        if target:
+            task.update(step=1, now="Checking the named window in the background…")
+            try:
+                return await _press_in_window(**target)
+            except DesktopError as exc:
+                return {"success": False, "stopped": True, "error": str(exc)}
         sees = await vision.main_sees()
         helper = None if sees is not False else await vision.model()
         tab_hint = ""

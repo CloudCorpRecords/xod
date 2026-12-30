@@ -300,6 +300,21 @@ class AgenticResearcher:
         if not attached_image_urls and not attached_document:
             from app.agent import lookup_export
             request = person_query.strip()
+            if messages[-1].get("role") == "user" and not self.surface_description:
+                from app.services import desktop_task
+                if desktop_task.background_press(request):
+                    args = {"goal": request}
+                    yield {"type":"tool_call", "name":"desktop_task", "args":args, "id":"window_1"}
+                    result = await execute_tool("desktop_task", args, active_workspace_path=active_workspace_path)
+                    if result.get("needs_approval"):
+                        yield {"type":"approval_hold", "data":result}
+                    else:
+                        yield {"type":"tool_result", "name":"desktop_task", "id":"window_1",
+                               "summary":result.get("summary") or result.get("error") or "Stopped", "data":result}
+                    yield {"type":"content", "content":result.get("summary") or result.get("message")
+                           or result.get("error") or "I couldn't verify the background action."}
+                    yield {"type":"done"}
+                    return
             export = lookup_export.REQUEST.fullmatch(request)
             rename = lookup_export.RENAME.fullmatch(request)
             retry = await asyncio.to_thread(lookup_export.pending) if export or rename else None
