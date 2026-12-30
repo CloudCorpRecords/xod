@@ -452,49 +452,99 @@ def narrow_tabs(matches, instance, pick):
     return narrowed
 
 
+TAB_HINT = "Please give a unique word from the tab title or paste the exact page URL. Say cancel to stop."
+
+
+def _tab_clue(text):
+    """None starts an unrelated turn. A blank clue needs a more specific reply."""
+    text = text.strip()
+    if re.fullmatch(r"https?://[^\s<>]+", text):
+        return text
+    text = re.sub(r"[.!]+$", "", text).strip()
+    if re.fullmatch(r"(?:please )?(?:stop|cancel|never ?mind|forget it|no)(?: please)?", text, re.I):
+        return False
+    if re.fullmatch(r"(?:yes|ok(?:ay)?|continue|resume|do it|go ahead|keep going|either|the other one|"
+                    r"the (?:first|second|last) (?:tab|one)|that one|this one|no idea|which ones?)", text, re.I):
+        return ""
+    if re.fullmatch(r"(?:open|close|create|make|delete|switch to) .+", text, re.I):
+        return None
+    for pattern in (
+        r"(?:please )?(?:use |pick |choose )?(?:the |my )?([\w-]+(?: [\w-]+){0,5}) (?:one|tab)(?: please)?",
+        r"(?:the )?one with [\"“]?([\w-]+(?: [\w-]+){0,4}?)[\"”]?(?: in (?:the |its )?title)?",
+        r'(?:use |pick |choose )?(?:the )?["“]([\w-]+(?: [\w-]+){0,5})["”](?: please)?',
+        r"(?:use |pick |choose )?(?:the )?([\w-]+)(?: please)?",
+    ):
+        match = re.fullmatch(pattern, text, re.I)
+        if match:
+            clue = match[1]
+            if re.search(r"\b(?:not|other|first|second|last|next|new|any|cancel|stop|or|instead|"
+                         r"yes|no|continue|resume|either|both|that|this|it|one)\b", clue, re.I):
+                return ""
+            return clue
+    return None
+
+
 def tab_reply(sid, turn, text):
-    """Only the immediate reply to a server-recorded tab question can resume it."""
+    """Follow only a contiguous sequence of server-recorded tab questions."""
     import time
     from contextlib import closing
     from app.services.storage import get_db_connection
     if not sid or not turn or len(text) > 500:
         return
-    text = text.strip()
-    phrase = re.fullmatch(r"(?:please )?(?:use |pick |choose )?(?:the |my )?"
-                          r"([\w-]+(?: [\w-]+){0,5}) (?:one|tab)(?: please)?[.!]?", text, re.I)
-    if phrase:
-        text = phrase[1]
-        if re.search(r"\b(?:not|other|first|second|last|next|new|any|cancel|stop|or|instead)\b", text, re.I):
-            return
-    elif not re.fullmatch(r"https?://[^\s<>]+",text):
+    clue = _tab_clue(text)
+    if clue is None:
         return
     with closing(get_db_connection()) as db:
-        rows = db.execute("""SELECT id,role,content,tool_events FROM messages WHERE session_id=?
-            ORDER BY created_at DESC,rowid DESC LIMIT 3""",(sid,)).fetchall()
-    if len(rows)!=3 or [r[1] for r in rows]!=["user","assistant","user"] or rows[0][0]!=turn:
+        # Do not materialize image attachments or large tool responses when
+        # checking a short reply. A tab question only carries a small receipt.
+        rows = db.execute("""SELECT id,role,
+            CASE WHEN role='user' THEN substr(content,1,32768) ELSE '' END,
+            CASE WHEN role='assistant' THEN substr(tool_events,1,65536) ELSE '' END
+            FROM messages WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 11""",(sid,)).fetchall()
+    if not rows or rows[0][0]!=turn or rows[0][1]!="user" or rows[0][2].strip()!=text.strip():
         return
-    try:
-        events = json.loads(rows[1][3] or "[]")
-    except (TypeError, ValueError):
-        return
-    if not isinstance(events,list) or len(events)!=2 or not all(isinstance(e,dict) for e in events):
-        return
-    call, receipt = events
-    if (call.get("name")!="browser_run_mission" or call.get("type")!="tool_call"
-            or call.get("id")!="mission_1" or receipt.get("type")!="tab_clarification"
-            or receipt.get("turn")!=rows[2][0]):
-        return
-    at = receipt.get("at")
-    options = receipt.get("options")
-    if (not isinstance(at,(int,float)) or not 0 <= time.time()-at <= 600 or
-            not isinstance(options,list) or not 2 <= len(options) <= 32):
-        return
-    goal = rows[2][2]
-    args = call.get("args")
-    if not isinstance(args,dict) or not isinstance(goal,str) or goal.strip() != args.get("goal"):
-        return
-    return dict(goal=goal.strip(), content=goal, surface="your Chrome profile",
-                tab_pick={"text":text,"options":options}, original_turn=rows[2][0])
+    source = None
+    for depth,(reply,request) in enumerate(zip(rows[1::2],rows[2::2])):
+        if reply[1]!="assistant" or request[1]!="user":
+            return
+        try:
+            events = json.loads(reply[3] or "[]")
+        except (TypeError, ValueError):
+            return
+        if not isinstance(events,list) or not events or not all(isinstance(e,dict) for e in events):
+            return
+        receipt = events[-1]
+        if receipt.get("turn") != request[0]:
+            return
+        if receipt.get("type")=="tab_reprompt":
+            if not receipt.get("source") or (source and receipt["source"]!=source):
+                return
+            source = receipt["source"]
+            continue
+        if len(events)!=2 or receipt.get("type")!="tab_clarification" or (source and source!=request[0]):
+            return
+        call = events[0]
+        args = call.get("args")
+        goal = request[2]
+        if (call.get("name")!="browser_run_mission" or call.get("type")!="tool_call"
+                or call.get("id")!="mission_1" or not isinstance(args,dict)
+                or not isinstance(goal,str) or goal.strip()!=args.get("goal")):
+            return
+        at = receipt.get("at")
+        options = receipt.get("options")
+        if (not isinstance(at,(int,float)) or not isinstance(options,list) or not 2 <= len(options) <= 32):
+            return
+        if clue is False:
+            return {"notice":"Canceled the pending tab selection. No browser action was taken."}
+        if not 0 <= time.time()-at <= 600:
+            return {"notice":"That tab question expired. Please repeat the task with the current tab title."}
+        marker = {"type":"tab_reprompt","turn":turn,"source":request[0]} if depth < 4 else None
+        if not clue:
+            if not marker:
+                return {"notice":"Please repeat the task with the exact page URL."}
+            return {"notice":"I still need to know which tab you mean. "+TAB_HINT,"events":[marker]}
+        return dict(goal=goal.strip(),content=goal,surface="your Chrome profile",
+                    tab_pick={"text":clue,"options":options},original_turn=request[0],tab_reprompt=marker)
 
 
 def tab_reference(goal):

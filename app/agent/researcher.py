@@ -3225,6 +3225,14 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         selection = await sandbox.find_or_open_site_tab(target_hint, **kwargs)
                     if not selection.get("success"):
                         _resources.release(_claim["claim_id"])
+                        if pinned and pick and selection.get("tab_unresolved"):
+                            from app.services.browser_choice import TAB_HINT
+                            marker = self.desktop_resume.get("tab_reprompt")
+                            if marker:
+                                yield marker
+                            yield {"type":"content","content":selection["error"] + " " + (
+                                TAB_HINT if marker else "Please repeat the task with the exact page URL.")}
+                            return
                         if pinned and selection.get("tab_options") and not pick and _activity.chat_turn.get():
                             import time as _clock
                             yield {"type":"tab_clarification", "turn":_activity.chat_turn.get(),

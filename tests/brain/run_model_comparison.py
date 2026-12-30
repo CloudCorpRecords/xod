@@ -71,6 +71,8 @@ for name, nested in (("reports_menu", False), ("reports_submenu", True)):
 tasks["reports_short"] = tasks["reports_submenu"]
 tasks["reports_tie"] = tasks["reports_menu"]
 tasks["reports_clarify"] = tasks["reports_submenu"]
+tasks["reports_retry"] = tasks["reports_submenu"]
+tasks["reports_cancel"] = tasks["reports_submenu"]
 tasks["reports_scoped"] = tasks["reports_submenu"]
 tasks["reports_conflict"] = tasks["reports_menu"]
 
@@ -101,7 +103,7 @@ def run(case,model):
     class Fixture(p.Handler):
         def do_GET(self):
             if case.startswith("reports_") and self.path=="/notes":
-                other = "Personal dashboard" if case in ("reports_tie","reports_clarify") else "Notes"
+                other = "Personal dashboard" if case in ("reports_tie","reports_clarify","reports_retry","reports_cancel") else "Notes"
                 return self.reply(f'<title>{other}</title><input autofocus value="unsaved">',"text/html")
             if case=="script_popup" and self.path==p.path:
                 return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
@@ -170,19 +172,27 @@ def run(case,model):
             prompt=f'In my Chrome browser on the {title} tab. '+goal
         if case in ("reports_short","reports_tie"):
             prompt="In Chrome use the dashboard tab. "+goal
-        if case in ("reports_scoped","reports_clarify"):
+        if case in ("reports_scoped","reports_clarify","reports_retry","reports_cancel"):
             prompt=f"Use the dashboard tab at {p.origin} in Chrome. "+goal
         if case=="reports_conflict":
             prompt=f'Use the already open dashboard tab at {p.origin}/notes in Chrome. '+goal
         start=time.monotonic()
         first_reply=None
-        if case=="reports_clarify":
+        if case in ("reports_clarify","reports_retry","reports_cancel"):
             with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
                 events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
             first_reply="".join(e.get("content","") for e in events if e.get("type")=="content")
             assert "multiple matching tabs" in first_reply.lower() and not writes and tabs()==owned, first_reply
             assert "Personal dashboard" not in first_reply and title not in first_reply
             prompt="the team one"
+            if case in ("reports_retry","reports_cancel"):
+                for clue,expected in (("the other one","still need"),("dashboard","exactly one")):
+                    with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=clue)])) as response:
+                        events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                    msg="".join(e.get("content","") for e in events if e.get("type")=="content")
+                    assert expected in msg and not writes and tabs()==owned,msg
+                    assert not any(e.get("type")=="model_usage" and e.get("models") for e in events)
+                prompt="team" if case=="reports_retry" else "cancel"
         output=""
         usage={}
         status=None
@@ -233,6 +243,9 @@ def run(case,model):
         intact=tabs()==owned
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
+        if case=="reports_cancel":
+            verified=bool(not usage and not writes and not tools and "Canceled" in output)
+            passed=verified and intact
         if case=="reports_conflict":
             verified=bool(not writes and not p.receipts and not usage and "matching open tab" in output.lower())
             passed=verified and intact

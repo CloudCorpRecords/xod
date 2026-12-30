@@ -105,9 +105,28 @@ def tab_followup():
         assert not bc.narrow_tabs([dict(team,**change),personal],"browser",pick)
     assert not bc.narrow_tabs(choices+[dict(team,id="copy")],"browser",pick)
     print("PASS tab clarification verifies Chrome instance, tab identity, URL, title and fresh uniqueness")
-    for text in ("continue","yes","do it","the other one","the first tab","open a new tab","stop","cancel"):
+    for text in ("team","Team!","the team one","use team","the one with team in the title"):
+        selected = bc.tab_reply(*prompt(text))
+        assert selected and selected["tab_pick"]["text"].casefold()=="team", text
+    assert bc.tab_reply(*prompt('"Team dashboard"'))["tab_pick"]["text"] == "Team dashboard"
+    print("PASS one-word and natural title clues keep the original task")
+    def respond(args, text):
+        reply = bc.tab_reply(*args)
+        assert reply and "notice" in reply and "tab_pick" not in reply
+        storage.add_message(args[0],"assistant",reply["notice"],tool_events=reply.get("events"))
+        return args[0],storage.add_message(args[0],"user",text)["id"],text
+    for text in ("continue","yes","do it","the other one","the first tab"):
+        first = prompt(text)
+        again = respond(first, "the second one")
+        final = respond(again, "team")
+        assert bc.tab_reply(*final)["goal"] == goal
+    print("PASS unclear replies ask again locally without treating confirmation as a selection")
+    for text in ("stop","cancel","never mind","forget it"):
+        assert bc.tab_reply(*respond(prompt(text),"team")) is None
+    for text in ("open a new tab","what time is it?","do a different task"):
         assert not bc.tab_reply(*prompt(text))
-    assert not bc.tab_reply(*prompt("the team one",601))
+    assert bc.tab_reply(*respond(prompt("the team one",601),"team")) is None
+    print("PASS cancellation and expiration clear the pending question")
     assert not bc.tab_reply(*prompt("the team one",marker=False))
     assert not bc.tab_reply(prompt("the team one")[0],args[1],args[2])
     storage.add_message(args[0],"assistant","Unrelated")

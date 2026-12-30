@@ -1923,7 +1923,11 @@ class BrowserSandboxService:
                     matches = await account_tabs(self, port, matches, account, mode="user_chrome")
                     from app.services.browser_choice import tab_stamp, narrow_tabs
                     if tab_pick:
+                        observed = {tab_stamp(instances[port],t) for t in matches}
                         matches = narrow_tabs(matches,instances[port],tab_pick)
+                        if not matches and observed == set(tab_pick["options"]):
+                            return {"success":False,"opened":False,"tab_unresolved":True,
+                                    "error":"That clue didn't identify exactly one of the original tabs."}
                         if not matches:
                             return {"success":False,"error":"I couldn't verify that choice against the original tabs. "
                                     "Please give the full tab title and task again.","opened":False}
@@ -1931,7 +1935,7 @@ class BrowserSandboxService:
                         if 2 <= len(matches) <= 32 and instances.get(port):
                             return {"success":False,"opened":False,
                                     "error":"I found multiple matching tabs. Which one should I use? "
-                                            "Reply with a title clue like 'the work one' or paste the exact page URL. "
+                                            "Reply with a unique word from the title or paste the exact page URL. "
                                             "No tab was opened.",
                                     "tab_options":[tab_stamp(instances[port],t) for t in matches]}
                         detail = ("I found multiple matching tabs. Give a more specific title or the page URL."

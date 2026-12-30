@@ -2831,21 +2831,26 @@ async def chat_endpoint(request: ChatRequest):
             from app.services import download_table
             response = await asyncio.to_thread(download_table.followup, session_id, chat_turn_id,
                                                last_msg, request.active_workspace_path)
-        if response is not None or inference_control.paused():
-            response = response or inference_control.PAUSED
-            add_message(session_id=session_id, role="assistant", content=response)
-            for ev in ({"type": "session_info", "session_id": session_id, "is_new": is_new_session},
-                       {"type": "content", "content": response}, {"type": "done"}):
-                yield f"data: {json.dumps(ev)}\n\n"
-            return
         researcher.desktop_resume = None
-        if (not is_new_session and not request.source and not request.voice and not request.route
-                and not request.attached_document and isinstance(last_msg, str)):
+        tab_events = None
+        if (response is None and not inference_control.paused() and not is_new_session and not request.source
+                and not request.voice and not request.route and not request.attached_document and isinstance(last_msg, str)):
             from app.services import desktop_resume
             researcher.desktop_resume = await asyncio.to_thread(desktop_resume.lookup, session_id, chat_turn_id, last_msg)
             if not researcher.desktop_resume and request.persona in (None, "", "ultimate_researcher"):
                 from app.services.browser_choice import tab_reply
-                researcher.desktop_resume = await asyncio.to_thread(tab_reply, session_id, chat_turn_id, last_msg)
+                reply = await asyncio.to_thread(tab_reply, session_id, chat_turn_id, last_msg)
+                if reply and reply.get("notice"):
+                    response, tab_events = reply["notice"], reply.get("events")
+                else:
+                    researcher.desktop_resume = reply
+        if response is not None or inference_control.paused():
+            response = response or inference_control.PAUSED
+            add_message(session_id=session_id, role="assistant", content=response, tool_events=tab_events)
+            for ev in ({"type": "session_info", "session_id": session_id, "is_new": is_new_session},
+                       {"type": "content", "content": response}, {"type": "done"}):
+                yield f"data: {json.dumps(ev)}\n\n"
+            return
         if (not researcher.desktop_resume and chat_turn_id and isinstance(last_msg, str) and not request.attached_document
                 and not request.voice and not request.route and not request.source
                 and request.persona in (None, "", "ultimate_researcher")):
@@ -2971,7 +2976,7 @@ async def chat_endpoint(request: ChatRequest):
             )) as events:
                 async for event in events:
                     event_type = event.get("type")
-                    if event_type in ("lookup_clarification", "tab_clarification"):
+                    if event_type in ("lookup_clarification", "tab_clarification", "tab_reprompt"):
                         tool_events.append(event)
                         continue
                     if event_type == "content":
