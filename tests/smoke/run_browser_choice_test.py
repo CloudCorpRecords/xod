@@ -2389,6 +2389,50 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                 return
+            if "--rich-race" in sys.argv:
+                await sb.find_or_open_site_tab(url+"/work",False)
+                await sb.find_or_open_site_tab(url+"/typing",False)
+                pages=(await sb.manage_tabs("list"))["tabs"]
+                task=next(p for p in pages if p["url"]==url+"/work")
+                token=bc.background.set("Edit background draft")
+                assert (await sb.claim_tab(task["id"]))["success"]
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                send=sb._send_cdp
+                try:
+                    for case,change in (
+                        ("redirect","trap.focus()"),
+                        ("iframe","frame.contentDocument.querySelector('input').focus()"),
+                        ("nested handler","editor.onbeforeinput=e=>{trap.focus();e.stopPropagation()}"),
+                        ("cancel","editor.onbeforeinput=e=>e.preventDefault()"),
+                        ("selection","getSelection().collapse(editor.firstChild,2)"),
+                        ("record","document.querySelector('h2').innerText='Other'"),
+                        ("user","editor.firstChild.data='My work'"),
+                        ("handler","editor.onbeforeinput=()=>trap.focus()"),
+                        ("replace",""),("append","")):
+                        assert await js("""document.body.innerHTML='<h2>Draft A</h2><div contenteditable id=editor>Original</div><input id=trap><iframe id=frame></iframe>';
+                            frame.contentDocument.body.innerHTML='<input>';
+                            window.inputs=[];window.keys=[];
+                            document.oninput=e=>inputs.push(e.target.id);
+                            document.onkeydown=e=>keys.push(e.target.id);
+                            document.visibilityState==='hidden'""")
+                        async def intercept(ws,method,params=None,**kwargs):
+                            if method=="Input.insertText" and change:
+                                await send(ws,"Runtime.evaluate",{"expression":change+";true"})
+                            return await send(ws,method,params,**kwargs)
+                        stable=case in ("replace","append")
+                        with patch.object(sb,"_send_cdp",intercept):
+                            result=await sb.type_text("#editor","New",clear_first=case!="append",press_enter=not stable)
+                        state=await js("[editor.innerText,trap.value,inputs,keys]")
+                        assert await js("frame.contentDocument.querySelector('input').value")=="" ,case
+                        expected={"replace":"New","append":"OriginalNew","user":"My work"}.get(case,"Original")
+                        assert state==[expected,"",["editor"] if stable else [],[]],(case,state)
+                        assert result["success"]==stable and (stable or result.get("retryable") is False),(case,result.get("error"))
+                        print("PASS background rich text",case)
+                finally:
+                    sb.release_tab_claim()
+                    bc.background.reset(token)
+                return
             if "--concurrent-editor" in sys.argv:
                 import websockets
                 import win32gui, win32con

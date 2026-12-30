@@ -2593,6 +2593,61 @@ const __xodLabelText = (inp, root) => {
 
 # Direct and recovery actions use the same uniqueness rules. Read-only queries
 # can still use __xodQuerySelector to inspect the first match.
+_JS_RICH_INSERT = """
+// Input.insertText targets the focused editor, which can change after our
+// last CDP check. Validate the actual beforeinput path and selection.
+function protectInsertion(el, selection, originalCheck, text) {
+    const position = () => [selection.anchorNode, selection.anchorOffset,
+        selection.focusNode, selection.focusOffset, el.innerHTML];
+    const before = position();
+    const intact = () => originalCheck('editor') && position().every((v,i)=>v===before[i]);
+    let delivered = false, blocked = false, detach, timer;
+    const views = new Set();
+    const clear = () => {
+        clearTimeout(timer);
+        detach?.();
+        for (const view of views) {
+            view.removeEventListener('beforeinput', capture, true);
+            view.removeEventListener('input', read, true);
+        }
+    };
+    const guard = event => {
+        if (!event.composedPath().includes(el) || !intact()) {
+            blocked = true;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        }
+    };
+    const capture = event => {
+        if (!event.isTrusted || event.data !== text) return;
+        guard(event);
+        if (!blocked) detach = guardEventPath(event, guard);
+    };
+    const read = event => {
+        if (!event.isTrusted || !event.composedPath().includes(el)) return;
+        delivered = true;
+        clear();
+    };
+    return (mode,...args) => {
+        if (mode === 'editor') {
+            if (!intact()) return false;
+            __xodWalkRoots((root,view) => { views.add(view); });
+            for (const view of views) {
+                view.addEventListener('beforeinput',capture,true);
+                view.addEventListener('input',read,true);
+            }
+            timer = setTimeout(clear,1500);
+            return true;
+        }
+        if (mode === 'read') {
+            clear();
+            if (blocked || (!delivered && text)) return false;
+        }
+        return originalCheck(mode,...args);
+    };
+}
+"""
+
 _JS_ACTION_TARGETS = _JS_DEEP_QUERY_HELPERS + _JS_OBSERVED_FIELDS + """
 function resolveAction(query, typing, textOnly = false, hovering = false) {
     const target = query.trim(), q = target.toLowerCase();
@@ -6544,6 +6599,7 @@ class BrowserSandboxService:
 
             script = f"""
             (() => {{
+                {_JS_RICH_INSERT}
                 {_JS_ACTION_TARGETS}
                 const sel = {json.dumps(selector)}.trim();
                 const val = {json.dumps(text)};
@@ -6585,6 +6641,7 @@ class BrowserSandboxService:
                     if (!clear) range.collapse(false);
                     selection.removeAllRanges();
                     selection.addRange(range);
+                    check = protectInsertion(el, selection, check, val);
                     return {{found:true, strategy, tagName:el.tagName, isContentEditable:true,
                             needsCdpInsert:true, valueLength:val.length, entered:enter}};
                 }}
@@ -6650,7 +6707,7 @@ class BrowserSandboxService:
                         await self._send_cdp(ws, "Input.insertText", {"text": text})
                     except Exception:
                         return {"success": False, "outcome": "UNKNOWN",
-                                "error": "Text insertion uncertain. Inspect the editor before retrying."}
+                                "retryable": False, "error": "Text insertion uncertain. Inspect the editor before retrying."}
                     read = await self._check_input(ws, ref, "read")
                     if not isinstance(read, dict):
                         return self._target_changed()
