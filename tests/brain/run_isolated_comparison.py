@@ -185,9 +185,15 @@ async def run():
                              lookup_test=lookup_test, popup_test=popup_test, select_url=ab.p.origin+ab.p.path+"/review" if popup_test and not workers else None,
                              profiles={str(port):chrome.proc.pid} if popup_test or lookup_test else
                                       {str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
+                             crash_save=case if real and case in CRASH_SAVE and not workers else None,
                              interrupt=case=="site_report_timeout" and not workers)
-                proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=True)
+                proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=not payload["crash_save"])
                 response=json.loads(proc.stdout.splitlines()[-1])
+                if payload["crash_save"]:
+                    assert proc.returncode==72 and set(response["models"])=={"accounts/fireworks/models/"+model},response.get("models")
+                    messages=storage.get_session_messages(body["session_id"])
+                    assert len(messages)==1 and messages[0]["role"]=="user"
+                    response["events"]=""
                 if lookup_test:
                     restart_evidence.append(response["lookup_evidence"])
                 if popup_test:
@@ -197,6 +203,8 @@ async def run():
                     observed.extend(response["lookups"])
                 if payload["interrupt"]:
                     assert response["interruptions"]==1, "not interrupted after receipt"
+                if real and case in CRASH_SAVE and workers:
+                    assert not response["models"], "Unexpected inference on crash recovery"
                 turn_activity.append([response["cdp_calls"],response["model_calls"]])
                 workers.append((response["worker"],response["chrome"]))
                 return io.BytesIO(response["events"].encode())
@@ -270,7 +278,7 @@ async def run():
                 stack.enter_context(patch.object(desktop_task,"run",side_effect=AssertionError("desktop access")))
                 if real:
                     from visible_profiles import pair
-                    from account_pages import CROSS_SITE, SAVE_SWITCH, run_accounts
+                    from account_pages import CROSS_SITE, SAVE_SWITCH, CRASH_SAVE, run_accounts
                     from inbox_workflow import MAIL_CASES, run_mail
                     docs = "docs_pair" in sys.argv[2:-1]
                     assert not docs or sys.argv[2:-1] == ["docs_pair"]
@@ -390,9 +398,9 @@ async def run():
                                               [target,None,target] if case=="site_retry" else
                                               [target,None,None] if case in {"site_restore","site_replaced","site_report_timeout"} else
                                               [target,None] if case in {"site_moved","site_still_wrong","site_implicit_wrong"} else
-                                              [target,None,None] if case in SAVE_SWITCH else
+                                              [target,None,None] if case in SAVE_SWITCH | CRASH_SAVE else
                                               [target,None] if case=="site_save401" else [target,target])
-                                if case in SAVE_SWITCH or case in {"site_save401","site_report_timeout"}:
+                                if case in SAVE_SWITCH | CRASH_SAVE | {"site_save401","site_report_timeout"}:
                                     row["cdp_and_model_calls"]=list(turn_activity)
                                     row["passed"]=bool(row["passed"] and all(turn_activity[0])
                                                        and all(t==[0,0] for t in turn_activity[1:]))

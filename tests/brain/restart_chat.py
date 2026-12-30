@@ -86,13 +86,44 @@ async def run():
     async def track_model(*args,**kwargs):
         model_calls.append(1)
         return await complete(*args,**kwargs)
+    models=[]
+    send=httpx.AsyncClient.send
+    async def observe(client, request, **kwargs):
+        if request.url.host=="api.fireworks.ai" and request.method=="POST":
+            models.append(json.loads(request.content).get("model"))
+        return await send(client,request,**kwargs)
+    httpx.AsyncClient.send=observe
+    if data.get("crash_save"):
+        # Only this disposable subprocess exits. The fixture server and
+        # browser profiles stay alive to count the actual saves.
+        assert data["profiles"] and data["root"]==os.environ["XOD_DATA_DIR"]
+        def crash():
+            print(json.dumps(dict(worker=os.getpid(),chrome=sb.attached_identity["pid"],
+                cdp_calls=len(cdp_calls),model_calls=len(model_calls),models=models)),flush=True)
+            os._exit(72)
+        if data["crash_save"]=="site_crash_before":
+            start=browser_choice.SaveResultWatch.check
+            async def before(self,**kwargs):
+                result=await start(self,**kwargs)
+                if kwargs.get("start") and result:
+                    crash()
+                return result
+            browser_choice.SaveResultWatch.check=before
+        else:
+            read_receipt=sb._new_receipt
+            async def after(*args,**kwargs):
+                result=await read_receipt(*args,**kwargs)
+                if result and result[0]!="rejected":
+                    crash()
+                return result
+            sb._new_receipt=after
     with patch.object(sb,"_send_cdp",track_cdp), patch.object(llm_service,"chat_completion",track_model), patch.object(
             browser_choice,"ports",return_value=data["ports"]), patch.object(
             desktop_task,"run",side_effect=AssertionError("desktop access")):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
             response=await client.post("/api/chat",json=data["request"])
             response.raise_for_status()
-    print(json.dumps(dict(worker=os.getpid(),cdp_calls=len(cdp_calls),model_calls=len(model_calls),chrome=(sb.attached_identity or {}).get("pid"),
+    print(json.dumps(dict(worker=os.getpid(),models=models,cdp_calls=len(cdp_calls),model_calls=len(model_calls),chrome=(sb.attached_identity or {}).get("pid"),
                           selected=selected[0] if selected else None,lookups=lookups,
                           lookup_evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
                                            if step.get("framed_lookup") or step.get("inline_lookup")],

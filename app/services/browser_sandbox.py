@@ -9111,6 +9111,17 @@ class BrowserSandboxService:
                                     "Check the account and try again.")
             if editing and observed_target:
                 account_target = observed_target
+            if watch_write and mission_record["chat_owner"] and activity.chat_turn.get():
+                try:
+                    marked = await asyncio.to_thread(browser_signin.mark_write,
+                                                     mission_record["chat_owner"], activity.chat_turn.get())
+                except Exception:
+                    logger.warning("Could not record the pending browser save")
+                    marked = False
+                if (not marked or self._mission_steers or self.claim_owner != write_owner
+                        or self.active_tab_id != expected_tab or self.claimed_tab_id != expected_tab
+                        or self.current_url != url_before):
+                    return await finish("needs_input", "I couldn't safely track this save. I didn't click Save.")
             if account_target and not await same_account(editing=editing):
                 return await finish("needs_input", ACCOUNT_STOP)
             if prior_tab:

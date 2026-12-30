@@ -193,7 +193,8 @@ def foreground_activity(profile, parent, editor, run):
 FOLLOW_DRAFT = NATURAL | {"site_follow_quoted","site_follow_restore","site_follow","site_follow_reload","site_follow_edit"}
 DESCRIBED = {"site_described_resume", "site_described", "site_described_wrong", "site_described_change"}
 SAVE_SWITCH = {"site_save_replaced","site_save_switch","site_save_logout","site_save_late"}
-CROSS_SITE = SAVE_SWITCH | RESUME | FOLLOW_DRAFT | DESCRIBED | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+CRASH_SAVE = {"site_crash_before","site_crash_save"}
+CROSS_SITE = CRASH_SAVE | SAVE_SWITCH | RESUME | FOLLOW_DRAFT | DESCRIBED | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None, *, external_editor=False):
@@ -423,7 +424,7 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                     if not line.startswith(b"data: {"):
                         continue
                     event = json.loads(line[6:])
-                    if case in SAVE_SWITCH and (receipt in line.decode() or b"OTHER-347" in line):
+                    if (case in SAVE_SWITCH or case in CRASH_SAVE) and (receipt in line.decode() or b"OTHER-347" in line):
                         exposed.append(event["type"])
                     if event["type"] == "content":
                         answer += event.get("content","")
@@ -593,6 +594,15 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
             verified = (partial and (restarted or interrupted==[True]) and status=="needs_input" and receipt in answer
                         and "did not repeat" in answer and edits==[("red","Harbor")]
                         and saves==[(accounts["red"],"Harbor")])
+        if case in CRASH_SAVE:
+            assert os.getenv("XOD_TEST_RESTART")=="1" and not answer and status is None
+            chat("continue")
+            verified=status=="needs_input" and "did not repeat" in answer.lower()
+            if verified:
+                chat("resume")
+            verified=(verified and status=="needs_input" and "did not repeat" in answer.lower()
+                      and not exposed and edits==[("red","Harbor")]
+                      and saves==([] if case=="site_crash_before" else [(accounts["red"],"Harbor")]))
         if case in SAVE_SWITCH:
             first_answer=answer
             first_status=status
@@ -679,7 +689,7 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
             verified=False
         return dict(case=case,changed=changes,exposed=exposed,other=other,explained=explained,expired=len(expired_cookies),premature_saves=rejected.count("save") if expired else 0,rejected_saves=rejected.count("save"),wrong_saves=sum(a!=accounts["red"] for a,_ in saves),paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],
-                    passed=bool(intact and verified and set(usage)=={"accounts/fireworks/models/"+model}))
+                    passed=bool(intact and verified and (not usage if case in CRASH_SAVE else set(usage)=={"accounts/fireworks/models/"+model})))
     finally:
         if profiles and (paired or popup):
             # A routing failure can open the editor in either disposable profile.

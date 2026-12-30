@@ -81,6 +81,42 @@ def run():
                 assert item is None,case
             print("PASS",case)
 
+        for case in ("crash", "missing marker", "intervening message", "expired attempt",
+                     "other owner", "unrelated prompt", "deleted turn"):
+            owner = storage.create_session(case)["id"]
+            activity.origin.set("chat:" + owner)
+            original=storage.add_message(owner,"user","Save private Harbor draft.")["id"]
+            assert not signin.mark_write(owner,"wrong turn")
+            assert not signin.mark_write("another chat",original)
+            if case!="missing marker":
+                assert signin.mark_write(owner,original)
+            if case=="expired attempt":
+                with closing(storage.get_db_connection()) as db,db:
+                    db.execute("UPDATE chat_save_attempt SET expires=0 WHERE session_id=?",(owner,))
+            if case=="deleted turn":
+                with closing(storage.get_db_connection()) as db,db:
+                    db.execute("DELETE FROM messages WHERE id=?",(original,))
+                    assert not db.execute("SELECT 1 FROM chat_save_attempt WHERE session_id=?",(owner,)).fetchone()
+            if case=="other owner":
+                owner=storage.create_session("unrelated")["id"]
+                activity.origin.set("chat:" + owner)
+                storage.add_message(owner,"user","Save private Harbor draft.")
+            if case=="intervening message":
+                storage.add_message(owner,"assistant","Done")
+                with closing(storage.get_db_connection()) as db:
+                    assert not db.execute("SELECT 1 FROM chat_save_attempt WHERE session_id=?",(owner,)).fetchone()
+            query="continue" if case!="unrelated prompt" else "What time is it?"
+            activity.chat_turn.set(storage.add_message(owner,"user",query)["id"])
+            item=signin.waiting_write()
+            if case=="crash":
+                assert item and item["confirmed_write"] is None and "Harbor" not in str(item)
+                with closing(storage.get_db_connection()) as db:
+                    marker=db.execute("SELECT * FROM chat_save_attempt WHERE session_id=?",(owner,)).fetchone()
+                    assert set(marker.keys())=={"turn","session_id","expires"} and marker["expires"]==item["expires"]
+            else:
+                assert item is None,case
+            print("PASS",case)
+
         for case in ("new wording", "old wording", "not a sign-in pause"):
             owner = storage.create_session(case)["id"]
             activity.origin.set("chat:" + owner)

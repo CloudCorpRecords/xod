@@ -428,8 +428,51 @@ async def restore(browser, record, previous):
     return None
 
 
+def mark_write(owner, turn):
+    """Commit a minimal warning before the click. Never store a replayable action."""
+    from app.services import storage
+    if not owner or not turn:
+        return False
+    with closing(storage.get_db_connection()) as db, db:
+        db.execute("PRAGMA busy_timeout=750")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_save_attempt (
+            session_id TEXT PRIMARY KEY, turn TEXT NOT NULL, expires REAL NOT NULL)""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS clear_chat_save_attempt AFTER DELETE ON messages
+            BEGIN DELETE FROM chat_save_attempt WHERE session_id=OLD.session_id AND turn=OLD.id; END""")
+        db.execute("""CREATE TRIGGER IF NOT EXISTS finish_chat_save_attempt AFTER INSERT ON messages
+            WHEN NEW.role='assistant' AND EXISTS (
+                SELECT 1 FROM chat_save_attempt WHERE session_id=NEW.session_id AND turn=(
+                    SELECT id FROM messages WHERE session_id=NEW.session_id AND rowid<NEW.rowid
+                    ORDER BY rowid DESC LIMIT 1))
+            BEGIN DELETE FROM chat_save_attempt WHERE session_id=NEW.session_id; END""")
+        row = db.execute("SELECT id,role FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+                         (owner,)).fetchone()
+        if not row or row["id"] != turn or row["role"] != "user":
+            return False
+        now = time.time()
+        db.execute("DELETE FROM chat_save_attempt WHERE expires<=?", (now,))
+        db.execute("INSERT OR REPLACE INTO chat_save_attempt VALUES(?,?,?)", (owner,turn,now+900))
+    return True
+
+
+def _interrupted_write(db, rows, owner, turn):
+    # A hard exit leaves two adjacent user turns with no intermediate tool event.
+    if (len(rows)<2 or rows[0]["id"]!=turn or rows[0]["role"]!="user" or rows[1]["role"]!="user"
+            or not confirmation(rows[0]["content"])):
+        return
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_save_attempt'").fetchone():
+        return
+    saved = db.execute("SELECT expires FROM chat_save_attempt WHERE session_id=? AND turn=?",
+                       (owner,rows[1]["id"])).fetchone()
+    now = time.time()
+    if saved and now < saved["expires"] <= now+900:
+        return dict(goal="Report the unverified save.", token="write_"+rows[1]["id"],
+                    confirmed_write=None, expires=saved["expires"])
+
+
 def waiting_write():
-    """Recover only a result from this chat's last tool event. Never replay a write."""
+    """Recover an interrupted save or a stored tool result. Never replay a write."""
     from app.services import activity, browser_draft, storage
     owner, turn = browser_draft.owner(), activity.chat_turn.get()
     if not owner or not turn:
@@ -437,6 +480,8 @@ def waiting_write():
     with closing(storage.get_db_connection()) as db:
         rows = db.execute("""SELECT id,role,content,tool_events,created_at FROM messages
             WHERE session_id=? ORDER BY rowid DESC LIMIT 3""", (owner,)).fetchall()
+        if interrupted := _interrupted_write(db, rows, owner, turn):
+            return interrupted
     if len(rows) != 3:
         return
     request, reply, previous = rows
