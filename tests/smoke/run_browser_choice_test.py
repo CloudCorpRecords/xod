@@ -2388,6 +2388,42 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                 return
+            if "--background-confirmation" in sys.argv:
+                import websockets
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                original=await sb.find_or_open_site_tab(url+"/article",False)
+                tab=original["tab_id"]
+                assert (await sb.claim_tab(tab))["success"]
+                assert await js("""document.body.innerHTML='<h2>Order 57</h2><input value=Draft>'
+                    +'<output id=out>Processing</output>';true""")
+                stamp=await bc.form_stamp(sb,sb.active_port(),tab,sb.current_url,bind_document=True,record=True)
+                probe=bc.LateSave(sb,stamp)
+                assert await probe.sample(start=True)
+                sb.release_tab_claim()
+                front=await sb.find_or_open_site_tab(url+"/notes",False)
+                assert front["tab_id"]!=tab
+                assert (await sb.manage_tabs("switch",target_id=front["tab_id"]))["success"]
+                assert await js("""document.body.innerHTML='<textarea id=note>Personal draft</textarea>'
+                    +'<output>Save failed</output>';note.focus();note.setSelectionRange(2,7);true""")
+                state="[document.visibilityState,document.activeElement.id,note.value,note.selectionStart,note.selectionEnd]"
+                expected=["visible","note","Personal draft",2,7]
+                assert await js(state)==expected
+                async with websockets.connect(f"ws://127.0.0.1:{sb.active_port()}/devtools/page/{tab}") as ws:
+                    async def original_js(expr):
+                        return (await sb._send_cdp(ws,"Runtime.evaluate",{"expression":expr,"returnByValue":True}))["result"]["value"]
+                    assert await original_js("out.innerText='Changes saved';document.visibilityState")=="hidden"
+                    before=sb._page_binding(),sb.current_url
+                    result=await probe.sample()
+                    assert result=="saved",(result,before,sb._page_binding())
+                    assert before==(sb._page_binding(),sb.current_url)
+                    assert await js(state)==expected
+                    assert await original_js("document.visibilityState")=="hidden"
+                    print("PASS background confirmation preserves foreground tab, draft, focus and selection")
+                    assert await original_js("history.replaceState(null,'','/other');true")
+                    assert not await probe.sample()
+                    print("PASS changed background URL cannot confirm the original save")
+                return
             if "--save-watch" in sys.argv:
                 from app.services.browser_choice import SaveResultWatch
                 page=await sb.find_or_open_site_tab(url+"/article",False)

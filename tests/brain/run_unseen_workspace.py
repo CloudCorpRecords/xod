@@ -277,6 +277,13 @@ async def run(model, seed):
             if followup:
                 late = "Late" in seed
                 changed = "Changed" in seed
+                background = "Background" in seed
+                if background:
+                    sb.release_tab_claim()
+                    assert (await sb.manage_tabs("new"))["success"]
+                    assert (await sb.evaluate_js("""document.body.innerHTML='<textarea id=notes>Work draft</textarea>'
+                            +'<output>Save failed</output>';notes.focus();notes.setSelectionRange(1,4);true"""))["result"]
+                    front=sb._page_binding()
                 if late:
                     await send("Runtime.evaluate",expression=(
                         ("document.querySelector('h2').textContent='Different shipment';" if changed else "")+
@@ -298,6 +305,11 @@ async def run(model, seed):
                     print("follow-up",query,report["final_answer"],flush=True)
                     assert report["step_count"]==0 and report["write_report"] and len(calls)==initial
                     assert len(attempts)==1
+                    if background:
+                        state=(await sb.evaluate_js("[document.visibilityState,document.activeElement.id,notes.value,notes.selectionStart,notes.selectionEnd]"))["result"]
+                        assert sb._page_binding()==front and state==["visible","notes","Work draft",1,4],state
+                        assert (await send("Runtime.evaluate",expression="document.visibilityState"))["result"]["value"]=="hidden"
+                        print("PASS original hidden, foreground draft and selection preserved",flush=True)
                     if late and not changed:
                         assert report["status"]=="completed" and report.get("late_saved"),report
                         continue

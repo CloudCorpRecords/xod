@@ -1990,29 +1990,38 @@ class LateSave:
         self.owner = browser.claim_owner
         self.port = browser.active_port()
         self.stamp = stamp
+        self.address = WriteRequestWatch.status_key(self.tab,browser.current_url)
+        self.instance = None
         self.key = "pending_" + secrets.token_hex(16)
 
     async def sample(self, *, start=False):
         import websockets
         sb = self.browser()
         def pinned():
-            return (sb and self.tab and sb.active_tab_id == self.tab and sb.active_port() == self.port
-                    and sb.claimed_tab_id in (None,self.tab) and sb.claim_owner in (None,self.owner)
+            return (sb and self.tab and sb.active_port() == self.port
+                    and (not start or sb.active_tab_id == sb.claimed_tab_id == self.tab)
+                    and (sb.claimed_tab_id is None or
+                         (sb.claimed_tab_id == self.tab and sb.claim_owner == self.owner))
                     and not sb._mission_steers)
         if not pinned() or not self.stamp:
             return
         try:
             async with asyncio.timeout(2):
-                url = sb.current_url
-                async def unchanged():
-                    return (pinned() and sb.current_url == url and
-                            await form_stamp(sb,self.port,self.tab,url,bind_document=True,record=True)==self.stamp)
-                if not await unchanged():
+                # Never select or inspect the foreground page to locate the old one.
+                instance = await followup_instance(sb,self.port)
+                if not instance or not pinned() or (not start and self.instance != instance):
                     return
                 async with websockets.connect(f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",
                                               open_timeout=1,close_timeout=.2) as ws:
                     frame = (await sb._send_cdp(ws,"Page.getFrameTree"))["frameTree"]["frame"]
-                    if frame.get("loaderId") != self.stamp[0]:
+                    url = frame["url"] + (frame.get("urlFragment") or "")
+                    if (frame.get("loaderId") != self.stamp[0] or
+                            WriteRequestWatch.status_key(self.tab,url) != self.address):
+                        return
+                    async def unchanged():
+                        return (pinned() and await form_stamp(sb,self.port,self.tab,url,
+                                bind_document=True,record=True)==self.stamp and pinned())
+                    if not await unchanged():
                         return
                     world = await sb._send_cdp(ws,"Page.createIsolatedWorld",{
                         "frameId":frame["id"],"worldName":"xod-late-save"})
@@ -2023,10 +2032,14 @@ class LateSave:
                         return result["result"].get("value")
                     first = await read()
                     if start:
-                        return first is True and pinned()
+                        if first is True and pinned():
+                            self.instance = instance
+                            return True
+                        return
                     if first in ("saved","failed"):
                         await asyncio.sleep(.25)
-                        if await unchanged() and await read()==first and pinned():
+                        if (await unchanged() and await read()==first and
+                                await followup_instance(sb,self.port)==self.instance and pinned()):
                             return first
         except Exception:
             return
