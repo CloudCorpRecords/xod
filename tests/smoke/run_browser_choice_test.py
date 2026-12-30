@@ -4530,6 +4530,25 @@ async def planner_deadlines():
     print("PASS Fireworks browser deadlines cancel stalled plans and leave other tasks unchanged")
 
 
+def direct_write_replies():
+    from types import SimpleNamespace
+    w = bc.WriteRequestWatch(SimpleNamespace(claimed_tab_id="a",active_port=lambda:1,claim_owner="test"))
+    for payload in ({"success":False},{"ok":False},{"status":"REJECTED"},
+                    {"errors":[{"message":"example"}]},{"error":"conflict"}):
+        w.failure=None
+        w.read_status(None, {"body":json.dumps(payload)})
+        assert w.failure=="a server-reported write failure"
+    for body in ('{"success":true,"errors":[]}', '{"ok":true}', '{"ok":false,"ok":true}',
+                 '{"data":{"error":"historical"}}', '[]', 'bad json', ' '*16384+'{"ok":false}'):
+        w.failure=None
+        w.read_status(None, {"body":body})
+        assert w.failure is None
+    w.failure=w.REPEATED
+    w.read_status(None, {"body":'{"ok":false}'})
+    assert w.failure==w.REPEATED
+    print("PASS direct JSON write failures veto success without overriding duplicate detection")
+
+
 def buffered_acknowledgement():
     import base64
     from types import SimpleNamespace
@@ -4598,6 +4617,7 @@ def buffered_jobs():
 
 async def main():
     buffered_jobs()
+    direct_write_replies()
     buffered_acknowledgement()
     from app.services.browser_sandbox import evaluate_mission_verdict
     for partial in ({"verified": "read-back"}, {"save_verified": True}, {"new_receipt": "AB1234"}):

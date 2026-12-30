@@ -1619,6 +1619,10 @@ class _ClaimedPage:
 class WriteRequestWatch(_ClaimedPage):
     """Use write failures as a veto, never a successful HTTP status as proof."""
 
+    def __init__(self, browser):
+        super().__init__(browser)
+        self.json_writes = {}
+
     QUEUED = "accepted but unverified"
     REPEATED = "possible duplicate submission"
 
@@ -1656,6 +1660,7 @@ class WriteRequestWatch(_ClaimedPage):
         self.write_targets = {}
         self.finished_targets = set()
         self.ack_candidates = {}
+        self.json_writes.clear()
         self.buffered_ack = None
         self.accepted_jobs = set()
         self.polls = {}
@@ -1794,7 +1799,14 @@ class WriteRequestWatch(_ClaimedPage):
         if not isinstance(data, dict):
             return
         state = str(data.get("status", "")).strip().lower()
-        if state in ("failed", "rejected", "cancelled", "canceled", "error") or data.get("error") or data.get("errors"):
+        failed = state in ("failed", "rejected", "cancelled", "canceled", "error") or data.get("error") or data.get("errors")
+        if job is None:
+            # Direct mutation replies can veto an optimistic UI. Never accept
+            # a response body as proof, or include its contents in a report.
+            if failed or data.get("success") is False or data.get("ok") is False:
+                self.failure = self.failure or "a server-reported write failure"
+            return
+        if failed:
             self.failure = "a failed background job"
         elif state in ("completed", "succeeded") and data.get("success", True) is True:
             self.jobs.discard(job)
@@ -1816,6 +1828,7 @@ class WriteRequestWatch(_ClaimedPage):
         if method == "Network.requestWillBeSent":
             if key in self.pending:  # redirected request, wait for the final response
                 self.write_targets.pop(key, None)
+                self.json_writes.pop(key, None)
                 self.ack_candidates.pop(key, None)
                 self.pending[key] = None
             elif (data.get("type") in ("Fetch", "XHR") and
@@ -1839,6 +1852,9 @@ class WriteRequestWatch(_ClaimedPage):
             if method == "Network.responseReceived":
                 status = data["response"]["status"]
                 self.pending[key] = status
+                mime = data["response"].get("mimeType", "").lower()
+                if status in (200, 201) and (mime == "application/json" or mime.endswith("+json")):
+                    self.json_writes[key] = 0
                 if key in self.ack_candidates:
                     r = data["response"]
                     if (status == 200 and r.get("mimeType") == "text/plain"
@@ -1848,8 +1864,11 @@ class WriteRequestWatch(_ClaimedPage):
                     self.accepted(data)
                 elif status >= 400:
                     self.failure = f"HTTP {int(status)}"
-            elif method == "Network.dataReceived" and key in self.ack_candidates:
-                self.ack_candidates[key] += data["dataLength"]
+            elif method == "Network.dataReceived":
+                if key in self.json_writes:
+                    self.json_writes[key] += data["dataLength"]
+                if key in self.ack_candidates:
+                    self.ack_candidates[key] += data["dataLength"]
             elif method == "Network.requestServedFromCache":
                 self.ack_candidates.pop(key, None)
             elif method == "Network.loadingFailed":
@@ -1860,6 +1879,9 @@ class WriteRequestWatch(_ClaimedPage):
                     self.finished_targets.add(self.write_targets.pop(key))
                 if not status or not 200 <= status < 300:
                     self.failure = self.failure or "an unconfirmed response"
+                size = self.json_writes.pop(key, 0)
+                if 0 < size <= 16384:
+                    return key, None
 
     async def settle(self, timeout):
         # Drain events through a CDP reply, even when the first write ended

@@ -126,8 +126,71 @@ async def run(model, seed):
     settings.fireworks_api_key = sys.stdin.readline().strip()
     assert settings.fireworks_api_key
     html, goal, expected = workspace(seed)
+    remote = seed.startswith("session")
+    rejected = seed.startswith("sessionRejected")
+    conflict = seed.startswith("sessionConflict") or rejected
+    session = "desk=" + secrets.token_hex(20)
+    attempts, stored, reads = [], [], []
+    if remote:
+        html = html.replace(b"localStorage.record ||", b"window.saved ||")
+        start = html.index(b"localStorage.count=")
+        end = html.index(b"\n      }", start)
+        html = html[:start]+b"""
+        const data=JSON.stringify([code,sel.value,note]);
+        out.textContent='Changes saved';
+        fetch('/dispatch',{method:'POST',body:data}).then(async response=>{
+            out.textContent=response.ok?'Changes saved '+await response.text():'Save failed: record conflict';
+        });"""+html[end:]
+    if rejected:
+        html=html.replace(b"'Changes saved '+await response.text()", b"'Changes saved'")
     class Page(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            # Chrome can drop a speculative connection before sending a request.
+            self.raw_requestline=None
+            try:
+                super().handle_one_request()
+            except ConnectionResetError:
+                if self.raw_requestline is not None:
+                    raise
+                self.close_connection=True
+        def authorized(self):
+            return self.headers.get("Cookie")==session
+        def do_POST(self):
+            if not remote or self.path!="/dispatch" or not self.authorized():
+                return self.send_error(403)
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            attempts.append(data)
+            time.sleep(3)
+            if rejected:
+                self.send_response(200)
+                self.send_header("Content-Type","application/json")
+                self.end_headers()
+                self.wfile.write(b'{"success":false,"error":"Record was changed"}')
+                return
+            if conflict:
+                return self.send_error(409)
+            stored.append(data)
+            self.send_response(200)
+            self.send_header("Content-Type","application/json")
+            self.end_headers()
+            self.wfile.write(json.dumps(data).encode())
         def do_GET(self):
+            if remote:
+                if self.path!="/":
+                    return self.send_error(404)
+                if reads and not self.authorized():
+                    return self.send_error(403)
+                reads.append(self.authorized())
+                self.send_response(200)
+                if not reads[-1]:
+                    self.send_header("Set-Cookie",session+"; HttpOnly; SameSite=Strict; Path=/")
+                self.send_header("Content-Type","text/html")
+                self.send_header("Cache-Control","no-store")
+                self.end_headers()
+                saved=json.dumps(stored[-1]) if stored else None
+                init=json.dumps(saved).replace("<","\\u003c")
+                self.wfile.write(html.replace(b"<script>",("<script>window.saved="+init+";").encode()))
+                return
             self.send_response(200)
             self.send_header("Content-Type","text/html")
             self.end_headers()
@@ -150,7 +213,8 @@ async def run(model, seed):
         kwargs["endpoint_override"] = llm_service.get_endpoint_info()
         assert kwargs["endpoint_override"]["model"] == settings.llm_model
         reply = await original(*args, **kwargs)
-        print("model",kwargs["endpoint_override"]["model"],calls[-1],str(reply.get("content"))[:240],flush=True)
+        if not remote:
+            print("model",kwargs["endpoint_override"]["model"],calls[-1],str(reply.get("content"))[:240],flush=True)
         return reply
     llm_service.chat_completion = trace
     try:
@@ -160,9 +224,27 @@ async def run(model, seed):
         async with websockets.connect(await sb._get_active_tab_ws_url(),ping_interval=None) as ws:
             async def send(method,**kwargs):
                 return await sb._send_cdp(ws,method,kwargs)
+            if remote:
+                print("mission ended",len(attempts),"attempts",len(stored),"commits",flush=True)
+                assert len(attempts)==1 and len(stored)==int(not conflict)
+                await asyncio.sleep(3.3)
             await send("Page.reload",ignoreCache=True)
             await asyncio.sleep(.7)
             data=(await send("Runtime.evaluate",expression='[location.origin,performance.getEntriesByType("navigation")[0].type,JSON.parse(localStorage.record||"null"),Number(localStorage.count)]',returnByValue=True))["result"]["value"]
+            if remote:
+                data=(await send("Runtime.evaluate",expression="""[location.origin,performance.getEntriesByType('navigation')[0].type,
+                    JSON.parse(document.querySelector('output').textContent==='No saved changes'?'null':document.querySelector('output').textContent)]""",returnByValue=True))["result"]["value"]
+                print("authenticated reload",reads[-1],"POSTs",attempts,"stored",stored,"page",data,
+                      "status",result.get("status"),"calls",len(calls),flush=True)
+                assert len(reads)>=2 and reads[-1] and attempts==[expected]
+                assert stored==([] if conflict else [expected])
+                assert data==[url.rstrip("/"),"reload",None if conflict else expected]
+                if conflict:
+                    assert result["status"]=="needs_input" and result.get("write_issue")
+                    assert not any(step.get("save_verified") for step in result["steps"])
+                else:
+                    assert result["status"]=="completed"
+                return
             if seed.startswith("quote"):
                 quoted=(await send("Runtime.evaluate",expression="localStorage.quoted"))["result"].get("value")
                 print("before rate calculation",quoted)
