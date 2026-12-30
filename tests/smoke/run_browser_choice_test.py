@@ -1708,7 +1708,8 @@ async def live():
                         await setup('<input id=town oninput="setTimeout(()=>this.value=123,30)">')
                         result = await enter("#town")
                         assert not result["success"] and result.get("retryable") is False
-                        assert await js("[town.value,actions]") == ["123",["input"]]
+                        reset_state=await js("[town.value,actions]")
+                        assert reset_state == ["123",["input"]],(alt,reset_state,result.get("error"))
                         print("PASS delayed reset never reported as successful entry",alt)
                     await setup('<input placeholder="Billing city"><input id=town placeholder="City">')
                     assert (await sb.type_text("City","new"))["success"]
@@ -2387,6 +2388,85 @@ async def live():
                             raise AssertionError(action)
                 finally:
                     sb.release_tab_claim()
+                return
+            if "--concurrent-editor" in sys.argv:
+                import websockets
+                import win32gui, win32con
+                sb.headless=True
+                task=await sb.find_or_open_site_tab(url+"/work",False)
+                front=await sb.find_or_open_site_tab(url+"/typing",False)
+                assert task["tab_id"]!=front["tab_id"]
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                await js("""item.focus();item.value='';window.losses=0;
+                    window.addEventListener('blur',()=>losses++);
+                    document.addEventListener('visibilitychange',()=>losses++);true""")
+                front_ws=await sb._get_active_tab_ws_url()
+                assert (await sb.claim_tab(task["tab_id"]))["success"]
+                assert await js("document.visibilityState")=="hidden"
+                token=bc.background.set("Work without taking focus")
+                original=win32gui.GetForegroundWindow()
+                editor=win32gui.CreateWindowEx(0x08000080,"EDIT","",win32con.WS_POPUP,
+                                                0,0,120,30,0,0,0,None)
+                done=asyncio.Event()
+                typed=[]
+                async def concurrent():
+                    async with websockets.connect(front_ws) as ws:
+                        while not done.is_set():
+                            assert win32gui.GetForegroundWindow()==original,"Windows foreground changed"
+                            char=str(len(typed)%10)
+                            await sb._send_cdp(ws,"Input.insertText",{"text":char})
+                            typed.append(char)
+                            win32gui.SetWindowText(editor,"".join(typed))
+                            await asyncio.sleep(.04)
+                writer=asyncio.create_task(concurrent())
+                try:
+                    for method in ("selector","index"):
+                        cases=("focus","input","change","stable")
+                        if method=="selector":
+                            cases+=("microtask","stable_enter")
+                        for event in cases:
+                            await js("""document.body.innerHTML='<h2>Order A</h2><input id=item>';
+                                window.seen=[];
+                                for(const name of ['focus','input','change','keydown']){
+                                    item.addEventListener(name,()=>{
+                                        seen.push([name,document.querySelector('h2').innerText]);
+                                        if(name==="""+json.dumps(event)+""")document.querySelector('h2').innerText='Order B';
+                                    });
+                                }
+                                true""")
+                            if event=="microtask":
+                                assert await js("item.oninput=()=>queueMicrotask(()=>document.querySelector('h2').innerText='Order B');true")
+                            if method=="selector":
+                                result=await sb.type_text("#item","Draft",press_enter=event!="stable")
+                            else:
+                                idx=(await sb.observe())["elements"][0]["index"]
+                                result=await sb.interact_by_index(index=idx,action="type",text="Draft")
+                            actual=await js("[item.value,seen]")
+                            expected=["focus","input","change"]
+                            if event in expected:
+                                expected=expected[:expected.index(event)+1]
+                            elif event=="stable_enter":
+                                expected.append("keydown")
+                            assert actual==["" if event=="focus" else "Draft",[[e,"Order A"] for e in expected]],(method,event,actual)
+                            assert result["success"]==event.startswith("stable"),(method,event,result.get("error"))
+                            if not event.startswith("stable"):
+                                assert result.get("retryable") is False
+                            print("PASS concurrent editing",method,event)
+                finally:
+                    done.set()
+                    try:
+                        await writer
+                        assert typed and win32gui.GetWindowText(editor)=="".join(typed)
+                    finally:
+                        win32gui.DestroyWindow(editor)
+                        sb.release_tab_claim()
+                        bc.background.reset(token)
+                async with websockets.connect(front_ws) as ws:
+                    check=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
+                        "[document.visibilityState,document.activeElement.id,item.value,losses]","returnByValue":True})
+                assert check["result"]["value"]==["visible","item","".join(typed),0]
+                print("PASS Chrome and Win32 drafts identical",len(typed),"characters, zero focus losses")
                 return
             if "--background-confirmation" in sys.argv:
                 import websockets

@@ -5318,7 +5318,7 @@ class BrowserSandboxService:
             except (TimeoutError, OSError, RuntimeError, websockets.exceptions.ConnectionClosed):
                 logger.debug("Interaction preview unavailable", exc_info=True)
 
-    async def _prepare_edit_focus(self, ws):
+    async def _prepare_edit_focus(self, ws, *, focus_field=False):
         # On inactive tabs activeElement can change without delivering focus
         # until a later mouse press. Deliver it on this action socket only.
         # Never activate a window or move the user's OS keyboard focus.
@@ -5331,8 +5331,12 @@ class BrowserSandboxService:
         if not ref:
             return False
         await self._send_cdp(ws, "Emulation.setFocusEmulationEnabled", {"enabled": True})
+        # Removing a focused iframe can leave the top document without a
+        # focus target until el.focus(). Both typing paths check the field's
+        # own document synchronously after that call, before changing it.
+        check = "this()" if focus_field else "document.hasFocus() && this()"
         checked = await self._send_cdp(ws, "Runtime.callFunctionOn", {
-            "objectId": ref, "functionDeclaration": "function(){return document.hasFocus() && this()}",
+            "objectId": ref, "functionDeclaration": "function(){return " + check + "}",
             "returnByValue": True})
         return checked.get("result", {}).get("value") is True
 
@@ -5636,6 +5640,7 @@ class BrowserSandboxService:
                     if (needsMouseClick && (!rect.width || !rect.height)) return stale;
                 }} else if (act === 'type') {{
                     {focus}
+                    if (!el.ownerDocument.hasFocus()) return stale;
                     if (!recordStable()) return switched;
                     if (observedFieldChanged()) return stale;
 
@@ -5699,7 +5704,8 @@ class BrowserSandboxService:
                     res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": script, "returnByValue": True})
                     val, ref = res.get("result", {}).get("value") or {}, None
                 else:
-                    if act_str in ("type", "select") and not await self._prepare_edit_focus(ws):
+                    if act_str in ("type", "select") and not await self._prepare_edit_focus(
+                            ws, focus_field=act_str=="type"):
                         return {"success": False, "retryable": False, "record_changed": True,
                                 "error": "I couldn't verify the same record on focus. I stopped before editing."}
                     val, ref = await self._bound_input(ws, script)
@@ -6555,10 +6561,16 @@ class BrowserSandboxService:
                 const initial = fieldState(el, null);
                 if (el.readOnly || el.matches(':disabled,[aria-disabled=true]'))
                     return {{found:false, blocked:true, error:'Field is read-only or disabled.'}};
+                const recordStable = bindEditRecord(el);
+                const changed = {{found:false, blocked:true, error:'The record changed during entry. Check the draft before continuing.'}};
                 el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
+                if (!recordStable()) return changed;
                 bindTarget(el, hit.frames);
+                const targetStable = check;
+                check = (...args) => recordStable() && targetStable(...args);
                 el.focus();
-                if (!check('focus') || initial !== fieldState(el, null) || resolveAction(sel, true)?.el !== el)
+                if (!el.ownerDocument.hasFocus() || !check('focus') ||
+                    initial !== fieldState(el, null) || resolveAction(sel, true)?.el !== el)
                     return {{found:false, blocked:true, error:'Field changed during focus. Inspect it before continuing.'}};
 
                 const isInput = el.tagName === 'INPUT';
@@ -6594,8 +6606,11 @@ class BrowserSandboxService:
                     el.value = nextVal;
                 }}
 
+                if (!recordStable()) return changed;
                 el.dispatchEvent(new ownerWin.Event('input', {{ bubbles: true }}));
+                if (!recordStable()) return changed;
                 el.dispatchEvent(new ownerWin.Event('change', {{ bubbles: true }}));
+                if (!recordStable()) return changed;
 
                 // Enter is sent once as a real key press from Python (CDP); adding JS
                 // key events or form.submit() here submitted the form twice.
@@ -6618,6 +6633,10 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Page.enable")
                 snap_before = await self._snapshot_page(ws)
 
+                # Let the inactive document deliver focus before any input,
+                # without activating the tab or changing the OS foreground.
+                if not await self._prepare_edit_focus(ws, focus_field=True):
+                    return self._target_changed()
                 result_val, ref = await self._bound_input(ws, script)
                 if not result_val.get("found"):
                     return {"success": False, "error": result_val.get("error", "Input not found"),
