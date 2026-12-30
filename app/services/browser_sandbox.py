@@ -6576,6 +6576,7 @@ class BrowserSandboxService:
                         "claim_moved": claim_moved, "claimed_tab_id": self.claimed_tab_id}
 
             elif action == "switch" and target_id:
+                scope = self._dialog_scope()
                 activate_url = f"{endpoint}/activate/{target_id}"
                 if background_chrome.get() is not None:
                     pages = json.loads(await self._devtools(endpoint,2.0))
@@ -6584,18 +6585,21 @@ class BrowserSandboxService:
                     res = "Bound without changing foreground"
                 else:
                     res = await self._devtools(activate_url, 2.0)
+                # Commit the new binding only after Chrome confirms that the
+                # page still exists and our caller still owns the source.
+                try:
+                    tabs = json.loads(await self._devtools(endpoint, 2.0))
+                    target = next(t for t in tabs if t.get("type") == "page" and t.get("id") == target_id)
+                except (StopIteration, OSError, TimeoutError, ValueError, RuntimeError):
+                    return {"success": False, "retryable": False, "error": "Could not confirm the selected tab."}
+                if (scope != self._dialog_scope() or target_id in self.reader_tabs
+                        or not isinstance(target.get("url"), str)):
+                    return {"success": False, "retryable": False, "error": "The tab binding changed during selection."}
                 if self.active_tab_id != target_id:
                     self._next_dialog_policy = None
                 self.active_tab_id = target_id
-                try:
-                    tabs = json.loads(await self._devtools(endpoint, 2.0))
-                    for t in tabs:
-                        if t.get("id") == target_id:
-                            self.current_url = t.get("url", self.current_url)
-                            self.current_title = t.get("title", self.current_title)
-                            break
-                except Exception:
-                    pass
+                self.current_url = target["url"]
+                self.current_title = target.get("title") or ""
                 claim_moved = False
                 if self.claimed_tab_id and self.claimed_tab_id != target_id:
                     self.claimed_tab_id = target_id
@@ -8046,6 +8050,19 @@ class BrowserSandboxService:
         from app.services import surface_policy as _sp
         if self.claimed_tab_id:
             return await finish("needs_input", "Another task is using this browser. I left its tab alone.")
+        if not resume_here and not draft_turn and browser_choice.reuse_requested(
+                goal, "open_tab", start_url, self.current_url):
+            # An explicit start URL must not reload an unsaved selected page.
+            # A guessed start page is not evidence of an existing tab.
+            if (not start_url or start_url != self.current_url or not self.active_tab_id
+                    or self.active_tab_id in self.reader_tabs):
+                return await finish("needs_input", "Please select the existing tab. I didn't open a new page.")
+            listed = await self.manage_tabs("list")
+            if not listed.get("success") or not any(
+                    t["type"]=="page" and t["id"]==self.active_tab_id and t.get("url")==start_url
+                    for t in listed.get("tabs", [])):
+                return await finish("needs_input", "The existing tab changed. Please select it again.")
+            resume_here = True
         if draft_turn:
             if (not resume_here or allow_submit or not receipt or receipt["turn"] != draft_turn
                     or receipt["goal"] != goal or receipt["mode"] != self.browser_mode
@@ -10250,6 +10267,9 @@ class BrowserSandboxService:
                         mission_record["notes"] = (mission_record["notes"] + [found[:600]])[-30:]
                 elif action == "press_key":
                     step_res = await self.press_key(requested_key, **({"observed": keyboard_scan} if keyboard_scan else {}))
+                elif (action in ("navigate", "open_tab") and browser_choice.reuse_requested(
+                        goal, action, plan.get("url") or plan.get("target"), self.current_url)):
+                    step_res = await self._mission_reuse_tab(plan.get("url") or plan.get("target"), live_pages)
                 elif action == "navigate":
                     step_res = await self.navigate(plan.get("url") or plan.get("target") or "")
                 elif action == "back":
@@ -10487,6 +10507,9 @@ class BrowserSandboxService:
             # primitive that reported success but did not land is a failed step.
             landed, landing_detail, landing_kind = await self._mission_step_landing(
                 action, plan, index, step_res, url_before, len(tabs_before))
+            if step_res.get("reused_existing_tab") and not landed:
+                record(action, False, landing_detail, index)
+                return await finish("needs_input", "The existing tab changed. I stopped without reloading it.")
             if (document_menu and action == "navigate" and not landed and step_res.get("success")
                     and observed_page[0] == self.active_tab_id
                     and await document_choices.redirected_index(self, goal, plan.get("url"), self.current_url)):
@@ -11151,6 +11174,47 @@ class BrowserSandboxService:
         except Exception:
             return []
 
+    async def _mission_reuse_tab(self, url, pages):
+        """Honor existing-tab requests without reloading a draft or guessing a profile."""
+        from app.services import browser_choice, browser_signin, surface_policy
+        stop = {"success": False, "retryable": False,
+                "error": "I couldn't verify one matching open tab. Please select it. I didn't open another copy."}
+        if (not isinstance(url, str) or not url.startswith(("https://", "http://"))
+                or surface_policy.check_browser_allowed(url, self.browser_mode)):
+            return stop
+        scope = self._dialog_scope()
+        owner = self.claim_owner
+        port = self.active_port()
+        source = next((p for p in pages if p.get("id") == self.claimed_tab_id == self.active_tab_id), None)
+        if not source or source.get("url") != self.current_url:
+            return stop
+        if url == self.current_url:
+            target = source
+        else:
+            # Background tasks may only use their assigned tab. Other user
+            # tabs require explicit selection through the profile picker.
+            if self.browser_mode != "sandbox" or background_chrome.get() is not None:
+                return stop
+            hits = [p for p in pages if p.get("url") == url]
+            if len(hits) != 1:
+                return stop
+            target = hits[0]
+            if ((target["id"], url) not in getattr(self, "_shown_tabs", ())
+                    or target["id"] in await browser_signin.reserved_tabs(self)
+                    or not await browser_choice.same_browser_context(self, port, source, target)
+                    or scope != self._dialog_scope()):
+                return stop
+            if not (await self.manage_tabs("switch",target_id=target["id"])).get("success"):
+                return stop
+        current = await self.manage_tabs("list")
+        matches = [t["id"] for t in current.get("tabs", []) if t["type"] == "page" and t["url"] == url]
+        if (not current.get("success") or self.active_port() != port
+                or self.claim_owner != owner or self.active_tab_id != target["id"]
+                or self.claimed_tab_id != target["id"] or self.current_url != url
+                or target["id"] not in matches or (target is not source and len(matches) != 1)):
+            return stop
+        return {"success": True, "reused_existing_tab": True, "target_id": target["id"], "url": url}
+
     async def _tabs_block(self) -> str:
         self._shown_tabs = []
         if background_chrome.get() is not None:
@@ -11221,6 +11285,14 @@ class BrowserSandboxService:
                     return True, "The requested scroll target is visible.", "read-back"
                 if info.get("reached") and info.get("mode") == str(plan.get("direction", "down")).lower():
                     return True, f"Verified {info['surface']} scroll position at {info['scrollY']} px.", "read-back"
+            if step_res.get("reused_existing_tab"):
+                tab = step_res.get("target_id")
+                listed = await self.manage_tabs("list")
+                ok = bool(tab and listed.get("success") and self.active_tab_id == self.claimed_tab_id == tab
+                          and self.current_url == step_res.get("url") and any(
+                              p.get("type") == "page" and p.get("id") == tab and p.get("url") == self.current_url
+                              for p in listed.get("tabs", [])))
+                return ok, "Reused the verified open tab without reloading" if ok else "The existing tab changed", "read-back"
             if action == "navigate":
                 want = plan.get("url") or plan.get("target") or ""
                 got = self.current_url or ""

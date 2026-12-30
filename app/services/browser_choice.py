@@ -633,6 +633,19 @@ def existing_tab_request(goal):
         goal,re.I))
 
 
+def reuse_requested(goal, action, url, current):
+    # Query parameters such as ?action=reload are data, never instructions.
+    instruction = re.sub(r"https?://\S+", " ", goal, flags=re.I)
+    if not existing_tab_request(instruction):
+        return False
+    if re.search(r"\b(?:open|create|make) (?:a )?(?:fresh|new|separate|duplicate) tab\b", instruction, re.I) and not re.search(
+            r"\b(?:don['’]t|do not|never) (?:open|create|make)\b", instruction, re.I):
+        return False
+    if action == "open_tab":
+        return True
+    return bool(url and (url == current or url in goal) and not re.search(r"\b(?:refresh|reload)\b", instruction, re.I))
+
+
 TITLE_PREFIXES = ("title:", "title-words:")
 
 

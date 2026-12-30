@@ -947,6 +947,31 @@ async def checks():
         print("PASS title rechecked before and after switching including same-URL tabs")
         assert await bc.choose_chrome(sb, target) == 2
         assert bc.existing_tab_request("Use my open Chrome tab at the reports site")
+        assert bc.reuse_requested("Use the existing tab for https://app.test/reload", "navigate",
+                                  "https://app.test/reload", "https://app.test/reload")
+        assert not bc.reuse_requested("Refresh the existing tab", "navigate", "https://app.test", "https://app.test")
+        assert not bc.reuse_requested("Use the existing tab and open a new tab", "open_tab", None, "")
+        assert bc.reuse_requested("Do not open a new tab", "open_tab", None, "")
+        for change in ("vanished","reassigned","offline"):
+            changing = BrowserSandboxService()
+            changing.ensure_browser_running = mock.AsyncMock()
+            changing.active_tab_id = changing.claimed_tab_id = "original"
+            changing.current_url = "https://app.test/original"
+            changing.claim_owner = "first"
+            async def inspect_tabs(endpoint, *args):
+                if "/activate/" in endpoint:
+                    return "activated"
+                if change=="reassigned":
+                    changing.claim_owner = "second"
+                if change=="offline":
+                    raise TimeoutError()
+                return json.dumps([] if change=="vanished" else [page("https://app.test/other","other")])
+            changing._devtools = inspect_tabs
+            result = await changing.manage_tabs("switch",target_id="other")
+            assert not result["success"] and result.get("retryable") is False, result
+            assert changing.active_tab_id==changing.claimed_tab_id=="original"
+            assert changing.current_url=="https://app.test/original"
+        print("PASS missing tab, changed owner and lost connection cannot move the claim")
         attached = BrowserSandboxService()
         attached.browser_mode, attached.cdp_port = "user_chrome", 55001
         attached.attached_identity = {"browser_instance":"bound"}
@@ -2642,6 +2667,57 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                     bc.background.reset(token)
+                return
+            if "--reuse-draft" in sys.argv:
+                from app.services.llm import llm_service
+                sb.headless = True
+                failures = []
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                for mode in ("same", "reload", "other", "missing", "ambiguous", "fresh", "start"):
+                    dest = url + "/typing?draft=" + mode
+                    draft = await sb.find_or_open_site_tab(dest, False)
+                    assert draft["success"],draft
+                    assert await js("item.value='unsaved notes';window.draftMarker=true;true")
+                    if mode=="ambiguous":
+                        assert (await sb.manage_tabs("new",url=dest))["success"]
+                    if mode in ("other","ambiguous"):
+                        assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
+                    source = sb.active_tab_id
+                    requested = dest if mode!="missing" else dest+"-absent"
+                    before = {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
+                    seen = []
+                    async def choose(**kwargs):
+                        seen.append(sb.active_tab_id)
+                        plan = ({"action":"navigate" if mode=="reload" else "open_tab","url":requested}
+                                if len(seen)==1 else {"action":"finish","answer":"Found the project draft."})
+                        return {"content":json.dumps(plan)}
+                    goal = ("Open a fresh tab for " if mode=="fresh" else "Use the existing tab for ") + requested
+                    token = bc.background.set("Use the assigned tab") if mode in ("same","missing","reload") else None
+                    try:
+                        with patch.object(llm_service,"chat_completion",choose):
+                            result = await sb.run_browser_mission(goal,start_url=dest if mode=="start" else "current",max_steps=4)
+                    finally:
+                        if token is not None:
+                            bc.background.reset(token)
+                    after = {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
+                    if mode=="fresh":
+                        ok = len(after-before)==1 and sb.active_tab_id in after-before and result["status"]=="completed"
+                    elif mode in ("missing","ambiguous"):
+                        ok = after==before and sb.active_tab_id==source and result["status"]=="needs_input"
+                    else:
+                        ok = (after==before and sb.active_tab_id==draft["tab_id"] and result["status"]=="completed"
+                              and set(seen[1:])=={draft["tab_id"]} and any(
+                                  s.get("verified")=="read-back" and "without reloading" in s.get("landing","")
+                                  for s in result["steps"]))
+                    assert (await sb.claim_tab(draft["tab_id"]))["success"]
+                    retained = await js("window.draftMarker===true && item.value==='unsaved notes'")
+                    sb.release_tab_claim()
+                    print("PASS" if ok and retained else "FAIL",mode,len(after-before),retained,result["status"],
+                          result["final_answer"][:100],flush=True)
+                    if not ok or not retained:
+                        failures.append(mode)
+                assert not failures, failures
                 return
             if "--link-redirect" in sys.argv:
                 from app.services.llm import llm_service
