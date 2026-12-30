@@ -690,6 +690,8 @@ async def checks():
     print("PASS plain text receipts reject conflicting order IDs and negative status")
     assert not _lookup_receipt("Find my order", "Look up", "Order", "Receipt ABC123")
     assert _receipt_requested("Save and get the confirmation code", "Save draft")
+    assert not _receipt_requested('Enter note: "reference number AB12", then save.', "Save")
+    assert _receipt_requested('Enter note: "reference number AB12", save and get the "confirmation code".', "Save")
     assert not _receipt_requested("Show my receipt", "Download receipt")
     assert not _receipt_requested("Read this document", "Save")
     assert _receipt_ids("Receipt: R-240. Reference number 3192") == {"R-240","3192"}
@@ -702,6 +704,19 @@ async def checks():
     tab.claim_owner = "mission"
     tab.evaluate_js = mock.AsyncMock(return_value={"success": True, "result": []})
     prior = "Receipt: R-240"
+    with patch.object(tab, "_page_text_snapshot", mock.AsyncMock(return_value="Reference number AB12")):
+        assert not await tab._new_receipt("form", prior, .1, entered=("ref ab12",))
+    with patch.object(tab, "_page_text_snapshot", mock.AsyncMock(return_value="Reference number AB12. Receipt NEW-19")):
+        assert (await tab._new_receipt("form", prior, .1, entered=("ref ab12",)))[0] == "NEW-19"
+    checked = {_element_sig(prior_field): ("AB 123", None)}
+    with patch.object(tab, "_field_state", mock.AsyncMock(return_value="matched")) as field_state:
+        assert await tab._changed_edit([dict(prior_field, index=8)], checked) is None
+        field_state.assert_awaited_once_with(8, expected="AB 123")
+        assert await tab._changed_edit([prior_field, prior_field], checked) == "ambiguous"
+    with patch.object(tab, "_field_state", mock.AsyncMock(side_effect=["", "changed"])):
+        assert await tab._changed_edit([prior_field], checked) == (_element_sig(prior_field), 2)
+    with patch.object(tab, "_field_state", mock.AsyncMock(return_value="")):
+        assert await tab._changed_edit([prior_field], checked) == "ambiguous"
     with patch.object(tab, "_page_text_snapshot", mock.AsyncMock(side_effect=[
             prior, prior + " Confirmation code A19B"])):
         assert (await tab._new_receipt("form", prior))[0] == "A19B"

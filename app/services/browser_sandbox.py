@@ -679,6 +679,10 @@ def _save_signal(before, after):
 
 
 def _receipt_requested(goal, label):
+    # Quoted field contents can themselves contain "reference number".
+    # Preserve requested UI labels such as 'get the "confirmation code"'.
+    goal = re.sub(r"(?i)\b(?:note|comment|description|message|text|memo|body|enter|type|write|put)"
+                  r"""\s*(?:is|:|=)?\s*(?:"[^"]*"|“[^”]*”|'[^']*')""", " ", goal)
     # Only wait at a write boundary. A link to a receipt or a draft preview is not a write.
     return bool(re.search(r"\b(?:receipt|(?:confirmation|reference)\s+(?:code|number|id))\b", goal, re.I)
                 and re.match(r"^\s*(?:save|send|submit|place order|purchase|book|pay|register|confirm|create)\b",
@@ -8742,6 +8746,11 @@ class BrowserSandboxService:
         tried_menus = set()
         queued_form = None
         chain_inputs = {}
+        # Keep verified text local to this mission. The planner only sees
+        # abbreviated previews, which can hide a changed middle or whitespace.
+        verified_edits = {}
+        edit_conflicts = {}
+        repair_pending = None
         frame_watch = None
 
         async def finish_frame_watch():
@@ -8905,6 +8914,9 @@ class BrowserSandboxService:
                 consecutive_stuck = 0
                 mission_record["status"] = "running"
                 for st_msg in drained:
+                    verified_edits.clear()
+                    edit_conflicts.clear()
+                    repair_pending = None
                     mission_record["steers"].append(st_msg)
                     history.append(f"USER STEER (follow immediately): {st_msg['text']}")
                     mission_record["now"] = f"Following your steer: {st_msg['text'][:80]}"
@@ -9267,6 +9279,7 @@ class BrowserSandboxService:
             step_example = ""
             required_form = None
             from_queue = False
+            repairing_edit = False
             if retry_stamp is not None and retry_stamp != await chain_stamp(self.current_url):
                 return await stop_changed_form()
             form_present = has_frames or any(
@@ -9299,6 +9312,18 @@ class BrowserSandboxService:
                 # The person chose this exact action. Do not ask a model to
                 # choose a new target or modify the form before submitting.
                 plan = {"action": "click", "index": approval["index"], "reasoning": "Checking the approved button"}
+            elif repair_pending:
+                stamp, sig, value = repair_pending
+                repair_pending = None
+                field = _match_element(elements, sig, None)
+                if (not field or self._mission_steers or self.browser_mode != "sandbox"
+                        or stamp != await chain_stamp(self.current_url)):
+                    return await stop_changed_form()
+                # Go through normal type dispatch and read-back. Never queue a save here.
+                retry_stamp = stamp
+                repairing_edit = True
+                plan = dict(action="type", index=field["index"], text=value,
+                            reasoning="Restore the exact requested text after the form changed it.")
             elif queued and not _chain_inputs_intact(elements, chain_inputs):
                 if queued_form is not None and queued_form != await chain_stamp():
                     return await stop_changed_form()
@@ -9955,6 +9980,9 @@ class BrowserSandboxService:
                                         "Please review the current draft.")
             if account_target and action == "finish" and not await same_account():
                 return await finish("needs_input", ACCOUNT_STOP)
+            edit_page = self.active_tab_id, self.current_url
+            if action == "finish" and edit_conflicts.get(edit_page):
+                return await stop_changed_form()
             if action == "finish":
                 empty_search = r"\b(?:no (?:matching )?results|no matches|nothing found|0 results)\b"
                 if (result_pending and not self._mission_steers and not mission_record["steers"]
@@ -10127,6 +10155,25 @@ class BrowserSandboxService:
                 record(action, False, f"{proof}. Skipped a redundant action. Report the verified result or continue with remaining work.",
                        index, status="skipped")
                 continue
+            if (plain_save or wait_receipt or gated) and verified_edits.get(edit_page):
+                mismatch = await self._changed_edit(elements, verified_edits[edit_page])
+                if mismatch:
+                    queued.clear()
+                    edit_conflicts[edit_page] = edit_conflicts.get(edit_page, 0) + 1
+                    if (self.browser_mode == "user_chrome" or approval or self._mission_steers
+                            or edit_conflicts[edit_page] > 2 or mismatch == "ambiguous"):
+                        return await stop_changed_form()
+                    sig, field_index = mismatch
+                    value, loader = verified_edits[edit_page][sig]
+                    if (loader and dispatch_stamp and dispatch_stamp[-1][0] == loader
+                            and edit_conflicts[edit_page] == 1 and self.browser_mode == "sandbox"
+                            and not (self._mission_steers or self.pending_submit or draft_turn or mail_request
+                                     or linked_edit or job_application or account_target or page_traps)):
+                        repair_pending = dispatch_stamp, sig, value
+                    history.append(f"BLOCKED before saving: field {field_index} no longer matches what was entered. "
+                                   "The preview may hide a difference. Re-enter the exact requested text in "
+                                   "that field before saving. Nothing was submitted by this attempt.")
+                    continue
             # An approved action that already worked must not happen again (e.g. a second Send).
             if gated and (label, page_path) in done_gated:
                 dataset_recorder.label(step_example, -1, f"tried to repeat '{label}' after it worked")
@@ -10912,6 +10959,20 @@ class BrowserSandboxService:
                 ok = landed
             else:
                 ok = bool(step_res.get("success"))
+            if (ok and action == "type" and element and element.get("tag") in ("input", "textarea")
+                    and element.get("label") and not _is_password_field(element)
+                    and not plan.get("press_enter") and not _looks_like_search_box(element)
+                    and not _looks_like_list_entry_box(element) and not self._mission_steers
+                    and edit_page == (self.active_tab_id, self.current_url)):
+                value = str(plan.get("text") or "")
+                if value.strip():
+                    loader = None
+                    if (self.browser_mode == "sandbox" and value in goal and len(value) >= 4
+                            and element.get("type") in ("text", "textarea", "", None)):
+                        stamp = await chain_stamp(self.current_url)
+                        if stamp and isinstance(stamp[-1], tuple):
+                            loader = stamp[-1][0]
+                    verified_edits.setdefault(edit_page, {})[_element_sig(element)] = value, loader
             if ok and mail_step == "results" and self.current_url == url_before:
                 # A click on an inert row must not hand the inbox back to an
                 # unconstrained planner to guess at another target.
@@ -10940,7 +11001,9 @@ class BrowserSandboxService:
                 remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
                 observed = None
                 if self.claim_owner == write_owner and remaining > 0:
-                    observed = await self._new_receipt(receipt_key[0], write_before, remaining, plain_save=plain_save)
+                    entered = tuple(value for value, _ in verified_edits.get(edit_page, {}).values())
+                    observed = await self._new_receipt(receipt_key[0], write_before, remaining,
+                                                       plain_save=plain_save, entered=entered)
                 failure = None
                 if observed and observed[0] != "rejected":
                     remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
@@ -10965,7 +11028,7 @@ class BrowserSandboxService:
                         await asyncio.sleep(1.1)
                         confirmed = self.claim_owner == write_owner and await same_account()
                         if confirmed:
-                            again = await self._new_receipt(receipt_key[0], write_before, 1, plain_save=plain_save)
+                            again = await self._new_receipt(receipt_key[0], write_before, 1, plain_save=plain_save, entered=entered)
                             stable = bool(again and again[0] == observed[0])
                             confirmed = self.claim_owner == write_owner and await same_account()
                     stable = await save_watch.check() and stable
@@ -11006,7 +11069,7 @@ class BrowserSandboxService:
                 if not account_target and not failure and requests_watch.seen and observed and observed[0] != "rejected":
                     # Re-read after the response in case the site rolled back
                     # an optimistic success or replaced a tentative receipt.
-                    again = await self._new_receipt(receipt_key[0], write_before, 1, plain_save=plain_save)
+                    again = await self._new_receipt(receipt_key[0], write_before, 1, plain_save=plain_save, entered=entered)
                     if not again or again[0] != observed[0]:
                         observed = again if again and again[0] == "rejected" else None
                 if not observed or observed[0] == "rejected":
@@ -11026,7 +11089,8 @@ class BrowserSandboxService:
                     saved_field = draft_entries[0]
                 if plain_save:
                     verified_saves.add(receipt_key)
-                    write_effect = "The page confirmed the save. Do not repeat this action."
+                    write_effect = ("The page confirmed the save. Do not repeat this action. "
+                                    "A reference in the entered text is not a newly issued receipt.")
                 else:
                     code, _ = observed
                     previous_receipts.update(_receipt_ids(write_before))
@@ -11034,6 +11098,9 @@ class BrowserSandboxService:
                     write_effect = f"New receipt {code} appeared. Do not repeat this action."
                 ok, landing_kind, landing_detail = True, "read-back", write_effect
             record(action, ok, detail, target)
+            if ok and (plain_save or wait_receipt or gated):
+                verified_edits.pop(edit_page, None)
+                edit_conflicts.pop(edit_page, None)
             if plain_save:
                 mission_record["steps"][-1]["save_verified"] = True
             elif wait_receipt:
@@ -11266,6 +11333,12 @@ class BrowserSandboxService:
                     blocked = await self._invalid_form_fields()
                     if blocked:
                         effect = f"form NOT sent: the browser says these required fields are empty or invalid: {blocked}"
+                if repairing_edit and ok and self.current_url == url_before:
+                    if not await self._field_state(index, expected=plan["text"]):
+                        return await stop_changed_form()
+                    effect = (f"Verified field {index} against the exact user text after restoring it. "
+                              f"All {len(plan['text'])} characters match. The page preview is abbreviated. "
+                              "Do not retype or extract the field. The save has not been clicked yet.")
                 history.append(f"   result: {effect}")
                 # Loop guard (E16/W22): if the model repeats the exact same (action, target, url)
                 # twice in a row with no visible change, warn it loudly (also triggers thinking+vision).
@@ -11350,6 +11423,18 @@ class BrowserSandboxService:
                else "Check the page before repeating any previous actions. ")
             + "Ask me to continue and I'll pick up from here."
         )
+
+    async def _changed_edit(self, elements, edits):
+        """Check complete values locally, never include them in a mismatch report."""
+        for sig, (expected, _) in edits.items():
+            field = _match_element(elements, sig, None)
+            if not field or field.get("index") is None:
+                return "ambiguous"
+            if not await self._field_state(field["index"], expected=expected):
+                if not await self._field_state(field["index"]):
+                    return "ambiguous"
+                return sig, field["index"]
+        return None
 
     async def _field_state(self, index: Any, *, expected=None) -> str:
         """'"Desired salary" now = "90000"' (or checked / not checked) for the element at this index. Never a
@@ -11541,7 +11626,7 @@ class BrowserSandboxService:
         except Exception:
             return ""
 
-    async def _new_receipt(self, tab, before, timeout=12, *, plain_save=False):
+    async def _new_receipt(self, tab, before, timeout=12, *, plain_save=False, entered=()):
         """Read only the pinned page. An unchanged draft can still have an in-flight save."""
         if not tab or not before:
             return None
@@ -11564,7 +11649,9 @@ class BrowserSandboxService:
                     signal = _save_signal(before, current)
                     if signal == "rejected" or (plain_save and signal == "saved"):
                         return signal, current
-                    fresh = {code for code in _receipt_ids(current) if code.casefold() not in before.casefold()}
+                    # A saved form may echo user-entered identifiers into the page body.
+                    fresh = {code for code in _receipt_ids(current) if code.casefold() not in before.casefold()
+                             and not any(code.casefold() in value.casefold() for value in entered)}
                     if len(fresh) == 1:
                         return fresh.pop(), current
                     if fresh:

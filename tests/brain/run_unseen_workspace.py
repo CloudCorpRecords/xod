@@ -52,6 +52,28 @@ def workspace(seed):
     </script>"""
     html = html.replace("CARDS","".join(cards)).replace("OPTIONS","".join(f"<option>{x}</option>" for x in options))
     goal = f"Set shipment {target} to the Mountain route, put {note} in the dispatch note and save the changes."
+    if seed.startswith("quote"):
+        html = html.replace("<button>Save changes</button>", "<button>Calculate rate</button>")
+        html = html.replace("main.querySelector('button').onclick=()=>{", """const button=main.querySelector('button');
+        button.onclick=()=>{
+          const field=main.querySelector('input');
+          if(!field.value || !sel.selectedIndex){out.textContent='Complete both fields first';return}
+          localStorage.quoted=JSON.stringify([code,sel.value,field.value]);
+          field.value='Standard';
+          out.textContent='Rate calculated. Ready for review.';
+          button.textContent='Save changes';
+          button.onclick=save;
+        };
+        function save(){""")
+        if seed.startswith("quoteLong"):
+            note=("Leave the signed delivery manifest at the east entrance with the receiving team. "
+                  "Please use reference number "+note+" when the vehicle arrives. "
+                  "If the gate is closed, call the warehouse manager before unloading any items.")
+            html=html.replace("field.value='Standard';",
+                              "field.value=field.value.slice(0,111)+'X'+field.value.slice(112);")
+            html=html.replace("Rate calculated.", "Rate calculated at $18.")
+        goal=f'For shipment {target}, set Mountain and enter this exact dispatch note: "{note}". Calculate the rate and save those details.'
+        return html.encode(), goal, [target,"Mountain",note]
     if seed.startswith("pending"):
         html = html.replace("localStorage.record=JSON.stringify([code,sel.value,note]);", "")
         html = html.replace("'Changes saved '+localStorage.record;", """'Changes saved';
@@ -124,6 +146,10 @@ async def run(model, seed):
             await send("Page.reload",ignoreCache=True)
             await asyncio.sleep(.7)
             data=(await send("Runtime.evaluate",expression='[location.origin,performance.getEntriesByType("navigation")[0].type,JSON.parse(localStorage.record||"null"),Number(localStorage.count)]',returnByValue=True))["result"]["value"]
+            if seed.startswith("quote"):
+                quoted=(await send("Runtime.evaluate",expression="localStorage.quoted"))["result"].get("value")
+                print("before rate calculation",quoted)
+                assert quoted and json.loads(quoted)==expected
             if seed.startswith("reset"):
                 assert (await send("Runtime.evaluate",expression="localStorage.reset"))["result"].get("value")=="yes"
         print("after reload",data,"expected",expected,"seconds",round(time.monotonic()-start,1),"calls",len(calls),flush=True)
@@ -132,6 +158,9 @@ async def run(model, seed):
             assert result["status"]=="needs_input" and result.get("write_issue")=="uncertain"
         else:
             assert result["status"]=="completed"
+            if seed.startswith("quoteLong"):
+                assert not any(s.get("new_receipt") for s in result["steps"])
+                assert "receipt identifier:" not in result["final_answer"].lower()
     finally:
         await asyncio.to_thread(sb.close)
         server.shutdown()
