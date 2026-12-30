@@ -1148,6 +1148,85 @@ function clickRect(el) {
         return r.width > 0 && r.height > 0 && node && (node===el || el.contains(node));
     });
 }
+// A timer loses the Ctrl/Command click disposition. For a simple delayed
+// same-origin link, reserve the child during the gesture and keep the delay.
+// Do not rewrite handler source, evaluate strings or change named windows.
+function armDelayedLink(trigger, x, y) {
+    const original = trigger.onclick, schedule = window.setTimeout, open = window.open;
+    const source = fn => Function.prototype.toString.call(fn);
+    const simple = /\(\s*\)\s*=>\s*window\.open\(\s*(['"])([^\s\\'"]+)\1\s*,\s*(['"])_blank\3\s*\)/;
+    if (!/\bsetTimeout\s*\(/.test(source(original)) || !simple.test(source(original)) ||
+        !['setTimeout','open'].every(key => Object.getOwnPropertyDescriptor(window,key)?.writable) ||
+        ![schedule,open].every(fn => source(fn).includes('[native code]'))) return;
+    const restore = () => { if (trigger.onclick === wrapped) trigger.onclick = original; };
+    function wrapped(event) {
+        restore();
+        if (!event.isTrusted || !(event.ctrlKey || event.metaKey) ||
+            Math.abs(event.clientX-x)>1 || Math.abs(event.clientY-y)>1)
+            return original.apply(this,arguments);
+        let reserved = false, inClick = true;
+        function timer(fn, ms, ...args) {
+            // Only an expression consisting solely of the native open call.
+            // Leave computed URLs, escaped strings, window features and complex
+            // callbacks to the application.
+            const match = inClick && !reserved && typeof fn==='function' && Number.isInteger(ms) &&
+                ms>0 && ms<=4000 && !args.length && source(fn).match(simple);
+            if (!match || match[0]!==source(fn) || !source(original).includes(match[0]) || window.open!==open)
+                return schedule.apply(window,arguments);
+            let url;
+            try { url = new URL(match[2],document.baseURI); } catch { return schedule.apply(window,arguments); }
+            if (!/^https?:$/.test(url.protocol) || url.origin!==location.origin || url.username || url.password)
+                return schedule.apply(window,arguments);
+            const child = open.call(window,'about:blank','_blank');
+            if (!child) return schedule.apply(window,arguments);
+            reserved = true;
+            const blank = child.document;
+            let taken = false;
+            blank.addEventListener('visibilitychange',()=>{ if (!blank.hidden) taken = true; });
+            const untouched = () => {
+                try { return !taken && !child.closed && child.document===blank && child.location.href==='about:blank' &&
+                    blank.visibilityState==='hidden' && !blank.body?.hasChildNodes() &&
+                    !blank.head?.hasChildNodes(); }
+                catch { return false; }
+            };
+            let fired = false;
+            const id = schedule.call(window,()=>{
+                fired = true;
+                if (!untouched()) return;
+                // Run the site's callback at its original time. Redirect only its
+                // actual native call, never navigate based on source text alone.
+                if (window.open!==open || new URL(match[2],document.baseURI).href!==url.href) {
+                    child.close();
+                    return;
+                }
+                function useReserved(destination, target) {
+                    if (destination!==match[2] || target!=='_blank' || !untouched()) return null;
+                    child.location.replace(url.href);
+                    return child;
+                }
+                try {
+                    window.open = useReserved;
+                    if (window.open===useReserved) fn();
+                } finally {
+                    if (window.open===useReserved) window.open = open;
+                }
+            },ms);
+            // clearTimeout(id) must cancel navigation. Only retire our blank.
+            schedule.call(window,()=>{ if (!fired && untouched()) child.close(); },ms+250);
+            return id;
+        }
+        try {
+            window.setTimeout = timer;
+            return original.apply(this,arguments);
+        } finally {
+            inClick = false;
+            if (window.setTimeout===timer) window.setTimeout = schedule;
+        }
+    }
+    trigger.onclick = wrapped;
+    schedule.call(window,restore,1000);
+    return restore;
+}
 function bindTarget(el, frames = []) {
     const link = el.closest('a[href]');
     const trigger = link || el.closest('button[type=button]');
@@ -1156,7 +1235,11 @@ function bindTarget(el, frames = []) {
         el.getAttribute('aria-label'), el.isContentEditable ? null : el.textContent];
     const prior = identity();
     const url = location.href;
+    let disarm;
     check = (mode, x, y) => {
+        if (mode === 'disarm') { disarm?.(); return true; }
+        const arm = mode === 'arm';
+        if (arm) mode = 'click';
         if (!el.isConnected || location.href !== url || el.disabled ||
             el.getAttribute('aria-disabled') === 'true' ||
             identity().some((v,i) => v !== prior[i])) return false;
@@ -1195,8 +1278,10 @@ function bindTarget(el, frames = []) {
             if (trigger && trigger.contains(actual) && typeof trigger.onclick === 'function'
                 && (!link || (!link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)))) {
                 const handler = Function.prototype.toString.call(trigger.onclick);
-                if (/\bwindow\s*\.\s*open\s*\(/.test(handler) && !/ctrlKey|metaKey|getModifierState/.test(handler))
+                if (/\bwindow\s*\.\s*open\s*\(/.test(handler) && !/ctrlKey|metaKey|getModifierState/.test(handler)) {
+                    if (arm && !frames.length) disarm = armDelayedLink(trigger,x,y);
                     return 'script-popup';
+                }
             }
             if (link && actual.closest('a[href]') === link && link.target?.toLowerCase() === '_blank'
                 && !link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)
@@ -3662,8 +3747,15 @@ class BrowserSandboxService:
         if background_chrome.get() is not None and hit in ("new-tab-link","script-popup"):
             # Chrome's background link gesture, scoped to these two CDP events.
             params["modifiers"] = 4 if sys.platform == "darwin" else 2
-        for event in ("mousePressed", "mouseReleased"):
-            await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": event, **params})
+        arm = hit == "script-popup" and "modifiers" in params
+        if arm and await self._check_input(ws, ref, "arm", x, y) != hit:
+            return False
+        try:
+            for event in ("mousePressed", "mouseReleased"):
+                await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": event, **params})
+        finally:
+            if arm:
+                await self._check_input(ws, ref, "disarm")
         return hit
 
     @staticmethod

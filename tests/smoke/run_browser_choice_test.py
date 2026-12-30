@@ -1192,6 +1192,41 @@ async def live():
                 try:
                     origin = source["tab_id"]
                     assert (await sb.claim_tab(origin))["success"]
+                    if "--delayed-popup" in sys.argv:
+                        await js("""window.originalHandler=review.onclick;
+                            window.originalTimer=window.setTimeout; window.originalOpen=window.open;
+                            review.onclick=e=>{
+                                e.preventDefault();
+                                const timer=setTimeout(()=>window.open('/review','_blank'),350);
+                                clearTimeout(timer);
+                            };window.cancelHandler=review.onclick;true""")
+                        async def ids():
+                            return {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
+                        initial = await ids()
+                        assert (await sb.click("#review"))["success"]
+                        # Chrome throttles timers in hidden pages to one-second ticks.
+                        for _ in range(20):
+                            if await ids()==initial:
+                                break
+                            await asyncio.sleep(.1)
+                        assert await ids()==initial, "canceled timer left a tab"
+                        assert await js("review.onclick===cancelHandler && setTimeout===originalTimer && open===originalOpen")
+                        print("PASS canceled delayed popup leaves no tab or handler changes")
+                        await js("review.onclick=originalHandler;true")
+                        assert (await sb.click("#review"))["success"]
+                        reserved, = (await ids()) - initial
+                        import websockets
+                        async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{reserved}") as connection:
+                            async def on_child(expr):
+                                res = await sb._send_cdp(connection,"Runtime.evaluate",{"expression":expr,"returnByValue":True})
+                                return res["result"]["value"]
+                            assert await on_child("location.href")== "about:blank"
+                            await on_child("document.body.textContent='my draft'")
+                            await asyncio.sleep(1.4)
+                            assert await on_child("document.body.textContent")=="my draft"
+                        assert await js("clicks===1 && review.onclick===originalHandler && setTimeout===originalTimer && open===originalOpen")
+                        print("PASS reserved tab with new content is never overwritten")
+                        await js("clicks=0;true")
                     before = [t["id"] for t in (await sb.manage_tabs("list"))["tabs"]]
                     assert (await sb.click("#review"))["success"]
                     assert await js("clicks") == 1
