@@ -1468,6 +1468,26 @@ function startScan(token) {
     return controls;
 }
 // Keep sibling values inside the observation, never in the model response.
+// Reused form controls can survive a record change inside a synchronous
+// focus or input handler. Keep the identity in this JS call only.
+function bindEditRecord(field) {
+    const roots = [];
+    for (let node = field; node;) {
+        const root = node.getRootNode();
+        roots.push(root);
+        node = root.host || root.defaultView?.frameElement;
+    }
+    const selector = 'h1,h2,h3,h4,h5,h6,[role=heading],legend,[aria-current=page],[role=tab][aria-selected=true]';
+    const snapshot = () => JSON.stringify(roots.map(root => [
+        root.URL,
+        Array.from(root.querySelectorAll(selector))
+            .filter(h => !h.closest('[hidden],[aria-hidden=true]') && h.getClientRects().length &&
+                h.checkVisibility({visibilityProperty:true,opacityProperty:true}))
+            .map(h => (h.innerText || h.getAttribute('aria-label') || '').trim())
+    ]));
+    const before = snapshot();
+    return () => snapshot() === before;
+}
 function bindDraft(fields, collect) {
     // A hidden record ID or external submitter can reroute an otherwise identical draft.
     const selector = 'input:not([type=button],[type=reset]),button,textarea,select,[contenteditable=true],[role=checkbox],[role=switch],[role=radio]';
@@ -1626,7 +1646,9 @@ if (multiLabels) {
     for (const option of hits) option.selected=true;
 } else el.selectedIndex=indices[0];
 if (exactDraft) el.dispatchEvent(new Event('input',{bubbles:true}));
+if (!recordStable()) return afterEdit;
 el.dispatchEvent(new Event('change',{bubbles:true}));
+if (!recordStable()) return afterEdit;
 """
 
 
@@ -4458,6 +4480,24 @@ class BrowserSandboxService:
             except (TimeoutError, OSError, RuntimeError, websockets.exceptions.ConnectionClosed):
                 logger.debug("Interaction preview unavailable", exc_info=True)
 
+    async def _prepare_edit_focus(self, ws):
+        # On inactive tabs activeElement can change without delivering focus
+        # until a later mouse press. Deliver it on this action socket only.
+        # Never activate a window or move the user's OS keyboard focus.
+        probe = ("(() => {" + _JS_OBSERVED_FIELDS +
+                 "return document.hasFocus() ? true : bindEditRecord(document);})()")
+        result = (await self._send_cdp(ws, "Runtime.evaluate", {"expression": probe})).get("result", {})
+        if result.get("value") is True:
+            return True
+        ref = result.get("objectId")
+        if not ref:
+            return False
+        await self._send_cdp(ws, "Emulation.setFocusEmulationEnabled", {"enabled": True})
+        checked = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+            "objectId": ref, "functionDeclaration": "function(){return document.hasFocus() && this()}",
+            "returnByValue": True})
+        return checked.get("result", {}).get("value") is True
+
     async def _bound_input(self, ws, script, *, asynchronous=False):
         # Runtime drops remote references when this action's socket closes.
         start, wait = ("(async () => {", "await ") if asynchronous else ("(() => {", "")
@@ -4685,6 +4725,9 @@ class BrowserSandboxService:
                     : (!el.isConnected ||
                     el.getAttribute('data-xod-idx') !== targetIdx || !sameControl(scanToken, el, targetIdx) ||
                     (guarded && !matches?.(el, targetIdx)));
+                const recordStable = ['type','select'].includes(act) ? bindEditRecord(el) : null;
+                const switched = {{found:false, recordChanged:true}};
+                const afterEdit = {{...switched, edited:true}};
                 const stale = {{found:false, stale:true}};
                 if (!draftStable()) return {{found:false, draftChanged:true}};
                 if (observedFieldChanged()) return stale;
@@ -4742,6 +4785,7 @@ class BrowserSandboxService:
                     if (needsMouseClick && (!rect.width || !rect.height)) return stale;
                 }} else if (act === 'type') {{
                     {focus}
+                    if (!recordStable()) return switched;
                     if (observedFieldChanged()) return stale;
 
                     const ownerWin = el.ownerDocument.defaultView;
@@ -4763,11 +4807,14 @@ class BrowserSandboxService:
                     }}
 
                     el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                    if (!recordStable()) return afterEdit;
                     el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    if (!recordStable()) return afterEdit;
 
                     // Enter is sent once, as a real key press from Python (CDP).
                 }} else if (act === 'select') {{
                     {focus if draft_guard is not None else ""}
+                    if (!recordStable()) return switched;
                     const exactDraft = {json.dumps(draft_guard is not None)};
                     const multiLabels = {json.dumps((draft_guard or {}).get("multi_labels"))};
                     {_JS_SELECT_BOUND}
@@ -4801,9 +4848,17 @@ class BrowserSandboxService:
                     res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": script, "returnByValue": True})
                     val, ref = res.get("result", {}).get("value") or {}, None
                 else:
+                    if act_str in ("type", "select") and not await self._prepare_edit_focus(ws):
+                        return {"success": False, "retryable": False, "record_changed": True,
+                                "error": "I couldn't verify the same record on focus. I stopped before editing."}
                     val, ref = await self._bound_input(ws, script)
                 if draft_guard and draft_guard.get("background_only") and val.get("handoff"):
                     return {"success": False, "retryable": False, "handoff": True, "error": val["error"]}
+                if val.get("recordChanged"):
+                    detail = ("The site may have autosaved the edit. I stopped before the next action."
+                              if val.get("edited") else "I stopped before changing the field.")
+                    return {"success": False, "retryable": False, "record_changed": True,
+                            "error": "I couldn't verify the same record. " + detail}
                 if val.get("draftChanged"):
                     return {"success": False, "retryable": False, "draft_changed": True}
                 if val.get("stale"):
@@ -4982,7 +5037,7 @@ class BrowserSandboxService:
                         record.verified = usable(el) && findFieldElement(f) === el && read()
                             && (!el.willValidate || el.validity.valid);
                     }
-                    return fields.length > 0 && checks.length === fields.length && filled.every(r => r.verified);
+                    return recordsStable() && fields.length > 0 && checks.length === fields.length && filled.every(r => r.verified);
                 };
                 const findSubmit = () => {
                     const q = String(submitTarget).trim();
@@ -5038,8 +5093,15 @@ class BrowserSandboxService:
                 if (unmatched.length || !buttonMatches() || (originalButton &&
                     planned.some(c => c.form !== (originalButton.form || originalButton.closest('form')))))
                     return stopped('Could not confirm all fields and the submit target. No changes made.');
-                const intact = () => checks.every(c => usable(c.el) && c.read());
+                const recordsStable = () => records.every(stable => stable());
+                const intact = () => recordsStable() && checks.every(c => usable(c.el) && c.read());
                 const changed = () => stopped('The form changed during entry. I stopped before submitting. Review the partial draft.');
+                const roots = new Map();
+                for (const {el} of planned) {
+                    const root = el.getRootNode();
+                    if (!roots.has(root)) roots.set(root, bindEditRecord(el));
+                }
+                const records = Array.from(roots.values());
                 for (const {el, f, original, form} of planned) {
                     const key = keyOf(f);
                     const current = () => usable(el) && findFieldElement(f) === el &&
@@ -5060,6 +5122,7 @@ class BrowserSandboxService:
                         read = () => el.selectedOptions.length === 1 && el.selectedOptions[0] === opt
                             && !opt.matches(':disabled') && (opt.value === valStr || norm(opt.label) === norm(valStr));
                         el.dispatchEvent(new Event('input', { bubbles: true }));
+                        if (!recordsStable()) return changed();
                         el.dispatchEvent(new Event('change', { bubbles: true }));
                     } else if (el.type === 'checkbox' || el.type === 'radio') {
                         const token = norm(f.value);
@@ -5075,10 +5138,12 @@ class BrowserSandboxService:
                             s.addRange(r);
                             document.execCommand('insertText', false, valStr);
                         } catch (e) {}
+                        if (!recordsStable()) return changed();
                         if (!(el.innerText || '').trim() && valStr) {
                             el.innerText = valStr;
                             el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: valStr }));
                         }
+                        if (!recordsStable()) return changed();
                         el.dispatchEvent(new Event('change', { bubbles: true }));
                     } else if (isCombobox) {
                         el.click();
@@ -5102,6 +5167,7 @@ class BrowserSandboxService:
                         if (!hit || !usable(el) || findFieldElement(f) !== el || el.value !== pendingValue
                             || !intact() || !buttonMatches()) return changed();
                         hit.click();
+                        if (!recordsStable()) return changed();
                         el.dispatchEvent(new Event('change', { bubbles: true }));
                     } else {
                         // React & Vue controlled input value tracker reset
@@ -5117,7 +5183,9 @@ class BrowserSandboxService:
 
                         // Focus already happened above. Let blur handlers commit the edit.
                         el.dispatchEvent(new Event('input', { bubbles: true }));
+                        if (!recordsStable()) return changed();
                         el.dispatchEvent(new Event('change', { bubbles: true }));
+                        if (!recordsStable()) return changed();
                         el.blur();
                     }
                     const record = {target: key, tag: el.tagName, type: el.type || role || null,
@@ -5177,6 +5245,9 @@ class BrowserSandboxService:
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
                 await self._send_cdp(ws, "Runtime.enable")
                 await self._send_cdp(ws, "Page.enable")
+                if not await self._prepare_edit_focus(ws):
+                    return {"success": False, "retryable": False,
+                            "error": "I couldn't verify the same record on focus. I stopped before editing."}
                 snap_before = None if receipt else await self._snapshot_page(ws)
 
                 if background_submit:
@@ -10809,6 +10880,12 @@ class BrowserSandboxService:
                     queued_form = await chain_stamp()
                     if queued_form is None:
                         queued.clear()  # do not continue an unverifiable chain
+            if step_res.get("record_changed"):
+                queued.clear()
+                mission_record["notes"] = []
+                mission_record["form_changed"] = True
+                record(action, False, step_res["error"], index)
+                return await finish("incomplete", step_res["error"])
             if watch_write and step_res.get("draft_changed"):
                 return await stop_changed_form()
             if watch_write and not step_res.get("success"):

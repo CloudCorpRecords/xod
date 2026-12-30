@@ -1781,6 +1781,7 @@ async def live():
                     ("replacement", "city.oninput=()=>postal.replaceWith(postal.cloneNode())", "start"),
                     ("redirected focus", "postal.onfocus=()=>note.focus()", "start"),
                     ("previous edit", "postal.onfocus=()=>city.value='mine'", "start"),
+                    ("new record", "postal.onfocus=()=>contact.insertAdjacentHTML('afterbegin','<h2>Record B</h2>')", "start"),
                 ]:
                     await setup(handler)
                     result = await sb.fill_form(fields, "#save")
@@ -2467,6 +2468,24 @@ async def live():
                     assert (await sb.interact_by_index(index=idx, action=action, text="C"))["success"], label
                     assert await js("q.type==='checkbox'?q.checked:(q.value||q.innerText)==='C'"), label
                 print("PASS fresh observations accept each action")
+                for event in ("focus", "input", "change"):
+                    await js("""document.body.innerHTML='<h2>Record A</h2><input id=q>';
+                        window.eventsSeen=[];
+                        for (const name of ['focus','input','change']) {
+                            q.addEventListener(name, () => {
+                                eventsSeen.push(name);
+                                if (name === """ + json.dumps(event) + """)
+                                    document.querySelector('h2').textContent='Record B';
+                            });
+                        }
+                        true""")
+                    idx = (await sb.observe())["elements"][0]["index"]
+                    result = await sb.interact_by_index(index=idx, action="type", text="C")
+                    assert result.get("record_changed") and result.get("retryable") is False, result
+                    expected = ["focus","input","change"]
+                    assert await js("eventsSeen") == expected[:expected.index(event)+1]
+                    assert await js("q.value") == ("" if event == "focus" else "C")
+                    print("PASS stopped on record switch at", event)
                 await js("document.body.innerHTML='<input id=q type=checkbox>';q.onmousemove=()=>q.checked=true;true")
                 idx = (await sb.observe())["elements"][0]["index"]
                 result = await sb.interact_by_index(index=idx, action="check")
