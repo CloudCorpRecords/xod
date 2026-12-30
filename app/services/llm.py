@@ -325,6 +325,19 @@ async def _wait_underkeel(aw, info, quiet, *, ceiling=900.0):
         await asyncio.gather(pending, return_exceptions=True)
 
 
+class BrowserPlanExpired(TimeoutError):
+    """No plan returned within the lifetime of this browser observation."""
+
+
+async def _planner_response(client, url, payload, headers, info, task, think):
+    # A browser step describes one observation. A late plan should not be
+    # replayed against a changed page. Let the mission observe again instead.
+    if task == "browser_step" and info["provider"] == "fireworks":
+        async with asyncio.timeout(30 if think is False else 60):
+            return await _watched(client.post(url, json=payload, headers=headers), info)
+    return await _watched(client.post(url, json=payload, headers=headers), info)
+
+
 def _client_timeout(info):
     if info["provider"] == "xod":
         return XOD_TIMEOUT
@@ -1923,7 +1936,14 @@ class LLMService:
                             verification_backup.require_current(info)
                             if _export_guard:
                                 _export_guard(info)
-                        res = await _watched(client.post(url, json=payload, headers=headers), info)
+                        try:
+                            res = await _planner_response(client, url, payload, headers, info, task, think)
+                        except TimeoutError as err:
+                            if task != "browser_step" or info["provider"] != "fireworks":
+                                raise
+                            if can_fail_over:
+                                raise verification_backup.Unavailable(info, "Browser planning timed out.") from err
+                            raise BrowserPlanExpired("Fireworks browser plan expired. Read the page again.") from err
                     run_obs.response_received(res)
                     if res.status_code in RETRYABLE_STATUS and attempt < MAX_ATTEMPTS and not is_specialist:
                         logger.warning(f"LLM HTTP {res.status_code}, retrying ({attempt}/{MAX_ATTEMPTS})")

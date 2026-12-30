@@ -53,6 +53,21 @@ tasks = {
     "detail": ("Find my pickup code and tell me what it is.",
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
+for name, nested in (("reports_menu", False), ("reports_submenu", True)):
+    items = """<button role=menuitem>Weekly summary</button><button role=menuitem>Monthly summary</button>"""
+    if nested:
+        items = '<div class=group><button aria-haspopup=menu>Summaries</button><div class=list>'+items+'</div></div>'
+    tasks[name] = ("Get me the receipt number for the weekly summary under Reports.",
+        """<style>.list{display:none}.group{width:200px}.group:hover>.list{display:block}
+        button{display:block;width:190px;padding:10px}</style><h1>Team dashboard</h1>
+        <div class=group><button aria-haspopup=menu>Reports</button><div class=list>""" + items + """
+        <button role=menuitem>Activity history</button></div></div>
+        <script>let over=false;
+        document.querySelector('.group').onmousemove=e=>{if(e.isTrusted)over=true};
+        document.querySelectorAll('[role=menuitem]').forEach(b=>b.onclick=e=>{
+            if(e.isTrusted && over && b.offsetWidth)save(b.textContent+' '+document.visibilityState)
+        })</script>""","Weekly summary hidden")
+
 for name, source in (("scaled_lookup","embedded"), ("scaled_draft","embedded_draft")):
     prompt, page_html, expected = tasks[source]
     tasks[name] = (prompt, """<style>iframe {transform-origin:0 0; transform:scale(.65);
@@ -72,13 +87,15 @@ def run(case,model):
         return run_accounts(p, case, model)
     goal,html,want=tasks[case]
     code=secrets.token_hex(5)
-    title="Training desk "+secrets.token_hex(3)
+    title=("Team dashboard " if case.startswith("reports_") else "Training desk ")+secrets.token_hex(3)
     audit=[]
     writes=[]
     rendered=threading.Event()
     plain=case in ("plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
+            if case.startswith("reports_") and self.path=="/notes":
+                return self.reply('<title>Notes</title><input autofocus value="unsaved">',"text/html")
             if case=="script_popup" and self.path==p.path:
                 return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
                     <script>track.onclick=e=>{{
@@ -134,7 +151,7 @@ def run(case,model):
         return {t["id"]:t["url"] for t in p.call("browser/tabs")["tabs"]
                 if (t.get("url") or "").startswith(p.origin+"/")}
     try:
-        for suffix in ("/",p.path):
+        for suffix in ((p.path,"/notes") if case.startswith("reports_") else ("/",p.path)):
             page=p.call("browser/find-tab",dict(site_or_url=p.origin+suffix,open_if_missing=True))
             assert page.get("success") and not page["reused_existing_tab"],page.get("error")
             owned[page["tab_id"]]=p.origin+suffix
@@ -142,7 +159,7 @@ def run(case,model):
         assert tabs()==owned
         sid=p.call("sessions",dict(title="XOD benchmark "+case+" "+model))["id"]
         prompt=f"In my Chrome browser use the already open practice tab at {p.origin}. "+goal
-        if case=="vague":
+        if case=="vague" or case.startswith("reports_"):
             prompt=f'In my Chrome browser on the {title} tab. '+goal
         start=time.monotonic()
         output=""
@@ -186,6 +203,8 @@ def run(case,model):
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
         if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft"):
             verified = verified and writes==[want]
+        if case.startswith("reports_"):
+            verified = verified and writes==[want]
         if case=="script_popup":
             extra = {k:v for k,v in tabs().items() if k not in owned}
             verified = verified and writes==[want] and audit==["opened"] and list(extra.values())==[p.origin+p.path+"/review"]
@@ -195,7 +214,7 @@ def run(case,model):
         passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
         return dict(passed=passed,followup=followup,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
                     review_loads=len(audit) if case=="script_popup" else None,
-                    writes=len(writes),rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
+                    writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:
         try:
             for tab,url in tabs().items():

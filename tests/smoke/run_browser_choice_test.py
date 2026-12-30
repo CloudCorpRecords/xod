@@ -1760,7 +1760,39 @@ async def account_read_recovery():
     print("PASS retry gets more time while keeping exactly one referrer check")
 
 
+async def planner_deadlines():
+    from app.services import llm
+    from unittest.mock import AsyncMock
+    timeout = asyncio.timeout
+    waits, cancelled = [], []
+    async def stalled(*args, **kwargs):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(True)
+    client = AsyncMock()
+    client.post.side_effect = stalled
+    def shorten(seconds):
+        waits.append(seconds)
+        return timeout(.01)
+    with patch.object(asyncio, "timeout", shorten):
+        for think in (False, None):
+            try:
+                await llm._planner_response(client, "test", {}, {}, {"provider":"fireworks"}, "browser_step", think)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError("stalled plan survived deadline")
+        client.post.side_effect = None
+        client.post.return_value = "ok"
+        for provider, task in (("fireworks","chat"), ("custom","browser_step")):
+            assert await llm._planner_response(client, "test", {}, {}, {"provider":provider}, task, False) == "ok"
+    assert waits == [30,60] and cancelled == [True,True]
+    print("PASS Fireworks browser deadlines cancel stalled plans and leave other tasks unchanged")
+
+
 async def main():
+    await planner_deadlines()
     await account_read_recovery()
     await checks()
     if "--live" in sys.argv:

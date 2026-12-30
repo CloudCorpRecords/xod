@@ -6051,7 +6051,7 @@ class BrowserSandboxService:
           failed              - the LLM or browser could not continue
         The final answer only states things that happened in the browser or were noted from pages.
         """
-        from app.services.llm import llm_service, parse_llm_json, engine_notice, EngineUnresponsive, ENGINE_RESTARTED
+        from app.services.llm import llm_service, parse_llm_json, engine_notice, EngineUnresponsive, ENGINE_RESTARTED, BrowserPlanExpired
 
         max_steps = max(3, min(int(max_steps or MISSION_DEFAULT_STEPS), _mission_step_ceiling()))
         wall_sec = _mission_wall_sec()
@@ -6600,6 +6600,7 @@ class BrowserSandboxService:
             if text == ENGINE_RESTARTED:
                 history.append(f"(note) {text}")
 
+        expired_plans = 0
         llm_failures = 0
         retry_menu = False
         retry_ok: Optional[Tuple[str, str]] = None
@@ -7196,6 +7197,7 @@ class BrowserSandboxService:
                     )
                 finally:
                     engine_notice.reset(notice)
+                expired_plans = 0
                 if job_menu:
                     if not re.fullmatch(r"\s*yes[.!]?\s*", str(llm_reply.get("content") or ""), re.I):
                         return await finish("needs_input", "I couldn't confirm the field matches. Please review the application.")
@@ -7236,6 +7238,16 @@ class BrowserSandboxService:
                 continue
             except verification_backup.RecoveryDisabled:
                 return await finish("needs_input", draft_stop)
+            except BrowserPlanExpired:
+                expired_plans += 1
+                mission_record["expired_plans"] = mission_record.get("expired_plans", 0) + 1
+                queued.clear()
+                logger.warning("Browser planning deadline reached (%d). No action dispatched.", expired_plans)
+                if expired_plans >= 2:
+                    return await finish("needs_input", "Fireworks timed out twice while choosing the next step. "
+                                        "I stopped without executing either delayed plan. Say continue to retry.")
+                mission_record["now"] = "Fireworks timed out. Reading the page again…"
+                continue
             except EngineUnresponsive as e:
                 logger.warning(f"Browser mission: {e}")
                 pressed = [f"**\"{lbl}\"**" for (lbl, _p) in done_gated]
@@ -7247,6 +7259,7 @@ class BrowserSandboxService:
                     + "Ask me to continue to retry from here."
                 )
             except Exception as e:
+                plan = {}
                 logger.warning(f"Browser mission LLM error: {e}")
                 if send_shot and not helper_eyes and re.search(r"image|vision|mtmd|multimodal|clip|only '?text'? content|content type is not supported|text content type", str(e), re.I):
                     # The model can't take images: a vision model describes them from now on, or it's text only.
