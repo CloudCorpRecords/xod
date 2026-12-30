@@ -76,6 +76,20 @@ async def run():
         assert S.confirmation(text)
     for text in ["continue and submit", "don't continue", "resume with a different account"]:
         assert not S.confirmation(text)
+    browser = SimpleNamespace(_signin_return={"token":"one"})
+    for text in ["I'm signed in now", "logged in!", "I just signed in.", "im now logged in"]:
+        assert S.signin_reply(text) and not S.confirmation(text)
+        with patch.object(S, "waiting", side_effect=[None, {"token":"two"}, {"token":"one"}]):
+            assert not S.resume_signin(browser, text)
+            assert not S.resume_signin(browser, text)
+            assert S.resume_signin(browser, text)
+    for text in ["I am not signed in", "logged in?", "signed in, submit", "I signed in elsewhere", "done"]:
+        assert not S.signin_reply(text)
+    for status in ("running", "needs_input", "needs_confirmation", "completed"):
+        browser.latest_mission = dict(chat_owner="two", status=status)
+        assert S.idle_after_other_chat(browser, "one") == (status=="completed")
+        assert not S.idle_after_other_chat(browser, "two")
+    print("PASS short login updates require the same pause and never authorize submission")
     target="https://portal.example/account"
     assert not browser_labels.requested_url(f"Go to {target} and tell me the title and submit")
     restored=SimpleNamespace(browser_mode="sandbox")

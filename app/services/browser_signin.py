@@ -25,6 +25,30 @@ def confirmation(text):
         r"(?:please )?(?:continue|resume|keep going|carry on)[.!]?",text.strip(),re.I))
 
 
+def signin_reply(text):
+    # A login update can resume the paused navigation. It cannot approve a
+    # submission or resume an unrelated form, account switch or inbox action.
+    return confirmation(text) or bool(re.fullmatch(
+        r"(?:i(?:['’]m|['’]ve|m| am| have)? )?(?:(?:just|now) )?(?:signed|logged) in(?: now)?[.!]?",
+        text.strip(), re.I))
+
+
+def resume_signin(browser, text):
+    if confirmation(text):
+        return True
+    if signin_reply(text):
+        saved = getattr(browser, "_signin_return", None) or {}
+        receipt = waiting()
+        return bool(receipt and receipt["token"] == saved.get("token"))
+    return False
+
+
+def idle_after_other_chat(browser, owner):
+    last = browser.latest_mission
+    return not last or bool(owner and last.get("chat_owner") and last["chat_owner"] != owner
+                            and last.get("status") == "completed")
+
+
 async def _entries(browser, tab, url, initial):
     """Read browser-managed navigation keys without trusting page JavaScript."""
     import websockets
@@ -197,7 +221,7 @@ def waiting():
         return
     goal = rows[-1]["content"].strip()
     for request, reply in zip(rows[::2], rows[1::2]):
-        if (request["role"]!="user" or not confirmation(request["content"])
+        if (request["role"]!="user" or not signin_reply(request["content"])
                 or reply["role"]!="assistant"):
             return
         results = json.loads(reply["results"] or "[]")
@@ -217,7 +241,8 @@ def waiting():
 
 async def reconnect(browser, token, goal):
     """Under the mission lock, recover only an existing sandbox tab. Never navigate."""
-    if (browser.latest_mission or browser.pending_submit or browser.claimed_tab_id
+    from app.services import browser_draft
+    if (not idle_after_other_chat(browser, browser_draft.owner()) or browser.pending_submit or browser.claimed_tab_id
             or browser.browser_mode!="sandbox" or browser._mission_steers):
         return False
     item = waiting()
@@ -239,7 +264,8 @@ async def reconnect(browser, token, goal):
         return False
     owner = item["session_id"]
     now = time.time()
-    if browser.browser_mode!="sandbox" or waiting()!=item:
+    if (browser.browser_mode!="sandbox" or waiting()!=item or not idle_after_other_chat(browser, owner)
+            or browser.pending_submit or browser.claimed_tab_id or browser._mission_steers):
         return False
     browser._signin_return = dict(tab=tab,mode="sandbox",port=port,target=target,goal=goal,token=token,
                                    stamp=stamp,restored=tab!=item["tab"],

@@ -3018,7 +3018,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if item:
                 return dict(goal=item["goal"], start_url="current", allow_submit=False,
                             account_return=item["token"], max_steps=25, resuming=True)
-        if not last and not sandbox.latest_mission and not pending and browser_signin.confirmation(query):
+        if (not last and not pending and browser_signin.signin_reply(query)
+                and browser_signin.idle_after_other_chat(sandbox, browser_draft.owner())):
             receipt = browser_signin.waiting()
             if receipt:
                 return dict(goal=receipt["goal"], start_url="current", allow_submit=False,
@@ -3026,7 +3027,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if last.get("account_return") and browser_signin.confirmation(query):
             return dict(goal=last["goal"], start_url="current", allow_submit=False,
                         account_return=last["mission_id"], max_steps=25, resuming=True)
-        if ((last.get("signin_return") and browser_signin.confirmation(query))
+        if ((last.get("signin_return") and browser_signin.resume_signin(sandbox, query))
                 or (last.get("mail_signin") and re.fullmatch(r"(?:please )?(?:continue|resume)[.!]?", query.strip(), re.I))):
             return dict(goal=last["goal"], start_url="current", allow_submit=False,
                         max_steps=25, resuming=True)

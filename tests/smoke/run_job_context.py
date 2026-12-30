@@ -121,7 +121,7 @@ async def run():
         from app.services import capabilities
         capabilities._chat_model = AsyncMock(return_value={"model":"scripted", "server":"test", "tools":True})
 
-    if "--context" in sys.argv or "--live-navigation" in sys.argv:
+    if "--context" in sys.argv or "--live-navigation" in sys.argv or "--live-signin" in sys.argv:
         from thread_context import exercise, latency
         try:
             if "--rank-replay" in sys.argv:

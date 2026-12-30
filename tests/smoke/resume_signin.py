@@ -30,9 +30,13 @@ async def exercise():
     llm.llm_service.chat_completion=reject
     sb.active_tab_id=msg["decoy"]
     assert not sb.latest_mission and not getattr(sb,"_signin_return",None)
+    if msg.get("interleaved"):
+        other = storage.create_session("Other chat")["id"]
+        sb.latest_mission = dict(chat_owner=other, status="completed", goal="Read another page")
+    reply = "I'm signed in now" if msg.get("terse") else "I'm signed in now, continue"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
         response=await asyncio.wait_for(client.post("/api/chat",json={"session_id":msg["sid"],
-            "messages":[{"role":"user","content":"I'm signed in now, continue"}]}),60)
+            "messages":[{"role":"user","content":reply}]}),60)
         response.raise_for_status()
     last=storage.get_session_messages(msg["sid"])[-1]["content"]
     assert not attempts and not sb.claimed_tab_id

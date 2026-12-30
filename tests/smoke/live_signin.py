@@ -144,7 +144,8 @@ async def exercise(app):
                 started=asyncio.get_running_loop().time()
                 if restart:
                     payload = dict(sid=sid,root=os.environ["XOD_DATA_DIR"],tab=tab,folder=folder,
-                                   port=sb.active_port(),decoy=sb.active_tab_id,changed=changed)
+                                   port=sb.active_port(),decoy=sb.active_tab_id,changed=changed,
+                                   interleaved="--other-chat" in sys.argv, terse="--terse" in sys.argv)
                     proc=await asyncio.create_subprocess_exec(sys.executable,"-B","-X","utf8",
                         str(Path(__file__).with_name("resume_signin.py")),stdin=asyncio.subprocess.PIPE)
                     try:
@@ -162,7 +163,7 @@ async def exercise(app):
                         assert not browser_signin._consume(sb._signin_return)
                         print("PASS original backend cannot replay used sign-in handoff")
                     return
-                result=await send("I'm signed in now, continue")
+                result=await send("Logged in!" if "--terse" in sys.argv else "I'm signed in now, continue")
                 print("Resume elapsed",round(asyncio.get_running_loop().time()-started,2),flush=True)
                 assert sb.active_tab_id==tab and sb.current_url==site+"/secure"
                 assert "secure area" in result.lower() and sb.latest_mission["status"]=="completed"
