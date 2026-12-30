@@ -13,6 +13,51 @@ from visible_profiles import profile
 from windows_focus import editor
 
 
+def trace_new_tabs(root):
+    """Exercise the actual explicit-open action with an independent Edge editor."""
+    import asyncio
+    from app.services.browser_sandbox import BrowserSandboxService, background_chrome
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    chrome=Path(os.environ["ProgramFiles"])/"Google/Chrome/Application/chrome.exe"
+    page=root/"destination.html"
+    page.write_text("<title>Background destination</title><input>")
+    stats={}
+    with profile(str(chrome),port,downloads=root) as browser:
+        sb=BrowserSandboxService(port=port,data_dir=str(root/"test"))
+        source,=browser.tabs()
+        sb.active_tab_id=sb.claimed_tab_id=source["id"]
+        sb.claim_owner="fixture"
+
+        async def exercise():
+            token=background_chrome.set("background tab check")
+            try:
+                for i in range(3):
+                    url=page.as_uri()+f"?trial={i}"
+                    opened=await sb.manage_tabs("new",url=url)
+                    assert opened["success"],opened
+                    child=opened["tab"]["id"]
+                    assert child==sb.claimed_tab_id==sb.active_tab_id
+                    for _ in range(40):
+                        result=browser.call("Runtime.evaluate",target=child,expression=
+                            "document.title==='Background destination' && document.hidden && location.href==="+json.dumps(url))
+                        if result["result"].get("value"):
+                            break
+                        await asyncio.sleep(.1)
+                    else:
+                        raise AssertionError("Expected a hidden destination")
+                    await asyncio.sleep(.6)
+            finally:
+                background_chrome.reset(token)
+
+        with editor(stats,browser.proc.pid):
+            asyncio.run(exercise())
+        assert len(browser.tabs())==4
+    print(json.dumps(stats),flush=True)
+    assert stats["ok"],stats
+
+
 def trace(root, first):
     page, destination = root / "a.html", root / "b.html"
     page.write_text('<a href="b.html" target="_blank" style="display:block;height:80px">Open</a>')
@@ -63,6 +108,9 @@ if __name__ == "__main__":
     sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         os.environ.update(XOD_DATA_DIR=tmp, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
+        if "--explicit" in sys.argv:
+            trace_new_tabs(Path(tmp))
+            raise SystemExit(0)
         results = []
         for first in ("ctrl", "middle"):
             result = trace(Path(tmp), first)

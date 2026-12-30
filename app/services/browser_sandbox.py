@@ -6210,6 +6210,74 @@ class BrowserSandboxService:
         except (RuntimeError, OSError, ValueError, KeyError, websockets.exceptions.WebSocketException):
             return None
 
+    async def _background_tab(self, endpoint, url):
+        """Prove storage context before exposing a destination to a new tab."""
+        binding = (self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner)
+        source = self.claimed_tab_id or self.active_tab_id
+        stop = {"success": False, "retryable": False,
+                "error": "Could not verify the selected Chrome profile. Check the source tab before continuing."}
+        child = None
+        navigating = False
+
+        def unchanged():
+            return binding == (self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner)
+
+        try:
+            version = json.loads(await self._devtools(endpoint + "/version", 2.0))
+            async with websockets.connect(version["webSocketDebuggerUrl"], open_timeout=3) as ws:
+                async def target(method, **params):
+                    return await self._send_cdp(ws, "Target." + method, params, timeout=4)
+
+                async def info(tab):
+                    return (await target("getTargetInfo", targetId=tab))["targetInfo"]
+
+                if not source:
+                    pages = [t for t in (await target("getTargets"))["targetInfos"]
+                             if t["type"] == "page" and t["targetId"] not in self.reader_tabs]
+                    if len({t.get("browserContextId") for t in pages}) != 1:
+                        return stop
+                    source = pages[0]["targetId"]
+                origin = await info(source)
+                context = origin.get("browserContextId")
+                if not context or origin["type"] != "page" or source in self.reader_tabs:
+                    return stop
+                # Chrome only accepts explicit IDs for DevTools-managed contexts.
+                # Native profiles must be matched against the blank child instead.
+                params = {"url": "about:blank", "background": True}
+                if context in (await target("getBrowserContexts"))["browserContextIds"]:
+                    params["browserContextId"] = context
+                if not unchanged():
+                    return stop
+                child = (await target("createTarget", **params))["targetId"]
+                try:
+                    blank = await info(child)
+                    if blank.get("browserContextId") != context or blank["url"] not in ("", "about:blank"):
+                        return stop
+                    if url and url != "about:blank":
+                        tabs = json.loads(await self._devtools(endpoint, 2.0))
+                        socket_url = next(t["webSocketDebuggerUrl"] for t in tabs if t["id"] == child)
+                        async with websockets.connect(socket_url, open_timeout=3) as page:
+                            if ((await info(source)).get("browserContextId") != context or
+                                    (await info(child))["url"] not in ("", "about:blank") or not unchanged()):
+                                return stop
+                            navigating = True
+                            result = await self._send_cdp(page, "Page.navigate", {"url": url}, timeout=12)
+                            if result.get("errorText") or not unchanged():
+                                return {**stop, "opened": True, "tab": {"id": child},
+                                        "error": "Navigation was not confirmed. Check the new tab before retrying."}
+                    if not unchanged():
+                        return stop
+                    navigating = True  # Hand ownership of the verified target to the caller.
+                    return {"success": True, "tab": {"id": child, "url": url or "about:blank"}}
+                finally:
+                    if not navigating and (await info(child))["url"] in ("", "about:blank"):
+                        await target("closeTarget", targetId=child)
+        except (RuntimeError, TimeoutError, OSError, KeyError, ValueError, StopIteration, websockets.exceptions.WebSocketException):
+            if child and navigating:
+                return {**stop, "opened": True, "tab": {"id": child},
+                        "error": "Navigation was interrupted. Inspect the new tab before retrying."}
+            return stop
+
     async def manage_tabs(
         self,
         action: str = "list",
@@ -6258,11 +6326,14 @@ class BrowserSandboxService:
 
             elif action == "new":
                 if background_chrome.get() is not None:
-                    version = json.loads(await self._devtools(endpoint + "/version", 2.0))
-                    async with websockets.connect(version["webSocketDebuggerUrl"],open_timeout=3) as ws:
-                        created = await self._send_cdp(ws,"Target.createTarget",
-                            {"url":url or "about:blank","background":True},timeout=4)
-                    new_tab = {"id":created["targetId"],"url":url}
+                    scope = self._dialog_scope()
+                    created = await self._background_tab(endpoint, url)
+                    if not created["success"]:
+                        return created
+                    if scope != self._dialog_scope():
+                        return {**created, "success": False, "opened": True, "retryable": False,
+                                "error": "Source changed while opening a tab. Check the new tab."}
+                    new_tab = created["tab"]
                 else:
                     create_url = f"{endpoint}/new?{urllib.parse.quote(url or 'about:blank')}"
                     new_tab = json.loads(await self._devtools(create_url, 3.0, "PUT"))

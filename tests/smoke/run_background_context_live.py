@@ -1,0 +1,112 @@
+"""Check background tab creation against two real isolated Chrome storage contexts."""
+import asyncio
+import os
+from pathlib import Path
+import socket
+import sys
+import tempfile
+
+ROOT=Path(__file__).resolve().parents[2]
+BACKEND=Path(os.environ.get("XOD_BENCH_BACKEND",ROOT)).resolve()
+sys.path.insert(0,str(BACKEND))
+
+
+async def run(root):
+    os.environ.update(XOD_DATA_DIR=str(root),XOD_NO_UPDATE_CHECK="1",XOD_SPEECH="off",
+                      PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+    from app.services import browser_sandbox as bs
+    assert Path(bs.__file__).resolve().parents[2]==BACKEND
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    sb=bs.BrowserSandboxService(port=port,data_dir=str(root/"chrome"),fresh_profile=True)
+    sb.headless=True
+    import json
+    import websockets
+    requests=[]
+    async def serve(reader,writer):
+        try:
+            request=await reader.readuntil(b"\r\n\r\n")
+        except asyncio.IncompleteReadError:  # Chrome can discard speculative connections.
+            writer.close()
+            return
+        if request.startswith(b"GET /destination "):
+            requests.append(next((line for line in request.splitlines() if line.lower().startswith(b"cookie:")),b""))
+        writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<title>Destination</title><body>Ready</body>")
+        await writer.drain()
+        writer.close()
+    server=await asyncio.start_server(serve,"127.0.0.1",0)
+    url=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/destination"
+    token=bs.background_chrome.set("")
+    try:
+        await sb.ensure_browser_running()
+        version=json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json/version",2))
+        async with websockets.connect(version["webSocketDebuggerUrl"]) as ws:
+            async def call(method, **params):
+                return await sb._send_cdp(ws,"Target."+method,params)
+            async def context(target):
+                return (await call("getTargetInfo",targetId=target))["targetInfo"]["browserContextId"]
+            primary=next(t["targetId"] for t in (await call("getTargets"))["targetInfos"] if t["type"]=="page")
+            isolated=(await call("createBrowserContext"))["browserContextId"]
+            secondary=(await call("createTarget",url="about:blank",browserContextId=isolated))["targetId"]
+            assert await context(primary)!=await context(secondary)
+            for label,source in (("default",primary),("isolated",secondary)):
+                await sb._send_cdp(ws,"Storage.setCookies",{"cookies":[{"name":"fixture","value":label,"url":url}],
+                    **({"browserContextId":isolated} if source==secondary else {})})
+                sb.active_tab_id=sb.claimed_tab_id=source
+                sb.claim_owner="fixture"
+                result=await sb.manage_tabs("new",url=url)
+                assert result["success"],result
+                child=result["tab"]["id"]
+                assert sb.active_tab_id==sb.claimed_tab_id==child!=source
+                assert await context(child)==await context(source),f"{label} crossed profile boundaries"
+                assert requests[-1]==f"Cookie: fixture={label}".encode(),requests
+                assert result["tab"]["title"]=="Destination"
+                for _ in range(50):
+                    info=(await call("getTargetInfo",targetId=child))["targetInfo"]
+                    if info["url"]==url:
+                        break
+                    await asyncio.sleep(.05)
+                assert info["url"]==url
+                print("PASS",label,"target owns the requested URL",flush=True)
+            from unittest.mock import patch
+            send=sb._send_cdp
+            async def force_default(ws,method,params=None,**kwargs):
+                if method=="Target.createTarget":
+                    params={k:v for k,v in params.items() if k!="browserContextId"}
+                return await send(ws,method,params,**kwargs)
+            before=await call("getTargets")
+            with patch.object(sb,"_send_cdp",force_default):
+                result=await sb.manage_tabs("new",url=url)
+            assert not result["success"] and not result["retryable"]
+            assert sb.claimed_tab_id==sb.active_tab_id==child
+            assert len(requests)==2
+            for _ in range(40):
+                if len((await call("getTargets"))["targetInfos"])==len(before["targetInfos"]):
+                    break
+                await asyncio.sleep(.05)
+            else:
+                raise AssertionError("Left a blank tab in the wrong profile")
+            print("PASS misrouted blank removed before any destination request")
+            sb.active_tab_id=sb.claimed_tab_id=None
+            before=await call("getTargets")
+            result=await sb.manage_tabs("new",url=url)
+            assert not result["success"] and result.get("retryable") is False
+            assert len((await call("getTargets"))["targetInfos"])==len(before["targetInfos"])
+            print("PASS ambiguous profile opened nothing")
+            sb.active_tab_id=sb.claimed_tab_id="vanished"
+            before=await call("getTargets")
+            result=await sb.manage_tabs("new",url=url)
+            assert not result["success"] and result.get("retryable") is False
+            assert len((await call("getTargets"))["targetInfos"])==len(before["targetInfos"])
+            print("PASS missing source opened nothing")
+    finally:
+        server.close()
+        await server.wait_closed()
+        sb.close()
+        bs.background_chrome.reset(token)
+
+
+if __name__=="__main__":
+    with tempfile.TemporaryDirectory(prefix="xod-context-",ignore_cleanup_errors=True) as directory:
+        asyncio.run(run(Path(directory)))
