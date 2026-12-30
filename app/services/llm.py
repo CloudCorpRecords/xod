@@ -325,6 +325,10 @@ async def _wait_underkeel(aw, info, quiet, *, ceiling=900.0):
         await asyncio.gather(pending, return_exceptions=True)
 
 
+class ProviderAccountError(RuntimeError):
+    """A provider account problem that retrying the same plan cannot fix."""
+
+
 class BrowserPlanExpired(TimeoutError):
     """No plan returned within the lifetime of this browser observation."""
 
@@ -1961,6 +1965,8 @@ class LLMService:
                         if (can_fail_over and res.status_code in RETRYABLE_STATUS and attempt == MAX_ATTEMPTS
                                 and not (res.status_code == 429 and _account_error(res.text))):
                             raise verification_backup.Unavailable(info, error)
+                        if res.status_code in (402, 429) and _account_error(res.text):
+                            raise ProviderAccountError(error)
                         raise Exception(error)
                     data = res.json()
                     run_obs.output_received(data)

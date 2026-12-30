@@ -16,7 +16,7 @@ os.environ.update(XOD_DATA_DIR=str(base), XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="o
                   PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
 from app.config import settings
 from app.services import inference_control, run_mode, runtime_limits
-from app.services.llm import LLMService, _retry_delay
+from app.services.llm import LLMService, ProviderAccountError, _retry_delay
 
 MSG = [{"role": "user", "content": "test"}]
 CLOUD = dict(provider="openai", model="fixture", base_url="https://fixture.invalid/v1", api_key="fixture")
@@ -281,7 +281,7 @@ class BackgroundTests(unittest.IsolatedAsyncioTestCase):
             response = httpx.Response(429, json={"error": {"code": "billing_not_active"}})
             with patch.object(httpx.AsyncClient, "send", AsyncMock(return_value=response)) as send:
                 if method == self.service.chat_completion:
-                    with self.assertRaisesRegex(Exception, "inactive API billing"):
+                    with self.assertRaisesRegex(ProviderAccountError, "inactive API billing"):
                         await method(MSG, endpoint_override=CLOUD)
                 else:
                     events = [v async for v in method(MSG, endpoint_override=CLOUD)]

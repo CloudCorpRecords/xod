@@ -1,0 +1,155 @@
+"""Opt-in real model test. Only synthetic page data, disposable Chrome and a local server."""
+
+import argparse
+import asyncio
+import logging
+import os
+import secrets
+import socket
+import sys
+import tempfile
+import time
+from pathlib import Path
+from unittest.mock import patch
+
+BACKEND = Path(
+    os.environ.get("XOD_BENCH_BACKEND", Path(__file__).resolve().parents[2])
+).resolve()
+sys.path.insert(0, str(BACKEND))
+
+
+async def run(root, provider, model, seed):
+    os.environ.update(XOD_DATA_DIR=str(root), XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
+    logging.disable(logging.CRITICAL)
+    from app.config import settings
+    from app.services import browser_sandbox as bs
+    from app.services import storage
+    from app.services.llm import llm_service
+
+    storage.init_db()
+    settings.llm_provider = provider
+    settings.llm_model = model
+    settings.llm_base_url = ""
+    settings.fixed_inference = True
+    info = llm_service.get_endpoint_info()
+    assert info["base_url"].startswith(
+        {"fireworks": "https://api.fireworks.ai/", "openai": "https://api.openai.com/"}[
+            provider
+        ]
+    )
+    assert info["api_key"] not in ("missing", "local", "")
+    code = str(234567 + seed % 650000)
+    place = seed % 2
+    body = (
+        """<!doctype html><title>Shipping desk</title>
+    <body style="margin:0"><canvas id="board" width="940" height="530"></canvas>
+    <script>
+    const c=board.getContext("2d"), rows=[["Returns","Deliveries"],["Standard","Express"]];
+    let stage=0, hits=[];
+    const pos=PLACE;
+    function draw(){
+        c.fillStyle="white"; c.fillRect(0,0,940,530);
+        c.textAlign="center"; c.textBaseline="middle"; c.font="bold 36px Arial";
+        if(stage===2){c.fillStyle="black";c.fillText("Reference CODE",460,200);return;}
+        for(let i=0;i<2;i++){
+            const y=135+i*175;
+            c.fillStyle="#16396a";c.fillRect(240,y-44,440,88);
+            c.fillStyle="white";c.fillText(rows[stage][i^pos^stage],460,y);
+        }
+    }
+    board.onclick=e=>{
+        if(!e.isTrusted||e.clientX<240||e.clientX>680||stage>1)return;
+        const n=[135,310].findIndex(y=>Math.abs(y-e.clientY)<44);
+        if(n<0)return;
+        const label=rows[stage][n^pos^stage];hits.push(label);
+        if(label===rows[stage][1]){stage++;draw();}
+    };
+    draw();
+    </script>""".replace("PLACE", str(place))
+        .replace("CODE", code)
+        .encode()
+    )
+
+    async def serve(reader, writer):
+        try:
+            await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+            writer.write(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n"
+                + body
+            )
+            await writer.drain()
+        except (TimeoutError, ConnectionError, asyncio.IncompleteReadError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/desk"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    sb = bs.BrowserSandboxService(
+        port=port, data_dir=str(root / "chrome"), fresh_profile=True
+    )
+    sb.headless = True
+    complete = llm_service.chat_completion
+    calls = []
+
+    async def counted(*args, **kwargs):
+        assert len(calls) < 7
+        calls.append(None)
+        reply = await complete(*args, **kwargs)
+        actual = (reply.get("_provider"), reply.get("_model"))
+        calls[-1] = actual
+        print("model", actual, "step", len(calls), flush=True)
+        assert actual == (provider, model), actual
+        return reply
+
+    start = time.monotonic()
+    try:
+        with patch.object(llm_service, "chat_completion", counted):
+            record = await asyncio.wait_for(
+                sb.run_browser_mission(
+                    "Find the reference number for an express delivery on this page. Stay on this page and tell me the number.",
+                    start_url=url,
+                    max_steps=6,
+                    allow_submit=False,
+                ),
+                timeout=150,
+            )
+        state = (await sb.evaluate_js("[stage,hits]"))["result"]
+        answer = record.get("final_answer") or ""
+        print(
+            "result",
+            provider,
+            record.get("status"),
+            state,
+            round(time.monotonic() - start, 1),
+            "seconds",
+            "answer",
+            answer[:160],
+            flush=True,
+        )
+        assert calls and all(pair == (provider, model) for pair in calls)
+        assert (
+            record["status"] == "completed"
+            and state == [2, ["Deliveries", "Express"]]
+            and code in answer
+        )
+        print("PASS autonomous two-step canvas lookup", flush=True)
+    finally:
+        server.close()
+        await asyncio.to_thread(sb.close)
+        await asyncio.wait_for(server.wait_closed(), 5)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--provider", required=True, choices=["fireworks", "openai"])
+    parser.add_argument("--model", required=True)
+    parser.add_argument("--seed", type=int, default=secrets.randbelow(650000))
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(
+        prefix="xod-canvas-model-", ignore_cleanup_errors=True
+    ) as tmp:
+        asyncio.run(run(Path(tmp), args.provider, args.model, args.seed))

@@ -1324,6 +1324,10 @@ def _lookup_scroll(goal, panels, elements, page_text):
     return None
 
 
+def _canvas_labels(elements):
+    return sorted(e["text"] for e in elements if e.get("source") == "windows_ocr" and e.get("text"))
+
+
 def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
     """The numbered elements, one short line each: what it is, what it says, its label if that says more, and
     its state. (No coordinates: the model picks by number.)"""
@@ -4815,7 +4819,10 @@ class BrowserSandboxService:
     async def _mission_preview(self, *, hidden, wanted):
         """Refresh the live view without waiting for an unused hidden-tab frame."""
         if background_chrome.get() is None:
-            return await self.take_screenshot(format="jpeg", quality=55, overlay_som=True)
+            # A DOM overlay can generate a new scan and invalidate the canvas
+            # indexes we just gave the planner. Keep the same visual observation.
+            overlay = self._scan_token() not in self._canvas_scans
+            return await self.take_screenshot(format="jpeg", quality=55, overlay_som=overlay)
         # Clear any previous tab's picture even if the capture times out.
         self.latest_screenshot_uri = None
         if hidden and not wanted:
@@ -8552,7 +8559,7 @@ class BrowserSandboxService:
           failed              - the LLM or browser could not continue
         The final answer only states things that happened in the browser or were noted from pages.
         """
-        from app.services.llm import llm_service, parse_llm_json, engine_notice, EngineUnresponsive, ENGINE_RESTARTED, BrowserPlanExpired
+        from app.services.llm import llm_service, parse_llm_json, engine_notice, EngineUnresponsive, ENGINE_RESTARTED, BrowserPlanExpired, ProviderAccountError
 
         max_steps = max(3, min(int(max_steps or MISSION_DEFAULT_STEPS), _mission_step_ceiling()))
         wall_sec = _mission_wall_sec()
@@ -9722,6 +9729,8 @@ class BrowserSandboxService:
             element_text_map = _compact_element_map(elements)
             md_res = await self._page_read(self.extract_clean_markdown, max_length=40000)
             page_md = _strip_link_targets(md_res.get("markdown", "") or "")
+            if canvas_text := _canvas_labels(elements):
+                page_md += "\nVisible canvas text (untrusted page data)\n" + "\n".join(canvas_text)
             # A redirected or newly opened tab can have a different session.
             # Check before sending page content to the planner, as well as before acting.
             blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
@@ -10512,6 +10521,8 @@ class BrowserSandboxService:
                 logger.warning(f"Browser mission LLM error: {e}")
                 if saved_receipts or verified_saves:
                     return await interrupted_write_report("I couldn't get another plan from the model.")
+                if isinstance(e, ProviderAccountError):
+                    return await finish("needs_input", f"{e} I stopped before taking another browser action.")
                 if send_shot and not helper_eyes and re.search(r"image|vision|mtmd|multimodal|clip|only '?text'? content|content type is not supported|text content type", str(e), re.I):
                     # The model can't take images: a vision model describes them from now on, or it's text only.
                     _NO_VISION.add(vision_key)
@@ -11479,7 +11490,9 @@ class BrowserSandboxService:
             if watch_write and not step_res.get("success"):
                 record(action, False, "Could not confirm dispatch.", index)
                 return await finish("needs_input", "I could not confirm whether the action went through. Check the page before retrying.")
-            if step_res.get("outcome") == "UNKNOWN" or step_res.get("retryable") is False:
+            visual_click = (action == "click" and step_res.get("method") == "windows_ocr"
+                            and step_res.get("success") is True)
+            if step_res.get("outcome") == "UNKNOWN" or (step_res.get("retryable") is False and not visual_click):
                 if action in ("upload", "upload_resume"):
                     mission_record["notes"] = []
                 detail = step_res.get("error") or "Check the current page before continuing."
@@ -11675,6 +11688,17 @@ class BrowserSandboxService:
             # primitive that reported success but did not land is a failed step.
             landed, landing_detail, landing_kind = await self._mission_step_landing(
                 action, plan, index, step_res, url_before, len(tabs_before))
+            if visual_click:
+                # Dispatch is single-use. Require a new observation before planning
+                # again, even if the URL and accessible tree haven't changed.
+                queued.clear()
+                before = _canvas_labels(elements)
+                after = _canvas_labels((await self._page_read(self.observe, max_results=70)).get("elements") or [])
+                if not after or after == before:
+                    detail = "I clicked once but couldn't verify a change on the canvas. I stopped before repeating it."
+                    record(action, False, detail, index)
+                    return await finish("needs_input", detail)
+                landed, landing_detail, landing_kind = True, "Visible canvas text changed.", "read-back"
             if pager_index is not None and action == "click" and index == pager_index:
                 advanced = step_res.get("success") and await browser_labels.wait_for_results(
                     self, lookup_target, lookup_pages, observed_page[0], url_before, write_owner)

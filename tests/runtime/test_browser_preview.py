@@ -27,6 +27,21 @@ class Preview(unittest.IsolatedAsyncioTestCase):
         self.sb.take_screenshot.assert_not_awaited()
         self.assertIsNone(self.sb.latest_screenshot_uri)
 
+    def test_canvas_readback_ignores_index_churn_order_and_unrelated_dom(self):
+        def visual(index, text):
+            return {"source": "windows_ocr", "index": index, "text": text}
+        before = bs._canvas_labels([visual(10001, "Blue"), visual(10002, "Green")])
+        after = bs._canvas_labels([visual(10003, "Green"), {"text": "Time changed"}, visual(10004, "Blue")])
+        self.assertEqual(before, after)
+        self.assertNotEqual(before, bs._canvas_labels([visual(10005, "Finished")]))
+
+    async def test_canvas_preview_keeps_observed_indexes(self):
+        bs.background_chrome.set(None)
+        self.sb._bind_scan("visual")
+        self.sb._canvas_scans["visual"] = (float("inf"), (), {})
+        await self.sb._mission_preview(hidden=False, wanted=True)
+        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, overlay_som=False)
+
     async def test_hidden_visual_request_is_honored_without_overlay(self):
         result = await self.sb._mission_preview(hidden=True, wanted=True)
         self.assertEqual(result["screenshot_uri"], "fresh")
