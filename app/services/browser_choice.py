@@ -13,6 +13,18 @@ background = ContextVar("background_chrome", default=None)
 ACCOUNT_STOP = "I couldn't verify the requested signed-in account on this tab. Check the account before continuing."
 
 
+# An explicit session preference is weaker than a named identity. Never
+# promote it to a verified email or bind writes to an anonymous marker.
+SIGNED_IN_TAB = object()
+
+
+def wants_signed_in_tab(goal):
+    return bool(re.search(
+        r"\b(?:(?:signed|logged)[ -]in (?:chrome |browser )?tab|"
+        r"tab (?:where |that )?(?:i(?:['’]m| am) |i |you(?:['’]re| are) |is )?(?:already )?"
+        r"(?:signed|logged)[ -]in(?:to)?)\b(?!\s+as\b)", goal, re.I))
+
+
 def requested_account(goal):
     """Require a sign-in instruction, never a recipient or an address in form data."""
     from app.services.surface_policy import _EMAIL_RE
@@ -86,11 +98,14 @@ async def account_matches(sb, port, tab, expected, *, referrer=None, diagnostic=
     """Match a visible marker. None indicates an unreliable read, never a mismatch."""
     if not expected or referrer=="":
         return False
+    if expected is SIGNED_IN_TAB:
+        marker = await visible_account(sb, port, tab, session_only=True)
+        return None if marker is None else bool(marker)
     address = await visible_account(sb, port, tab, referrer=referrer, diagnostic=diagnostic)
     return None if not address else address == expected.casefold()
 
 
-async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None):
+async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, session_only=False):
     """Return the marker, empty string when absent, or None for conflicting or unreadable evidence."""
     import websockets
     from websockets.exceptions import WebSocketException
@@ -99,7 +114,7 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None):
         log.warning("Account check missing page identity")
         return None
     script = r"""
-    ((address) => {
+    ((address, sessionOnly) => {
         if (location.href !== address) return false;
         if (document.readyState === 'loading') return null;
         // An expired session can leave the old account header on the page.
@@ -129,9 +144,25 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None):
                         ids.add(match[0].toLowerCase());
             }
         }
+        if (sessionOnly) {
+            const shown = e => !e.closest('article,blockquote,pre,code,[contenteditable=true],[aria-hidden=true],[inert]') &&
+                e.checkVisibility({visibilityProperty:true,opacityProperty:true}) &&
+                e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
+            let active = ids.size === 1;
+            let login = [...document.querySelectorAll('form input[type=password]')].some(shown);
+            for (const el of document.querySelectorAll('a[href],button,[role=button],input[type=submit]')) {
+                if (el.disabled || !shown(el)) continue;
+                const label = (el.getAttribute('aria-label') || el.innerText ||
+                    (el.type==='submit' && el.value) || '').trim();
+                if (/^(?:sign|log)[ -]?out$/i.test(label)) active = true;
+                if (/^(?:sign|log)[ -]?in$/i.test(label)) login = true;
+            }
+            if (ids.size>1 || (active && login)) return false;
+            return active ? "session" : login ? "" : false;
+        }
         return ids.size === 1 ? [...ids][0] : ids.size === 0 ? "" : false;
     })
-    """ + "(" + json.dumps(tab["url"]) + ")"
+    """ + "(" + json.dumps(tab["url"]) + "," + json.dumps(session_only) + ")"
     # Retry a transient CDP failure or a loading document once. A conflicting
     # identity, wrong URL or referrer is final, even if a later read might differ.
     if referrer is not None:
@@ -181,6 +212,8 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None):
                         if isinstance(value, str):
                             return value
                         if value == {"expired": True}:
+                            if session_only:
+                                return ""
                             if diagnostic is not None:
                                 diagnostic["expired"] = True
                             return None
@@ -413,6 +446,8 @@ def named_tab(goal, *, phrases=False):
     if not titles and len(re.findall(r"\btabs?\b",goal,re.I))==1:
         titles = re.findall(
             r"\b(?:my|the|that) (?:already open |existing )?([\w-]+(?: (?!my |the |that )(?:v?\d+(?:\.\d+){1,3}|[\w-]+)){0,5}) tab\b",goal,re.I)
+        if titles and re.fullmatch(r"(?:signed|logged)[ -]in", titles[0], re.I):
+            return ""
         if phrases and titles and len(titles[0]) >= 4 and any(c.isalpha() for c in titles[0]):
             prefix = "title-words:"
         if titles and re.search(r"\b(?:current|active|other|first|next|previous|any|new|blank|last|open|chrome|browser|or)\b", titles[0],re.I):
@@ -769,6 +804,8 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
         return None
     rank = max(results)[0]
     best = [p for n, p in results if n == rank]
+    if account is SIGNED_IN_TAB and len(results)>1:
+        raise ValueError("Multiple Chrome profiles are signed in. Specify the account or exact page URL.")
     if account and len(best) > 1:
         raise ValueError("Multiple Chrome profiles show that account. Select the intended profile first.")
     if isinstance(target,str) and target.startswith(TITLE_PREFIXES) and len(best)>1:

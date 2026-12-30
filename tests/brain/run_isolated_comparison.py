@@ -195,6 +195,9 @@ async def run():
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]
+                        elif case=="public_session":
+                            from public_session_chat import run_session
+                            row = await run_session(ab.p, sb, case, model, tmp.name)
                         elif case.startswith("public_search_"):
                             from public_search import run_search
                             row = await run_search(ab.p, chrome, case, model)

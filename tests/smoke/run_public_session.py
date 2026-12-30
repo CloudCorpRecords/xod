@@ -9,7 +9,7 @@ from pathlib import Path
 root = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ.update(XOD_DATA_DIR=root.name, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off",
                   PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
 from app import paths
 paths.DEV_ENV_PATH = Path(root.name)/"no.env"
 from app.services.browser_sandbox import BrowserSandboxService

@@ -2041,7 +2041,7 @@ class BrowserSandboxService:
                 return {"success": False, "error": ACCOUNT_STOP, "opened": False}
             return {"success": True, "reused_existing_tab": bool(hits), "adopted_now": adopted,
                     "browser_mode": self.browser_mode, "tab_id": tab["id"], "url": self.current_url,
-                    "title": self.current_title, "next_tool": "browser_observe", "account_verified": bool(account)}
+                    "title": self.current_title, "next_tool": "browser_observe", "account_verified": bool(account) and isinstance(account, str)}
         except (ValueError, RuntimeError, OSError) as exc:
             if account or not open_if_missing:
                 return {"success": False, "error": str(exc), "opened": False}

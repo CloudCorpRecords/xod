@@ -3214,12 +3214,16 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         yield {"type": "content", "content": str(exc)}
                         return
                     kwargs = {"account":account} if account else {}
+                    from app.services.browser_choice import wants_signed_in_tab, SIGNED_IN_TAB
+                    session_tab = not account and wants_signed_in_tab(goal)
+                    if session_tab:
+                        kwargs["account"] = SIGNED_IN_TAB
                     pick = (getattr(self, "desktop_resume", None) or {}).get("tab_pick")
                     if pick:
                         kwargs["tab_pick"] = pick
                     if named_site:
                         kwargs["named_site"] = named_site
-                    if tab_description or (target_hint or "").startswith(TITLE_PREFIXES) or existing_tab_request(goal):
+                    if session_tab or tab_description or (target_hint or "").startswith(TITLE_PREFIXES) or existing_tab_request(goal):
                         selection = await sandbox.find_tab(target_hint, **kwargs)
                     else:
                         selection = await sandbox.find_or_open_site_tab(target_hint, **kwargs)

@@ -119,6 +119,27 @@ async def run():
         def update(script):
             red.call("Runtime.evaluate",target=board,expression=script,returnByValue=True)
         observed = {"url":site+"/reports","id":board}
+        assert bc.wants_signed_in_tab("Use the tab where I'm logged in at example.org")
+        assert bc.wants_signed_in_tab("Use my signed-in tab at example.org")
+        assert bc.wants_signed_in_tab("Use the tab I’m already logged into")
+        assert not bc.tab_reference("Use my signed-in tab at example.org")[0]
+        assert not bc.wants_signed_in_tab("Look in the help tab for how to get logged in")
+        assert not bc.wants_signed_in_tab("Use the tab where I'm logged in as sam@example.test")
+        update("""document.body.insertAdjacentHTML("afterbegin",
+            '<nav><a href="/logout">Log out</a></nav>')""")
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB)
+        assert not await bc.account_matches(sb,red.port,observed,"sam@example.test")
+        choice=await sb.find_tab(site+"/reports",account=bc.SIGNED_IN_TAB)
+        assert choice["success"] and not choice["account_verified"]
+        print("PASS visible logout selects a session without claiming a verified identity")
+        update("""document.body.insertAdjacentHTML("afterbegin",'<button>Sign in</button>')""")
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB) is None
+        update("""document.querySelector("nav").hidden=true;
+            document.body.insertAdjacentHTML("afterbegin",'<article><a href="/logout">Sign out</a></article>')""")
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB) is False
+        update("""document.querySelector("nav").remove(); document.querySelector("button").remove();
+            document.querySelector("article").remove()""")
+        print("PASS contradictory, hidden and quoted session controls cannot verify a signed-in tab")
         update("""document.body.insertAdjacentHTML("afterbegin",
             '<header>Signed in as riley@example.test</header>' +
             '<div role=alert hidden>Session expired. Sign in to continue.</div>' +
@@ -188,13 +209,20 @@ async def run():
         rename_notes("Notes")
         board = replacement
         assert (await sb.find_tab(target,named_site=site))["tab_id"] == board
-        open_page(blue, site + "/reports", new=True)
+        second_board = open_page(blue, site + "/reports", new=True)
         before = snapshot()
         tie = await sb.find_tab(target, named_site=site)
         assert not tie["success"] and "multiple chrome profiles" in tie["error"].lower(), tie
         assert snapshot() == before and sb.active_tab_id == board and sb.active_port() == red.port
-        sb.detach_user_chrome()
         print("PASS identical matches in two profiles stop before switching")
+        for profile, tab in ((blue,second_board),(red,board)):
+            profile.call("Runtime.evaluate",target=tab,
+                         expression="""document.body.insertAdjacentHTML("afterbegin",'<button>Logout</button>')""")
+        tie = await sb.find_tab(site+"/reports", account=bc.SIGNED_IN_TAB)
+        assert not tie["success"] and "multiple chrome profiles" in tie["error"].lower(), tie
+        assert snapshot()==before and sb.active_tab_id==board and sb.active_port()==red.port
+        sb.detach_user_chrome()
+        print("PASS competing signed-in sessions require a more specific account or page")
     assert all(p.proc.poll() is not None for p in profiles.values())
     assert len(dirs) == 2 and all(not path.exists() for path in dirs), dirs
     print("PASS both test browsers exited and their disposable profiles were removed")
