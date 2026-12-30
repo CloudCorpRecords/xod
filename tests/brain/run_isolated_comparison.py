@@ -217,9 +217,9 @@ async def run():
                                     press=sb._press_bound_control
                                     async def concurrent(ws,*args):
                                         hit=await press(ws,*args)
-                                        if hit=="new-tab-link":
+                                        if hit in ("new-tab-link","script-popup"):
                                             other=await sb._send_cdp(ws,"Target.createTarget",{
-                                                "url":"data:text/html,<title>Notes</title><input value=unsaved>",
+                                                "url":ab.p.origin+"/launch",
                                                 "background":True})
                                             noise.append(other["targetId"])
                                         return hit

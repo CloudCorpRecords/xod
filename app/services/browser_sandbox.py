@@ -1196,7 +1196,7 @@ function bindTarget(el, frames = []) {
                 && (!link || (!link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)))) {
                 const handler = Function.prototype.toString.call(trigger.onclick);
                 if (/\bwindow\s*\.\s*open\s*\(/.test(handler) && !/ctrlKey|metaKey|getModifierState/.test(handler))
-                    return 'new-tab-link';
+                    return 'script-popup';
             }
             if (link && actual.closest('a[href]') === link && link.target?.toLowerCase() === '_blank'
                 && !link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)
@@ -3659,7 +3659,7 @@ class BrowserSandboxService:
         if not hit:
             return False
         params = {"button": "left", "clickCount": 1, "x": x, "y": y}
-        if background_chrome.get() is not None and hit == "new-tab-link":
+        if background_chrome.get() is not None and hit in ("new-tab-link","script-popup"):
             # Chrome's background link gesture, scoped to these two CDP events.
             params["modifiers"] = 4 if sys.platform == "darwin" else 2
         for event in ("mousePressed", "mouseReleased"):
@@ -3930,7 +3930,8 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "interacted": val,
-                    "popup_expected": pressed == "new-tab-link",
+                    "popup_expected": pressed in ("new-tab-link","script-popup"),
+                    "script_popup": pressed == "script-popup",
                     "url": self.current_url,
                     "title": self.current_title,
                     "screenshot_uri": self.latest_screenshot_uri
@@ -4545,7 +4546,8 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "clicked_element": val,
-                    "popup_expected": pressed == "new-tab-link",
+                    "popup_expected": pressed in ("new-tab-link","script-popup"),
+                    "script_popup": pressed == "script-popup",
                     "delta": delta,
                     "url": self.current_url,
                     "title": self.current_title,
@@ -8064,7 +8066,10 @@ class BrowserSandboxService:
             if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:
                 href = (element or {}).get("href")
                 link = urllib.parse.urljoin(url_before, href) if href else ""
-                matches = await self._popup_candidates(tabs_before, origin_tab, link)
+                # A scripted opener may cancel the link and open a different URL later.
+                # The href alone must never route input to another person's new tab.
+                popup_hint = "" if step_res.get("script_popup") else link
+                matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint)
                 # Some launchers create their child only after an async request.
                 # Wait only for controls identified at dispatch, never resend the click.
                 if matches == [] and step_res.get("popup_expected") and self.current_url == url_before:
@@ -8074,7 +8079,7 @@ class BrowserSandboxService:
                         if self.active_tab_id != origin_tab or (mission_claimed and self.claimed_tab_id != origin_tab):
                             matches = None
                             break
-                        matches = await self._popup_candidates(tabs_before, origin_tab, link)
+                        matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint)
                     if matches == []:
                         detail = "I clicked once but couldn't confirm the new tab opened. Check for a blocked or delayed popup."
                         record(action, False, detail, index)
@@ -8133,7 +8138,7 @@ class BrowserSandboxService:
                     await self._wait_for_page_ready()
                     # A second popup or a target replacement can arrive while
                     # the first tab is loading. Check live browser metadata again.
-                    current = await self._popup_candidates(tabs_before, origin_tab, link) or []
+                    current = await self._popup_candidates(tabs_before, origin_tab, popup_hint) or []
                     if (len(current) != 1 or current[0]["id"] != popup["id"]
                             or self.active_tab_id != popup["id"]
                             or (mission_claimed and self.claimed_tab_id != popup["id"])

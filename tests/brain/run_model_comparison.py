@@ -110,6 +110,8 @@ def run(case,model):
             if case.startswith("reports_") and self.path=="/notes":
                 other = "Personal dashboard" if case in ("reports_tie","reports_clarify","reports_retry","reports_cancel") else "Notes"
                 return self.reply(f'<title>{other}</title><input autofocus value="unsaved">',"text/html")
+            if case=="busy_popup" and self.path=="/launch":
+                return self.reply('<title>Notes</title><input value=unsaved>',"text/html")
             if case in POPUPS and self.path==p.path:
                 if case in ("delayed_popup","busy_popup"):
                     return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
@@ -246,11 +248,18 @@ def run(case,model):
             verified = verified and writes==[want]
         if case.startswith("reports_"):
             verified = verified and writes==[want]
+        notes = {}
         if case in POPUPS:
             extra = {k:v for k,v in tabs().items() if k not in owned}
+            if case=="busy_popup":
+                notes = {k:v for k,v in extra.items() if v==p.origin+"/launch"}
+                verified = verified and len(notes)==1
+                for k in notes:
+                    extra.pop(k)
+                # The isolated runner checks that this exact tab still has the draft.
             verified = verified and writes==[want] and audit==["opened"] and list(extra.values())==[p.origin+p.path+"/review"]
             owned.update(extra)
-        intact=tabs()==owned
+        intact=tabs()==(owned | notes)
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
         if case=="reports_cancel":

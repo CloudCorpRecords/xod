@@ -1,4 +1,6 @@
-"""Run from repo root. --live launches one temporary Xod sandbox on a free port."""
+"""Run from repo root. --live launches one temporary Xod sandbox on a free port.
+--live --delayed-popup checks whether a timer-driven popup hides a foreground draft.
+"""
 import asyncio
 import json
 import os
@@ -1167,7 +1169,7 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                 return
-            if "--script-popup" in sys.argv:
+            if "--script-popup" in sys.argv or "--delayed-popup" in sys.argv:
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
                 source = await sb.find_or_open_site_tab(url + "/work", False)
@@ -1177,6 +1179,11 @@ async def live():
                         e.preventDefault();++clicks;
                         const w=window.open('about:blank','_blank');
                         setTimeout(()=>w.location='/review',1400);
+                    };true""")
+                if "--delayed-popup" in sys.argv:
+                    await js("""review.onclick=e=>{
+                        e.preventDefault();++clicks;
+                        setTimeout(()=>window.open('/review','_blank'),2400);
                     };true""")
                 front = await sb.find_or_open_site_tab(url + "/typing",False)
                 await js("""item.focus();item.value='draft';window.losses=0;
@@ -1191,6 +1198,8 @@ async def live():
                     sb.release_tab_claim()
                     unrelated = await sb.manage_tabs("new",url=url+"/start")
                     assert unrelated["success"], unrelated
+                    if "--delayed-popup" in sys.argv:
+                        await asyncio.sleep(1.6)
                     matches = await sb._popup_candidates(before, origin, url+"/start")
                     assert matches and len(matches)==1 and matches[0]["url"]==url+"/review", matches
                     popup = matches[0]["id"]

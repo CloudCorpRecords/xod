@@ -41,6 +41,8 @@ def watch(hwnd, ready, done, stats, chrome_pid):
 
     @callback
     def changed(hook, event, window, obj, child, thread, millis):
+        if window == hwnd:
+            stats["returns"].append([round(time.monotonic()-start,3),millis])
         if window != hwnd:
             stats["departures"] += 1
             try:
@@ -50,6 +52,14 @@ def watch(hwnd, ready, done, stats, chrome_pid):
                     kind = psutil.Process(pid).name()
             except Exception:
                 kind = "unknown"
+            try:
+                details = dict(ms=millis,active=win32gui.GetForegroundWindow()==window,
+                               editor_active=win32gui.GetForegroundWindow()==hwnd,
+                               visible=bool(win32gui.IsWindowVisible(window)),
+                               window_class=win32gui.GetClassName(window) if kind=="Chrome" else None)
+            except Exception:
+                details = dict(ms=millis)
+            stats["details"].append(details)
             stats["events"].append([round(time.monotonic()-start,3),kind])
 
     user.SetWinEventHook.restype = ctypes.c_void_p
@@ -115,7 +125,7 @@ def editor(stats, chrome_pid):
                     raise RuntimeError("Edge test window did not receive foreground at launch")
                 assert read("draft.focus();losses=0;document.hasFocus() && document.activeElement===draft")
                 done, ready = threading.Event(), threading.Event()
-                stats.update(samples=0,departures=0,away=0,events=[])
+                stats.update(samples=0,departures=0,away=0,events=[],returns=[],details=[])
                 typed, errors = [], []
                 def type_text():
                     try:
