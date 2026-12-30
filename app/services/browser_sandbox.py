@@ -5225,7 +5225,7 @@ class BrowserSandboxService:
 
                 val, ref = await self._bound_input(ws, find_script)
                 if not val.get("found"):
-                    return {"success": False, "error": val.get("error", "Target element not found"),
+                    return {"success": False, "outcome": "NOT_SENT", "error": val.get("error", "Target element not found"),
                             **({"retryable": False} if val.get("blocked") else {})}
 
                 x = val.get("x", 0)

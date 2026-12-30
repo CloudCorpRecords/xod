@@ -23,9 +23,11 @@ os.environ.update({"XOD_DATA_DIR": str(TMP / "data"), "XOD_NO_UPDATE_CHECK": "1"
                    "PYTHON_KEYRING_BACKEND": "tests.support.filekeyring.FileKeyring",
                    "XOD_TEST_KEYRING_FILE": str(TMP / "keys.json"), "XOD_SECRETS_SERVICE": "Xod test keys"})
 (TMP / "data").mkdir(parents=True)
-sys.path.insert(0, str(ROOT))
+BACKEND = Path(os.environ.get("XOD_BENCH_BACKEND", ROOT)).resolve()
+sys.path[:0] = [str(BACKEND), str(ROOT)]
 
 from app import paths
+assert Path(paths.__file__).resolve().parents[1] == BACKEND
 paths.DEV_ENV_PATH = TMP / "absent.env"
 
 results = []
@@ -176,7 +178,7 @@ class FakeRun:
     async def click(self, target):
         self.calls.append(("click", target))
         if target == "#alt-btn":
-            return {"success": False, "error": "element covered"}
+            return {"success": False, "outcome": "NOT_SENT", "error": "element covered"}
         if target == "#late-btn":
             return {"success": True}  # lands, but the text shows up one check later
         return {"success": True}
@@ -215,6 +217,10 @@ class FakeRun:
         return any(c == ("click", "#late-btn") for c in self.calls)
 
     async def evaluate_js(self, expression):
+        if "return __xodReceipt(" in expression:
+            expect = json.JSONDecoder().raw_decode(expression.rsplit("return __xodReceipt(", 1)[1])[0]
+            body = (await self.extract_content())["content"]
+            return {"success": True, "result": expect["text_contains"] in body}
         if "querySelector" in expression and "!!" in expression:
             return {"success": True, "result": True}
         for sel, val in self.fields[self.active_tab_id].items():
@@ -335,6 +341,35 @@ async def part_b():
           delayed["status"] == "completed" and slow.calls.count(("click", "#confirm")) == 1
           and delayed["steps"][0]["attempts"][-1]["strategy"] == "receipt-read", delayed)
 
+    class ClickRace(FakeRun):
+        fault = ""
+        async def evaluate_js(self, expression):
+            if self.fault == "preflight":
+                return {"success": False}
+            if not self.calls:
+                return {"success": True, "result": self.fault == "present"}
+            if self.fault == "owner":
+                self.claim_owner = "other"
+            if self.fault == "tab":
+                self.active_tab_id = "b"
+            return {"success": True, "result": True}
+
+        async def click(self, target):
+            self.calls.append(("click",target))
+            if self.fault == "unknown":
+                return {"success": False, "outcome": "UNKNOWN", "retryable": False}
+            if self.fault == "ambiguous":
+                return {"success": False, "error": "No response"}
+            return {"success": True}
+
+    for fault in ("present","preflight","owner","tab","unknown","ambiguous"):
+        race = ClickRace()
+        race.fault = fault
+        run = await BR.run_browser_steps(race, [{"action":"click","target":"#register",
+            "expect":{"text_contains":"registered"}}],owner="unit")
+        check("Click receipt "+fault,run["status"]==("completed" if fault=="unknown" else "incomplete")
+              and len(race.calls)==(0 if fault in ("present","preflight") else 1),run)
+
     class FormReceipt(FakeRun):
         def __init__(self, fault):
             super().__init__()
@@ -371,6 +406,7 @@ async def part_b():
             return await super().click(target)
 
     drift = Drift()
+    drift.text["a"] = "Waiting for confirmation"
     wrong = await BR.run_browser_steps(drift, receipt, owner="unit")
     check("different tab cannot confirm a one-shot click", wrong["status"] != "completed"
           and drift.calls.count(("click", "#confirm")) == 1, wrong)

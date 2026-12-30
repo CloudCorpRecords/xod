@@ -379,18 +379,22 @@ async def _recheck(sb, step: Dict[str, Any], before: Dict[str, Any],
         return False, f"verification error: {type(e).__name__}: {e}"
 
 
-async def _wait_form_receipt(sb, expect, initial, wrong_tab, attempts):
-    """Only observe after dispatch. A failed read never authorizes another click."""
+def _receipt_expression(expect):
     from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS, _JS_FORM_RECEIPT
-    expression = ("(() => {" + _JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT
-                  + "return __xodReceipt(" + json.dumps(expect) + ");})()")
+    return ("(() => {" + _JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT
+            + "return __xodReceipt(" + json.dumps(expect) + ");})()")
+
+
+async def _wait_form_receipt(sb, expect, initial, wrong_tab, attempts, *, strategy="primary"):
+    """Only observe after dispatch. A failed read never authorizes another click."""
+    expression = _receipt_expression(expect)
     state = initial
     try:
         async with asyncio.timeout(12):
             for delay in (0, .25, .5, 1, 1.5, 2, 2, 2):
                 if delay:
                     await asyncio.sleep(delay)
-                attempt = {"strategy": "receipt-read" if delay else "primary", "verified": False}
+                attempt = {"strategy": "receipt-read" if delay else strategy, "verified": False}
                 attempts.append(attempt)
                 try:
                     state = await page_state(sb)
@@ -409,7 +413,7 @@ async def _wait_form_receipt(sb, expect, initial, wrong_tab, attempts):
                     attempt["error"] = type(exc).__name__
     except TimeoutError:
         attempts.append({"strategy": "receipt-read", "error": "Timed out"})
-    return False, "Submit clicked once. No confirmation observed. Check the site before retrying.", state
+    return False, "No new confirmation observed. Check the site before retrying.", state
 
 
 async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
@@ -439,7 +443,8 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         step.update(tab={"id": selected}, _resolved=selected)
         observed_url = next(t.get("url") for t in before["tabs"] if t.get("id") == selected)
 
-    one_shot_click = step["action"] == "click" and (
+    click = step["action"] == "click"
+    one_shot_click = click and (
         step.get("once") or any(word in str(step.get("target", "")).lower()
                                 for word in ("submit", "send", "pay", "purchase", "place order", "delete", "save"))
     )
@@ -451,7 +456,7 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
     original_owner = getattr(sb, "claim_owner", None)
 
     def wrong_tab(state):
-        if submission and (not before.get("active_tab_id")
+        if (submission or click) and (not before.get("active_tab_id")
                            or state.get("active_tab_id") != before["active_tab_id"]
                            or getattr(sb, "claim_owner", None) != original_owner
                            or state.get("claimed_tab_id") != before.get("claimed_tab_id")
@@ -492,14 +497,42 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                 error = _expect_error(expect)
                 if error:
                     raise StepFailed(error)
+            if click and "expect" in step:
+                # Require a transition on this page. A pre-existing receipt cannot
+                # distinguish a new action from one the user already completed.
+                rec["retryable"] = False
+                error = _expect_error(step["expect"])
+                if error:
+                    raise StepFailed(error)
+                prior = await sb.evaluate_js(_receipt_expression(step["expect"]))
+                current = await page_state(sb)
+                if wrong_tab(current) or current.get("url") != before.get("url"):
+                    raise StepFailed("The click target changed during verification.")
+                if not _ok(prior) or type(prior.get("result")) is not bool:
+                    raise StepFailed("Could not check the page before clicking.")
+                if prior["result"]:
+                    raise StepFailed("Confirmation already visible. No click sent.")
+                rec.pop("retryable", None)
             result = await _do_action(sb, step, state, extracts, strategy)
         except StepFailed as e:
             rec["attempts"].append({"strategy": strategy, "error": str(e)})
             return False, str(e), state
-        except Exception as e:  # a primitive raising is a miss, not a run crash
+        except Exception as e:
+            if click:
+                rec["retryable"] = False
             rec["attempts"].append({"strategy": strategy, "error": f"{type(e).__name__}: {e}"})
             return False, str(e), state
+        if click and (_ok(result) or (isinstance(result, dict) and result.get("outcome") == "UNKNOWN")):
+            # Any selector can trigger a write. Once dispatched, every recovery
+            # attempt must be an observation, including for generic IDs.
+            rec["retryable"] = False
+            if step.get("expect"):
+                return await _wait_form_receipt(sb, step["expect"], state, wrong_tab,
+                                                rec["attempts"], strategy=strategy)
         if not _ok(result):
+            if click and (strategy != "primary" or not isinstance(result, dict) or result.get("outcome") != "NOT_SENT"):
+                # Only a confirmed pre-dispatch miss can try an alternate locator.
+                rec["retryable"] = False
             if isinstance(result, dict) and (result.get("outcome") == "UNKNOWN" or result.get("retryable") is False):
                 rec["retryable"] = False
             rec["attempts"].append({"strategy": strategy, "result": str(result)[:300]})
@@ -531,7 +564,11 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         else:
             if wrong_tab(state_now):
                 break
-            ok2, detail2 = await _recheck(sb, step, before, state_now)
+            # A definite miss cannot claim credit for an unrelated page change.
+            if click:
+                ok2 = False
+            else:
+                ok2, detail2 = await _recheck(sb, step, before, state_now)
         if ok2:
             rec["attempts"].append({"strategy": "settle-recheck", "verified": True, "detail": detail2})
             ok, detail, after = True, f"landed late ({detail2})", state_now
@@ -541,24 +578,6 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         if (step.get("submit_index") is not None or step.get("press_enter")
                 or step["action"] in ("press_key", "upload", "dialog", "close_tab", "open_tab", "switch_tab")
                 or one_shot_click or (step["action"] == "click" and "error" in rec["attempts"][0])):
-            # An authentication redirect or a slow receipt can outlive the
-            # initial settle delay. Only observe the originally claimed tab.
-            if (one_shot_click and before.get("active_tab_id") and step.get("expect")
-                    and rec["attempts"][0].get("verified") is False):
-                try:
-                    async with asyncio.timeout(9):
-                        for delay in (0.5, 1, 1.5, 2, 2):
-                            await asyncio.sleep(delay)
-                            observed = await page_state(sb)
-                            if observed.get("active_tab_id") != before.get("active_tab_id"):
-                                break
-                            landed, why = await _recheck(sb, step, before, observed)
-                            if landed:
-                                rec["attempts"].append({"strategy": "receipt-read", "verified": True, "detail": why})
-                                ok, detail, after = True, "verified delayed receipt", observed
-                                break
-                except Exception as exc:
-                    rec["attempts"].append({"strategy": "receipt-read", "error": type(exc).__name__})
             if not ok:
                 detail = "Could not verify delivery. Stopped before repeating the action. " + detail
             break
