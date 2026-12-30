@@ -223,6 +223,41 @@ async def run():
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]
+                        elif case=="sibling_edit":
+                            from app.services.llm import llm_service
+                            import websockets
+                            changes=[]
+                            injected=[]
+                            final=[]
+                            model_call=llm_service.chat_completion
+                            webcall=ab.p.call
+                            async def sibling_edit(**kwargs):
+                                reply=await model_call(**kwargs)
+                                if kwargs.get("task")=="browser_step" and not changes:
+                                    assert sb.current_url==ab.p.origin+ab.p.path
+                                    async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{sb.active_tab_id}") as ws:
+                                        await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
+                                            "window.trusted=0;notes.oninput=e=>trusted+=Number(e.isTrusted);notes.focus()"})
+                                        await sb._send_cdp(ws,"Input.insertText",{"text":"manual note"})
+                                        result=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"trusted"})
+                                        changes.append(result["result"]["value"])
+                                        if os.environ.get("XOD_TEST_EDIT_TIMEOUT")=="1":
+                                            from app.services.llm import BrowserPlanExpired
+                                            injected.append(True)
+                                            raise BrowserPlanExpired("Test timeout after manual edit")
+                                return reply
+                            def capture_fields(endpoint,body=None):
+                                result=webcall(endpoint,body)
+                                if endpoint=="chat":
+                                    read=sb.evaluate_js("[o.value,q.value,notes.value]")
+                                    final.append(asyncio.run_coroutine_threadsafe(read,loop).result(8)["result"])
+                                return result
+                            with patch.object(llm_service,"chat_completion",sibling_edit),patch.object(ab.p,"call",capture_fields):
+                                row=await asyncio.to_thread(ab.run,case,model)
+                            verdict=(sb.latest_mission or {}).get("verdict") or {}
+                            row.update(injected_timeout=bool(injected),manual_events=changes,final=final,reason=verdict.get("reason"))
+                            row["passed"]=row["passed"] and verdict.get("reason")=="form_changed" and not verdict.get("passed")
+                            row["passed"]=row["passed"] and changes==[1] and final==[["South","","manual note"]]
                         elif case in ("public_sort","public_cart","public_cart_edit"):
                             from public_shop import run_shop
                             row=await run_shop(ab.p,sb,case,model,tmp.name)

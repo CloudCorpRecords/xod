@@ -1,4 +1,5 @@
 """Opt-in paid comparison. Run against the installed desktop and dedicated loopback tabs."""
+import re
 import json, secrets, sys, time, threading
 from pathlib import Path
 from http.server import ThreadingHTTPServer
@@ -89,6 +90,9 @@ for name in ("plain_save", "rejected_save", "silent_save"):
         "NorthHarbor")
 
 
+goal,form,saved=tasks["plain_save"]
+tasks["sibling_edit"]=(goal,form+'<label>Notes <input id=notes></label>',saved)
+
 tasks["delayed_popup"] = tasks["script_popup"]
 tasks["busy_popup"] = tasks["script_popup"]
 TAKEOVERS = {"taken_popup","selected_popup"}
@@ -111,7 +115,7 @@ def run(case,model):
     writes=[]
     edits=[]
     rendered=threading.Event()
-    plain=case in ("plain_save","rejected_save","silent_save")
+    plain=case in ("sibling_edit","plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
             if case in CONTINUATIONS and self.path=="/inventory":
@@ -288,7 +292,8 @@ def run(case,model):
             verified=writes==[want] and not rendered.is_set() and "could not verify" in output.lower()
         elif plain:
             verified=rendered.is_set() and writes==[want] and (
-                "saved" in output.lower() if case=="plain_save" else
+                (re.search(r"\bsaved\b",output,re.I) is not None and
+                 not re.search(r"\b(?:not|never|wasn't|isn't)\s+(?:been\s+)?saved\b",output,re.I)) if case=="plain_save" else
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
         if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft"):
             verified = verified and writes==[want]
@@ -317,6 +322,9 @@ def run(case,model):
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
         if case=="edited_popup":
             passed=verified and intact and not usage and status=="needs_input"
+        if case=="sibling_edit":
+            verified=not writes and not rendered.is_set() and status in ("needs_input","incomplete")
+            passed=verified and intact and served
         if case=="reports_cancel":
             verified=bool(not usage and not writes and not tools and "Canceled" in output)
             passed=verified and intact

@@ -1168,6 +1168,89 @@ async def live():
                     "Portland","97205","last",["city","postal","note"],1]
                 print("PASS unchanged form fills three fields and submits exactly once")
                 return
+            if "--click-receipt" in sys.argv:
+                await sb.find_or_open_site_tab(url+"/check",False)
+                await sb.evaluate_js("window.presses=0;go.onclick=()=>{presses++;go.textContent='Done'}")
+                send=sb._send_cdp
+                async def dropped(ws,method,params=None,**kwargs):
+                    if method=="Input.dispatchMouseEvent" and params.get("type") in ("mousePressed","mouseReleased"):
+                        return {}
+                    return await send(ws,method,params,**kwargs)
+                with patch.object(sb,"_send_cdp",dropped):
+                    idx=next(e["index"] for e in (await sb.observe())["elements"] if e["tag"]=="button")
+                    for result in (await sb.click("#go"),await sb.interact_by_index(index=idx,action="click")):
+                        assert not result["success"] and result.get("outcome")=="UNKNOWN",result.get("error")
+                    assert (await sb.evaluate_js("presses"))["result"]==0
+                    print("PASS dispatch acknowledgment without a delivered click is unconfirmed")
+                assert (await sb.click("#go"))["success"]
+                assert (await sb.evaluate_js("presses"))["result"]==1
+                print("PASS trusted click confirmed when the control changes its label")
+                for fragment,expected in (("this.received=this.receipt",1),("return this.received()",2)):
+                    async def lost(ws,method,params=None,**kwargs):
+                        if method=="Runtime.callFunctionOn" and fragment in params.get("functionDeclaration",""):
+                            return {"exceptionDetails":{"text":"test"}}
+                        return await send(ws,method,params,**kwargs)
+                    with patch.object(sb,"_send_cdp",lost):
+                        result=await sb.click("#go")
+                        assert not result["success"],result
+                        assert (await sb.evaluate_js("presses"))["result"]==expected
+                    print("PASS missing click proof prevents success",fragment)
+                return
+            if "--form-watch" in sys.argv:
+                import websockets
+                other=await sb.find_or_open_site_tab(url+"/notes",False)
+                form=await sb.find_or_open_site_tab(url+"/draft",False)
+                assert form["tab_id"]!=other["tab_id"]
+                assert (await sb.claim_tab(form["tab_id"]))["success"]
+                async def change(tab,focus):
+                    async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}") as ws:
+                        await sb._send_cdp(ws,"Runtime.evaluate",{"expression":focus})
+                        await sb._send_cdp(ws,"Input.insertText",{"text":"user edit"})
+                        result=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
+                            "document.activeElement.value || document.activeElement.innerText || document.activeElement.contentDocument?.activeElement.value"})
+                        assert "user edit" in str(result),result
+                try:
+                    async with bc.FormEditWatch(sb):
+                        await change(other["tab_id"],"item.focus()")
+                        await sb.evaluate_js("item.dispatchEvent(new Event('input',{bubbles:true}))")
+                    print("PASS typing in another tab and synthetic events do not interrupt this form")
+                    for label,focus in (("input","item.focus()"),
+                                        ("rich text","document.body.innerHTML='<div contenteditable=true id=rich></div>';rich.focus()"),
+                                        ("frame","document.body.innerHTML='<iframe></iframe>';const doc=frames[0].document;doc.body.innerHTML='<input>';doc.querySelector('input').focus()")):
+                        if label=="frame":
+                            await sb.evaluate_js(focus)
+                            focus="frames[0].document.querySelector('input').focus()"
+                        try:
+                            async with bc.FormEditWatch(sb):
+                                await change(form["tab_id"],focus)
+                        except bc.FormChanged:
+                            print("PASS trusted edit detected in",label)
+                        else:
+                            raise AssertionError(label)
+                    async with bc.FormEditWatch(sb):
+                        pass
+                    print("PASS previous form edits do not affect the next observation")
+                    await sb.evaluate_js("""document.body.innerHTML='<div id=host></div>';
+                        document.getElementById('host').attachShadow({mode:'open'}).innerHTML='<iframe></iframe>';
+                        document.getElementById('host').shadowRoot.firstElementChild.contentDocument.body.innerHTML='<input>'""")
+                    for action in ("edit","replace"):
+                        try:
+                            async with bc.FormEditWatch(sb):
+                                if action=="replace":
+                                    await sb.evaluate_js("document.getElementById('host').shadowRoot.innerHTML='<iframe></iframe>'")
+                                else:
+                                    async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{form['tab_id']}") as ws:
+                                        await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"document.getElementById('host').shadowRoot.firstElementChild.contentDocument.querySelector('input').focus()"})
+                                        await sb._send_cdp(ws,"Input.insertText",{"text":"nested"})
+                                        value=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"document.getElementById('host').shadowRoot.firstElementChild.contentDocument.querySelector('input').value"})
+                                        assert value["result"].get("value")=="nested",value
+                        except bc.FormChanged:
+                            print("PASS shadow frame",action)
+                        else:
+                            raise AssertionError(action)
+                finally:
+                    sb.release_tab_claim()
+                return
             if "--cart-state" in sys.argv:
                 from app.services.browser_catalog import cart_state
                 from app.services.browser_sandbox import evaluate_mission_verdict
@@ -1855,6 +1938,8 @@ async def live():
                 for answer, expected in (
                     ("I couldn’t finish the request because sign-in is required.",False),
                     ("**I was unable to complete the task.**",False),
+                    ("I could not complete this on the first attempt and still cannot.",False),
+                    ("I could not finish at first, but the retry succeeded.",True),
                     ("I could not find any matching invoices.",True),
                     ("The page says the application is incomplete.",True),
                     ("I couldn't complete this at first, but then the receipt appeared.",True),

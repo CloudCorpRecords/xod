@@ -67,9 +67,24 @@ async def run_shop(p, sb, case, model, root):
         assert data["cart"]=="" and len(data["rows"])==data["add"]>=4
         return data["order"],[(Decimal(v[1:]),name) for name,v in data["rows"]]
     try:
+        # Keep the public demo session in a separate temporary Chrome context.
+        import websockets
+        await signed.ensure_browser_running()
+        version=json.loads(await signed._devtools(f"http://127.0.0.1:{signed.active_port()}/json/version"))
+        async with websockets.connect(version["webSocketDebuggerUrl"]) as socket_ws:
+            context=await signed._send_cdp(socket_ws,"Target.createBrowserContext")
+            page=await signed._send_cdp(socket_ws,"Target.createTarget",{
+                "browserContextId":context["browserContextId"],"url":"about:blank"})
+            signed.active_tab_id=page["targetId"]
         for browser in (signed,guest):
             assert (await browser.navigate(SITE))["success"]
             await browser._wait_for_page_ready()
+        async def verify_context():
+            assert signed.active_tab_id==page["targetId"]
+            async with websockets.connect(version["webSocketDebuggerUrl"]) as ws:
+                info=await signed._send_cdp(ws,"Target.getTargetInfo",{"targetId":signed.active_tab_id})
+                assert info["targetInfo"]["browserContextId"]==context["browserContextId"]
+        await verify_context()
         await fixture_login(signed)
         assert signed.current_url==target
         order,initial=await inspect()
@@ -185,11 +200,31 @@ async def run_shop(p, sb, case, model, root):
     finally:
         try:
             if signed.current_url in (target,SITE+"cart.html"):
-                step=await run_browser_steps(signed,[dict(action="click",target="#react-burger-menu-btn"),
-                    dict(action="wait",target="#logout_sidebar_link"),
-                    dict(action="click",target="#logout_sidebar_link",once=True)],owner="fixture-logout",max_recoveries=0)
-                assert step["status"]=="completed"
-                await signed.navigate(target)
+                # The logout link exists while the sidebar is offscreen. Check
+                # actual hit testing and stable geometry before the single click.
+                menu=await run_browser_steps(signed,[dict(action="click",target="#react-burger-menu-btn")],
+                    owner="fixture-menu",max_recoveries=0)
+                assert menu["status"]=="completed",menu.get("steps")
+                previous=None
+                for _ in range(40):
+                    rect=(await signed.evaluate_js("""(() => {
+                        const link=document.querySelector('#logout_sidebar_link');
+                        if(!link || link.closest('[aria-hidden=true]')) return null;
+                        const r=link.getBoundingClientRect();
+                        if(!link.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)))return null;
+                        return [r.x,r.y,r.width,r.height];
+                    })()""")).get("result")
+                    if rect and rect==previous:
+                        break
+                    previous=rect
+                    await asyncio.sleep(.1)
+                else:
+                    raise AssertionError("Logout link never became stable and clickable")
+                step=await run_browser_steps(signed,[dict(action="click",target="#logout_sidebar_link",once=True)],
+                    owner="fixture-logout",max_recoveries=0)
+                assert step["status"]=="completed",step.get("steps")
+                assert (await signed.navigate(target))["success"]
+                await verify_context()
                 assert signed.current_url==SITE
                 print("PASS public shop logout verified",flush=True)
         finally:

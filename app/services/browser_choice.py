@@ -979,3 +979,123 @@ async def read_labelled_tab(sb, goal, *, allow_active=False):
     except Exception:
         # A stale match, navigation or unavailable renderer takes the normal queue.
         return
+
+
+class FormChanged(Exception):
+    pass
+
+
+class FormEditWatch:
+    """Listen only on the working tab while inference is in flight. Never read field values."""
+
+    def __init__(self, browser):
+        self.browser = browser
+        self.tab = browser.claimed_tab_id
+        self.port = browser.active_port()
+        self.owner = browser.claim_owner
+        self.ws = None
+        self.world = None
+        self.sequence = 0
+
+    def bound(self):
+        b = self.browser
+        return (self.tab and self.tab == b.active_tab_id == b.claimed_tab_id
+                and self.port == b.active_port() and self.owner == b.claim_owner)
+
+    async def call(self, method, **params):
+        self.sequence += 1
+        await self.ws.send(json.dumps(dict(id=self.sequence, method=method, params=params)))
+        while True:
+            response = json.loads(await self.ws.recv())
+            if response.get("id") == self.sequence:
+                return response["result"]
+
+    async def __aenter__(self):
+        if not await self.start():
+            raise FormChanged
+
+    async def __aexit__(self, kind, error, tb):
+        unchanged = await self.unchanged()
+        if not unchanged and (kind is None or isinstance(error, Exception)):
+            raise FormChanged from None
+
+    async def start(self):
+        import secrets
+        import websockets
+        if not self.bound():
+            return False
+        started = False
+        try:
+            async with asyncio.timeout(3):
+                self.ws = await websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",open_timeout=2,close_timeout=.2)
+                frame = (await self.call("Page.getFrameTree"))["frameTree"]["frame"]
+                world = await self.call("Page.createIsolatedWorld", frameId=frame["id"], worldName="xod-edit-watch")
+                self.world = world["executionContextId"]
+                # Give this watch an isolated cleanup handle even if installation
+                # times out after the renderer has already received the command.
+                self.handle = "__xodWatch_" + secrets.token_hex(16)
+                result = await self.call("Runtime.evaluate", contextId=self.world, expression=r"""
+                    (key => {
+                        const controller = new AbortController(), url = location.href;
+                        let changed = false;
+                        function input(event) {
+                            if (event.isTrusted) changed=true;
+                        }
+                        function roots() {
+                            const found = new Set([document]);
+                            for (const root of found) {
+                                for (const el of root.querySelectorAll('*')) {
+                                    if (el.shadowRoot) found.add(el.shadowRoot);
+                                    if ((el.localName==='iframe' || el.localName==='frame') && el.contentDocument)
+                                        found.add(el.contentDocument);
+                                }
+                            }
+                            return found;
+                        }
+                        const initial = roots();
+                        function dispose() {
+                            clearTimeout(timeout);
+                            controller.abort();
+                            delete globalThis[key];
+                        }
+                        const timeout = setTimeout(dispose, 300000);
+                        globalThis[key] = () => {
+                            dispose();
+                            if (changed || url!==location.href) return false;
+                            const current = roots();
+                            // A replaced frame can have the same URL but its new
+                            // document wasn't covered by the old input listeners.
+                            return current.size===initial.size && [...initial].every(root=>current.has(root));
+                        };
+                        try {
+                            for (const root of initial)
+                                for (const type of ['input','change'])
+                                    root.addEventListener(type,input,{capture:true,passive:true,signal:controller.signal});
+                            return true;
+                        } catch {
+                            dispose();
+                            return false;
+                        }
+                    })
+                """ + "(" + json.dumps(self.handle) + ")", returnByValue=True, silent=True)
+                started = result["result"].get("value") is True and self.bound()
+                return started
+        except Exception:
+            return False
+        finally:
+            if self.ws is not None and not started:
+                await self.unchanged()
+
+    async def unchanged(self):
+        try:
+            if self.world is None:
+                return False
+            async with asyncio.timeout(2):
+                result = await self.call("Runtime.evaluate",contextId=self.world,
+                    expression=f"globalThis[{json.dumps(self.handle)}]?.()",returnByValue=True,silent=True)
+                return self.bound() and result["result"].get("value") is True
+        except Exception:
+            return False
+        finally:
+            await self.ws.close()

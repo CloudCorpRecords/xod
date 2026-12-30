@@ -1170,7 +1170,7 @@ el.dispatchEvent(new Event('change',{bubbles:true}));
 
 
 _INPUT_BINDING = _JS_FRAME_GEOMETRY + r"""
-let check, expectedValue;
+let check, expectedValue, receipt;
 // A wrapped inline link's bounding box can include unrelated controls or
 // empty space. Use a visible fragment and recheck its hit before dispatch.
 function clickRect(el) {
@@ -1274,6 +1274,21 @@ function armDelayedLink(trigger, x, y) {
     return restore;
 }
 function bindTarget(el, frames = []) {
+    // The button may disappear or change labels in the handler. Retain
+    // only whether a trusted click reached it, independent of its new state.
+    receipt = () => {
+        let seen = false;
+        const view = el.ownerDocument.defaultView;
+        // A label handler can cancel activation. Only the control's own
+        // trusted event (including native label forwarding) proves delivery.
+        const capture = event => {
+            if (event.isTrusted && event.composedPath().includes(el)) seen = true;
+        };
+        const clear = () => view.removeEventListener('click',capture,true);
+        view.addEventListener('click',capture,true);
+        const timer = setTimeout(clear,5000);
+        return () => { clearTimeout(timer); clear(); return seen; };
+    };
     const link = el.closest('a[href]');
     const trigger = link || el.closest('button[type=button]');
     const identity = () => [el.id, el.name, el.type, el.href, el.form?.action,
@@ -1587,7 +1602,15 @@ def _reported_incomplete(answer: str) -> bool:
         lead,
     ):
         return False
-    return not re.search(r"\b(?:at first|initially|on (?:my |the )?first (?:try|attempt))\b", lead[:120])
+    early = re.search(r"\b(?:at first|initially|on (?:my |the )?first (?:try|attempt))\b", lead[:120])
+    if not early:
+        return True
+    recovery = lead[early.end():400]
+    return not re.search(
+        r"\b(?:(?:i|we) (?:have |then |now |successfully )*(?:completed|finished|succeeded)"
+        r"|(?:the )?(?:receipt|confirmation) (?:appeared|was received)"
+        r"|(?:the )?(?:retry|second attempt) (?:worked|succeeded))\b", recovery
+    )
 
 
 def _unsupported_session_identity(answer, page):
@@ -1669,6 +1692,9 @@ def evaluate_mission_verdict(
         "destination_title": current_title,
     }
 
+    if mission_record.get("form_changed"):
+        return {**base, "passed": False, "reason": "form_changed",
+                "detail": "The form changed during planning. The previous plan is stale."}
     if mission_record.get("cart_changed"):
         return {**base, "passed": False, "reason": "cart_changed",
                 "detail": "The cart changed during planning. The previous total is no longer verified."}
@@ -3694,6 +3720,7 @@ class BrowserSandboxService:
 
                     results.push({{
                         index: scanId,
+                        contenteditable: el.isContentEditable,
                         tag: tag,
                         role: role,
                         type: inputType,
@@ -3772,7 +3799,7 @@ class BrowserSandboxService:
 
     async def _bound_input(self, ws, script):
         # Runtime drops remote references when this action's socket closes.
-        expr = "(() => {" + _INPUT_BINDING + "const data = " + script.strip() + "; return {data,check};})()"
+        expr = "(() => {" + _INPUT_BINDING + "const data = " + script.strip() + "; return {data,check,receipt};})()"
         remote = await self._send_cdp(ws, "Runtime.evaluate", {"expression": expr})
         ref = remote.get("result", {}).get("objectId")
         if not ref:
@@ -3791,6 +3818,11 @@ class BrowserSandboxService:
             return False  # navigation can destroy the original execution context
 
     async def _press_bound_control(self, ws, ref, x, y):
+        async def document():
+            tree = await self._send_cdp(ws, "Page.getFrameTree", timeout=3)
+            return tree.get("frameTree", {}).get("frame", {})
+
+        before = await document()
         hit = await self._check_input(ws, ref, "click", x, y)
         if not hit:
             return False
@@ -3802,8 +3834,30 @@ class BrowserSandboxService:
         if arm and await self._check_input(ws, ref, "arm", x, y) != hit:
             return False
         try:
+            armed = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+                "objectId": ref, "returnByValue": True,
+                "functionDeclaration": "function(){this.received=this.receipt();return typeof this.received==='function'}"})
+            if armed.get("exceptionDetails") or armed.get("result", {}).get("value") is not True:
+                return False
             for event in ("mousePressed", "mouseReleased"):
                 await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": event, **params})
+            try:
+                proof = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+                    "objectId": ref, "functionDeclaration": "function(){return this.received()}",
+                    "returnByValue": True})
+            except RuntimeError:
+                proof = {}
+            delivered = proof.get("result", {}).get("value")
+            if delivered is False:
+                raise RuntimeError("No trusted click was delivered to the intended control.")
+            if proof.get("exceptionDetails") or delivered is not True:
+                # Only a committed new document in this same top-level frame
+                # can explain losing the original binding. Never replay a press.
+                after = await document()
+                if not (before.get("id") and before["id"] == after.get("id")
+                        and before.get("loaderId") and after.get("loaderId")
+                        and before["loaderId"] != after["loaderId"] and not after.get("unreachableUrl")):
+                    raise RuntimeError("Could not confirm click delivery or navigation.")
         finally:
             if arm:
                 await self._check_input(ws, ref, "disarm")
@@ -7625,18 +7679,23 @@ class BrowserSandboxService:
             try:
                 if plan:
                     raise _Chained()
+                from contextlib import nullcontext
+                watch_form = self.browser_mode=="user_chrome" and any(
+                    e.get("tag") in ("input","textarea","select") or e.get("role") in ("textbox","combobox")
+                    or e.get("contenteditable") for e in elements)
                 notice = engine_notice.set(engine_note)
                 try:
-                    llm_reply = await draft_model(
-                        messages=messages,
-                        temperature=0.1,
-                        max_tokens=((8 if repair_plan or mail_form or job_menu or proposal else 2) if choices else
-                                    MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS),
-                        think=None if think and not choices else False,
-                        task="browser_step",
-                        json_object=not choices,
-                        group_id=mission_record["mission_id"],
-                    )
+                    async with browser_choice.FormEditWatch(self) if watch_form else nullcontext():
+                        llm_reply = await draft_model(
+                            messages=messages,
+                            temperature=0.1,
+                            max_tokens=((8 if repair_plan or mail_form or job_menu or proposal else 2) if choices else
+                                        MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS),
+                            think=None if think and not choices else False,
+                            task="browser_step",
+                            json_object=not choices,
+                            group_id=mission_record["mission_id"],
+                        )
                 finally:
                     engine_notice.reset(notice)
                 expired_plans = 0
@@ -7663,6 +7722,12 @@ class BrowserSandboxService:
                 mission_record["specialist_steps"] = mission_record.get("specialist_steps", 0) + (llm_reply.get("_provider") == "specialist")
                 if think:
                     mission_record["thinking_steps"] += 1
+            except browser_choice.FormChanged:
+                queued.clear()
+                mission_record["notes"] = []
+                mission_record["form_changed"] = True
+                record("finish", False, "The form changed or could not be verified during planning.")
+                return await finish("incomplete", "I couldn't confirm the form stayed unchanged while I was planning. I stopped before the next action. Please review the draft.")
             except _Chained:
                 pass
             except verification_backup.Unavailable as failure:
