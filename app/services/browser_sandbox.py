@@ -394,8 +394,8 @@ Keys:
 How to work:
 - Research / comparison / "find out" goals: visit every page or site needed and "remember" each fact you'll need. When the goal asks to use multiple tabs or compare two pages in separate tabs, use "open_tab" with "url" and "switch_tab" between them. On a long page, "extract" with what you're looking for pulls it out of the whole page at once (faster than read_more). Finish only when NOTES cover the whole goal, with a clear answer that cites the numbers and where they came from.
 - Close cookie banners or pop-ups that block the page.
-- Dropdowns: a real <select> uses "select". A custom dropdown (a button or div that opens a list) uses "choose" with the dropdown's index and the option text.
-- Menus that open on mouse-over: "hover" first, then click the item.
+- Use "select" for <select> fields and "choose" for custom form dropdowns.
+- For navigation menus, use the numbered controls. If the requested item is visible, click it directly. Otherwise open the relevant menu or submenu, then inspect the new controls. Hover for mouse-over menus. Never use "choose" on menu triggers or menu items.
 - Drag and drop: use "drag" with "index" (source element) and "target_index" (drop target element).
 - Key presses: use "press_key" with "text" (e.g. "A", "B", "7", "Enter", "Escape"); read the page result afterwards instead of re-clicking the same input.
 - Long pages: "read_more" shows the next part of the page text; "scroll" moves the view so more elements appear ([below] = below the visible area).
@@ -1027,6 +1027,40 @@ def _match_element(elements: List[Dict[str, Any]], sig: Optional[Tuple], index: 
     return same[0] if len(same) == 1 else None
 
 
+def _menu_hover(goal, elements, tried):
+    """Reveal a named navigation menu once. Never choose a command here."""
+    if not re.search(r"\b(?:under|menu|submenu)\b", goal, re.I) or re.search(
+            r"\b(?:don't|do not|never|without|avoid|except|instead|not|ignore)\b", goal, re.I):
+        return None
+    request = " ".join(goal.casefold().split())
+    matches = []
+    for el in elements:
+        if not el.get("menu_trigger") and el.get("role") != "menuitem":
+            continue
+        label = " ".join((el.get("text") or "").casefold().split())
+        if not re.fullmatch(r"[\w-]+(?: [\w-]+){0,4}", label):
+            continue
+        # 'summaries' and 'summary', 'projects' and 'project'.
+        names = [label]
+        if len(label) > 4 and label.endswith("ies"):
+            names.append(label[:-3] + "y")
+        elif len(label) > 4 and label.endswith("s") and not label.endswith("ss"):
+            names.append(label[:-1])
+        if not any(re.search(r"(?<!\w)" + re.escape(name) + r"(?!\w)", request) for name in names):
+            continue
+        if not el.get("menu_trigger"):
+            return None  # The requested item is already visible.
+        if label not in tried:
+            matches.append((label, el))
+    if len(matches) != 1:
+        return None
+    label, trigger = matches[0]
+    if not trigger.get("collapsed_menu") or trigger.get("is_disabled"):
+        return None
+    tried.add(label)
+    return dict(action="hover", index=trigger["index"], reasoning="Reveal the requested menu and inspect its options.")
+
+
 def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
     """The numbered elements, one short line each: what it is, what it says, its label if that says more, and
     its state. (No coordinates: the model picks by number.)"""
@@ -1040,6 +1074,10 @@ def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
         bits = [f"[{el.get('index')}] {tag} \"{text}\""]
         if label and label.lower() not in text.lower() and len(label) < 80:
             bits.append(f"({label})")
+        if el.get("menu_trigger"):
+            bits.append("[opens menu]")
+        if el.get("role") in ("menuitem", "menuitemcheckbox", "menuitemradio"):
+            bits.append("[menu item]")
         if el.get("value") and not is_toggle:
             bits.append(f"val=\"{el['value']}\"")
         if is_toggle:
@@ -2624,12 +2662,12 @@ class BrowserSandboxService:
                 and timeout > .5 else None)
         while (now := time.monotonic()) < deadline:
             if wake is not None and now >= wake:
-                # Request one pixel only. Discard the separate response, even
-                # if it arrives before the original move acknowledgement.
+                # A clipped capture can resize a hidden Chrome tab to the clip
+                # bounds until it is activated. Keep the viewport unchanged and
+                # discard the render locally. Only the move reply counts.
                 wake = None
                 await ws.send(json.dumps({"id":self._next_id(),"method":"Page.captureScreenshot",
-                    "params":{"captureBeyondViewport":False,
-                              "clip":{"x":0,"y":0,"width":1,"height":1,"scale":1}}}))
+                    "params":{"captureBeyondViewport":False,"format":"jpeg","quality":1}}))
                 continue
             try:
                 raw = await asyncio.wait_for(ws.recv(), timeout=(wake or deadline) - now)
@@ -3814,11 +3852,16 @@ class BrowserSandboxService:
                     rememberField(el, scanId);
                     rememberControl(controls, el, scanId);
 
+                    const menuTrigger = ['menu','true'].includes((el.getAttribute('aria-haspopup') || '').toLowerCase());
+                    const menu = menuTrigger && (el.ownerDocument.getElementById(el.getAttribute('aria-controls') || '')
+                        || el.nextElementSibling);
                     results.push({{
                         index: scanId,
                         contenteditable: el.isContentEditable,
                         tag: tag,
                         role: role,
+                        menu_trigger: menuTrigger,
+                        collapsed_menu: !!(menu && !isVisible(menu) && menu.querySelector('[role=menuitem]')),
                         type: inputType,
                         text: text || label || '(unlabeled)',
                         label: label,
@@ -7361,6 +7404,7 @@ class BrowserSandboxService:
         batch_stop = "I couldn't verify the same draft and field values. I stopped without submitting."
         queued: List[Dict[str, Any]] = []      # chained actions still to do on this page
         queued_url = ""
+        tried_menus = set()
         queued_form = None
         frame_watch = None
 
@@ -7996,6 +8040,11 @@ class BrowserSandboxService:
                         # Continue the regular upload and review workflow after the contact fields.
                         job_application = False
                         job_page = None
+            if (not plan and not choices and not watch_form and not job_menu and not mail_phase
+                    and not draft_turn and not allow_submit and not self.pending_submit and not page_traps
+                    and not walled and not self._mission_steers and not mission_record["steers"]
+                    and not last_failed and len(tried_menus) < 3):
+                plan = _menu_hover(goal, elements, tried_menus) or plan
             if ((compact_local or draft_turn or repair_plan or mail_form) and not plan and not job_menu
                     and (not think or retry_menu or repair_plan) and not send_shot and not page_traps and not walled
                     and not allow_submit and not last_failed and not last_no_change):

@@ -559,9 +559,36 @@ def existing_tab_request(goal):
 TITLE_PREFIXES = ("title:", "title-words:")
 
 
+_TAB_LABEL = re.compile(
+    r"""\btab\s+(?:called|named|titled)\s+(?:"([^"\n]{1,100})"|“([^”\n]{1,100})”|'([^'\n]{1,100})'|"""
+    r"""([\w-]+(?:\.[\w-]+)*(?: +[\w-]+(?:\.[\w-]+)*){0,5}?)(?=\s+(?:and|then|at|on|from|in|while)\b|[.,;:?!](?=\s|$)|\s*$))""", re.I)
+
+
+def _labelled_tab(goal):
+    """Recognize a single named existing tab without guessing between alternatives."""
+    if len(re.findall(r"\btabs?\b", goal, re.I)) != 1:
+        return None
+    match = _TAB_LABEL.search(goal)
+    if not match or re.search(r"\b(?:new|another|create a|duplicate)\s+$", goal[:match.start()], re.I):
+        return None
+    label = match[match.lastindex].strip()
+    if (not label or re.match(r"\s+or\b", goal[match.end():], re.I)
+            or (match[4] and re.search(r"\b(?:or|either|something|anything|whatever)\b", label, re.I))):
+        return None
+    return match
+
+
 def named_tab(goal, *, phrases=False):
     # Only explicit, unquoted tab descriptions may match part of a title.
     prefix = "title:"
+    labelled = _labelled_tab(goal)
+    if labelled:
+        label = labelled[labelled.lastindex].strip()
+        if labelled[4] and phrases and len(label) >= 4 and any(c.isalpha() for c in label):
+            prefix = "title-words:"
+        return prefix + label
+    if _TAB_LABEL.search(goal):
+        return ""
     titles = re.findall(r"""["“']([^"”'\n]{2,100})["”']\s+tab\b""", goal, re.I)
     if not titles and len(re.findall(r"\btabs?\b",goal,re.I))==1:
         titles = re.findall(
@@ -945,7 +972,13 @@ def tab_reference(goal):
     if len(parts) != 2:
         return key, None
     before, after = parts
+    labelled = _labelled_tab(goal)
+    if labelled:
+        after = goal[labelled.end():]
+        before = re.sub(r"(?i)\b(?:google +)?chrome +$", "", before)
     quoted = bool(re.search(r"""["”']\s*$""", before))
+    if labelled:
+        quoted = not labelled[4]
     label = key.partition(":")[2]
     qualifier = re.match(r"\s+(?:at|on|from|in)\s+([^\s<>]+)", after, re.I)
     site = None
@@ -956,13 +989,13 @@ def tab_reference(goal):
             site = token
     if not site:
         # Also support "On example.org, use the dashboard tab".
-        prefix = before[:before.casefold().rfind(label.casefold())]
+        prefix = before if labelled else before[:before.casefold().rfind(label.casefold())]
         match = re.search(r"\b(?:at|on|from|in)\s+([^\s<>]+)[, ]+"
                           r"(?:(?:use|select|check)\s+)?(?:my|the|that)\s+(?:already open |existing )?[\"“']?$",
                           prefix, re.I)
         if match:
             site = goal_site(match[1].rstrip(","))
-    if not site and not quoted:
+    if not site and not quoted and not labelled:
         alias = re.sub(r"^(?:google|microsoft) ", "", label.casefold())
         if alias in SITES:
             return alias, None
@@ -972,10 +1005,14 @@ def tab_reference(goal):
 def background_site(goal, surface):
     if surface not in ("your Chrome profile", "Google Chrome", "your email inbox"):
         return ""
+    # A person's concurrent activity is not a second target for the agent.
+    if surface in ("your Chrome profile", "Google Chrome"):
+        goal = re.sub(r"\bwhile I (?:use|(?:work|browse|type) in) (?:Microsoft )?(?:Edge|Firefox|Safari)"
+                      r"(?=\s*[,.;!?]|\s*$)", "", goal, flags=re.I)
     if re.search(r"\b(?:current tab|active tab|this tab|incognito|private window|default profile|"
                  r"work profile|personal profile|switch profile|foreground|firefox|edge|safari)\b", goal, re.I):
         return ""
-    return mailbox_target(goal) or goal_site(goal) or named_tab(goal)
+    return named_tab(goal) or mailbox_target(goal) or goal_site(goal)
 
 
 INBOX_SITES = ("gmail", "outlook", "outlook.office.com", "outlook.office365.com")

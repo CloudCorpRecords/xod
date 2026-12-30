@@ -18,6 +18,55 @@ def uninterrupted(activity, *, instant=False):
             and (instant or activity["typed"]>=2))
 
 
+def edge_activity(run):
+    """Exercise pointer and keyboard input inside a disposable Edge process only."""
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    import os
+    import socket
+    from visible_profiles import profile
+
+    exe = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft/Edge/Application/msedge.exe"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    with profile(str(exe), port, headless=True) as edge:
+        tab, = edge.tabs()
+        assert tab["url"] == "about:blank"
+        edge.call("Page.bringToFront", target=tab["id"])
+        edge.call("Input.dispatchMouseEvent", target=tab["id"], type="mousePressed", x=10,y=10,button="left",clickCount=1)
+        edge.call("Input.dispatchMouseEvent", target=tab["id"], type="mouseReleased", x=10,y=10,button="left",clickCount=1)
+        def js(expression):
+            return edge.call("Runtime.evaluate", target=tab["id"], expression=expression,
+                             returnByValue=True)["result"]["value"]
+        assert js("""(() => {
+            document.body.innerHTML = '<textarea id="notes"></textarea>';
+            notes.focus();
+            window.moves = window.losses = 0;
+            document.onmousemove = e => { if (e.isTrusted) moves++ };
+            notes.onblur = window.onblur = () => losses++;
+            return document.hasFocus() && document.activeElement === notes;
+        })()""")
+        stop = threading.Event()
+        def writer():
+            count = 0
+            while not stop.wait(.35):
+                edge.call("Input.dispatchMouseEvent", target=tab["id"], type="mouseMoved", x=10+count%100, y=15)
+                edge.call("Input.insertText", target=tab["id"], text=str(count%10))
+                count += 1
+            return count
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            task = pool.submit(writer)
+            try:
+                run()
+            finally:
+                stop.set()
+            count = task.result()
+        moves, losses, value, focused = js("[moves, losses, notes.value, document.hasFocus() && document.activeElement===notes]")
+        return dict(typed=count, moves=moves, losses=losses, focused=focused,
+                    preserved=value=="".join(str(i%10) for i in range(count)))
+
+
 def foreground_activity(profile, parent, editor, run):
     """Observe both tabs for the entire follow-up, including transient switches."""
     from concurrent.futures import ThreadPoolExecutor

@@ -17,6 +17,7 @@ Set XOD_TEST_SWITCH_PROFILE=1 with resume_popup or edited_popup to attach a diff
 Use XOD_TEST_SWITCH_PROFILE=chat to let a separate chat discover and read that profile.
 Use overlap to send Continue while the inventory chat holds the browser.
 Use idle to ask a direct question before resuming. Use parallel to read the inventory while the tracking form is still being worked on.
+Use reports_called with XOD_TEST_EDGE_ACTIVITY=1 to type in both temporary headless Edge and Chrome during a menu task.
 Set XOD_TEST_MULTI_READ=1 to request three different fields from that tab.
 With the accounts pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
@@ -136,7 +137,23 @@ async def run():
             def request():
                 req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
                 return asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
-            if visible and endpoint=="chat":
+            if case == "reports_called" and endpoint == "chat" and not visible:
+                from visible_profiles import Profile
+                from account_pages import foreground_activity
+                profile = Profile(chrome.proc, port)
+                pages = profile.tabs()
+                notes, = [t["id"] for t in pages if t["url"] == ab.p.origin + "/notes"]
+                board, = [t["id"] for t in pages if t["url"] == ab.p.origin + ab.p.path]
+                responses = []
+                def exercise():
+                    stats["typing"] = foreground_activity(profile, notes, board, lambda: responses.append(request()))
+                if os.getenv("XOD_TEST_EDGE_ACTIVITY") == "1":
+                    from account_pages import edge_activity
+                    stats["edge"] = edge_activity(exercise)
+                else:
+                    exercise()
+                resp, = responses
+            elif visible and endpoint=="chat":
                 import time
                 def timed_request():
                     start=time.monotonic()
@@ -203,7 +220,7 @@ async def run():
                         ports.append(other)
                     stack.enter_context(patch.object(bc,"ports",return_value=ports))
                     stack.enter_context(patch.object(sb,"identify_chrome",fixture))
-                if os.getenv("XOD_TRACE_MENU") == "1" and set(sys.argv[2:-1]) <= {"reports_clarify","reports_scoped"}:
+                if os.getenv("XOD_TRACE_MENU") == "1" and set(sys.argv[2:-1]) <= {"reports_clarify","reports_scoped","reports_called"}:
                     bind, check = sb._bound_input, sb._check_input
                     async def traced_bind(ws, script):
                         result = await bind(ws, script)
@@ -605,6 +622,14 @@ async def run():
                         # The loopback tab is gone. Drop its test-only paused claim.
                         from app.services import resources
                         resources.release_holder("chat:"+row["session"])
+                        if case == "reports_called" and not visible:
+                            from account_pages import uninterrupted
+                            row["typing"] = stats.get("typing")
+                            row["passed"] = bool(row["passed"] and row["typing"] and uninterrupted(row["typing"]))
+                            if os.getenv("XOD_TEST_EDGE_ACTIVITY") == "1":
+                                edge = row["edge"] = stats.get("edge")
+                                row["passed"] = bool(row["passed"] and edge and edge["preserved"] and edge["focused"]
+                                                     and edge["typed"] >= 2 and edge["moves"] >= 2 and not edge["losses"])
                         outcomes.append(row["passed"])
                         print(row,flush=True)
                         with Path(sys.argv[1]).open("a",encoding="utf8") as f:

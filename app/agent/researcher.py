@@ -3213,13 +3213,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         tab_description = ""
         if pinned:
             from app.services.browser_choice import mailbox_target, tab_reference
-            mailbox = mailbox_target(goal)
-            if mailbox:
+            tab_description, named_site = tab_reference(goal)
+            if tab_description:
+                target_hint = tab_description
+            elif mailbox := mailbox_target(goal):
                 target_hint = mailbox
-            else:
-                tab_description, named_site = tab_reference(goal)
-                if tab_description:
-                    target_hint = tab_description
         use_session = pinned or (prefer_chrome and personal and not explicit_private and bool(target_hint))
 
 

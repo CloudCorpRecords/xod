@@ -75,6 +75,7 @@ tasks["reports_clarify"] = tasks["reports_submenu"]
 tasks["reports_retry"] = tasks["reports_submenu"]
 tasks["reports_cancel"] = tasks["reports_submenu"]
 tasks["reports_scoped"] = tasks["reports_submenu"]
+tasks["reports_called"] = tasks["reports_submenu"]
 tasks["reports_conflict"] = tasks["reports_menu"]
 
 for name, source in (("scaled_lookup","embedded"), ("scaled_draft","embedded_draft")):
@@ -308,6 +309,8 @@ def run(case,model):
         prompt=f"In my Chrome browser use the already open practice tab at {p.origin}. "+goal
         if case=="vague" or case.startswith("reports_"):
             prompt=f'In my Chrome browser on the {title} tab. '+goal
+        if case=="reports_called":
+            prompt=f'While I use Edge, use my Chrome tab called "{title}". '+goal
         if case in ("reports_short","reports_tie"):
             prompt="In Chrome use the dashboard tab. "+goal
         if case in ("reports_scoped","reports_clarify","reports_retry","reports_cancel"):

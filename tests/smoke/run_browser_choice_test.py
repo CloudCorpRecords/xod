@@ -111,7 +111,7 @@ async def delayed_move():
             command = json.loads(message)
             self.sent.append(command)
             if command["method"]=="Page.captureScreenshot":
-                assert command["params"]["clip"] == dict(x=0,y=0,width=1,height=1,scale=1)
+                assert command["params"] == dict(captureBeyondViewport=False, format="jpeg", quality=1)
                 await self.responses.put(json.dumps(dict(id=command["id"],result=dict(data="ignored"))))
 
         async def recv(self):
@@ -383,6 +383,21 @@ async def lookup_restart():
 
 
 async def checks():
+    from app.services.browser_sandbox import _menu_hover
+    menu = dict(index=1, text="Reports", menu_trigger=True, collapsed_menu=True)
+    child = dict(menu, index=2, text="Summaries")
+    item = dict(index=3, role="menuitem", text="Weekly summary")
+    goal = "Find the weekly summary under Reports."
+    tried = set()
+    assert _menu_hover(goal, [menu], tried)["action"] == "hover"
+    assert _menu_hover(goal, [menu], tried) is None
+    assert _menu_hover(goal, [menu, child], tried)["index"] == 2
+    for candidates in ([menu,dict(menu,index=4)], [dict(menu,is_disabled=True)],
+                       [dict(menu,collapsed_menu=False)], [menu,item], [item]):
+        assert _menu_hover(goal, candidates, set()) is None
+    assert _menu_hover("Do not use the Reports menu.", [menu], set()) is None
+    assert _menu_hover("Use the Projects menu.", [menu], set()) is None
+    print("PASS reveal each matching submenu once, defer visible commands, ambiguous and excluded controls")
     from app.services.browser_sandbox import _only_lookup_receipt
     goal="Track PINE-47 and tell me the receipt number."
     address="https://shop.test/lookup"
@@ -686,6 +701,23 @@ async def checks():
         return json.dumps(tabs[int(url.split(":")[-1].split("/")[0])])
     sb.identify_chrome, sb._devtools = identity, read
     with patch.object(bc, "ports", return_value=list(tabs)), patch.dict(os.environ, XOD_USER_CHROME_PORT=""):
+        for action, title in (("named", "'Team dashboard'"), ("called", '"Team dashboard"'),
+                              ("titled", "“Team dashboard”")):
+            q = f"Use my Chrome tab {action} {title} at example.org. Read the receipt."
+            assert bc.tab_reference(q) == ("title:Team dashboard", "example.org")
+            assert bc.background_site(q, browser_ops.named_surface(q)) == "title:Team dashboard"
+        assert bc.tab_reference("In Chrome use the tab named Team dashboard and get the receipt.") == (
+            "title-words:Team dashboard", None)
+        assert bc.background_site('Use my Chrome tab called "Gmail" and read the heading.', "Google Chrome") == "title:Gmail"
+        assert bc.tab_reference('On example.org, use my Chrome tab titled "Reports".') == ("title:Reports", "example.org")
+        assert bc.tab_reference("Use the tab named example.com in Chrome.") == ("title-words:example.com", None)
+        assert bc.tab_reference("Use the tab named Gmail in Chrome.") == ("title-words:Gmail", None)
+        for suffix in ("while I use Edge", "while I browse in Firefox"):
+            assert bc.background_site('Use my Chrome tab called "Team dashboard" ' + suffix, "your Chrome profile")
+        assert not bc.background_site('Use my Chrome tab called "Team dashboard" and then open Edge', "your Chrome profile")
+        for q in ('Use the tab called "Work" or "Home"', 'Use the tab named Work or Home',
+                  'Open a new tab called "Home"', 'Use the tab named Work and the tab named Home'):
+            assert not bc.named_tab(q), q
         phrase = bc.named_tab("In Chrome use the dashboard tab.", phrases=True)
         exact = bc.named_tab('Use the "dashboard" tab', phrases=True)
         board = dict(page("https://example.org/reports","board"), title="Team Dashboard | Work")
@@ -946,11 +978,14 @@ async def live():
                 try:
                     assert (await sb.manage_tabs("switch",target_id=menu["tab_id"]))["success"]
                     assert await js("document.visibilityState") == "hidden"
+                    viewport = await js("[innerWidth,innerHeight]")
+                    assert min(viewport) > 100
                     async def leave_menu():
                         import websockets
                         async with websockets.connect(await sb._get_active_tab_ws_url()) as ws:
                             await sb._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved","x":300,"y":280})
                         assert await js("options.offsetWidth") == 0
+                        assert await js("[innerWidth,innerHeight]") == viewport
                     assert await js("options.offsetWidth") == 0
                     for selector, visible in (("#never",False),("#export",True)):
                         direct = await tools._execute_tool("browser_hover",{"target":"Reports","expect_selector":selector})
@@ -978,7 +1013,11 @@ async def live():
                         window.eventsSeen=[];document.onclick=e=>eventsSeen.push([e.target.textContent,e.isTrusted]);true""")
                     async def menu_index(text):
                         observed=await sb.observe()
-                        return next(e["index"] for e in observed["elements"] if e["text"]==text)
+                        from app.services.browser_sandbox import _compact_element_map
+                        found = next(e for e in observed["elements"] if e["text"] == text)
+                        marker = "[menu item]" if text == "Weekly summary" else "[opens menu]"
+                        assert marker in _compact_element_map([found])
+                        return found["index"]
                     async def numbered(text):
                         result=await sb.interact_by_index(index=await menu_index(text),action="click")
                         assert result["success"], (text,result.get("error"))
@@ -987,6 +1026,36 @@ async def live():
                     await numbered("Weekly summary")
                     assert await js("eventsSeen") == [[label,True] for label in ("Reports","Summaries","Weekly summary")]
                     print("PASS nested background menu uses three trusted numbered clicks in order")
+                    if "--menu-stress" in sys.argv:
+                        import websockets
+                        done = asyncio.Event()
+                        async def type_notes():
+                            count = 0
+                            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{spare['tab_id']}") as ws:
+                                async def note(expr):
+                                    result = await sb._send_cdp(ws, "Runtime.evaluate", {"expression":expr,"returnByValue":True})
+                                    return result["result"]["value"]
+                                assert await note("window.losses=0;item.onblur=()=>losses++;item.value==='unsaved'")
+                                while not done.is_set():
+                                    await sb._send_cdp(ws,"Input.insertText",{"text":"x"})
+                                    count += 1
+                                    await asyncio.sleep(.035)
+                                assert await note("[item.value,losses,document.hasFocus()]") == ["unsaved"+"x"*count,0,True]
+                                await note("item.value='unsaved'")
+                                return count
+                        typing = asyncio.create_task(type_notes())
+                        try:
+                            for sequence in range(20):
+                                await js("eventsSeen=[];true")
+                                for label in ("Reports","Summaries","Weekly summary"):
+                                    await numbered(label)
+                                assert await js("eventsSeen") == [[n,True] for n in ("Reports","Summaries","Weekly summary")]
+                                assert await js("[document.hidden,innerWidth,innerHeight]") == [True,*viewport]
+                        finally:
+                            done.set()
+                            count = await typing
+                        assert count >= 20
+                        print("PASS 60 trusted background menu clicks while typing", count, "characters")
                     idx=await menu_index("Weekly summary")
                     await js("eventsSeen=[];weekly.onmousemove=()=>weekly.style.marginTop='60px';true")
                     moved=await sb.interact_by_index(index=idx,action="click")
