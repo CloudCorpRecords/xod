@@ -169,6 +169,47 @@ def _save(saved):
     saved["token"] = token
 
 
+def _waiting_tabs():
+    """Read only unexpired tab identifiers. Never load goals or login URLs."""
+    from app.services import storage
+    with closing(storage.get_db_connection()) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_signin_wait'").fetchone():
+            return set()
+        now = time.time()
+        return {row[0] for row in db.execute(
+            "SELECT tab FROM chat_signin_wait WHERE expires>? AND expires<=?", (now, now+900))}
+
+
+async def reserved_tabs(browser):
+    tabs = await asyncio.to_thread(_waiting_tabs)
+    saved = getattr(browser, "_signin_return", None)
+    if (saved and saved["mode"] == "sandbox" and saved["port"] == browser.sandbox_port
+            and time.monotonic() < saved["expires"]):
+        tabs.add(saved.get("tab"))
+    return tabs
+
+
+async def separate_navigation(browser):
+    """Keep a new sandbox task off the tab waiting for the user."""
+    reserved = await reserved_tabs(browser)
+    if not reserved:
+        return True
+    if browser.claimed_tab_id:
+        return browser.claimed_tab_id not in reserved
+    active = browser.active_tab_id
+    if active and active not in reserved:
+        # Chrome can replace target IDs on restart. Only reuse a different
+        # page if the waiting tabs are still accounted for.
+        listed = await browser.manage_tabs("list")
+        pages = {t["id"] for t in listed.get("tabs", []) if t.get("type") == "page"}
+        if active in pages and reserved <= pages:
+            return True
+    opened = await browser.manage_tabs("new", url="about:blank")
+    tab = (opened.get("tab") or {}).get("id")
+    return bool(opened.get("success") and tab and tab not in reserved
+                and browser.active_tab_id == tab and not browser.claimed_tab_id)
+
+
 def _consume(saved):
     """A surviving process and a replacement cannot both resume the same handoff."""
     if not saved.get("token"):

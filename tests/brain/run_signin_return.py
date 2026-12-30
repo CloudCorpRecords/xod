@@ -71,6 +71,21 @@ def retry_history():
 
 async def run():
     retry_history()
+    browser = SimpleNamespace(sandbox_port=5555, active_tab_id="login", claimed_tab_id=None,
+                              manage_tabs=AsyncMock(return_value={"success":False}))
+    with patch.object(S, "_waiting_tabs", return_value={"login"}):
+        assert not await S.separate_navigation(browser)
+        browser.manage_tabs.assert_awaited_once_with("new", url="about:blank")
+        browser.manage_tabs.reset_mock()
+        browser.claimed_tab_id="login"
+        assert not await S.separate_navigation(browser)
+        browser.manage_tabs.assert_not_called()
+        browser.claimed_tab_id=None
+        browser.active_tab_id="work"
+        browser.manage_tabs.return_value={"tabs":[{"id":t,"type":"page"} for t in ("login","work")]}
+        assert await S.separate_navigation(browser)
+        browser.manage_tabs.assert_awaited_once_with("list")
+    print("PASS protected login tab, failed tab creation and reuse of separate work tab")
     from app.services import browser_labels
     for text in ["Continue", "I'm signed in now, continue", "Logged in. Please resume!", "keep going"]:
         assert S.confirmation(text)
@@ -151,6 +166,8 @@ async def run():
     assert await read("title")=="Book list"
     assert await read("section headings")=="- Mystery\n- History"
     assert not await read("title and log out")
+    sb.evaluate_js.return_value={"result":dict(data, heads=[], ready=True, hasText=True)}
+    assert await read("main heading") is False and await read("title")=="Book list"
     sb.evaluate_js.side_effect=[{"result":data},{"result":dict(data,title="Other")}]
     assert not await read("title")
     sb.active_tab_id="decoy"

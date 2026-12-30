@@ -15,7 +15,8 @@ _SNAPSHOT = r"""(() => {
         && getComputedStyle(h).visibility==='visible')
       .map(h=>[+(h.getAttribute('aria-level')||h.tagName[1])||2,h.innerText.trim().replace(/\s+/g,' ')])
       .filter(([level,t])=>t).slice(0,31);
-    return {url:location.href,title:document.title,heads};
+    return {url:location.href,title:document.title,heads,ready:document.readyState==="complete",
+            hasText:!!root.innerText?.trim()};
 })()"""
 
 
@@ -47,6 +48,9 @@ async def read(browser, goal):
     heads=data.get("heads",[])
     if kind.endswith("title"):
         labels=[data.get("title")]
+    elif not heads and data.get("ready") and data.get("hasText"):
+        # A title does not establish that the requested page heading exists.
+        return False
     elif not heads or len(heads)>30:
         return
     elif kind.endswith("headings"):

@@ -3259,6 +3259,10 @@ class BrowserSandboxService:
         try:
             return await self._navigate_internal(url, inspect_only=inspect_only)
         except (websockets.exceptions.ConnectionClosed, TimeoutError, ConnectionRefusedError, RuntimeError) as nav_err:
+            if self.browser_mode == "sandbox":
+                from app.services import browser_signin
+                if await browser_signin.reserved_tabs(self):
+                    return {"success": False, "error": "Navigation stopped. I kept Chrome open for sign-in."}
             logger.warning(f"Browser navigation hit failure ({nav_err}). Self-healing with restart_browser and retrying...")
             await self.restart_browser(clear_profile=False)
             return await self._navigate_internal(url, inspect_only=inspect_only)
@@ -7082,7 +7086,11 @@ class BrowserSandboxService:
                     mission_record["signin_return"] = True
                     mission_record["goal"] = prev["goal"]
                 return await finish("needs_input",browser_signin.STOP)
-        else:
+        elif resume_here and self.browser_mode == "sandbox" and not draft_turn:
+            reserved = await browser_signin.reserved_tabs(self)
+            if reserved and (not self.active_tab_id or self.active_tab_id in reserved or self.claimed_tab_id in reserved):
+                return await finish("needs_input", "That tab is waiting for sign-in. I left it untouched.")
+        elif (getattr(self, "_signin_return", None) or {}).get("mode") != "sandbox":
             self._signin_return = None
         _policy_target = self.current_url if resume_here else (start_url or _guess_start_url(goal))
         if not resume_here and not _policy_target:
@@ -7106,6 +7114,8 @@ class BrowserSandboxService:
             if self.browser_mode == "user_chrome":
                 nav = await self.find_or_open_site_tab(target_nav_url, adopt_first=False)
             else:
+                if self.browser_mode == "sandbox" and not await browser_signin.separate_navigation(self):
+                    return await finish("needs_input", "I couldn't open a separate tab without disturbing sign-in.")
                 nav = await self.navigate(target_nav_url)
             signin_redirect = nav.get("signin_redirect", False)
             if not nav.get("success") and not signin_redirect:
@@ -7814,6 +7824,8 @@ class BrowserSandboxService:
                     record("finish", True, "Read the module's own version note twice on the same page.")
                     return await finish("completed", version)
                 label_answer = await browser_labels.read(self,goal)
+                if label_answer is False and not self._mission_steers:
+                    return await finish("needs_input", "I couldn't find a visible heading in the main content of the requested page.")
                 if label_answer and not self._mission_steers:
                     mission_record["verified_read"] = "labels"
                     record("finish",True,"Verified the requested page labels twice on the same tab.")
@@ -10089,6 +10101,11 @@ class BrowserSandboxService:
         if mail and mail["mode"] == "sandbox" and 0 <= now - mail["time"] < 900:
             return None
         if time.time() - self.last_used < limit * 60:
+            return None
+        from app.services import browser_signin
+        if await browser_signin.reserved_tabs(self):
+            return None
+        if self._lock.locked() or self.pending_submit or time.time() - self.last_used < limit * 60:
             return None
         self.close()
         msg = (f"Closed the sandbox browser after {limit} minutes unused, to free its memory. "

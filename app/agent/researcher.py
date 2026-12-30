@@ -3546,6 +3546,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         releasable = (overall in ("completed", "failed") or result.get("account_return") or account_return
                       or (allow_submit and overall=="needs_input" and not sandbox.claimed_tab_id
                           and not result.get("signin_return") and not result.get("pending_tab"))
+                      # An isolated login page is reserved independently of the
+                      # browser slot. Let other chats use their own tab now.
+                      or (overall == "needs_input" and result.get("signin_return")
+                          and sandbox.browser_mode == "sandbox" and not sandbox.claimed_tab_id
+                          and (getattr(sandbox, "_signin_return", None) or {}).get("token"))
                       or result.get("lookup_handoff") or lookup_return
                       or result.get("popup_handoff") or popup_return
                       or (overall == "incomplete" and not result.get("pending_tab")

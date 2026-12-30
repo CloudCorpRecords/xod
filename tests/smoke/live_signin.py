@@ -86,12 +86,12 @@ async def exercise(app):
             assert result["_provider"]=="underkeel"
             planned.append(kwargs.get("task"))
             return result
-        async def send(prompt):
+        async def send(prompt, session=sid):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://127.0.0.1") as client:
-                response=await asyncio.wait_for(client.post("/api/chat",json={"session_id":sid,
+                response=await asyncio.wait_for(client.post("/api/chat",json={"session_id":session,
                     "messages":[{"role":"user","content":prompt}]}),180)
                 response.raise_for_status()
-            last=storage.get_session_messages(sid)[-1]["content"]
+            last=storage.get_session_messages(session)[-1]["content"]
             print("Chat status",(sb.latest_mission or {}).get("status"),last[:132],flush=True)
             return last
         tab=None
@@ -120,6 +120,23 @@ async def exercise(app):
                     tab=await restart_chrome(sb,folder,site+"/login")
                     assert tab!=old
                     assert key and key==(await sb.evaluate_js("navigation.currentEntry.key"))["result"]
+                if "--second-task" in sys.argv:
+                    other = storage.create_session("Independent browser task")["id"]
+                    url, heading = (("https://docs.python.org/3.12/library/graphlib.html", "graphlib") if "--external" in sys.argv
+                                    else (site + "/checkboxes", "checkboxes"))
+                    other_started = asyncio.get_running_loop().time()
+                    answer = await send(f"Go to {url} and tell me the main heading on the page.", other)
+                    elapsed = asyncio.get_running_loop().time()-other_started
+                    print("Second task seconds", round(elapsed,2), flush=True)
+                    assert elapsed < 30, "Waited for the previous browser grant to expire"
+                    assert heading in answer.lower() and sb.latest_mission["status"] == "completed", answer[:160]
+                    assert sb.current_url == url and sb.latest_mission["verified_read"] == "labels"
+                    assert sb.latest_mission["chat_owner"] == other and not attempts and not sb.claimed_tab_id
+                    side = sb.active_tab_id
+                    pages = (await sb.manage_tabs("list"))["tabs"]
+                    assert side != tab and any(t["id"] == tab and t["url"] == site+"/login" for t in pages), "Second task replaced login tab"
+                    assert (await sb.manage_tabs("switch", target_id=tab))["success"]
+                    print("PASS second chat read live heading without replacing sign-in tab", flush=True)
                 await fill_demo(sb)
                 step=await run_browser_steps(sb,[dict(action="click",target="button[type=submit]",once=True,
                     expect={"url_contains":"/secure"})],owner="practice",max_recoveries=0)
@@ -134,7 +151,10 @@ async def exercise(app):
                 changed = "--change" in sys.argv
                 if restart and changed:
                     await sb.navigate(site+"/secure?different=1")
-                assert (await sb.manage_tabs("new",url="about:blank"))["success"]
+                if "--second-task" in sys.argv:
+                    assert (await sb.manage_tabs("switch", target_id=side))["success"]
+                else:
+                    assert (await sb.manage_tabs("new",url="about:blank"))["success"]
                 assert tab!=sb.active_tab_id
                 if "--same-url" in sys.argv:
                     await sb.navigate(site+"/secure")
@@ -168,6 +188,9 @@ async def exercise(app):
                 assert sb.active_tab_id==tab and sb.current_url==site+"/secure"
                 assert "secure area" in result.lower() and sb.latest_mission["status"]=="completed"
                 assert not attempts and not sb.claimed_tab_id
+                if "--second-task" in sys.argv:
+                    pages = (await sb.manage_tabs("list"))["tabs"]
+                    assert {t["id"]:t["url"] for t in pages if t["type"]=="page"} == {tab:site+"/secure", side:url}
                 print("PASS resumed exact tab after sign-in with unrelated active tab",planned,flush=True)
                 with closing(storage.get_db_connection()) as db:
                     assert not db.execute("SELECT 1 FROM chat_signin_wait WHERE session_id=?", (sid,)).fetchone()
