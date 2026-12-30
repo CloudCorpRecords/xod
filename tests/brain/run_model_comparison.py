@@ -103,8 +103,8 @@ tasks["framed_result"]=("Track PINE-47 and tell me the receipt number.",
         panel.contentWindow.postMessage(query+' '+await response.text(),target);
       };
     </script>""","PINE-47")
-RESUME_RESULTS={"framed_resume","framed_changed","framed_retry"}
-FRAME_DELAYS={"framed_retry":0,"framed_resume":0,"framed_changed":0,"framed_result":700,"framed_slow":7000,"framed_noise":3500}
+RESUME_RESULTS={"framed_local_resume","framed_resume","framed_changed","framed_retry"}
+FRAME_DELAYS={"framed_ambiguous":700,"framed_local_resume":0,"framed_local":700,"framed_retry":0,"framed_resume":0,"framed_changed":0,"framed_result":700,"framed_slow":7000,"framed_noise":3500}
 for name in FRAME_DELAYS:
     tasks[name]=tasks["framed_result"]
 tasks["embedded_draft_edit"]=tasks["embedded_draft"]
@@ -252,11 +252,13 @@ def run(case,model):
                     fetch('/shown')
                 }
             })</script>""".replace('CHANGE_FIELD',"q.value='OAK-28';" if case=="framed_changed" else "")
+        if case=="framed_ambiguous":
+            html+='<iframe title="Order results" src="/result"></iframe>'
         if case=="framed_noise":
             html=html.replace("const query=q.value;", """const query=q.value;
                 document.querySelector('#statusLine').innerText='Earlier order OAK-28: Receipt OLD-88';""")
         code="4"+code
-        html=html.replace("RESULT_ORIGIN",f"http://localhost:{server.server_port}")
+        html=html.replace("RESULT_ORIGIN",p.origin if case.startswith("framed_local") else f"http://localhost:{server.server_port}")
     if case=="embedded_draft_edit":
         html+=f"""<iframe title="Notes" id="notesFrame" style="position:fixed;left:0;bottom:0;height:70px;border:0"
             src="http://localhost:{server.server_port}/notes-editor"></iframe>
@@ -415,6 +417,10 @@ def run(case,model):
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
         if case in RESUME_RESULTS:
+            passed=verified and intact and served
+        if case=="framed_ambiguous":
+            verified=(writes==[want] and p.receipts==[code] and status=="needs_input"
+                      and code not in output and "before repeating the lookup" in output)
             passed=verified and intact and served
         if case=="edited_popup":
             passed=verified and intact and not usage and status=="needs_input"

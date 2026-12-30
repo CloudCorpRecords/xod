@@ -548,6 +548,9 @@ async def run():
                                 row["frame_verified"]=restart_evidence[-1]==ab.p.receipts
                                 row["passed"]=row["passed"] and row["distinct_workers"] and row["same_browser"] and (
                                     row["frame_verified"] if case!="framed_changed" else not restart_evidence[-1])
+                            elif case=="framed_ambiguous":
+                                row["passed"]=row["passed"] and sb.latest_mission is not previous_mission and not any(
+                                    step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[]))
                             elif case in ab.FRAME_DELAYS and case!="framed_changed":
                                 evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
                                           if step.get("framed_lookup")]

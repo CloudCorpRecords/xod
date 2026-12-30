@@ -8885,6 +8885,15 @@ class BrowserSandboxService:
                             else:
                                 lookup_after = await self._write_status_text(after_text)
                                 found_code = _lookup_receipt(goal, label, write_before, lookup_after)
+                        if (watch_lookup and has_frames and not panel and not found_code
+                                and not account_target and not mail_request and not draft_turn
+                                and _only_lookup_receipt(mission_record["goal"],
+                                    browser_choice.FramedLookup.query_from(elements, goal), url_before)):
+                            # A click may have reached the server even when the page offers
+                            # no uniquely identifiable result. Do not send it again to find out.
+                            queued.clear()
+                            return await finish("needs_input", "I clicked once but couldn't verify a unique result "
+                                                "for this number. I stopped before repeating the lookup.")
                         if found_code:
                             lookup_result = (origin_tab, url_before, found_code, receipt_key[2], lookup_stamp)
                             mission_record["steps"][-1]["lookup_receipt"] = found_code

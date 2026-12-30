@@ -1029,15 +1029,20 @@ class FramedLookup(_ClaimedPage):
         self.baseline = None
         self.timed_out = False
 
-    @classmethod
-    async def prepare(cls, browser, elements, goal):
+    @staticmethod
+    def query_from(elements, goal):
         queries = {e["value"] for e in elements if e.get("tag") == "input"
                    and e.get("type") in (None, "", "text", "search", "tel", "number")
                    and re.fullmatch(r"[A-Za-z0-9_-]{4,60}", e.get("value") or "")
                    and re.search(r"\d", e["value"]) and e["value"].casefold() in re.findall(r"[a-z0-9_-]+", goal.casefold())}
-        if len(queries) != 1:
+        return queries.pop() if len(queries) == 1 else None
+
+    @classmethod
+    async def prepare(cls, browser, elements, goal):
+        query = cls.query_from(elements, goal)
+        if not query:
             return None
-        obj = cls(browser, queries.pop())
+        obj = cls(browser, query)
         obj.baseline = await obj.read()
         return obj if obj.baseline else None
 
@@ -1071,7 +1076,7 @@ class FramedLookup(_ClaimedPage):
                     ['text','search','tel','number'].includes(el.type) && el.value.trim()===query &&
                     el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return null;
                 const matches = [...document.querySelectorAll("iframe[title]")].filter(f =>
-                    !f.contentDocument && /^(?:(?:tracking|order|shipment|search|lookup|package)\s+)?(?:results?|status|receipt)$/i.test(f.title.trim())
+                    /^(?:(?:tracking|order|shipment|search|lookup|package)\s+)?(?:results?|status|receipt)$/i.test(f.title.trim())
                     && f.checkVisibility({opacityProperty:true,visibilityProperty:true})
                     && !f.closest('[inert],[aria-hidden=true]'));
                 return matches.length===1 ? matches[0] : null;

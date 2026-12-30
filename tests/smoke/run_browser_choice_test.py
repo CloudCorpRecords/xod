@@ -1317,7 +1317,8 @@ async def live():
             if "--frame-result" in sys.argv:
                 tab=await sb.find_or_open_site_tab(url+"/lookup",False)
                 assert (await sb.claim_tab(tab["tab_id"]))["success"]
-                src=f"http://localhost:{server.server_port}/status-panel"
+                local_panel = "--same-origin" in sys.argv
+                src=url+"/status-panel" if local_panel else f"http://localhost:{server.server_port}/status-panel"
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
                 async def show(value):
@@ -1337,7 +1338,7 @@ async def live():
                     for _ in range(60):
                         if await js("window.loaded"): break
                         await asyncio.sleep(.05)
-                    assert await js("window.loaded && !panel.contentDocument")
+                    assert await js("window.loaded") and await js("!!panel.contentDocument") == local_panel
                     elements=(await sb.observe())["elements"]
                     async def prepare():
                         return await bc.FramedLookup.prepare(sb,elements,"Track PINE-47 and get the receipt number.")
@@ -1397,6 +1398,13 @@ async def live():
                     await show("PINE-47 Receipt A666")
                     assert not await reader.fresh(timeout=1)
                     print("PASS replacement panel at the same address rejected")
+                    await js("""const other=document.createElement('iframe');
+                        other.id='duplicatePanel';other.title='Order results';
+                        other.src=location.origin+'/status-panel';document.body.append(other);true""")
+                    assert not await prepare()
+                    await js("document.querySelector('#duplicatePanel').remove();true")
+                    assert await prepare()
+                    print("PASS competing result panels prevent ambiguous read-back")
                 finally:
                     sb.release_tab_claim()
                 return
