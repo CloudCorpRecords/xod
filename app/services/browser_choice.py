@@ -701,12 +701,97 @@ def _tab_clue(text):
     return None
 
 
+SAME_TAB_STOP = "I couldn't verify the previous Chrome tab. Please name the open tab or give its exact URL. I didn't open another tab."
+_SAME_TAB = re.compile(r"^(?:now[,\s]+)?(?:(?:in|on|from|use|using|stay (?:in|on))\s+)(?:that (?:same )?|the same |this same )tab[,.:\s]+(?=\S)",re.I)
+
+
+def same_tab_reply(sid, turn, text):
+    """An explicit follow-up may refer to the last completed Chrome turn only."""
+    import time
+    from contextlib import closing
+    from app.services.storage import get_db_connection
+    stop = {"notice": SAME_TAB_STOP}
+    with closing(get_db_connection()) as db:
+        rows = db.execute("""SELECT id,role,substr(content,1,32768),
+                            CASE WHEN role='assistant' AND json_valid(tool_events) THEN
+                                (SELECT json_group_array(json_object(
+                                    'name',json_extract(value,'$.name'),
+                                    'status',json_extract(value,'$.data.status'),
+                                    'mode',json_extract(value,'$.data.browser_mode'),
+                                    'prior',json_extract(value,'$.data.chrome_followup')))
+                                 FROM json_each(tool_events) WHERE json_extract(value,'$.type')='tool_result')
+                            END
+                            FROM messages WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 3""",
+                          (sid,)).fetchall()
+    if (len(rows)!=3 or [r[1] for r in rows]!=["user","assistant","user"]
+            or rows[0][0]!=turn or rows[0][2].strip()!=text.strip()):
+        return stop
+    try:
+        results = json.loads(rows[1][3] or "[]")
+        if len(results)!=1 or results[0].get("name")!="browser_run_mission":
+            return stop
+        data = results[0]
+        saved = data["prior"]
+        if (data["status"]!="completed" or data["mode"]!="user_chrome"
+                or saved["turn"]!=rows[2][0] or not 0<=time.time()-saved["at"]<900
+                or not re.fullmatch("[0-9a-f]{64}",saved["stamp"])):
+            return stop
+        account = requested_account(text)
+        prior = saved.get("account")
+        if prior and account and prior!=account:
+            return stop
+        return dict(goal=text,content=text,surface="your Chrome profile",
+                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid})
+    except (ValueError,TypeError,KeyError,AttributeError):
+        return stop
+
+
+async def select_previous(sb, pick):
+    """Never substitute a lookalike URL, another profile or the current foreground tab."""
+    import time
+    from app.services.surface_policy import check_browser_allowed
+    stop = {"success":False,"opened":False,"error":SAME_TAB_STOP}
+    try:
+        port = pick["port"]
+        if sb.claimed_tab_id or port not in await asyncio.to_thread(ports,sb.sandbox_port):
+            return stop
+        info = await sb.identify_chrome(port)
+        instance = info.get("browser_instance")
+        if not instance or info.get("kind")!="user_chrome" or not info.get("pid"):
+            return stop
+        tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json",2))
+        matches = [t for t in tabs if t.get("type")=="page" and t["id"] not in sb.reader_tabs
+                   and tab_stamp(instance,dict(id=t["id"],url=t["url"]))==pick["stamp"]]
+        if len(matches)!=1 or check_browser_allowed(matches[0]["url"],"user_chrome"):
+            return stop
+        tab = matches[0]
+        if sb.claimed_tab_id or not (await sb.adopt_user_chrome(port=port,expected_instance=instance)).get("success"):
+            return stop
+        if pick["account"] and not await account_matches(sb,port,tab,pick["account"]):
+            return stop
+        if (sb.claimed_tab_id or sb.active_port()!=port or not 0<=time.time()-pick["at"]<900
+                or not await asyncio.to_thread(next_chat_turn,pick["owner"],pick["turn"],pick["current"])):
+            return stop
+        result = await sb.manage_tabs("switch",target_id=tab["id"])
+        if (not result.get("success") or sb.active_port()!=port or sb.active_tab_id!=tab["id"]
+                or sb.current_url!=tab["url"] or (sb.attached_identity or {}).get("browser_instance")!=instance):
+            return stop
+        return dict(success=True,tab_id=tab["id"],url=tab["url"],reused_existing_tab=True)
+    except Exception:
+        logging.getLogger(__name__).debug("Prior tab could not be confirmed", exc_info=True)
+        return stop
+
+
 def tab_reply(sid, turn, text):
     """Follow only a contiguous sequence of server-recorded tab questions."""
     import time
     from contextlib import closing
     from app.services.storage import get_db_connection
-    if not sid or not turn or len(text) > 500:
+    if not sid or not turn:
+        return
+    if _SAME_TAB.match(text.strip()):
+        return same_tab_reply(sid,turn,text)
+    if len(text)>500:
         return
     clue = _tab_clue(text)
     if clue is None:

@@ -101,6 +101,48 @@ async def account_restart():
         activity.chat_turn.reset(turn)
 
 
+async def previous_chrome_tab():
+    import time
+    from unittest.mock import AsyncMock
+    from app.services import storage
+    goal = "In that same tab, search for the new report"
+    address = "https://example.org/search"
+    pick = dict(port=9224,account=None,stamp=bc.tab_stamp("chrome-A",dict(id="origin",url=address)))
+    def request(age=0):
+        owner=storage.create_session("Previous Chrome page")["id"]
+        old=storage.add_message(owner,"user","Read the site in Chrome")["id"]
+        data=dict(status="completed",browser_mode="user_chrome",latest_screenshot_uri="x"*150000,
+                  chrome_followup=dict(pick,turn=old,at=time.time()-age))
+        storage.add_message(owner,"assistant","Done",tool_events=[
+            dict(type="tool_result",name="browser_run_mission",data=data)])
+        current=storage.add_message(owner,"user",goal)["id"]
+        return owner,current,goal
+    args=request()
+    entry=bc.tab_reply(*args)["prior_tab"]
+    assert bc.tab_reply(*request(901))["notice"]==bc.SAME_TAB_STOP
+    assert bc.tab_reply(request()[0],*args[1:])["notice"]==bc.SAME_TAB_STOP
+    sb=BrowserSandboxService()
+    sb.identify_chrome=AsyncMock(return_value=dict(browser_instance="chrome-A",pid=55,kind="user_chrome"))
+    sb.adopt_user_chrome=AsyncMock(return_value=dict(success=True))
+    sb._devtools=AsyncMock()
+    sb.manage_tabs=AsyncMock(return_value=dict(success=True))
+    sb.attached_identity=sb.identify_chrome.return_value
+    sb.active_tab_id="origin"
+    sb.current_url=address
+    with patch.object(bc,"ports",return_value=[9224]),patch.object(sb,"active_port",return_value=9224):
+        for tab,url,instance in [("replacement",address,"chrome-A"),("origin",address+"/changed","chrome-A"),("origin",address,"chrome-B")]:
+            sb._devtools.return_value=json.dumps([page(url,tab)])
+            sb.attached_identity["browser_instance"]=instance
+            assert not (await bc.select_previous(sb,entry))["success"]
+        sb.manage_tabs.assert_not_called()
+        sb.attached_identity["browser_instance"]="chrome-A"
+        assert (await bc.select_previous(sb,entry))["success"]
+        storage.add_message(args[0],"user","stop")
+        assert not (await bc.select_previous(sb,entry))["success"]
+        sb.manage_tabs.assert_awaited_once_with("switch",target_id="origin")
+    print("PASS same-tab follow-up checks chat, age, newer turns, exact URL, browser and original tab ID")
+
+
 def tab_followup():
     import time
     from app.services import storage
@@ -295,6 +337,7 @@ async def checks():
     print("PASS direct receipt requires a single matching task and site")
     await account_restart()
     await popup_restart()
+    await previous_chrome_tab()
     await lookup_restart()
     tab_followup()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
@@ -1343,6 +1386,31 @@ async def live():
                         assert not result["success"],result
                         assert (await sb.evaluate_js("presses"))["result"]==expected
                     print("PASS missing click proof prevents success",fragment)
+                bind=sb._bound_input
+                for change in ("move","replace","rename","retarget","cover"):
+                    await sb.evaluate_js("""document.body.innerHTML='<a id="moveLink" href="/target">Result</a>';
+                        window.clicked=0; document.onclick=e=>{e.preventDefault();clicked++};true""")
+                    idx=next(e["index"] for e in (await sb.observe())["elements"] if e["tag"]=="a")
+                    async def shifted(ws,script):
+                        data=await bind(ws,script)
+                        move={"move":"","rename":"moveLink.innerText='Other'",
+                              "replace":"moveLink.replaceWith(moveLink.cloneNode(true))",
+                              "retarget":"moveLink.href='/other'",
+                              "cover":"document.body.insertAdjacentHTML('beforeend','<div style=position:fixed;inset:0></div>')"}
+                        await send(ws,"Runtime.evaluate",{"expression":"document.body.style.paddingTop='0px';"+
+                            "moveLink.style.position='absolute';moveLink.style.left='250px';moveLink.style.top='220px';"+move[change]})
+                        return data
+                    with patch.object(sb,"_bound_input",shifted):
+                        result=await sb.interact_by_index(index=idx,action="click")
+                    assert result["success"]==(change=="move"),(change,result.get("error"))
+                    assert (await sb.evaluate_js("clicked"))["result"]==int(change=="move"),change
+                print("PASS moving link clicked once and replaced, renamed, retargeted or covered links untouched")
+                await sb.evaluate_js("""document.body.innerHTML='<a id="moving" href="/test">Next</a>';
+                    window.clicked=0; moving.onmousemove=()=>{moving.style.marginLeft='300px'};true""")
+                idx=next(e["index"] for e in (await sb.observe())["elements"] if e["tag"]=="a")
+                result=await sb.interact_by_index(index=idx,action="click")
+                assert result["success"] and (await sb.evaluate_js("clicked"))["result"]==1,result.get("error")
+                print("PASS link shifting on mouse movement receives exactly one click")
                 return
             if "--frame-result" in sys.argv:
                 tab=await sb.find_or_open_site_tab(url+"/lookup",False)

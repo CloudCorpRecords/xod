@@ -3865,7 +3865,16 @@ class BrowserSandboxService:
         before = await document()
         hit = await self._check_input(ws, ref, "click", x, y)
         if not hit:
-            return False
+            # Hover or a late layout shift can move a result between move
+            # and press. No button event has been dispatched at this point.
+            point = await self._check_input(ws, ref, "linkPoint")
+            if not isinstance(point, dict) or (point["x"],point["y"]) == (x,y):
+                return False
+            x, y = point["x"], point["y"]
+            await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved","x":x,"y":y})
+            hit = await self._check_input(ws, ref, "click", x, y)
+            if not hit:
+                return False
         params = {"button": "left", "clickCount": 1, "x": x, "y": y}
         if background_chrome.get() is not None and hit in ("new-tab-link","script-popup"):
             # Chrome's background link gesture, scoped to these two CDP events.
@@ -4007,7 +4016,18 @@ class BrowserSandboxService:
                 bindTarget(el, hit.frames);
                 if (['click','check','uncheck','hover'].includes(act)) {{
                     const originalCheck = check;
-                    check = (...args) => !observedFieldChanged() && originalCheck(...args);
+                    check = (...args) => {{
+                        if (observedFieldChanged()) return false;
+                        if (args[0] !== 'linkPoint') return originalCheck(...args);
+                        // Search results can shift while the page finishes rendering.
+                        // Remeasure this exact scanned anchor only, before any press.
+                        if (embedded || !targetIdx || act!=='click' || !el.matches('a[href]') ||
+                            el.hasAttribute('download') || !['http:', 'https:'].includes(el.protocol)) return false;
+                        const box = clickRect(el);
+                        if (!box) return false;
+                        const x = Math.round(box.left + box.width/2), y = Math.round(box.top + box.height/2);
+                        return x>0 && y>0 && originalCheck('click',x,y) ? {{x,y}} : false;
+                    }};
                 }}
 
                 if (act === 'hover') {{
@@ -4110,7 +4130,10 @@ class BrowserSandboxService:
                 # Dispatch true CDP mouse events at coordinates
                 if val.get("needs_mouse_click") or act_str == "hover":
                     if x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y):
-                        return self._target_changed()
+                        point = await self._check_input(ws, ref, "linkPoint") if act_str=="click" and idx_str and val.get("tag")=="A" else None
+                        if not isinstance(point, dict):
+                            return self._target_changed()
+                        x, y = point["x"], point["y"]
                     try:
                         await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                         if act_str in ("click", "check", "uncheck") and val.get("needs_mouse_click"):
@@ -6673,6 +6696,15 @@ class BrowserSandboxService:
                 port, tab, _, _ = account_target
                 if self.claimed_tab_id == self.active_tab_id == tab:
                     form = await browser_choice.form_stamp(self, port, tab, self.current_url)
+            if (status=="completed" and self.browser_mode=="user_chrome" and mission_record.get("chat_owner")
+                    and activity.chat_turn.get() and self.active_tab_id and self.active_tab_id == self.claimed_tab_id
+                    and self.current_url
+                    and (self.attached_identity or {}).get("browser_instance") and not mission_record.get("steers")):
+                mission_record["chrome_followup"] = dict(
+                    turn=activity.chat_turn.get(), at=time.time(), port=self.active_port(),
+                    account=account_target[3] if account_target and isinstance(account_target[3],str) else None,
+                    stamp=browser_choice.tab_stamp(self.attached_identity["browser_instance"],
+                                                  dict(id=self.active_tab_id,url=self.current_url)))
             # The mission's tab claim (AGE-100) ends with the mission, on every
             # outcome. The wrapper's finally covers an exception escaping here.
             if getattr(self, "_mission_claim_id", None) == mission_record["mission_id"]:

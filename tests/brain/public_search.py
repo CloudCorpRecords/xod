@@ -10,6 +10,9 @@ import websockets
 
 async def run_search(p, chrome, case, model):
     module = case.removeprefix("public_search_")
+    follow = module=="follow"
+    if follow:
+        module="graphlib"
     expected = {"tomllib":"3.11", "zoneinfo":"3.9", "graphlib":"3.9"}[module]
     dual = module in {"zoneinfo","graphlib"}
     url = "https://docs.python.org/3.12/" if dual else "https://docs.python.org/3/"
@@ -85,7 +88,43 @@ async def run_search(p, chrome, case, model):
             passed=bool(clarification!="failed" and status=="completed" and searched and landed and intact and proof and
                         re.search(r"(?<![\d.])"+re.escape(expected)+r"(?!\d)",answer) and
                         set(usage)=={"accounts/fireworks/models/"+model})
-            return dict(session=sid,case=case,model=model,seconds=elapsed,status=status,tools=actions,
+            first = stale_stop = None
+            if follow:
+                first=dict(passed=passed,answer=answer[:300],landed=landed,proof=proof,searched=searched)
+                if passed:
+                    switched=await chrome.manage_tabs("switch",target_id=other)
+                    assert switched["success"],switched
+                    answer,usage,actions,status=await asyncio.to_thread(
+                        chat,"In that same tab, search for tomllib, open its module page and tell me which version added it.")
+                    after=await tabs()
+                    history=await chrome._send_cdp(ws,"Page.getNavigationHistory",{})
+                    entries=history["entries"]
+                    urls=[e["url"] for e in entries]
+                    transitions=[e.get("transitionType") for e in entries]
+                    searched=(transitions[-2:]==["form_submit","link"] and urls[-2].startswith(url+"search.html?")
+                              and parse_qs(urlsplit(urls[-2]).query).get("q")==["tomllib"])
+                    landed=after.get(tab,"")==url+"library/tomllib.html"
+                    intact=before.keys()==after.keys() and all(after[t]==u for t,u in before.items() if t!=tab)
+                    page=await read()
+                    proof=any(marker+"3.11" in page["text"] for marker in ("Added in version ","New in version "))
+                    passed=bool(status=="completed" and searched and landed and intact and proof
+                                and "3.11" in answer and set(usage)=={"accounts/fireworks/models/"+model})
+                    elapsed=round(time.monotonic()-start,2)
+                    if passed:
+                        # Simulate the user navigating the original tab after a success.
+                        await chrome._send_cdp(ws,"Page.navigate",{"url":"about:blank"})
+                        for _ in range(40):
+                            if (await tabs()).get(tab)=="about:blank":
+                                break
+                            await asyncio.sleep(.1)
+                        changed=await tabs()
+                        assert changed.get(tab)=="about:blank"
+                        notice,extra,tools,outcome=await asyncio.to_thread(
+                            chat,"In that same tab, search for pathlib.")
+                        stale_stop=(not extra and not outcome and "previous Chrome tab" in notice
+                                    and "didn't open" in notice and changed==await tabs())
+                        passed=passed and stale_stop
+            return dict(first=first,stale_stop=stale_stop,session=sid,case=case,model=model,seconds=elapsed,status=status,tools=actions,
                         clarification=clarification,transitions=transitions,history=urls,answer=answer[:450],tabs=intact,searched=searched,landed=landed,
                         proof=proof,models=list(usage),passed=passed)
     finally:

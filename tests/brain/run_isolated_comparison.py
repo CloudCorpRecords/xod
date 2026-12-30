@@ -311,8 +311,8 @@ async def run():
                             workers.clear()
                             observed=[]
                             identify_receipt=bs._lookup_receipt
-                            def capture(*args):
-                                value=identify_receipt(*args)
+                            def capture(*args, **kwargs):
+                                value=identify_receipt(*args, **kwargs)
                                 if value:
                                     observed.append(value)
                                 return value
