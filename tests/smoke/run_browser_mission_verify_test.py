@@ -35,9 +35,11 @@ os.environ.update({"XOD_DATA_DIR": str(TMP / "data"), "XOD_NO_UPDATE_CHECK": "1"
                    "XOD_TEST_KEYRING_FILE": str(TMP / "keys.json"), "XOD_SECRETS_SERVICE": "Xod test keys",
                    "XOD_MISSION_VISION": "never"})
 (TMP / "data").mkdir(parents=True)
-sys.path.insert(0, str(ROOT))
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", str(ROOT))).resolve()
+sys.path[:0] = [str(backend), str(ROOT)]
 
 from app import paths
+assert Path(paths.__file__).resolve().parent == backend / "app", paths.__file__
 paths.DEV_ENV_PATH = TMP / "absent.env"
 
 results = []

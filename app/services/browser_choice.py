@@ -117,20 +117,38 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
     ((address, sessionOnly) => {
         if (location.href !== address) return false;
         if (document.readyState === 'loading') return null;
+        // Account menus and renewal prompts often live in custom elements.
+        // Inspect open roots in this document only, including host visibility.
+        const roots = [document];
+        for (const root of roots) {
+            for (const node of root.querySelectorAll('*')) {
+                if (node.shadowRoot) roots.push(node.shadowRoot);
+            }
+        }
+        function* query(selector) {
+            for (const root of roots) yield* root.querySelectorAll(selector);
+        }
+        function within(el, selector) {
+            for (let node = el; node; node = node.getRootNode().host) {
+                if (node.closest(selector)) return true;
+            }
+            return false;
+        }
         // An expired session can leave the old account header on the page.
         // Only consider rendered authentication notices, never general page text.
         const expired = /\b(?:your\s+)?(?:login\s+|browser\s+|sign[- ]in\s+)?session\s+(?:(?:has|is)\s+)?(?:expired|timed out|no longer valid)\b|\b(?:you (?:have been|were|are)|you['’]ve been)\s+(?:signed|logged)\s+out\b|\b(?:sign|log) (?:back )?in again to continue\b/i;
-        for (const notice of document.querySelectorAll(
+        for (const notice of query(
             'dialog[open],[role=dialog],[role=alertdialog],[role=alert],[role=status],[aria-live=assertive],header,nav,[role=banner]')) {
-            if (notice.closest('article,blockquote,pre,code,[contenteditable=true],[aria-hidden=true]') ||
+            if (within(notice,'article,blockquote,pre,code,[contenteditable=true],[aria-hidden=true],[inert]') ||
                 !notice.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
             const text = (notice.innerText || '').trim().replace(/\s+/g,' ');
             if (text.length <= 1000 && expired.test(text)) return {expired:true};
         }
         const ids = new Set();
-        for (const el of document.querySelectorAll(
-            'header,nav,[role=banner],header [aria-label],nav [aria-label],[role=banner] [aria-label]')) {
-            if (el.closest('article,main,[role=main],[contenteditable=true],[aria-hidden=true]') ||
+        for (const el of query(
+            'header,nav,[role=banner],[aria-label]')) {
+            if (!within(el,'header,nav,[role=banner]')) continue;
+            if (within(el,'article,blockquote,pre,code,main,[role=main],[contenteditable=true],[aria-hidden=true],[inert]') ||
                 !el.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
             for (const raw of [el.innerText, el.getAttribute('aria-label')]) {
                 const text = (raw || '').trim();
@@ -144,21 +162,23 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
                         ids.add(match[0].toLowerCase());
             }
         }
-        if (sessionOnly) {
-            const shown = e => !e.closest('article,blockquote,pre,code,[contenteditable=true],[aria-hidden=true],[inert]') &&
+        if (sessionOnly || ids.size === 1) {
+            const shown = e => !within(e,'article,blockquote,pre,code,[contenteditable=true],[aria-hidden=true],[inert]') &&
                 e.checkVisibility({visibilityProperty:true,opacityProperty:true}) &&
                 e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
             let active = ids.size === 1;
-            let login = [...document.querySelectorAll('form input[type=password]')].some(shown);
-            for (const el of document.querySelectorAll('a[href],button,[role=button],input[type=submit]')) {
-                if (el.disabled || !shown(el)) continue;
+            let login = sessionOnly && [...query('form input[type=password]')].some(shown);
+            for (const el of query('a[href],button,[role=button],input[type=submit]')) {
                 const label = (el.getAttribute('aria-label') || el.innerText ||
                     (el.type==='submit' && el.value) || '').trim();
-                if (/^(?:sign|log)[ -]?out$/i.test(label)) active = true;
-                if (/^(?:sign|log)[ -]?in$/i.test(label)) login = true;
+                const signin = /^(?:sign|log)[ -]?in(?: again)?$/i.test(label);
+                const signout = !el.disabled && /^(?:sign|log)[ -]?out$/i.test(label);
+                if (!(signin || signout) || !shown(el)) continue;
+                if (signout) active = true;
+                if (signin) login = true;
             }
             if (ids.size>1 || (active && login)) return false;
-            return active ? "session" : login ? "" : false;
+            if (sessionOnly) return active ? "session" : login ? "" : false;
         }
         return ids.size === 1 ? [...ids][0] : ids.size === 0 ? "" : false;
     })

@@ -160,6 +160,37 @@ async def run():
         async def account(diag):
             return await bc.account_matches(sb,red.port,observed,"riley@example.test",diagnostic=diag)
 
+        update("""document.body.insertAdjacentHTML('afterbegin',
+            '<form id=reauth><input type=password><button>Sign in</button></form>')""")
+        assert await account({}) is None, "stale account accepted during reauthentication"
+        update("document.querySelector('#reauth button').outerHTML='<button disabled>Sign in again</button>'")
+        assert await account({}) is None, "disabled sign-in prompt ignored"
+        update("document.querySelector('#reauth button').textContent='Change password'")
+        assert await account({}), "password management must not imply logout"
+        update("document.querySelector('#reauth').remove()")
+        print("PASS named account rejects a competing login prompt but allows password settings")
+
+        update("""document.querySelector('header').hidden=true;
+            const host=document.body.appendChild(document.createElement('user-menu'));
+            host.attachShadow({mode:'open'}).innerHTML='<header><button aria-label="Account: riley@example.test">Profile</button></header><button>Log out</button>'""")
+        assert await account({}), "web component account missed"
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB)
+        update("""document.querySelector('user-menu').setAttribute('aria-hidden','true')""")
+        assert not await account({})
+        assert not await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB)
+        update("""document.querySelector('user-menu').removeAttribute('aria-hidden')
+            document.querySelector('header').hidden=false
+            document.querySelector('user-menu').shadowRoot.querySelector('button').setAttribute('aria-label','Account: other@example.test')""")
+        assert await account({}) is None, "cross-root account conflict missed"
+        update("""document.querySelector('user-menu').shadowRoot.innerHTML='<div role=alert>Session expired</div>'""")
+        assert not await account({})
+        update("document.querySelector('user-menu').remove()")
+        update("""document.querySelector('header').innerHTML='<user-info></user-info>'
+            document.querySelector('user-info').attachShadow({mode:'open'}).innerHTML='<button aria-label="Account: riley@example.test">Profile</button>'""")
+        assert await account({}), "account control inside outer banner missed"
+        update("document.querySelector('header').textContent='Signed in as riley@example.test'")
+        print("PASS visible web component accounts, hidden hosts, conflicting identities and expiration")
+
         def xhr(status):
             result = red.call("Runtime.evaluate", target=board, awaitPromise=True, returnByValue=True,
                 expression="""new Promise(resolve => {
