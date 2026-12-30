@@ -546,7 +546,7 @@ def _win_uia_prop(el, prop_id: int):
             pass
 
 
-def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None, document_check=None, target_id=None) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None, document_check=None, target_id=None, on_target=None, text_probe=None) -> Tuple[List[Dict[str, Any]], List[str]]:
     # The front window's controls from UI Automation, in the same shape elements() returns on a Mac.
     # Any failure degrades to no controls: the screenshot and window list still work.
     found: List[Dict[str, Any]] = []
@@ -626,6 +626,8 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                                   "_runtime_id": _win_uia_prop(el, 30000),
                                   "enabled": _win_uia_prop(el, 30010) is not False})
                     if target_id and found[-1]["_runtime_id"] == target_id:
+                        if on_target:
+                            on_target(found[-1], el)
                         break
             if depth < 30 and len(found) < MAX_ELEMENTS:
                 child = ctypes.c_void_p()
@@ -641,12 +643,14 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                     child = nxt
                 for kid in reversed(kids):
                     stack.append((kid, depth + 1))
+        if text_probe is not None and not stack and len(found) < MAX_ELEMENTS and len(texts) < 80:
+            text_probe["complete"] = True
         if tabs_hwnd and found and (stack or len(found) >= MAX_ELEMENTS):
             found[-1]["incomplete"] = True
         if tabs_hwnd and tab_action:
             tab_action(found,tab_nodes)
     except DesktopError:
-        if tab_action:
+        if tab_action or on_target:
             raise
         return [], []
     except Exception:
@@ -2047,9 +2051,105 @@ def _ax_press_el(el: Any) -> bool:
         return False
 
 
+def _win_invoke_button(app, element, expect=None):
+    """Invoke one observed UIA button on its original COM thread. Never retry with a mouse."""
+    runtime = element.get("_runtime_id")
+    if not runtime or element.get("role") != "Button" or not element.get("label") or element.get("password"):
+        raise DesktopError("Background input needs a named Windows button from the latest look.")
+    _check_numbered_window(app, element)
+    api = _win_api()["user32"]
+    foreground = api.GetForegroundWindow()
+    attempted = False
+    accepted = False
+
+    def confirmation_count():
+        probe = {}
+        _, texts = _win_elements(app, budget=.8, text_probe=probe)
+        return texts.count(expect) if probe.get("complete") else None
+
+    if expect and confirmation_count() != 0:
+        raise DesktopError("Stopped: the expected confirmation already exists or the window couldn't be checked.")
+
+    def invoke(row, node):
+        nonlocal attempted, accepted
+        if any(row.get(k) != element.get(k) for k in ("role","label","frame","enabled","password")):
+            return
+        pattern = ctypes.c_void_p()
+        iid = _win_guid("{fb377fbe-8ea6-46d5-9c73-6499642d3059}")
+        try:
+            hr = _win_vcall(node, 14, ctypes.c_long,
+                [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                [10000, ctypes.byref(iid), ctypes.byref(pattern)])
+            if hr or not pattern:
+                return
+            if (_win_uia_prop(node, 30000) != runtime or _win_uia_prop(node, 30002) != app["pid"]
+                    or _win_uia_prop(node, 30003) != 50000 or _win_uia_prop(node, 30010) is not True
+                    or _win_uia_prop(node, 30019) is not False or _win_uia_prop(node, 30022) is not False
+                    or " ".join(str(_win_uia_prop(node, 30005) or "").split()) != row["label"]
+                    or _win_hwnd_for_app(app) != app["hwnd"] or not api.IsWindowEnabled(app["hwnd"])
+                    or not api.IsWindowVisible(app["hwnd"]) or api.IsIconic(app["hwnd"])):
+                return
+            _check_motion()
+            attempted = True
+            accepted = _win_vcall(pattern, 3, ctypes.c_long, [], []) == 0
+        finally:
+            _win_release(pattern)
+
+    _win_elements(app, target_id=runtime, on_target=invoke)
+    if not attempted:
+        raise DesktopError("Stopped: the Windows button changed or doesn't support background invocation.")
+    if not accepted:
+        raise DesktopError("Stopped: Windows didn't confirm the button request. Check the result before retrying.")
+    confirmed = False
+    if expect:
+        deadline = time.monotonic() + 3
+        consecutive = 0
+        while time.monotonic() < deadline:
+            _check_motion()
+            consecutive = consecutive + 1 if confirmation_count() == 1 else 0
+            if consecutive >= 2:
+                confirmed = True
+                break
+            time.sleep(.12)
+    receipt = _did(f'Invoked [{element["n"]}] {element["label"]}', app, {
+        "method": "uia_invoke", "front_changed": foreground != api.GetForegroundWindow(),
+        "outcome_verified": confirmed, "retryable": False})
+    if expect and not confirmed:
+        receipt.update(success=False, error="Windows accepted the press but the confirmation wasn't verified. "
+                       "Check the app before repeating.")
+    elif not expect:
+        receipt["note"] = "Windows accepted the request. Verify the app result before repeating."
+    return receipt
+
+
 async def click(element: Any = None, x: Any = None, y: Any = None, button: str = "left", clicks: int = 1,
-                prefer_ax: bool = False) -> Dict[str, Any]:
+                prefer_ax: bool = False, *, background: bool = False, expect=None) -> Dict[str, Any]:
     _ready()
+    if expect is not None:
+        if not background or not isinstance(expect,str) or not 1 <= len(expect.strip()) <= 70:
+            raise DesktopError("Use a short expected confirmation with a background button.")
+        expect = " ".join(expect.split())
+    if background:
+        if not WIN or element in (None, "") or button != "left" or clicks != 1 or x is not None or y is not None:
+            raise DesktopError("Background clicks require a single numbered Windows button.")
+        _check_motion()
+        observed = _pointer_view()["elements"]
+        _, _, entry = _target(element)
+        pid, hwnd = entry["_window"]
+        app = _win_app_of_pid(pid) if pid and hwnd else None
+        if not app or not app.get("bundle") or app["bundle"] != _pointer_view()["app"].get("bundle"):
+            raise DesktopError("Stopped: the observed Windows application changed.")
+        app = dict(app, hwnd=hwnd)
+        held = _gate(app)
+        if held:
+            return held
+        def invoke():
+            if _pointer_view()["elements"] is not observed or any(e.get("_invoked") for e in observed):
+                raise DesktopError("Stopped: look again before requesting another background button press.")
+            # Consume this observation under the input lock, even on an uncertain COM result.
+            next(e for e in observed if e["n"] == entry["n"])["_invoked"] = True
+            return _win_invoke_button(app, entry, expect)
+        return await _run_input(invoke)
     _check_takeover()
     px, py, e = _target(element, x, y)
     app = _app_at((px, py))

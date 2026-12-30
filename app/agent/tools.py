@@ -3508,7 +3508,7 @@ def _localize_tools() -> None:
     desktop_descriptions = {
         "desktop_task": "Performs a task on the Windows desktop with the real mouse and keyboard. Give it the whole goal. It checks the screen after each step and stops on user takeover.",
         "desktop_look": "Reads the Windows desktop, foreground window and numbered controls. Use the latest control numbers from this chat for desktop_click or desktop_type.",
-        "desktop_click": "Clicks a numbered Windows control from desktop_look or a point on its screenshot using the real pointer. Look again if the target changes.",
+        "desktop_click": "Use background=true for one named Windows button from desktop_look without moving the pointer. Verify the result before repeating. Other clicks use the real pointer.",
         "desktop_open_app": "Opens a Windows application or brings it to the foreground.",
         "terminal_list": "Lists open Windows Terminal, PowerShell and Command Prompt windows and their window IDs.",
         "terminal_read": "Exact terminal text is unavailable on Windows. Use desktop_look for visible text.",
@@ -3521,6 +3521,10 @@ def _localize_tools() -> None:
             props = fn["parameters"]["properties"]
             if fn["name"] == "desktop_click":
                 props.pop("prefer_ax", None)
+                props["expect"] = {"type":"string", "description":
+                    "For background presses, optional exact new status text to verify twice in the same window."}
+                props["background"] = {"type": "boolean", "description":
+                    "Request a single UI Automation button invocation. No mouse fallback. Requires a fresh element number."}
             elif fn["name"] == "desktop_open_app":
                 props["name"]["description"] = "e.g. Notepad, Calculator"
             elif fn["name"] in ("terminal_send", "terminal_read"):
@@ -4465,7 +4469,8 @@ async def _desktop(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
     an approval card whose approval lets Xod use that app from then on, and runs the step."""
     from app.services import desktop, desktop_task
     from app.services.desktop import DesktopError
-    desktop.use_grant(a.pop("_grant", None))
+    grant = a.pop("_grant", None)
+    desktop.use_grant(grant)
     try:
         if name == "desktop_task":
             res = await desktop_task.run(str(a.get("goal") or ""), int(a.get("max_steps") or desktop_task.MAX_STEPS))
@@ -4495,7 +4500,15 @@ async def _desktop(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
         elif name == "desktop_chrome_draft_text":
             res = await asyncio.to_thread(desktop.chrome_draft_text, a.get("query") or "", a.get("text") or "", a.get("window"), a.get("tab"))
         elif name == "desktop_click":
-            res = await desktop.click(a.get("element"), a.get("x"), a.get("y"), a.get("button") or "left", int(a.get("clicks") or 1), prefer_ax=bool(a.get("prefer_ax", False)))
+            background = a.get("background", False)
+            if type(background) is not bool:
+                raise DesktopError("Specify background as true or false.")
+            if background and grant:
+                raise DesktopError("Look again after approval to confirm the intended Windows button before invoking it.")
+            res = await desktop.click(a.get("element"), a.get("x"), a.get("y"), a.get("button") or "left",
+                                      int(a.get("clicks") or 1), prefer_ax=bool(a.get("prefer_ax", False)),
+                                      **({"background": background, "expect": a.get("expect")}
+                                         if background or "expect" in a else {}))
         elif name == "desktop_type":
             res = await desktop.type_text(a.get("text") or "", a.get("element"), bool(a.get("enter")))
         elif name == "desktop_key":

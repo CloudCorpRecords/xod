@@ -1,4 +1,6 @@
 """Compare duplicate Win32 buttons behind the foreground. No mouse or keyboard input."""
+import asyncio
+from unittest.mock import patch
 import ctypes
 from ctypes import wintypes as wt
 import json
@@ -17,16 +19,36 @@ def fixture():
     api.CreateWindowExW.restype = wt.HWND
     api.SetWindowPos.argtypes = [wt.HWND,wt.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wt.UINT]
     windows = []
+    hits = [0,0]
+    controls = ctypes.WinDLL("comctl32")
+    args = [wt.HWND,wt.UINT,wt.WPARAM,wt.LPARAM]
+    callback = ctypes.WINFUNCTYPE(ctypes.c_ssize_t,*args,ctypes.c_size_t,ctypes.c_size_t)
+    controls.SetWindowSubclass.argtypes = [wt.HWND,callback,ctypes.c_size_t,ctypes.c_size_t]
+    controls.DefSubclassProc.argtypes = args
+    controls.DefSubclassProc.restype = ctypes.c_ssize_t
+
+    @callback
+    def count(hwnd, msg, wp, lp, ident, index):
+        if msg==0x111 and wp>>16==0 and lp==windows[index][1]:  # WM_COMMAND, BN_CLICKED
+            hits[index]+=1
+            api.SetWindowTextW(wt.HWND(windows[index][2]),"Reviewed")
+        return controls.DefSubclassProc(hwnd,msg,wp,lp)
     for n in range(2):
         # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP
         window = api.CreateWindowExW(0x08000080, "STATIC", "", 0x80000000, 24, 24+n*60, 150, 50,
                                      None, None, None, None)
-        button = api.CreateWindowExW(0, "BUTTON", "Review", 0x50000000, 4, 4, 130, 40, window, None, None, None)
+        button = api.CreateWindowExW(0, "BUTTON", "Review", 0x50000000, 4, 2, 130, 22, window, None, None, None)
+        status = api.CreateWindowExW(0, "STATIC", "Pending", 0x50000000, 4, 25, 130, 20, window,None,None,None)
+        assert status
         assert window and button and api.SetWindowPos(window,1,0,0,0,0,0x53)
-        windows.append([window,button])
+        windows.append([window,button,status])
+        assert controls.SetWindowSubclass(window,count,1,n)
     print(json.dumps(windows),flush=True)
     msg = wt.MSG()
     while api.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message == 0x8002:
+            print(json.dumps(hits),flush=True)
+            continue
         if msg.message == 0x8001:
             api.SetWindowTextW(wt.HWND(windows[0][1]),"Replaced")
             print("renamed",flush=True)
@@ -42,7 +64,7 @@ def run(d):
                           text=True,creationflags=subprocess.CREATE_NO_WINDOW) as child:
         thread = None
         try:
-            (a,_),(b,_) = json.loads(child.stdout.readline())
+            (a,_,_),(b,_,_) = json.loads(child.stdout.readline())
             thread = api.GetWindowThreadProcessId(a,None)
             first = dict(pid=child.pid, hwnd=a)
             second = dict(pid=child.pid, hwnd=b)
@@ -59,6 +81,44 @@ def run(d):
             d._check_numbered_control(first,x)
             d._check_numbered_control(second,y)
             print("PASS two distinct UIA buttons verified in",round(1000*(time.monotonic()-start)),"ms")
+            def counts():
+                assert api.PostThreadMessageW(thread,0x8002,0,0)
+                return json.loads(child.stdout.readline())
+            def forbidden(*args,**kwargs):
+                raise AssertionError("Unexpected pointer or keyboard input")
+            actual = dict(d._win_app_of_pid(child.pid),hwnd=a)
+            d._state.update(app=actual,elements=[x],scale=1)
+            from app.services import packs,storage,sentinel
+            from app.agent import tools
+            storage.init_db()
+            packs.set_enabled("desktop-control",True)
+            with patch.object(d,"_post_mouse",forbidden), patch.object(d,"_press",forbidden):
+                request = dict(element=x["n"], background=True, expect="Reviewed")
+                with patch.object(d,"allowed_apps",return_value=[]),patch.object(sentinel,"permissionless_mode",return_value=False):
+                    held = asyncio.run(d.click(**request))
+                    assert held.get("needs_app_ok") and counts()==[0,0]
+                    result = asyncio.run(tools._desktop("desktop_click",dict(request,_grant=held["grant"])))
+                    assert not result["success"] and counts()==[0,0]
+                    print("PASS first-use approval never replays a stale observation")
+                d._state.update(elements=[dict(x)])
+                existing = asyncio.run(tools._desktop("desktop_click",dict(request,expect="Pending")))
+                assert not existing["success"] and counts()==[0,0],existing
+                d._state.update(elements=[dict(x)])
+                receipt = asyncio.run(tools._desktop("desktop_click",dict(request)))
+                assert receipt.get("method")=="uia_invoke" and receipt["outcome_verified"],receipt
+                print("PASS fresh status verified twice, pre-existing status blocked before pressing")
+                for _ in range(20):
+                    time.sleep(.05)
+                    if counts()[0]: break
+                assert counts()==[1,0], counts()
+                print("PASS real UIA invocation delivered one click to the original window")
+                for args in [request,dict(x=10,y=10,background=True),dict(request,background="false"),
+                             dict(request,clicks=2),dict(request,button="right")]:
+                    result=asyncio.run(tools._desktop("desktop_click",dict(args)))
+                    assert not result["success"], result
+                assert counts()==[1,0]
+                print("PASS stale and unsupported calls never dispatch pointer input")
+                d._state.update(elements=[dict(x)])
             for case, app in (("sibling",second),("rename",first)):
                 if case=="rename":
                     assert api.PostThreadMessageW(thread,0x8001,0,0)
@@ -70,6 +130,22 @@ def run(d):
                 else:
                     raise AssertionError(case)
             d._check_numbered_control(second,y)
+            with patch.object(d,"allowed_apps",return_value=[actual["bundle"]]),patch.object(d,"_post_mouse",forbidden):
+                try:
+                    asyncio.run(d.click(element=x["n"],background=True))
+                except d.DesktopError:
+                    pass
+                else:
+                    raise AssertionError("renamed button invoked")
+            assert counts()==[1,0], counts()
+            # A successful invocation alone must never verify a missing result.
+            d._state.update(app=dict(actual,hwnd=b),elements=[dict(y)])
+            with patch.object(d,"_post_mouse",forbidden),patch.object(d,"_press",forbidden):
+                wrong=asyncio.run(tools._desktop("desktop_click",dict(element=y["n"],background=True,
+                                                                    expect="Unexpected approval")))
+            assert not wrong["success"] and not wrong["outcome_verified"] and not wrong["retryable"],wrong
+            assert counts()==[1,1]
+            print("PASS unmatched result remains unverified and never retries")
             assert api.GetForegroundWindow()==prior, "Foreground changed during test"
             print("PASS unaffected sibling and foreground preserved")
         finally:
