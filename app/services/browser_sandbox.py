@@ -1269,11 +1269,56 @@ def browser_idle_minutes() -> int:
 _JS_BROWSING_TARGET = r"""
 // A delegated handler can stop propagation before the window sees the click.
 // Check the native default on the actual bubble path, after existing handlers.
-function guardClickPath(event, guard) {
+function guardEventPath(event, guard) {
     const path = event.composedPath();
-    for (const target of path) target.addEventListener('click', guard);
+    for (const target of path) target.addEventListener(event.type, guard);
     return () => {
-        for (const target of path) target.removeEventListener('click', guard);
+        for (const target of path) target.removeEventListener(event.type, guard);
+    };
+}
+// Include external submit buttons and read native properties even when
+// controls named "action" or "method" shadow the form's attributes.
+function submissionRoute(control) {
+    const form = control?.form;
+    if (!form) return null;
+    const button = ['submit','image'].includes(control.type) ? control : null;
+    return JSON.stringify([
+        ...['action','method','target','enctype','noValidate'].map(
+            key => Reflect.get(HTMLFormElement.prototype,key,form)),
+        browsingTarget(control),
+        button && [button.type, button.name, button.value, button.formAction,
+            ...['formaction','formmethod','formtarget','formenctype','formnovalidate'].map(
+                key => button.getAttribute(key))]
+    ]);
+}
+// Validation and submit listeners run after the trusted click or key.
+function guardSubmission(control, active, reject) {
+    const form = control?.form;
+    if (!form) return;
+    const button = ['submit','image'].includes(control.type) ? control : null;
+    const root = Node.prototype.getRootNode.call(form);
+    const original = submissionRoute(control);
+    let pending, detach;
+    const guard = event => {
+        if (event !== pending || event.defaultPrevented) return;
+        if (event.target !== form || event.submitter !== button || control.form !== form ||
+            !control.isConnected || submissionRoute(control) !== original) {
+            event.preventDefault();
+            reject();
+        }
+    };
+    const capture = event => {
+        if (!active() || !event.isTrusted ||
+            (event.target !== form && (!button || event.submitter !== button))) return;
+        pending = event;
+        detach?.();
+        detach = guardEventPath(event, guard);
+        guard(event);
+    };
+    root.addEventListener('submit', capture, true);
+    return () => {
+        root.removeEventListener('submit', capture, true);
+        detach?.();
     };
 }
 function canOpenQuietly(link, linkAddress, url) {
@@ -1325,10 +1370,7 @@ function bindKeyboardTarget() {
     if (!el) return () => false;
     const submitter = keyboardSubmitter(el);
     const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
-        submitter && [submitter.formAction, submitter.formMethod, submitter.formEnctype,
-            submitter.formNoValidate, submitter.matches(':disabled'), browsingTarget(submitter),
-            submitter.name, submitter.type, submitter === el ? null : submitter.value,
-            ...['action','method','target','enctype'].map(k => Reflect.get(HTMLFormElement.prototype,k,el.form))],
+        submitter && [submissionRoute(submitter), submitter.matches(':disabled')],
         el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
         el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd, el.selectionDirection,
         el.matches('button,[role=button]') ? el.innerText : null]);
@@ -1360,12 +1402,15 @@ function bindDraft(fields, collect) {
     };
 }
 function rememberControl(controls, el, index) {
+    const button = el.closest('button,input[type=submit],input[type=image]');
+    const form = button?.form;
     const signature = () => JSON.stringify([fieldState(el, index), el.href, el.formAction,
+        submissionRoute(button),
         el.getAttribute('title'), el.getAttribute('placeholder'),
         Array.from(el.labels || [], label => label.innerText),
         el.matches('button,a,[role=button],[role=link],[role=menuitem]') ? el.innerText : null]);
     const original = signature();
-    controls.set(el, id => String(index) === String(id) && original === signature());
+    controls.set(el, id => String(index) === String(id) && button?.form === form && original === signature());
 }
 function sameControl(token, el, index) {
     return token == null || document[scanKey]?.get(token)?.get(el)?.(index) === true;
@@ -1620,6 +1665,8 @@ function bindTarget(el, frames = [], draftStable = () => true) {
             action?.formAction, action?.formMethod, action?.formTarget
         ];
         const route = destination(), bound = identity();
+        const stopSubmit = action && ['submit','image'].includes(action.type)
+            ? guardSubmission(action, () => !!press, () => { blocked = true; }) : null;
         const redirected = () => destination().some((v,i) => v !== route[i]);
         const matches = event => event.isTrusted && event.button === 0 &&
             event.composedPath().includes(el);
@@ -1645,7 +1692,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
             activation = event;
             if (link) {
                 unguard?.();
-                unguard = guardClickPath(event, guard);
+                unguard = guardEventPath(event, guard);
             }
             seen = true;
         };
@@ -1662,6 +1709,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
             }
         };
         const clear = () => {
+            stopSubmit?.();
             view.removeEventListener('pointerdown',down,true);
             view.removeEventListener('click',capture,true);
             unguard?.();
@@ -5921,7 +5969,7 @@ class BrowserSandboxService:
             const captureLink = event => {
                 if (down && event.isTrusted && event.detail === 0 && event.composedPath().includes(anchor)) {
                     unguard?.();
-                    unguard = guardClickPath(event, guardLink);
+                    unguard = guardEventPath(event, guardLink);
                 }
             };
             // Chrome activates a focused anchor during rawKeyDown. A delegated
@@ -5945,7 +5993,13 @@ class BrowserSandboxService:
                     event.stopImmediatePropagation();
                 }
             };
-            const disarm = () => view.removeEventListener('click',guardActivation,true);
+            const submitter = keyboardSubmitter(el);
+            const stopSubmit = enter || (code === 'Space' && submitter === el && ['submit','image'].includes(el.type))
+                ? guardSubmission(submitter, () => !!down, () => { blocked = true; }) : null;
+            const disarm = () => {
+                stopSubmit?.();
+                view.removeEventListener('click',guardActivation,true);
+            };
             const listen = event => {
                 if (!event.isTrusted || event.key !== key || !event.composedPath().includes(el)) return;
                 if (mods && (event.code !== code || event.ctrlKey !== !!(mods & 2) ||
@@ -5988,10 +6042,8 @@ class BrowserSandboxService:
             if (enter && anchor) {
                 view.addEventListener('click',captureLink,true);
             }
-            if (verifyDraft) {
-                view.addEventListener('click',guardActivation,true);
-                view.setTimeout(disarm,3000);
-            }
+            if (verifyDraft) view.addEventListener('click',guardActivation,true);
+            if (verifyDraft || stopSubmit) view.setTimeout(disarm,3000);
             if (enter || editing) view.addEventListener('keydown',guard);
             if (editing) view.addEventListener('beforeinput',guardEdit,true);
             view.addEventListener('keydown',listen,true);
@@ -5999,7 +6051,7 @@ class BrowserSandboxService:
             check = mode => {
                 if (mode === 'armLink') return quiet = !down && stable() && quietLink();
                 if (mode === 'quietLink') return deferred && stable() && quietLink();
-                if (mode === 'released') { disarm(); return !blocked; }
+                if (mode === 'released') { disarm(); return blocked ? 'changed' : true; }
                 if (mode === 'armed') return !down && stable();
                 clear();
                 if (blocked) return mode === 'verify' ? false : 'changed';
@@ -6012,8 +6064,7 @@ class BrowserSandboxService:
                 if (enter) view.addEventListener('keypress',guardEnter);
                 return 'ready';
             };
-            const submitter = keyboardSubmitter(el);
-            return {ready:true, quietLink: enter && quietLink(),
+            return {ready:true, guardSubmit: !!stopSubmit, quietLink: enter && quietLink(),
                 backgroundLink: anchor && !anchor.hasAttribute('download') &&
                     ['http:', 'https:'].includes(anchor.protocol) && browsingTarget(anchor)?.toLowerCase()==='_blank'
                     ? anchor.href : null,
@@ -6065,8 +6116,10 @@ class BrowserSandboxService:
             await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "keyUp", **event})
             if delivery == "deferred":
                 await self._complete_quiet_link(ws, ref, route, scope, loader)
-            if route and route.get("watch_write") and not await self._check_input(ws, ref, "released"):
-                delivery = "changed"
+            if state.get("guardSubmit") or (route and route.get("watch_write")):
+                released = await self._check_input(ws, ref, "released")
+                if released == "changed" or (route and route.get("watch_write") and released is not True):
+                    delivery = "changed"
         except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
             delivery = False
         if not delivery or (text_val and delivery == "changed"):
