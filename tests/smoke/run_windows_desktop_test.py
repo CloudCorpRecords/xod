@@ -283,13 +283,13 @@ async def main() -> None:
     check("paste is ctrl+v: VK_CONTROL and VK_V go down and up", ("keybd", 0x11, 0) in kb and ("keybd", 0x56, 0) in kb and ("keybd", 0x56, 2) in kb, str(kb))
     check("your clipboard is put back", fake.clipboard == "your own clipboard", fake.clipboard)
     real_press = desktop._press
-    def user_copy(keys):
-        real_press(keys)
+    def user_copy(keys, **kwargs):
+        real_press(keys, **kwargs)
         desktop._win_clipboard_set("new copy", fake.sequence)
     desktop._press = user_copy
     await desktop.type_text("second paste")
     check("a new copy during paste survives", fake.clipboard == "new copy")
-    def failed_press(keys):
+    def failed_press(keys, **kwargs):
         raise DesktopError("synthetic input error")
     desktop._press = failed_press
     try:
@@ -300,6 +300,81 @@ async def main() -> None:
         check("original text restored on key failure", False)
     desktop._press = real_press
     real_set = desktop._win_clipboard_set
+    real_key = api.keybd_event
+    for mode in ("copy", "late_copy", "focus", "stop", "error", "malformed", "normal"):
+        api.events.clear()
+        saved_front = fake.front
+        fake.clipboard = "original"
+        def dispatch(vk, scan, flags, extra):
+            if mode=="error" and vk==0x56 and not flags:
+                raise DesktopError("injected key failure")
+            real_key(vk, scan, flags, extra)
+            if vk==0x11 and not flags:
+                if mode=="focus":
+                    fake.front = dict(saved_front,pid=99)
+                if mode=="stop":
+                    desktop._state["stop"]=True
+            if vk==0x56 and flags and mode=="copy":
+                real_set("user copy",fake.sequence)
+        def restore(text, expected):
+            seq = real_set(text, expected)
+            if mode=="late_copy" and text=="original":
+                real_set("user copy",seq)
+            return seq
+        stopped = False
+        try:
+            with patch.object(api,"keybd_event",dispatch),patch.object(desktop,"_win_clipboard_set",restore):
+                if mode=="malformed":
+                    await desktop.key("unsupported+v")
+                else:
+                    await desktop.type_text("example",enter=True)
+        except DesktopError:
+            stopped = True
+        finally:
+            fake.front = saved_front
+            desktop._state.update(stop=False,left_at=None)
+        keys = [(e[1],e[2]) for e in api.events if e[0]=="keybd"]
+        expected = [(17,0),(86,0),(86,2),(17,2)]
+        if mode=="normal":
+            expected += [(13,0),(13,2)]
+        elif mode in ("focus","stop","error"):
+            expected = [(17,0),(17,2)]
+        elif mode=="malformed":
+            expected = []
+        check("keyboard "+mode, stopped==(mode!="normal") and keys==expected and
+              fake.clipboard==("user copy" if mode in ("copy","late_copy") else "original"),
+              str((stopped,keys,fake.clipboard)))
+    for shortcut in ("ctrl++v", "ctrl+control+v", "ctrl+"):
+        api.events.clear()
+        try:
+            await desktop.key(shortcut)
+        except DesktopError:
+            check("no partial shortcut "+shortcut,not any(e[0]=="keybd" for e in api.events))
+        else:
+            check("no partial shortcut "+shortcut,False)
+    pending = asyncio.Event()
+    wait_for_return = desktop._wait_for_return
+    def notify_pending():
+        loop.call_soon_threadsafe(pending.set)
+        wait_for_return()
+    api.events.clear()
+    with patch.object(desktop,"_wait_for_return", notify_pending):
+        typing = asyncio.create_task(desktop.type_text("draft",enter=True))
+        try:
+            await asyncio.wait_for(pending.wait(), 3)
+            try:
+                await desktop.key("tab")
+            except DesktopError as err:
+                check("other shortcut blocked while Enter pending", "another operation" in str(err))
+            else:
+                check("other shortcut blocked while Enter pending",False)
+        finally:
+            typing.cancel()
+            await asyncio.gather(typing,return_exceptions=True)
+    keys = [(e[1],e[2]) for e in api.events if e[0]=="keybd"]
+    check("cancelling after paste skips Enter and restores clipboard",typing.cancelled()
+          and keys==[(17,0),(86,0),(86,2),(17,2)] and fake.clipboard=="original",str(keys))
+
     def changed_before_paste(text, expected):
         seq = real_set(text, expected)
         real_set("copied before paste", seq)

@@ -434,12 +434,15 @@ def _win_clipboard_set(text: str, expected: int) -> int:
         user32.CloseClipboard()
 
 
-def _win_clipboard_clear(expected: int) -> None:
+def _win_clipboard_clear(expected: int) -> Optional[int]:
     user32 = _win_api()["user32"]
     if _win_clipboard_open(user32):
         try:
-            if user32.GetClipboardSequenceNumber() == expected and not user32.EmptyClipboard():
+            if user32.GetClipboardSequenceNumber() != expected:
+                return None
+            if not user32.EmptyClipboard():
                 raise DesktopError("Stopped: Windows could not clear the temporary clipboard text.")
+            return user32.GetClipboardSequenceNumber()
         finally:
             user32.CloseClipboard()
     else:
@@ -1658,6 +1661,8 @@ def _cursor() -> Tuple[float, float]:
 
 
 def _check_takeover() -> None:
+    if WIN:
+        _check_motion()
     left = _state["left_at"]
     if left and time.time() - _state["left_time"] < TAKEOVER_WINDOW:
         x, y = _cursor()
@@ -1743,33 +1748,33 @@ def _post_scroll(dy: float, dx: float) -> None:
     _post(ev)
 
 
-_pointer_lock = threading.Lock()
-_pointer_cancelled = ContextVar("pointer_cancelled", default=None)
+_input_lock = threading.Lock()
+_input_cancelled = ContextVar("input_cancelled", default=None)
 
 
-async def _run_pointer(go):
-    """Do not let a cancelled task leave a Windows input thread driving the cursor."""
+async def _run_input(go):
+    """Do not let a cancelled task leave a Windows input thread sending input."""
     if not WIN:
         return await asyncio.to_thread(go)
     cancelled = threading.Event()
 
     def run():
-        if not _pointer_lock.acquire(blocking=False):
-            raise DesktopError("Stopped: another operation is using the pointer.")
-        token = _pointer_cancelled.set(cancelled)
+        if not _input_lock.acquire(blocking=False):
+            raise DesktopError("Stopped: another operation is using the pointer or keyboard.")
+        token = _input_cancelled.set(cancelled)
         try:
             _check_motion()
-            go()
+            return go()
         finally:
-            _pointer_cancelled.reset(token)
-            _pointer_lock.release()
+            _input_cancelled.reset(token)
+            _input_lock.release()
 
     worker = asyncio.create_task(asyncio.to_thread(run))
     try:
         await asyncio.shield(worker)
     except asyncio.CancelledError:
         cancelled.set()
-        # Give an in-flight drag its mouse-up before releasing the task.
+        # Finish releasing keys/buttons and restoring the clipboard before returning.
         await asyncio.gather(worker, return_exceptions=True)
         raise
 
@@ -1777,7 +1782,7 @@ async def _run_pointer(go):
 def _check_motion(expected=None, *, exact=False):
     if not WIN:
         return
-    cancelled = _pointer_cancelled.get()
+    cancelled = _input_cancelled.get()
     if _state.get("stop") or (cancelled and cancelled.is_set()):
         raise DesktopError("Stopped: you pressed Stop.")
     if expected is None:
@@ -1881,7 +1886,7 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
                 _post_mouse("up", (px, py), button, i)
                 time.sleep(0.04)
             _mark_left()
-        await _run_pointer(go)
+        await _run_input(go)
     front_after = front_app().get("name") or ""
     what = f"{'double-' if clicks == 2 else 'right-' if button == 'right' else ''}clicked " + (f"[{e['n']}] {e['role']} \"{e['label']}\"" if e else f"at ({x},{y})")
     return _did(what, app, {"method": "ax_press" if used_ax else "mouse",
@@ -1913,7 +1918,7 @@ async def drag(from_element: Any = None, to_element: Any = None, x1: Any = None,
         finally:
             _post_mouse("up", step)
         _mark_left()
-    await _run_pointer(go)
+    await _run_input(go)
     return _did("dragged", app)
 
 
@@ -1937,7 +1942,7 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
         _check_motion((px, py), exact=True)
         _post_scroll(dy, dx)
         _mark_left()
-    await _run_pointer(go)
+    await _run_input(go)
     return _did(f"scrolled {direction}", app)
 
 
@@ -2087,32 +2092,48 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
     await _wait_for_quiet()
     if WIN:
         _same_front(app)
-    verified = False
-    verify = None
-    if WIN and text and app["bundle"] not in TERMINAL_APPS:
-        verify = await asyncio.to_thread(_win_edit_insert, app, text)
-        verified = verify is not None
-    elif not WIN and text:
-        verified = await asyncio.to_thread(_ax_insert, text)
+
+        def send_text():
+            verify = _win_edit_insert(app, text) if text and app["bundle"] not in TERMINAL_APPS else None
+            if verify is None:
+                _type_now(text, enter, app)
+            elif enter:
+                _wait_for_return()
+                _return_to_target(app, verify)
+            return verify is not None
+        verified = await _run_input(send_text)
+    else:
+        verified = bool(text) and await asyncio.to_thread(_ax_insert, text)
+        if not verified:
+            await asyncio.to_thread(_type_now, text, False, app)
+        if enter:
+            await asyncio.sleep(0.8)
+            await asyncio.to_thread(_return_to_target, app)
     how = "directly" if verified else "by paste"
-    if not verified:
-        await asyncio.to_thread(_type_now, text, False, app)
-    if enter:
-        await asyncio.sleep(0.8)
-        await asyncio.to_thread(_return_to_target, app, verify)
     shown = text if len(text) <= 60 else text[:57] + "…"
     return _did(f"typed \"{shown}\" {how}" + (" and pressed Return" if enter else ""), app,
                 {"verified": "read-back" if verified else "dispatch"})
 
 
-def _return_to_target(app, verify=None):
+def _wait_for_return():
+    cancel = _input_cancelled.get()
+    if cancel is None:
+        time.sleep(0.8)
+    elif cancel.wait(0.8):
+        raise DesktopError("Stopped before pressing Enter.")
+
+
+def _return_to_target(app, verify=None, clipboard=None):
     if verify:
         verify()
     elif WIN and "edit_stamp" in app:
         _check_edit_snapshot(app, _win_edit_snapshot(app))
     _check_takeover()
     _same_front(app)
-    _press(["return"])
+    if WIN:
+        _press(["return"], target=app, clipboard=clipboard)
+    else:
+        _press(["return"])
     _mark_left()
 
 
@@ -2122,6 +2143,7 @@ def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> N
     synthetic key events for each letter are dropped by some (Notes did) and arrive as a "paste" in others anyway.
     Return is pressed on its own afterwards, so full-screen terminal agents (Muse, Claude Code) submit instead of
     adding a new line."""
+    restored = None
     if text and WIN:
         if "\0" in text:
             raise DesktopError("Stopped: the clipboard cannot represent an embedded null character.")
@@ -2138,7 +2160,7 @@ def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> N
             _check_takeover()
             if api.GetClipboardSequenceNumber() != mine:
                 raise DesktopError("Stopped: the clipboard changed before paste.")
-            _press(["ctrl", "v"])
+            _press(["ctrl", "v"], target=app, clipboard=mine)
             time.sleep(0.35)
             if enter and api.GetClipboardSequenceNumber() != mine:
                 raise DesktopError("Stopped: clipboard changed after paste. Check the text before pressing Enter.")
@@ -2146,9 +2168,11 @@ def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> N
             # Do not overwrite a new copy made while the application was pasting.
             if api.GetClipboardSequenceNumber() == mine:
                 if saved is None:
-                    _win_clipboard_clear(mine)
+                    restored = _win_clipboard_clear(mine)
                 else:
-                    _win_clipboard_set(saved, mine)
+                    restored = _win_clipboard_set(saved, mine)
+        if enter and restored is None:
+            raise DesktopError("Stopped: clipboard changed after paste. Check the text before pressing Enter.")
         _check_takeover()
         _mark_left()
     elif text:
@@ -2164,9 +2188,9 @@ def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> N
             if saved is not None:
                 _clipboard_set(saved)
     if enter:
-        time.sleep(0.8)
+        _wait_for_return()
         if app:
-            _return_to_target(app)
+            _return_to_target(app, clipboard=restored)
         else:
             _press(["return"])
     _mark_left()
@@ -2229,7 +2253,7 @@ RISKY_KEYS = {"cmd+q", "cmd+option+escape", "cmd+shift+q", "cmd+option+shift+q",
 
 
 @pooled
-def _press(keys: List[str]) -> None:
+def _press(keys: List[str], *, target=None, clipboard=None) -> None:
     if WIN:
         kb = _win_api()["user32"].keybd_event
         mods = [WIN_MODS[k] for k in keys[:-1] if k in WIN_MODS]
@@ -2237,18 +2261,23 @@ def _press(keys: List[str]) -> None:
         vk = WIN_KEYCODES.get(key_str.lower()) if key_str else None
         if vk is None and key_str not in WIN_MODS:
             raise DesktopError(f"Xod doesn't know the key {key_str or '(none)'}.")
-        for m in mods:
-            kb(m, 0, 0, 0)
-        if vk is None:                       # a modifier on its own
-            kb(WIN_MODS[key_str], 0, 0, 0)
+        codes = [*mods, vk if vk is not None else WIN_MODS[key_str]]
+        if len(codes) != len(keys) or len(set(codes)) != len(codes):
+            raise DesktopError("Stopped: unknown or repeated shortcut modifier.")
+        held = []
+        try:
+            for code in codes:
+                if target:
+                    _same_front(target)
+                _check_takeover()
+                if clipboard is not None and _win_api()["user32"].GetClipboardSequenceNumber() != clipboard:
+                    raise DesktopError("Stopped: clipboard changed before keyboard input.")
+                kb(code, 0, 0, 0)
+                held.append(code)
             time.sleep(0.05)
-            kb(WIN_MODS[key_str], 0, 0x0002, 0)
-        else:
-            kb(vk, 0, 0, 0)
-            time.sleep(0.05)
-            kb(vk, 0, 0x0002, 0)                     # KEYEVENTF_KEYUP
-        for m in reversed(mods):
-            kb(m, 0, 0x0002, 0)
+        finally:
+            for code in reversed(held):
+                kb(code, 0, 0x0002, 0)
         return
     import Quartz
     mods = [k for k in keys if k in MODS]
@@ -2271,7 +2300,10 @@ async def key(keys: str, asked: str = "") -> Dict[str, Any]:
     """A key or shortcut: "return", "cmd+t", "ctrl+c"."""
     _ready()
     _check_takeover()
-    parts = [k.strip().lower() for k in re.split(r"\s*\+\s*", str(keys or "")) if k.strip()]
+    parts = [k.strip().lower() for k in re.split(r"\s*\+\s*", str(keys or ""))]
+    if WIN and not all(parts):
+        raise DesktopError("Stopped: incomplete keyboard shortcut.")
+    parts = [k for k in parts if k]
     combo = "+".join(parts)
     app = front_app()
     held = _gate(app)
@@ -2289,10 +2321,13 @@ async def key(keys: str, asked: str = "") -> Dict[str, Any]:
                 _check_edit_snapshot(target, current)
                 _same_front(app)
         _check_takeover()
-        _press(parts)
+        if WIN:
+            _press(parts, target=app)
+        else:
+            _press(parts)
         _mark_left()
 
-    await asyncio.to_thread(send_key)
+    await _run_input(send_key)
     return _did(f"pressed {combo}", app)
 
 
@@ -2621,7 +2656,7 @@ async def terminal_send(text: str, app: str = "", window: Any = None, tab: Any =
             raise DesktopError("Stopped: the terminal is focused on a password field.")
         await _wait_for_quiet()
         _same_front(expected)
-        await asyncio.to_thread(_type_now, text, enter, expected)
+        await _run_input(lambda: _type_now(text, enter, expected))
         return _did(f"sent \"{text[:60]}\" to {a} window {w} tab {t}", expected)
     bundle = "com.apple.Terminal" if a == "Terminal" else "com.googlecode.iterm2"
     held = _gate({"name": a, "bundle": bundle})
