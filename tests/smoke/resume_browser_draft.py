@@ -8,7 +8,7 @@ import sys
 
 import httpx
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
 
 
 async def main():
@@ -39,11 +39,19 @@ async def main():
 
     async def review(messages, **kwargs):
         assert "other@example.test" not in str(messages)
-        used.append(kwargs.get("task"))
+        if payload.get("restart") and kwargs.get("task")=="browser_draft_check":
+            evidence=json.loads(messages[-1]["content"])
+            assert evidence.get("prior_actions") and evidence.get("matched_user_constraints")
+            assert evidence.get("displayed_calculation") == payload["calculation"]
+            print("PASS verified previous actions and arithmetic supplied to review",flush=True)
         if provider != "offline":
             response = await original(messages=messages, **kwargs)
             assert response["_provider"] == provider
+            if response.get("_model"):
+                assert response["_model"].split("/")[-1] == payload["model"].split("/")[-1]
+            used.append(kwargs.get("task"))
             return response
+        used.append(kwargs.get("task"))
         if kwargs.get("task") == "browser_draft_check":
             return {"content": json.dumps({"done": True, "value": payload["total"]})}
         if str(messages[-1]["content"]).endswith("Answer YES or NO only."):
@@ -94,6 +102,9 @@ async def main():
     rec = sb.latest_mission or {}
     print("Recovery process:", used, rec.get("status"), answer[:210], flush=True)
     assert rec.get("status") == "completed" and rec.get("draft_recovery") and "browser_draft_check" in used
+    if payload.get("restart"):
+        assert answer.count("Verified existing entry")==1 and answer.count("Text entry")==1,answer[:400]
+        print("PASS reported one verified prior entry and one new write")
     if payload.get("check_cpu"):
         from app.services.underkeel_engine import underkeel_engine
         assert underkeel_engine.ours_running() and (await underkeel_engine.probe())["execution_path"] == "cpu"

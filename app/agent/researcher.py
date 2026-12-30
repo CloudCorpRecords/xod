@@ -3707,6 +3707,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 mark = {"success": "✓", "failed": "✗", "waiting": "⏸"}.get(s.get("status"), "•")
                 action = _as_text(s.get("action")).strip()
                 label = labels.get(action) or action.replace("_", " ").capitalize() or "Browser step"
+                if action == "type" and s.get("verified_existing") and s.get("verified") == "read-back":
+                    label = "Verified existing entry"
                 lines.append(f"{s['step_num']}. {mark} {label[:160]}")
             more = f" (last 15 of {len(steps)})" if len(steps) > 15 else ""
             parts.append(f"<details><summary>What I did{more}</summary>\n\n" + "\n".join(lines) + "\n\n</details>")

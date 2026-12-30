@@ -16,7 +16,7 @@ from app.services import browser_sandbox as bs,storage,llm
 from app.services.browser_run import run_browser_steps
 
 
-async def restart_chrome(sb, folder, url):
+async def restart_chrome(sb, folder, url, selector=None):
     """Close only the disposable sandbox, then ask Chrome to restore its own session."""
     process=sb.proc
     args=process.args
@@ -39,7 +39,7 @@ async def restart_chrome(sb, folder, url):
             if len(restored)==1:
                 tab=restored[0]["id"]
                 assert (await sb.manage_tabs("switch",target_id=tab))["success"]
-                selector="#login" if url.endswith("/login") else "a[href$='/logout']"
+                selector=selector or ("#login" if url.endswith("/login") else "a[href$='/logout']")
                 if (await sb.evaluate_js("document.readyState==='complete' && !!document.querySelector("+json.dumps(selector)+")")).get("result"):
                     print("PASS Chrome process replaced",process.pid,sb.proc.pid,flush=True)
                     return tab

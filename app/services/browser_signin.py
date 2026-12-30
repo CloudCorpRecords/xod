@@ -40,7 +40,7 @@ async def _entries(browser, tab, url, initial):
                 if packet.get("id")==1:
                     return packet["result"]
         frame=(await call("Page.getFrameTree"))["frameTree"]["frame"]
-        if frame.get("url")!=url or not frame.get("loaderId"):
+        if frame.get("url", "") + frame.get("urlFragment", "") != url or not frame.get("loaderId"):
             return []
         world=await call("Page.createIsolatedWorld",frameId=frame["id"],worldName="xod-signin-history")
         expr = "[navigation.currentEntry.key]" if initial else (
@@ -84,7 +84,7 @@ async def remember_page(browser, record, target):
     return remember(browser,record,target,stamp=stamp)
 
 
-async def _restored_tab(browser, tabs, target, stamp):
+async def _restored_tab(browser, tabs, target, stamp, *, current=False):
     if browser.browser_mode!="sandbox" or not stamp or not target:
         return
     async with asyncio.timeout(3):
@@ -96,7 +96,7 @@ async def _restored_tab(browser, tabs, target, stamp):
             if candidate.get("type")!="page" or candidate.get("url")!=target:
                 continue
             tab=candidate["id"]
-            keys=await _entries(browser,tab,target,False)
+            keys=await _entries(browser,tab,target,current)
             if any(_entry_stamp(profile,key)==stamp for key in keys):
                 matches.append(tab)
         if len(matches)==1:

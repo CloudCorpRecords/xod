@@ -62,6 +62,7 @@ CODE = "R1837" if ROW_REPLAY else "R3951" if REPLAY else "R" + str(1000 + secret
 RECOVER = "--recover" in sys.argv
 EXPORT = "--export" in sys.argv
 EXPENSES = RECOVER or EXPORT or "--expenses" in sys.argv
+RESTORE_SITE = "--restart-chrome" in sys.argv or "--different-form" in sys.argv
 FARE = 372 if ROW_REPLAY else 531 if REPLAY else 100 + secrets.randbelow(800)
 TOTAL = f"{FARE + 4}.75"
 TO_LOCAL = "--resume-underkeel" in sys.argv
@@ -110,13 +111,31 @@ class Inbox(BaseHTTPRequestHandler):
             # Chrome drops unused speculative connections on shutdown.
             pass
 
+    saved_ref = ""
+    def do_POST(self):
+        if self.path!="/autosave" or not RESTORE_SITE:
+            self.hits.append(self.path)
+            self.send_error(404)
+            return
+        Inbox.saved_ref = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        self.send_response(204)
+        self.end_headers()
+
     def do_GET(self):
+        if self.path=="/autosave" and RESTORE_SITE:
+            self.send_response(200)
+            self.send_header("Cache-Control","no-store")
+            self.end_headers()
+            self.wfile.write(Inbox.saved_ref.encode())
+            return
         u = urlsplit(self.path)
         self.hits.append(self.path)
         account = "other" if self.wrong and u.path == "/draft" else "pat"
         if "--similar-survey-account" in sys.argv and u.path == "/draft":
             account = "otherpat"
         body = f'<title>Inbox</title><p>Signed in as {account}@example.test</p>'
+        if RECOVER and u.path=="/draft":
+            body=body.replace("<p>", "<header><p>").replace("</p>", "</p></header>")
         if "--no-identity" in sys.argv and u.path == "/draft":
             body = "<title>Survey</title>"
         if ROWS and u.path == "/":
@@ -132,6 +151,20 @@ class Inbox(BaseHTTPRequestHandler):
             if "--optional-total" in sys.argv:
                 body = body.replace('required id="total"', 'id="total"')
             body += '<button>Submit survey</button></form>'
+            if RESTORE_SITE:
+                body = body.replace('id="ref"', 'id="ref" name="ref"').replace('id="total"', 'id="total" name="total"')
+                body += """<script>
+                  const refField=document.getElementById("ref");
+                  window.addEventListener("load",async()=>{
+                    refField.value=await (await fetch("/autosave")).text();
+                    window.draftReady=true;
+                  });
+                  window.inputLog=[];
+                  document.addEventListener("input",e=>{
+                    inputLog.push(e.target.id);
+                    if(e.target===refField) fetch("/autosave",{method:"POST",body:refField.value});
+                  });
+                </script>"""
             if "--focus-edit" in sys.argv:
                 body += """<script>document.querySelector('#total').onfocus=function(){this.value='123'}</script>"""
             if "--focus-account" in sys.argv:
@@ -1109,15 +1142,72 @@ async def run():
             original_tab = sb.active_tab_id
             assert (await sb.evaluate_js("document.getElementById('ref').value"))["result"] == CODE
             assert (await sb.evaluate_js("document.getElementById('total').value"))["result"] == ""
+            restart = "--restart-chrome" in sys.argv
+            draft_url = sb.current_url
+            if restart:
+                from live_signin import restart_chrome
+                checkpoint=browser_draft.load().copy()
+                checkpoint.pop("goal")
+                assert checkpoint["restart"] and CODE not in json.dumps(checkpoint) and draft_url not in json.dumps(checkpoint)
+                old = original_tab
+                for _ in range(40):
+                    if Inbox.saved_ref==CODE:
+                        break
+                    await asyncio.sleep(.05)
+                assert Inbox.saved_ref==CODE
+                if "--lost-first" in sys.argv:
+                    Inbox.saved_ref=""
+                original_tab = await restart_chrome(sb,sb.sandbox_data_dir,draft_url,"#ref")
+                assert original_tab!=old
+                for _ in range(50):
+                    if (await sb.evaluate_js("!!window.draftReady"))["result"]:
+                        break
+                    await asyncio.sleep(.1)
+                assert (await sb.evaluate_js("!!window.draftReady"))["result"]
+                if "--lost-first" in sys.argv:
+                    await sb.evaluate_js("refField.value=''")
+                else:
+                    assert (await sb.evaluate_js("refField.value"))["result"] == CODE, "Site failed to restore saved reference"
+                if "--manual-edit" in sys.argv:
+                    await sb.evaluate_js("refField.value='PERSONAL'")
+                print("PASS Chrome restored page under a new tab ID",flush=True)
+            if "--different-form" in sys.argv:
+                await sb.evaluate_js("refField.form.action='/changed-destination'")
+                assert (await sb.evaluate_js("new URL(refField.form.action).pathname"))["result"] == "/changed-destination"
+            if RESTORE_SITE:
+                original_inputs = (await sb.evaluate_js("inputLog"))["result"]
+                assert original_inputs == [] if restart else set(original_inputs) == {"ref"}
             await sb.evaluate_js("window.changes = 0; document.getElementById('ref').oninput = () => window.changes++")
             sb = bs.BrowserSandboxService(port=port, data_dir=tmp.name + "/chrome")
             bs.browser_sandbox_service = sb
             sb.active_tab_id = next(t for t in await sb._page_tab_ids() if t != original_tab)
+            if restart or "--different-form" in sys.argv:
+                assert (await sb.manage_tabs("new",url=draft_url))["success"]
+                for _ in range(60):
+                    if (await sb.evaluate_js("!!window.draftReady"))["result"]:
+                        break
+                    await asyncio.sleep(.1)
+                await sb.evaluate_js("refField.value="+json.dumps(CODE))
+                assert (await sb.evaluate_js("refField.value"))["result"]==CODE
+                decoy_tab=sb.active_tab_id
+                assert decoy_tab!=original_tab
             agent = AgenticResearcher()
             activity.chat_turn.set(storage.add_message(sid, "user", "continue my draft")["id"])
             job = agent._mission_request("continue my draft", {})
             assert job.pop("resuming") and job["draft_turn"] == turn and not job["allow_submit"]
-            if not LIVE:
+            if "--different-form" in sys.argv or (restart and any(flag in sys.argv for flag in ("--manual-edit","--lost-first"))):
+                refused = await sb.run_browser_mission(**job)
+                assert refused["status"]=="needs_input" and not refused["steps"] and not sb.claimed_tab_id
+                for test_id in (original_tab,decoy_tab):
+                    assert (await sb.manage_tabs("switch",target_id=test_id))["success"]
+                    expected_ref = CODE if test_id==decoy_tab else ("PERSONAL" if "--manual-edit" in sys.argv else
+                                  "" if "--lost-first" in sys.argv else CODE)
+                    before = original_inputs if test_id == original_tab else []
+                    assert (await sb.evaluate_js("[refField.value,total.value,inputLog]"))["result"] == [expected_ref, "", before]
+                assert not any(p.startswith(("/sent", "/changed-destination")) for p in Inbox.hits)
+                print("PASS changed draft rejected with no typing on either tab and no submission")
+                return
+            if not LIVE and not restart:
                 other = activity.origin.set("chat:other-fixture")
                 try:
                     assert browser_draft.load() is None
@@ -1149,7 +1239,8 @@ async def run():
                     print("PASS closed target refused without driving the other tab")
                     return
             if "--fresh" in sys.argv:
-                payload = {"sid": sid, "port": port, "decoy": sb.active_tab_id,
+                payload = {"sid": sid, "port": port, "decoy": sb.active_tab_id, "restart":restart,
+                           "calculation": f"{FARE}.50 + 8.25 - 4.00 = {TOTAL}",
                            "provider": "underkeel" if LOCAL else "fireworks" if LIVE else "offline",
                            "model": settings.llm_model, "resume_file": resume_file, "original_file": original_file}
                 if TO_CLOUD:
@@ -1190,6 +1281,12 @@ async def run():
                 return
             assert sb.active_tab_id == original_tab
             assert (await sb.evaluate_js("window.changes"))["result"] == 0
+            if restart:
+                assert (await sb.evaluate_js("inputLog"))["result"]==["total"]
+                assert (await sb.manage_tabs("switch",target_id=decoy_tab))["success"]
+                assert (await sb.evaluate_js("[refField.value,total.value,inputLog]"))["result"]==[CODE,"",[]]
+                assert (await sb.manage_tabs("switch",target_id=original_tab))["success"]
+                print("PASS only the remaining field was written, identical decoy untouched")
             assert [s.get("recovered", False) for s in rec["steps"] if s["action"] == "type"] == [True, False]
             assert browser_draft.load() is None
         else:

@@ -4,6 +4,7 @@ Only store a tab identifier, chat message reference and fingerprints. Recover
 values from the live page, never from a stored copy of the form.
 """
 from contextlib import asynccontextmanager, closing
+import asyncio
 import hashlib
 import json
 import re
@@ -50,7 +51,7 @@ def forget(tab=None):
         pass
 
 
-def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=False):
+def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=False, original_tab=None):
     """Demand the same positive identity, URL, labels, controls and visible text."""
     identity = surface_policy.extract_signed_in_identity(text)
     expected = surface_policy.expected_account_for(sb.current_url, {}, goal)
@@ -85,7 +86,7 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=Fals
             completed.append({"action": "type", "target": idx, "verified": "read-back", "status": "success",
                               "url": sb.current_url, "landing": f'field read back: "{label}" now = "{value}"',
                               "reasoning": f"Rechecked the existing {label} field without retyping it.",
-                              "recovered": True, "step_num": len(completed) + 1})
+                              "recovered": True, "verified_existing": True, "step_num": len(completed) + 1})
         else:
             empty.append(idx)
     if blank:
@@ -93,7 +94,7 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=Fals
             return None
     elif bool(empty) == complete or not completed or sorted(targets) != sorted(s["target"] for s in completed):
         return None
-    data = [sb.browser_mode, sb.active_tab_id, sb.current_url, text, controls, goal]
+    data = [sb.browser_mode, original_tab or sb.active_tab_id, sb.current_url, text, controls, goal]
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest(), completed, empty
 
 
@@ -304,6 +305,55 @@ async def export_guard(sb, checkpoint):
                 sb.release_tab_claim()
 
 
+def _digest(value):
+    return hashlib.sha256(json.dumps(value,ensure_ascii=False).encode()).hexdigest()
+
+
+async def _restart_proof(sb, receipt, state):
+    """Bind to a single browser-managed history entry without saving form data."""
+    from app.services import browser_signin
+    if (sb.browser_mode != "sandbox" or not state or not state[2]
+            or state[0] != sb.current_url or sb.active_tab_id != sb.claimed_tab_id):
+        return
+    try:
+        async with asyncio.timeout(3):
+            profile = await browser_signin._profile(sb)
+            if not profile:
+                return
+            keys = await browser_signin._entries(sb, receipt["tab"], state[0], True)
+            if len(keys) == 1 and sb.claimed_tab_id == receipt["tab"]:
+                receipt["restart"] = dict(port=sb.active_port(), url=_digest(state[0]),
+                                          entry=browser_signin._entry_stamp(profile, keys[0]),
+                                          form=_digest(state))
+    except Exception:
+        # The exact-tab checkpoint remains usable on older Chrome versions.
+        return
+
+
+async def resolve_tab(sb, receipt):
+    """Find a restored tab only when the original target ID no longer exists."""
+    from app.services import browser_signin
+    proof = receipt.get("restart")
+    if not proof or sb.browser_mode != "sandbox":
+        return receipt
+    if sb.active_port() != proof["port"]:
+        return
+    tabs = (await sb.manage_tabs("list")).get("tabs", [])
+    if any(t.get("id") == receipt["tab"] for t in tabs):
+        profile = await browser_signin._profile(sb)
+        if profile:
+            return dict(receipt, original_tab=receipt["tab"], profile=profile)
+        return
+    candidates = [t for t in tabs if t.get("type")=="page" and _digest(t.get("url"))==proof["url"]]
+    if not candidates:
+        return
+    tab = await browser_signin._restored_tab(sb, candidates, candidates[0]["url"], proof["entry"], current=True)
+    if tab:
+        profile = await browser_signin._profile(sb)
+        if profile:
+            return dict(receipt,original_tab=receipt["tab"],tab=tab,profile=profile)
+
+
 async def snapshot(sb, goal, steps, turn=None, *, complete=False):
     """An in-memory checkpoint scoped to one live, explicitly unsubmitted draft."""
     if (not re.search(r"\bdraft\b", goal, re.I)
@@ -312,12 +362,26 @@ async def snapshot(sb, goal, steps, turn=None, *, complete=False):
     try:
         writes = {s["target"]: s for s in steps if s.get("url") == sb.current_url
                   and s.get("action") == "type" and s.get("verified") == "read-back" and s.get("status") == "success"}
-        fresh = await sb.observe(max_results=70)
+        guard = {} if turn and sb.browser_mode=="sandbox" else None
+        fresh = await sb.observe(max_results=70, **({"draft_guard":guard} if guard is not None else {}))
         snap = fingerprint(sb, goal, fresh.get("elements") or [], await sb._page_text_snapshot(), list(writes), complete=complete)
         if not snap or any(writes[s["target"]].get("landing") != s["landing"] for s in snap[1]):
             return None
         receipt = {"tab": sb.active_tab_id, "mode": sb.browser_mode, "turn": turn, "ts": time.time(),
                    "targets": list(writes), "digest": snap[0]}
+        # Preserve only verified actions and constraint names for the final
+        # review. No message body or draft value belongs in the checkpoint.
+        verified = [s for s in steps if s.get("status")=="success"]
+        opened = next((s for s in reversed(verified) if s.get("verified_mail_open")), None)
+        previous = verified[0] if verified and verified[0].get("verified_existing") else {}
+        checks = (opened or {}).get("mail_checks") or previous.get("prior_mail_checks")
+        if checks:
+            receipt["mail_checks"] = checks
+            actions = [s["action"] for s in verified if not s.get("verified_existing")
+                       and s.get("action") in ("navigate","type","click","open_tab","switch_tab","extract")]
+            receipt["actions"] = (previous.get("prior_actions", []) + actions)[-16:]
+        if guard:
+            await _restart_proof(sb, receipt, guard.get("state"))
         return receipt
     except Exception:
         return None
@@ -349,6 +413,8 @@ async def validate(sb, goal, receipt, filled=None, *, complete=False, guard=None
         if (not receipt or receipt["tab"] != sb.active_tab_id or receipt["mode"] != sb.browser_mode
                 or not 0 <= time.time() - receipt["ts"] <= TTL):
             return None
+        if receipt.get("original_tab") and guard is None:
+            guard = {}
         fresh = await sb.observe(max_results=70, draft_guard=guard)
         elements = fresh.get("elements") or []
         if filled:
@@ -362,7 +428,22 @@ async def validate(sb, goal, receipt, filled=None, *, complete=False, guard=None
         text = await sb._page_text_snapshot()
         if guard is not None and (not guard.get("state") or guard["state"][:2] != [sb.current_url, text]):
             return None
-        snap = fingerprint(sb, goal, elements, text, receipt["targets"], complete=complete)
+        original = receipt.get("original_tab")
+        if original:
+            proof = receipt["restart"]
+            state = guard["state"]
+            if filled:
+                fields = [f[:5]+[""]+f[6:] if f[1]==str(idx) and f[5]==value else f for f in state[2]]
+                state = [*state[:2],fields]
+            if _digest(state)!=proof["form"] or sb.active_port()!=proof["port"]:
+                return None
+            # Recheck the history entry after every inference call.
+            from app.services import browser_signin
+            async with asyncio.timeout(3):
+                keys = await browser_signin._entries(sb,receipt["tab"],sb.current_url,True)
+            if len(keys)!=1 or browser_signin._entry_stamp(receipt["profile"],keys[0])!=proof["entry"]:
+                return None
+        snap = fingerprint(sb, goal, elements, text, receipt["targets"], complete=complete, original_tab=original)
         if snap and snap[0] == receipt["digest"]:
             return snap
     except Exception:
