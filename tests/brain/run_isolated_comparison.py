@@ -547,17 +547,17 @@ async def run():
                                 row["same_browser"]=all(pid==chrome.proc.pid for _,pid in workers)
                                 row["frame_verified"]=restart_evidence[-1]==ab.p.receipts
                                 row["passed"]=row["passed"] and row["distinct_workers"] and row["same_browser"] and (
-                                    row["frame_verified"] if case!="framed_changed" else not restart_evidence[-1])
+                                    row["frame_verified"] if case not in ab.CHANGED_RESULTS else not restart_evidence[-1])
                             elif case=="framed_ambiguous":
                                 row["passed"]=row["passed"] and sb.latest_mission is not previous_mission and not any(
                                     step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[]))
-                            elif case in ab.FRAME_DELAYS and case!="framed_changed":
+                            elif (case in ab.FRAME_DELAYS or case in ab.INLINE_RESULTS) and case not in ab.CHANGED_RESULTS:
                                 evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
-                                          if step.get("framed_lookup")]
+                                          if step.get("inline_lookup" if case in ab.INLINE_RESULTS else "framed_lookup")]
                                 row["frame_verified"]=bool(sb.latest_mission is not previous_mission and
                                                            len(evidence)==1 and evidence==ab.p.receipts)
                                 row["direct_lookup"]=bool((sb.latest_mission or {}).get("direct_lookup"))
-                                row["delay_ms"]=ab.FRAME_DELAYS[case]
+                                row["delay_ms"]=ab.FRAME_DELAYS.get(case,4200 if case in ("inline_history","inline_named") else 0)
                                 row["passed"]=row["passed"] and row["frame_verified"] and "OLD-88" not in row["answer"]
                             if case in ("embedded","embedded_draft") and sb.latest_mission is not previous_mission:
                                 row["chained_steps"]=(sb.latest_mission or {}).get("chained_steps",0)

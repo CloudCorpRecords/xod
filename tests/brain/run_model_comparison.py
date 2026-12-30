@@ -103,7 +103,30 @@ tasks["framed_result"]=("Track PINE-47 and tell me the receipt number.",
         panel.contentWindow.postMessage(query+' '+await response.text(),target);
       };
     </script>""","PINE-47")
-RESUME_RESULTS={"framed_local_resume","framed_resume","framed_changed","framed_retry"}
+INLINE_RESULTS={"inline_named","inline_history","inline_resume","inline_changed"}
+for name in INLINE_RESULTS:
+    tasks[name]=(tasks["framed_result"][0],"""<h1>Package tracking</h1>
+        <label>Tracking number <input id=q></label><button id=track>Track</button>
+        <div role="status" id=tracking>Waiting for tracking number</div>
+        <script>
+        track.onclick=async e=>{
+            if(!e.isTrusted) return;
+            const query=q.value;
+            const response=await fetch(location.pathname,{method:'POST',body:query});
+            const text=await response.text();
+            statusLine.innerText='Order OAK-28: Receipt UNRELATED-93';
+            WAIT_FOR_RESULT
+            tracking.innerText=query+' '+text;
+            await fetch('/shown');
+        }
+        </script>""".replace("WAIT_FOR_RESULT",
+            "await new Promise(resolve=>setTimeout(resolve,4200));" if name in ("inline_history","inline_named") else
+            "if(await (await fetch('/pending')).text()!=='ready') return;"+
+            ("q.value='OAK-28';" if name=="inline_changed" else "")), "PINE-47")
+tasks["inline_named"]=(tasks["inline_history"][0], tasks["inline_history"][1].replace(
+    'role="status"', 'aria-label="Shipment results"'), "PINE-47")
+CHANGED_RESULTS={"framed_changed","inline_changed"}
+RESUME_RESULTS={"inline_resume","inline_changed","framed_local_resume","framed_resume","framed_changed","framed_retry"}
 FRAME_DELAYS={"framed_ambiguous":700,"framed_local_resume":0,"framed_local":700,"framed_retry":0,"framed_resume":0,"framed_changed":0,"framed_result":700,"framed_slow":7000,"framed_noise":3500}
 for name in FRAME_DELAYS:
     tasks[name]=tasks["framed_result"]
@@ -139,7 +162,7 @@ def run(case,model):
         def do_GET(self):
             if case in RESUME_RESULTS and self.path=="/pending":
                 return self.reply("ready" if release.wait(75) else "expired")
-            if case in RESUME_RESULTS and self.path=="/shown":
+            if (case in RESUME_RESULTS or case in INLINE_RESULTS) and self.path=="/shown":
                 rendered.set()
                 return self.reply("ok")
             if case in FRAME_DELAYS and self.path=="/result":
@@ -244,6 +267,8 @@ def run(case,model):
     p.receipts=[]
     server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
     p.origin="http://127.0.0.1:"+str(server.server_port)
+    if case in INLINE_RESULTS:
+        code="4"+code
     if case in FRAME_DELAYS:
         if case in RESUME_RESULTS:
             html+="""<script>window.addEventListener('message',e=>{
@@ -356,8 +381,8 @@ def run(case,model):
             assert rendered.wait(8),"receipt did not appear"
             followup,status,used=check_again()
             verified=(paused and "Say Continue" in output and not used and writes==[want] and p.receipts==[code]
-                      and ((case!="framed_changed" and code in followup and status=="completed")
-                           or (case=="framed_changed" and code not in followup and status=="needs_input"
+                      and ((case not in CHANGED_RESULTS and code in followup and status=="completed")
+                           or (case in CHANGED_RESULTS and code not in followup and status=="needs_input"
                                and "did not repeat" in followup)))
             seconds=round(time.monotonic()-start,2)
         if case in CONTINUATIONS:
@@ -418,6 +443,10 @@ def run(case,model):
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
         if case in RESUME_RESULTS:
             passed=verified and intact and served
+        if case in INLINE_RESULTS:
+            verified=(verified and rendered.is_set() and writes==[want] and p.receipts==[code]
+                      and "UNRELATED-93" not in output+(followup or ""))
+            passed=passed and verified
         if case=="framed_ambiguous":
             verified=(writes==[want] and p.receipts==[code] and status=="needs_input"
                       and code not in output and "before repeating the lookup" in output)

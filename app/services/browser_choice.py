@@ -1199,6 +1199,62 @@ class FramedLookup(_ClaimedPage):
         return None
 
 
+class InlineLookup(FramedLookup):
+    """Bind a delayed result to the original document, query field and live region."""
+
+    async def snapshot(self):
+        top = (await self.call("Page.getFrameTree"))["frameTree"]["frame"]
+        if top["url"] != self.url or not top.get("loaderId"):
+            return None
+        world = await self.call("Page.createIsolatedWorld", frameId=top["id"], worldName="xod-inline-result")
+        context = world["executionContextId"]
+        result = await self.call("Runtime.evaluate", contextId=context, expression=r"""
+            (query => {
+                const visible = el => !el.closest('[inert],[aria-hidden=true]') &&
+                    el.checkVisibility({opacityProperty:true,visibilityProperty:true});
+                const fields = [...document.querySelectorAll('input')].filter(el =>
+                    ['text','search','tel','number'].includes(el.type) && el.value.trim()===query && visible(el));
+                const regions = [...document.querySelectorAll('output,[role=status],[aria-live=polite],[aria-live=assertive]')]
+                    .filter(visible);
+                if(!regions.length){
+                    for(const el of document.querySelectorAll('[aria-label]')){
+                        if(/^(?:(?:tracking|order|shipment|search|lookup|package)\s+)?(?:results?|status|receipt)$/i.test(el.getAttribute('aria-label').trim())
+                           && !el.matches('input,button,select,textarea,a') && !el.contains(fields[0]??null)
+                           && visible(el)) regions.push(el);
+                    }
+                }
+                return fields.length===1 && regions.length===1 ? [fields[0],regions[0]] : null;
+            })
+        """ + "(" + json.dumps(self.query) + ")")
+        ref = result["result"].get("objectId")
+        if not ref:
+            return None
+        props = await self.call("Runtime.getProperties", objectId=ref, ownProperties=True)
+        ids = {p["name"]:p["value"]["objectId"] for p in props["result"] if p["name"] in ("0","1")}
+        nodes = [(await self.call("DOM.describeNode", objectId=ids[key]))["node"]["backendNodeId"]
+                 for key in ("0","1")]
+        proof = await self.call("Runtime.callFunctionOn", objectId=ref, returnByValue=True,
+            arguments=[{"value":self.query}], functionDeclaration=r"""function(query){
+                const [field,el]=this;
+                if(!field.isConnected || field.value.trim()!==query || !el.isConnected) return null;
+                const text=el.innerText.trim();
+                if(!text || text.length>280) return {codes:[],matched:false};
+                const r=el.getBoundingClientRect();
+                if(r.top<0 || r.left<0 || r.bottom>innerHeight || r.right>innerWidth ||
+                   !el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))) return null;
+                const codes=[...text.matchAll(/\b(?:receipt|confirmation|reference)(?:\s+(?:number|code|id|no\.?))?\s*(?:is\b\s*)?[:#-]?\s*([a-z0-9][a-z0-9_-]{2,63})\b/ig)]
+                    .map(m=>m[1]).filter(c=>/\d/.test(c));
+                const tokens=(text.match(/[a-z0-9_-]+/ig)||[]).filter(v=>/\d/.test(v));
+                const matched=tokens.includes(query) && tokens.every(v=>v===query || codes.includes(v)) &&
+                    !/\b(?:failed|invalid|expired|rejected|previous|old|example|pending|cancelled|canceled|not|error)\b/i.test(text);
+                return {codes,matched};
+            }""")
+        value = proof["result"].get("value")
+        if not value:
+            return None
+        return (top["loaderId"], "inline", *nodes), value["codes"], value["matched"]
+
+
 class FormEditWatch(_ClaimedPage):
     """Listen only on the working tab while inference is in flight. Never read field values."""
 

@@ -85,7 +85,7 @@ async def run():
     print(json.dumps(dict(worker=os.getpid(),chrome=(sb.attached_identity or {}).get("pid"),
                           selected=selected[0] if selected else None,lookups=lookups,
                           lookup_evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
-                                           if step.get("framed_lookup")],
+                                           if step.get("framed_lookup") or step.get("inline_lookup")],
                           interruptions=len(interruptions),events=response.text)),flush=True)
     if sb.browser_mode=="sandbox":
         sb.close()

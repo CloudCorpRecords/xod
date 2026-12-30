@@ -709,12 +709,25 @@ def _only_lookup_receipt(goal, query, url):
         goal, re.I))
 
 
-def _lookup_receipt(goal, label, before, after):
+def _lookup_receipt(goal, label, before, after, *, query=None):
     """A fresh lookup result is read evidence. It does not imply a save or submission."""
     if not before or not after or not _lookup_requested(goal, label):
         return None
     fresh = [code for code in _receipt_ids(after) if code.casefold() not in before.casefold()]
-    return fresh[0] if len(fresh) == 1 else None
+    if len(fresh) != 1:
+        return None
+    code = fresh[0]
+    for line in after.splitlines():
+        if code not in _receipt_ids(line):
+            continue
+        if re.search(r"\b(?:failed|invalid|expired|rejected|previous|old|example|pending|cancelled|canceled|not|error)\b", line, re.I):
+            return None
+        if query:
+            identifiers = re.findall(r"[a-z0-9_-]+", line.casefold())
+            if any(any(c.isdigit() for c in v) and v not in (query.casefold(), code.casefold())
+                   for v in identifiers):
+                return None
+    return code
 
 
 def _describe_effect(url_before: str, url_after: str, text_before: str, text_after: str) -> str:
@@ -6900,7 +6913,8 @@ class BrowserSandboxService:
             # the planning loop or re-click the lookup, even on a failed read.
             saved = lookup_binding
             mission_record["lookup_handoff"] = True
-            panel = browser_choice.FramedLookup(self, saved["query"])
+            reader = browser_choice.InlineLookup if saved["baseline"][0][1] == "inline" else browser_choice.FramedLookup
+            panel = reader(self, saved["query"])
             panel.baseline = saved["baseline"]
             async def same_lookup():
                 return (self.browser_mode == "user_chrome" and panel.bound()
@@ -6925,7 +6939,8 @@ class BrowserSandboxService:
                     or not await same_lookup() or self._mission_steers):
                 return await finish("needs_input", "I couldn't confirm a new receipt on the unchanged page. I did not repeat the lookup.")
             record("read", True, "Verified the delayed receipt on the original tab.")
-            mission_record["steps"][-1].update(framed_lookup=True, lookup_receipt=code, verified="read-back")
+            mission_record["steps"][-1].update(lookup_receipt=code, verified="read-back")
+            mission_record["steps"][-1]["inline_lookup" if reader is browser_choice.InlineLookup else "framed_lookup"] = True
             mission_record["direct_lookup"] = True
             mission_record.pop("lookup_handoff", None)
             return await finish("completed", f"Receipt for {panel.query}: {code}")
@@ -8161,7 +8176,7 @@ class BrowserSandboxService:
                 if lookup_here and lookup_stamp and lookup_result[3:] == (receipt_key[2], lookup_stamp):
                     live = await self._write_status_text(await self._page_text_snapshot())
                     repeat_lookup = (lookup_result[2] in _receipt_ids(live) or any(
-                        step.get("framed_lookup") and step.get("lookup_receipt") == lookup_result[2]
+                        (step.get("framed_lookup") or step.get("inline_lookup")) and step.get("lookup_receipt") == lookup_result[2]
                         for step in mission_record["steps"]))
             if reload_page or repeat_write or repeat_lookup:
                 queued.clear()
@@ -8340,8 +8355,12 @@ class BrowserSandboxService:
             text_before = await self._page_text_snapshot()
             write_before = await self._write_status_text(text_before) if watch_write or watch_lookup else None
             write_owner = self.claim_owner
-            panel = (await browser_choice.FramedLookup.prepare(self, elements, goal)
-                     if watch_lookup and has_frames and write_before else None)
+            panel = None
+            lookup_query = None
+            if watch_lookup and write_before:
+                reader = browser_choice.FramedLookup if has_frames else browser_choice.InlineLookup
+                lookup_query = reader.query_from(elements, goal)
+                panel = await reader.prepare(self, elements, goal)
             if watch_write and (not write_before or not expected_tab or self.claimed_tab_id != expected_tab
                                 or self.active_tab_id != expected_tab or origin_tab != receipt_key[0]):
                 return await finish("needs_input", "I could not verify the original page before the click.")
@@ -8881,14 +8900,13 @@ class BrowserSandboxService:
                                     else:
                                         message += " Please check the results panel."
                                     return await finish("needs_input", message)
-                                mission_record["steps"][-1]["framed_lookup"] = True
+                                mission_record["steps"][-1]["framed_lookup" if has_frames else "inline_lookup"] = True
                             else:
                                 lookup_after = await self._write_status_text(after_text)
-                                found_code = _lookup_receipt(goal, label, write_before, lookup_after)
-                        if (watch_lookup and has_frames and not panel and not found_code
+                                found_code = _lookup_receipt(goal, label, write_before, lookup_after, query=lookup_query)
+                        if (watch_lookup and not panel and not found_code
                                 and not account_target and not mail_request and not draft_turn
-                                and _only_lookup_receipt(mission_record["goal"],
-                                    browser_choice.FramedLookup.query_from(elements, goal), url_before)):
+                                and _only_lookup_receipt(mission_record["goal"], lookup_query, url_before)):
                             # A click may have reached the server even when the page offers
                             # no uniquely identifiable result. Do not send it again to find out.
                             queued.clear()

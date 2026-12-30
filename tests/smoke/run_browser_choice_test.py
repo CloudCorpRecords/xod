@@ -370,6 +370,11 @@ async def checks():
     assert not _lookup_receipt("Tracking receipt?", "Look up", "Receipt abc123", "Receipt ABC123")
     assert not _lookup_receipt("Tracking receipt?", "Search", "Order", "Receipt A89 and receipt B51")
     assert not _lookup_receipt("Tracking receipt?", "Submit", "Order", "Receipt ABC123")
+    for line in ("Order OAK-28: Receipt WRONG-93", "PINE-47 previous receipt OLD123",
+                 "PINE-47 failed confirmation BAD123", "PINE-470 receipt WRONG-93"):
+        assert not _lookup_receipt("Tracking receipt?", "Track", "Order", line, query="PINE-47")
+    assert _lookup_receipt("Tracking receipt?", "Track", "Order", "PINE-47 Receipt OK123", query="PINE-47")=="OK123"
+    print("PASS plain text receipts reject conflicting order IDs and negative status")
     assert not _lookup_receipt("Find my order", "Look up", "Order", "Receipt ABC123")
     assert _receipt_requested("Save and get the confirmation code", "Save draft")
     assert not _receipt_requested("Show my receipt", "Download receipt")
@@ -1405,6 +1410,22 @@ async def live():
                     await js("document.querySelector('#duplicatePanel').remove();true")
                     assert await prepare()
                     print("PASS competing result panels prevent ambiguous read-back")
+                    await js("""document.body.innerHTML='<input value="PINE-47"><div role="status" id="liveResult">PINE-47 Receipt A111</div><p id="historyLine"></p>';true""")
+                    fields=(await sb.observe())["elements"]
+                    reader=await bc.InlineLookup.prepare(sb,fields,"Track PINE-47 and get the receipt number.")
+                    assert reader and reader.baseline[1]==["A111"]
+                    await js("historyLine.innerText='OAK-28 Receipt WRONG-93';true")
+                    assert not await reader.fresh(timeout=.6)
+                    for value in ("OAK-28 Receipt A222","PINE-47 failed confirmation A223",
+                                  "PINE-47 Receipt A224 Receipt A225","PINE-47 OAK-28 Receipt A226"):
+                        await js("liveResult.innerText="+json.dumps(value)+";true")
+                        assert not await reader.fresh(timeout=.6),value
+                    print("PASS inline history, stale receipts, failed results and other orders ignored")
+                    await js("liveResult.innerText='PINE-47 Confirmation number is A227';true")
+                    assert await reader.fresh(timeout=2)=="A227"
+                    await js("liveResult.replaceWith(liveResult.cloneNode(true));true")
+                    assert not await reader.fresh(timeout=1)
+                    print("PASS inline receipt verified and replacement status node rejected")
                 finally:
                     sb.release_tab_claim()
                 return
