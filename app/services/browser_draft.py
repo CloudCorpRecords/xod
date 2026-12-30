@@ -111,14 +111,41 @@ DOM_STATE = r"""() => {
 }"""
 
 
+def allow_replacement(guard, index, goal, value):
+    """An explicit change on an unchanged prior tab can replace one named field."""
+    if not isinstance(value,str) or not value.strip() or len(value)>200:
+        return
+    fields = guard["state"][2]
+    if len(fields)!=1 or str(fields[0][1])!=str(index) or not fields[0][5]:
+        return
+    field = fields[0]
+    labels = [field[9], *field[13]]
+    for label in labels:
+        name = " ".join((label or "").split()).rstrip(":")
+        if not name or len(name)>80:
+            continue
+        instruction = (r"^(?:now[,\s]+)?(?:in|on|use|using)\s+(?:that (?:same )?|the same |this same )tab[,.:\s]+"
+                       r"(?:please\s+)?(?:change|rename|set|update)\s+(?:the\s+)?"+re.escape(name)+
+                       r"(?:\s+(?:name|field))?\s+to\s+")
+        match = re.match(instruction,goal.strip(),re.I)
+        escaped = re.escape(value)
+        target = r'(?:"'+escaped+r'"|“'+escaped+r'”|'+escaped+r')'
+        boundary = r'(?:[.!?]?$|(?:[,.;]\s+|\s+and\s+)(?:and\s+)?(?:save|leave|keep|show|report|tell|give|then|do|don)\b)'
+        if match and re.match(target+boundary,goal.strip()[match.end():]):
+            guard["replace"] = [str(index),value]
+            return
+
+
 def guard_script(guard):
     # No selector or index fallback on a page which has lost its original target.
     return r"""
         const expected = """ + json.dumps(guard["state"]) + r""";
+        const replacement = """ + json.dumps(guard.get("replace")) + r""";
         const snapshot = """ + DOM_STATE + r""";
         const safe = () => {
             if (__xodIndex(targetIdx)?.el !== el || !(el instanceof el.ownerDocument.defaultView.HTMLInputElement)
-                || !['text','number'].includes(el.type) || el.value !== '' || el.matches(':disabled')
+                || !['text','number'].includes(el.type) || el.matches(':disabled')
+                || (el.value !== '' && !(clear && replacement?.[0]===targetIdx && replacement[1]===val))
                 || el.readOnly || el.getAttribute('aria-disabled') === 'true'
                 || JSON.stringify(snapshot()) !== JSON.stringify(expected)) return false;
             const r = viewportRect(hit.frames, el.getBoundingClientRect());

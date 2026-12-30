@@ -291,7 +291,8 @@ class AgenticResearcher:
         self.surface_images = attached_image_urls
         self.surface_description = user_query[len(person_query):].strip() if user_query.startswith(person_query) else ""
         if saved:
-            yield {"type":"status","content":"Resuming the interrupted task in " + saved["surface"] + "…"}
+            yield {"type":"status","content":("Checking the previous Chrome tab…" if saved.get("prior_tab")
+                                             else "Resuming the interrupted task in " + saved["surface"] + "…")}
             async for event in self._stream_named_surface(saved["goal"], saved["surface"], workspace=active_workspace_path):
                 yield event
             return
@@ -3244,6 +3245,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                        f"({_claim.get('reason') or 'held by another task'}), so I didn't start. Nothing was done; ask again in a moment."}
                 return
 
+            prior_tab = None
             account_target = None
             # Changing the active browser or tab is itself a browser operation.
             if not resuming and (start_url or "").lower() not in ("current", "__current__"):
@@ -3330,6 +3332,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 goal=goal, start_url=start_url, max_steps=max_steps, allow_submit=allow_submit,
                 **({"download_workspace": workspace} if workspace else {}),
                 **({"account_target": account_target} if account_target else {}),
+                **({"prior_tab": prior_tab} if prior_tab else {}),
                 **({"account_return": account_return} if account_return else {}),
                 **({"lookup_return": lookup_return} if lookup_return else {}),
                 **({"popup_return": popup_return} if popup_return else {}),

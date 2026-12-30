@@ -687,6 +687,18 @@ def _receipt_ids(text):
     return {v for v in candidates if any(c.isdigit() for c in v)}
 
 
+def _receipt_report(goal, answer, notes, previous, current):
+    if (not current or not re.search(r"\bnew\s+(?:receipt|confirmation|reference)\b", goal, re.I)
+            or re.search(r"\b(?:old|previous|prior|both|compare|original|earlier)\b", goal, re.I)):
+        return answer, notes
+    stale = {code.casefold() for code in previous} - {code.casefold() for code in current}
+    for code in stale:
+        token = rf"(?<![\w-]){re.escape(code)}(?![\w-])"
+        notes = [n for n in notes if not re.search(token, n, re.I)]
+        answer = re.sub(rf"\s*\((?:old|previous|prior)(?: receipt)?(?: was|:)?\s+{token}\)", "", answer, flags=re.I)
+    return answer, notes
+
+
 def _lookup_requested(goal, label):
     return (re.search(r"\b(?:receipt|(?:reference|confirmation) (?:code|number|id))\b", goal, re.I)
             and re.fullmatch(r"\s*(?:look ?up|search|track|check)(?: (?:order|status|shipment|package))?\s*",
@@ -6286,7 +6298,7 @@ class BrowserSandboxService:
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
         signin_receipt: Optional[str] = None,
-        account_target=None, account_return=None, popup_return=None, lookup_return=None,
+        account_target=None, account_return=None, popup_return=None, lookup_return=None, prior_tab=None,
         download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
@@ -6457,6 +6469,7 @@ class BrowserSandboxService:
                     goal, start_url, max_steps, allow_submit,
                     **({"download_workspace": download_workspace} if download_workspace else {}),
                     **({"lookup_binding": lookup} if lookup_return else {}),
+                    **({"prior_tab": prior_tab} if prior_tab else {}),
                     **({"return_record":popup["previous"], "return_form":popup["form"],
                         "popup_binding":popup} if popup_return else {}),
                     **({"return_url": saved["url"], "return_record": previous,
@@ -6508,7 +6521,7 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
-        account_target=None, return_url=None, return_record=None, return_form=None, popup_binding=None, lookup_binding=None,
+        account_target=None, return_url=None, return_record=None, return_form=None, popup_binding=None, lookup_binding=None, prior_tab=None,
         download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
@@ -6677,8 +6690,13 @@ class BrowserSandboxService:
         from app.services import browser_download
         download_ext = browser_download.requested(goal)
         download_receipt = None
+        previous_receipts = set()
+        saved_receipts = {}
 
         async def finish(status: str, answer: str) -> Dict[str, Any]:
+            if status == "completed" and previous_receipts:
+                answer, mission_record["notes"] = _receipt_report(
+                    goal, answer, mission_record["notes"], previous_receipts, saved_receipts.values())
             if download_ext and status == "completed":
                 if not download_receipt:
                     status, answer = "incomplete", browser_download.STOP
@@ -6700,11 +6718,13 @@ class BrowserSandboxService:
                     and activity.chat_turn.get() and self.active_tab_id and self.active_tab_id == self.claimed_tab_id
                     and self.current_url
                     and (self.attached_identity or {}).get("browser_instance") and not mission_record.get("steers")):
-                mission_record["chrome_followup"] = dict(
-                    turn=activity.chat_turn.get(), at=time.time(), port=self.active_port(),
-                    account=account_target[3] if account_target and isinstance(account_target[3],str) else None,
-                    stamp=browser_choice.tab_stamp(self.attached_identity["browser_instance"],
-                                                  dict(id=self.active_tab_id,url=self.current_url)))
+                tab, port, url = self.active_tab_id, self.active_port(), self.current_url
+                proof = await browser_choice.document_proof(self,port,tab,url)
+                if proof and self.claimed_tab_id==self.active_tab_id==tab and self.current_url==url:
+                    mission_record["chrome_followup"] = dict(
+                        turn=activity.chat_turn.get(), at=time.time(), port=port, document=proof,
+                        account=account_target[3] if account_target and isinstance(account_target[3],str) else None,
+                        stamp=browser_choice.tab_stamp(self.attached_identity["browser_instance"],dict(id=tab,url=url)))
             # The mission's tab claim (AGE-100) ends with the mission, on every
             # outcome. The wrapper's finally covers an exception escaping here.
             if getattr(self, "_mission_claim_id", None) == mission_record["mission_id"]:
@@ -6991,6 +7011,20 @@ class BrowserSandboxService:
             return await finish("needs_input", ACCOUNT_STOP)
         return_url = None
 
+        async def same_previous():
+            tab, url = self.claimed_tab_id, self.current_url
+            return (tab and prior_tab["owner"]==mission_record["chat_owner"]
+                    and prior_tab["current"]==activity.chat_turn.get()
+                    and 0<=time.time()-prior_tab["at"]<900
+                    and await browser_choice.document_proof(self,prior_tab["port"],tab,url)==prior_tab["document"]
+                    and await asyncio.to_thread(browser_choice.next_chat_turn,prior_tab["owner"],
+                                                prior_tab["turn"],prior_tab["current"])
+                    and self.claimed_tab_id==self.active_tab_id==tab and self.current_url==url)
+
+        if prior_tab and not await same_previous():
+            account_target = None
+            return await finish("needs_input", browser_choice.SAME_TAB_STOP)
+
         async def unchanged_form():
             if popup_binding:
                 return (self.active_tab_id == self.claimed_tab_id == popup_binding["tab"]
@@ -7234,7 +7268,6 @@ class BrowserSandboxService:
         mission_record["steers"] = []
         consecutive_stuck = 0
         lookup_result = None
-        saved_receipts = {}
         verified_saves = set()
 
         async def interrupted_write_report(reason):
@@ -7676,6 +7709,9 @@ class BrowserSandboxService:
                 f"WHAT YOU HAVE DONE SO FAR:\n{chr(10).join(history[-16:]) or '(nothing yet)'}\n\n"
                 f"PLAN: {json.dumps(mission_record['plan']) if mission_record['plan'] else '(none yet: write one)'}\n"
                 f"NOTES: {json.dumps(mission_record['notes']) if mission_record['notes'] else '(none)'}\n\n"
+                + ("Report only the receipt generated by this action. Omit pre-existing receipts from notes, "
+                   "plans and the final answer unless the user explicitly requests a comparison.\n"
+                   if re.search(r"\bnew\s+(?:receipt|confirmation|reference)\b", goal, re.I) else "")
                 + (f"TIPS FROM PAST VISITS TO {site} (may be outdated; trust the current page over these):\n- " + "\n- ".join(tips) + "\n\n" if tips else "")
                 + ("XOD verified the requested signed-in account on this tab. Leave the account selector alone. "
                    "Other listed accounts are alternatives. If the page contradicts the verified identity, stop.\n" if account_target else "")
@@ -8481,6 +8517,14 @@ class BrowserSandboxService:
                 account_target = observed_target
             if account_target and not await same_account(editing=editing):
                 return await finish("needs_input", ACCOUNT_STOP)
+            if prior_tab:
+                if not await same_previous():
+                    account_target = None
+                    return await finish("needs_input", browser_choice.SAME_TAB_STOP)
+                if draft_guard is not None and draft_guard is observed_guard and action=="type":
+                    browser_draft.allow_replacement(draft_guard,index,mission_record["goal"],plan.get("text"))
+                if action not in ("wait","scroll","hover","read_more"):
+                    prior_tab = None
             # The user may have edited while the planner was deciding.
             # Once we act, our own edits can change the original stamp.
             if return_form:
@@ -8863,6 +8907,7 @@ class BrowserSandboxService:
                     write_effect = "The page confirmed the save. Do not repeat this action."
                 else:
                     code, _ = observed
+                    previous_receipts.update(_receipt_ids(write_before))
                     saved_receipts[receipt_key] = code
                     write_effect = f"New receipt {code} appeared. Do not repeat this action."
                 ok, landing_kind, landing_detail = True, "read-back", write_effect

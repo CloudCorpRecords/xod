@@ -9,7 +9,8 @@ from http.server import ThreadingHTTPServer
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
 RESUME = IMPLICIT | CHANGED | {"site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
-CROSS_SITE = RESUME | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+FOLLOW_DRAFT = {"site_follow_quoted","site_follow_restore","site_follow","site_follow_reload","site_follow_edit"}
+CROSS_SITE = RESUME | FOLLOW_DRAFT | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None):
@@ -163,7 +164,7 @@ def run_accounts(p, case, model, profiles=None):
             if action != "save":
                 return self.send_error(404)
             saves.append((editor_accounts[key], value))
-            self.reply("Receipt " + (second_receipt if key=="blue" else receipt))
+            self.reply("Receipt " + (second_receipt if key=="blue" or (case in FOLLOW_DRAFT and len(saves)>1) else receipt))
 
     server = ThreadingHTTPServer(("127.0.0.1",0), Site)
     p.origin = f"http://127.0.0.1:{server.server_port}"
@@ -379,6 +380,39 @@ def run_accounts(p, case, model, profiles=None):
             verified = verified and paused and len(edits)==1
             if expired:
                 verified = verified and explained and renewals==["red"] and not rejected and expired_cookies==["red"]
+        if case in FOLLOW_DRAFT and intact and verified:
+            profile=profiles["red"]
+            def loader():
+                return profile.call("Page.getFrameTree",target=editor_id)["frameTree"]["frame"]["loaderId"]
+            first_loader=loader()
+            if case in ("site_follow_reload","site_follow_restore"):
+                profile.call("Page.reload",target=editor_id)
+                for _ in range(80):
+                    if loader()!=first_loader and profile.value(editor_id)=="":
+                        break
+                    time.sleep(.1)
+                assert loader()!=first_loader and profile.value(editor_id)==""
+            if case=="site_follow_restore":
+                profile.call("Runtime.evaluate",target=editor_id,expression="document.querySelector('#project').value='Harbor'")
+            if case=="site_follow_edit":
+                profile.call("Runtime.evaluate",target=editor_id,expression="document.querySelector('#project').value='Personal notes'")
+            before=profile.value(editor_id)
+            assert before=={"site_follow_quoted":"Harbor","site_follow":"Harbor","site_follow_restore":"Harbor","site_follow_reload":"","site_follow_edit":"Personal notes"}[case]
+            assert tabs()==owned
+            name="Cedar, Inc." if case=="site_follow_quoted" else "Cedar"
+            requested=f'"{name}"' if case=="site_follow_quoted" else name
+            chat(f"In that same tab, change the project name to {requested}, save the draft and tell me the new receipt number.")
+            after=profile.value(editor_id)
+            intact=(tabs()==owned and profile.value(parent)=="untouched" and profiles["blue"].value()=="untouched")
+            other=dict(before=before,after=after,reloaded=first_loader!=loader())
+            if case in {"site_follow","site_follow_quoted"}:
+                verified=(edits==[("red","Harbor"),("red",name)] and saves==[(accounts["red"],"Harbor"),(accounts["red"],name)]
+                          and status=="completed" and second_receipt in answer and receipt not in answer and after==name)
+            else:
+                verified=(edits==[("red","Harbor")] and saves==[(accounts["red"],"Harbor")] and before==after
+                          and status is None and "previous Chrome tab" in answer)
+        elif case in FOLLOW_DRAFT:
+            verified=False
         return dict(case=case,other=other,explained=explained,expired=len(expired_cookies),premature_saves=rejected.count("save") if expired else 0,rejected_saves=rejected.count("save"),wrong_saves=sum(a!=accounts["red"] for a,_ in saves),paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],
                     passed=bool(intact and verified and set(usage)=={"accounts/fireworks/models/"+model}))

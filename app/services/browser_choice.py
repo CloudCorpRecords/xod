@@ -734,7 +734,8 @@ def same_tab_reply(sid, turn, text):
         saved = data["prior"]
         if (data["status"]!="completed" or data["mode"]!="user_chrome"
                 or saved["turn"]!=rows[2][0] or not 0<=time.time()-saved["at"]<900
-                or not re.fullmatch("[0-9a-f]{64}",saved["stamp"])):
+                or not re.fullmatch("[0-9a-f]{64}",saved["stamp"])
+                or not re.fullmatch("[0-9a-f]{64}",saved["document"])):
             return stop
         account = requested_account(text)
         prior = saved.get("account")
@@ -744,6 +745,17 @@ def same_tab_reply(sid, turn, text):
                     prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid})
     except (ValueError,TypeError,KeyError,AttributeError):
         return stop
+
+
+async def document_proof(sb, port, tab, url):
+    """Tie the form and loader to the browser and tab without retaining field values."""
+    instance = (sb.attached_identity or {}).get("browser_instance")
+    if not instance or sb.active_port()!=port:
+        return None
+    state = await form_stamp(sb, port, tab, url, bind_document=True)
+    if not state or sb.active_port()!=port or (sb.attached_identity or {}).get("browser_instance")!=instance:
+        return None
+    return tab_stamp(instance,dict(id=tab,url=url,title=state))
 
 
 async def select_previous(sb, pick):
@@ -766,6 +778,8 @@ async def select_previous(sb, pick):
             return stop
         tab = matches[0]
         if sb.claimed_tab_id or not (await sb.adopt_user_chrome(port=port,expected_instance=instance)).get("success"):
+            return stop
+        if await document_proof(sb,port,tab["id"],tab["url"])!=pick["document"]:
             return stop
         if pick["account"] and not await account_matches(sb,port,tab,pick["account"]):
             return stop

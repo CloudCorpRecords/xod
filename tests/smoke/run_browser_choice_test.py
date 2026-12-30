@@ -107,7 +107,7 @@ async def previous_chrome_tab():
     from app.services import storage
     goal = "In that same tab, search for the new report"
     address = "https://example.org/search"
-    pick = dict(port=9224,account=None,stamp=bc.tab_stamp("chrome-A",dict(id="origin",url=address)))
+    pick = dict(port=9224,account=None,document="d"*64,stamp=bc.tab_stamp("chrome-A",dict(id="origin",url=address)))
     def request(age=0):
         owner=storage.create_session("Previous Chrome page")["id"]
         old=storage.add_message(owner,"user","Read the site in Chrome")["id"]
@@ -129,13 +129,18 @@ async def previous_chrome_tab():
     sb.attached_identity=sb.identify_chrome.return_value
     sb.active_tab_id="origin"
     sb.current_url=address
-    with patch.object(bc,"ports",return_value=[9224]),patch.object(sb,"active_port",return_value=9224):
+    with patch.object(bc,"ports",return_value=[9224]),patch.object(sb,"active_port",return_value=9224), \
+            patch.object(bc,"document_proof",return_value="d"*64) as proof:
         for tab,url,instance in [("replacement",address,"chrome-A"),("origin",address+"/changed","chrome-A"),("origin",address,"chrome-B")]:
             sb._devtools.return_value=json.dumps([page(url,tab)])
             sb.attached_identity["browser_instance"]=instance
             assert not (await bc.select_previous(sb,entry))["success"]
         sb.manage_tabs.assert_not_called()
         sb.attached_identity["browser_instance"]="chrome-A"
+        proof.return_value="e"*64
+        assert not (await bc.select_previous(sb,entry))["success"]
+        sb.manage_tabs.assert_not_called()
+        proof.return_value="d"*64
         assert (await bc.select_previous(sb,entry))["success"]
         storage.add_message(args[0],"user","stop")
         assert not (await bc.select_previous(sb,entry))["success"]
@@ -337,6 +342,21 @@ async def checks():
     print("PASS direct receipt requires a single matching task and site")
     await account_restart()
     await popup_restart()
+    from app.services import browser_draft
+    def replacement(goal,value="Cedar",index=1):
+        guard=dict(state=["https://example.org","Project",[
+            ["https://example.org","1","project","","text","Harbor",False,False,None,None,None,"","",["Project"],None]]])
+        browser_draft.allow_replacement(guard,index,goal,value)
+        return guard.get("replace")
+    change="In that same tab, change the project name to Cedar, save the draft."
+    assert replacement(change)==["1","Cedar"]
+    assert not replacement(change.replace("Cedar","Cedar.2"))
+    assert not replacement(change.replace("Cedar",'"Cedar, Inc."'))
+    assert replacement(change.replace("Cedar",'"Cedar, Inc."'),"Cedar, Inc.")
+    assert not replacement(change,"Ced") and not replacement(change,index=2)
+    assert not replacement(change.replace("change", "do not change"))
+    assert not replacement(change.replace("project", "other"))
+    print("PASS draft replacement binds the requested field, exact value and action")
     await previous_chrome_tab()
     await lookup_restart()
     tab_followup()
@@ -423,6 +443,10 @@ async def checks():
     assert not _receipt_requested("Show my receipt", "Download receipt")
     assert not _receipt_requested("Read this document", "Save")
     assert _receipt_ids("Receipt: R-240. Reference number 3192") == {"R-240","3192"}
+    from app.services.browser_sandbox import _receipt_report
+    args = ("New receipt R-241 (old was R-240).", ["Old receipt R-240", "Saved R-241"], {"R-240"}, ["R-241"])
+    assert _receipt_report("Give me the new receipt", *args) == ("New receipt R-241.", ["Saved R-241"])
+    assert _receipt_report("Compare the new receipt with the old one", *args) == args[:2]
     tab = BrowserSandboxService()
     tab.active_tab_id = tab.claimed_tab_id = "form"
     tab.claim_owner = "mission"
