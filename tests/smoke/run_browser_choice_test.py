@@ -4002,6 +4002,40 @@ async def planner_deadlines():
     print("PASS Fireworks browser deadlines cancel stalled plans and leave other tasks unchanged")
 
 
+def buffered_acknowledgement():
+    import base64
+    from types import SimpleNamespace
+    def check(*, original=True, frame="a", path="save", payload=False, length="2", raw=b"ok", late=None):
+        w = bc.WriteRequestWatch(SimpleNamespace(claimed_tab_id="a", active_port=lambda: 1, claim_owner="test"))
+        w.writes, w.jobs, w.finished_targets = set(), set(), set()
+        w.write_targets, w.pending, w.buffer_limits, w.ack_candidates = {}, {}, {}, {}
+        w.polls = {}
+        w.failure = w.buffered_ack = None
+        def emit(name, key, **data):
+            return w.observe(dict(method="Network."+name, params=dict(requestId=key, **data)))
+        if original:
+            emit("requestWillBeSent","1",frameId="a",type="Fetch",request=dict(
+                method="POST",url="https://example.test/save",hasPostData=True,postData="draft"))
+            emit("responseReceived","1",response=dict(status=200))
+            emit("loadingFinished","1")
+        emit("requestWillBeSent","2",frameId=frame,type="Fetch",request=dict(
+            method="POST",url="https://example.test/"+path+"?confirm",hasPostData=payload))
+        emit("responseReceived","2",response=dict(status=200,mimeType="text/plain",protocol="http/1.0",
+             headers={"Content-Length":length} if length else {}))
+        emit("dataReceived","2",dataLength=len(raw))
+        for candidate in w.buffered_candidates():
+            w.read_buffer(*candidate, dict(bufferedData=base64.b64encode(raw).decode()))
+        if late:
+            emit(late,"2",dataLength=1)
+        return not w.pending and not w.failure
+    assert check() and check(length=None)
+    assert not check(original=False) and not check(frame="b") and not check(path="other")
+    assert not check(payload=True) and not check(length="3") and not check(raw=b"no")
+    assert not check(raw=b"ok failed") and not check(raw=b"o",length=None)
+    assert not check(late="loadingFailed") and not check(late="dataReceived")
+    print("PASS empty acknowledgements require an earlier write, matching page and intact result")
+
+
 def buffered_jobs():
     import base64
     from types import SimpleNamespace
@@ -4010,6 +4044,7 @@ def buffered_jobs():
     job = watch.status_key("f", url)
     complete = b'{"status":"completed"}'
     def check(raw=complete, headers=None, protocol="http/1.0", *, extra=False, late=False):
+        watch.pending = {}
         watch.jobs, watch.failure, watch.buffer_limits = {job}, None, {}
         watch.polls = {"p": (job, None)}
         watch.observe_poll({"method":"Network.responseReceived"}, "p", dict(frameId="f", response=dict(
@@ -4035,6 +4070,7 @@ def buffered_jobs():
 
 async def main():
     buffered_jobs()
+    buffered_acknowledgement()
     from app.services.browser_sandbox import evaluate_mission_verdict
     for partial in ({"verified": "read-back"}, {"save_verified": True}, {"new_receipt": "AB1234"}):
         steps = [{"action": "press_key", "status": "success", **partial},

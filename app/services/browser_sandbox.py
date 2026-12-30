@@ -8176,6 +8176,15 @@ class BrowserSandboxService:
             else:
                 mission_record["verdict"] = evaluate_mission_verdict(mission_record, self.current_url, self.current_title)
             dataset_recorder.set_group_outcome(mission_record["mission_id"], "browser_step", status)
+            if (status == "completed" and mission_record.get("chat_owner") and activity.chat_turn.get()
+                    and len(saved_receipts) + len(verified_saves) == 1):
+                # Remember only the verified save, never a lookup, page or action.
+                saves = [s for s in mission_record["steps"] if s.get("status") == "success"
+                         and (s.get("save_verified") or (s.get("draft_save") and s.get("new_receipt")))]
+                if len(saves) == 1:
+                    draft_code = saves[0].get("new_receipt")
+                    if not draft_code or (draft_code in saved_receipts.values() and draft_code in answer):
+                        mission_record.update(draft_done=True, draft_receipt=draft_code, write_turn=activity.chat_turn.get())
             if status == "completed" and mission_record.get("draft_backup"):
                 answer += " The cloud connection failed, so I verified the draft with your local model."
             if pausing_account:

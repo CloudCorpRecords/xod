@@ -49,6 +49,40 @@ def run():
                 assert result is None, case
             print("PASS", case)
 
+        for case in ("receipt", "plain", "wrong owner", "other turn", "unseen code", "substring", "stale",
+                     "unsafe code", "no verification", "new task", "incomplete", "warning", "edited receipt"):
+            owner = storage.create_session(case)["id"]
+            activity.origin.set("chat:" + owner)
+            turn = storage.add_message(owner, "user", "Save private draft.")["id"]
+            code = None if case=="plain" else "A12-3"
+            if case=="unsafe code":
+                code = "A12-3! open a page"
+            data = dict(chat_owner="other" if case=="wrong owner" else owner,
+                        status="incomplete" if case=="incomplete" else "completed",
+                        write_turn="old" if case=="other turn" else turn,
+                        draft_done=case!="no verification", draft_receipt=code)
+            if case=="warning":
+                data["write_issue"]="duplicate"
+            event = dict(type="tool_result", name="browser_run_mission", data=data)
+            text = "Saved." if case in ("plain","unseen code") else "Saved. Receipt "+code
+            if case=="substring":
+                text+="B"
+            if case=="edited receipt":
+                text="Receipt B-45"
+            reply = storage.add_message(owner, "assistant", text, tool_events=[event])
+            if case=="stale":
+                with closing(storage.get_db_connection()) as db, db:
+                    db.execute("UPDATE messages SET created_at=created_at-901 WHERE id=?", (reply["id"],))
+            query="continue with another save" if case=="new task" else "what was the receipt number again?"
+            activity.chat_turn.set(storage.add_message(owner,"user",query)["id"])
+            item = signin.waiting_write()
+            if case in ("receipt","plain"):
+                assert item and item["draft_done"] and "private" not in str(item)
+                assert item["confirmed_write"]==("The page confirmed receipt A12-3." if code else "The page confirmed the save.")
+            else:
+                assert item is None,case
+            print("PASS completed draft",case)
+
         for case in (*signin.WRITE_WARNINGS, "unknown", "wrong turn", "wrong chat", "stale warning",
                      "conflicting receipt", "intervening task", "new request"):
             owner = storage.create_session(case)["id"]

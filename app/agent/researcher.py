@@ -2948,13 +2948,13 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             pending = None
         if pending and time.time() - pending.get("created_at", 0) > 3600:
             sandbox.pending_submit = pending = None
-        # A completed click with an uncertain outcome takes precedence over
+        # A verified save or a warning about a click takes precedence over
         # a draft continuation. Revalidate the exact chat turn in the runner.
         from app.services import browser_signin
         report = None
-        if not pending and browser_signin.confirmation(query):
+        if not pending and browser_signin.write_followup(query):
             report = browser_signin.waiting_write()
-            if report and report.get("write_issue"):
+            if report and (report.get("write_issue") or report.get("draft_done")):
                 return dict(goal=report["goal"], start_url="current", allow_submit=False,
                             account_return=report["token"], max_steps=0, resuming=True)
         # A short reply can recover an interrupted draft after the in-memory
@@ -3147,13 +3147,22 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
 
-        # A warning report needs no browser claim, tab selection or inference.
+        # A stored save result needs no browser claim, tab selection or inference.
         if account_return and str(account_return).startswith("write_"):
             from app.services import browser_signin
             saved = browser_signin.waiting_write()
-            if saved and saved.get("write_issue") and saved["token"] == account_return and saved["goal"] == goal:
-                report = browser_signin.write_report(None, saved["expires"], saved["write_issue"])
-                report.pop("steps")
+            if (saved and (saved.get("write_issue") or saved.get("draft_done"))
+                    and saved["token"] == account_return and saved["goal"] == goal):
+                if saved.get("draft_done"):
+                    report = dict(status="completed", chat_owner=saved["chat_owner"],
+                                  write_report=True, draft_done=True, draft_receipt=saved["draft_receipt"],
+                                  write_expires=saved["expires"],
+                                  final_answer=saved["confirmed_write"] + (
+                                      "" if saved["draft_receipt"] else " I have no verified receipt number."
+                                  ) + " I did not repeat the action.")
+                else:
+                    report = browser_signin.write_report(None, saved["expires"], saved["write_issue"])
+                    report.pop("steps")
                 yield {"type":"tool_result", "name":"browser_run_mission", "summary":"Prior submission status",
                        "data":dict(report, step_count=0), "id":"mission_1"}
                 yield {"type":"content", "content":report["final_answer"]}

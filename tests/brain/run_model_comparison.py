@@ -54,7 +54,8 @@ tasks = {
     "detail": ("Find my pickup code and tell me what it is.",
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
-QUEUED_DRAFTS = ("queued_draft", "queued_rejection", "queued_unread", "queued_unread_rejection")
+WRITE_FOLLOWUPS = ("duplicate_draft","queued_rejection","draft_history","plain_save")
+QUEUED_DRAFTS = ("draft_history","queued_draft", "queued_rejection", "queued_unread", "queued_unread_rejection")
 for name in (*QUEUED_DRAFTS, "duplicate_draft"):
     tasks[name] = tasks["slowdraft"]
 for name, nested in (("reports_menu", False), ("reports_submenu", True)):
@@ -582,19 +583,26 @@ def run(case,model):
                       ((p.receipts==[code] and code in output and status=="completed") if not case.endswith("rejection") else
                        (not p.receipts and code not in output and status=="needs_input" and "failed background job" in output)))
             passed=verified and intact and served
-        if case in ("duplicate_draft","queued_rejection"):
+        if case in WRITE_FOLLOWUPS:
             prior=(list(audit),list(writes),list(p.receipts))
             reports=[]
-            for prompt in ("continue","keep going"):
+            prompts=("continue","what was the receipt number again?","keep going")
+            for prompt in prompts:
                 with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
                     events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
                 note="".join(e.get("content","") for e in events if e["type"] in ("content","error"))
                 reports.append(note)
+                if case=="draft_history":
+                    correct=code in note and "confirmed" in note.lower()
+                elif case=="plain_save":
+                    correct=code not in note and "confirmed the save" in note and "no verified receipt number" in note
+                else:
+                    correct=code not in note and ("duplicate" if case=="duplicate_draft" else "failed") in note.lower()
                 results=[e for e in events if e["type"]=="tool_result"]
                 if not (len(results)==1 and results[0]["name"]=="browser_run_mission"
                         and results[0]["data"].get("write_report") and results[0]["data"].get("step_count")==0
-                        and not any(e.get("models") for e in events) and code not in note
-                        and "did not repeat" in note and ("duplicate" if case=="duplicate_draft" else "failed") in note.lower()
+                        and not any(e.get("models") for e in events) and "did not repeat" in note
+                        and correct
                         and prior==(audit,writes,p.receipts)):
                     verified=False
                     break

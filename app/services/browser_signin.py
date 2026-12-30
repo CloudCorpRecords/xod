@@ -480,6 +480,38 @@ WRITE_WARNINGS = {
 }
 
 
+def write_followup(text):
+    return confirmation(text) or bool(re.fullmatch(
+        r"(?:(?:what(?:'s| is| was)|show me|remind me of|give me) )?(?:(?:my|the) )?"
+        r"(?:receipt|confirmation)(?: (?:number|code|id))?(?: again)?[.?!]?", text.strip(), re.I))
+
+
+def _saved_draft(data, previous, reply):
+    """Replay only a chat-visible result from one completed draft save."""
+    if (data.get("draft_done") is not True or data.get("write_issue") is not None
+            or data.get("unverified_account_write") or data.get("awaiting_signin")):
+        return
+    if data.get("write_report"):
+        if not write_followup(previous["content"]):
+            return
+        expires = float(data["write_expires"])
+    elif data.get("write_turn") == previous["id"]:
+        expires = reply["created_at"] + 900
+    else:
+        return
+    receipt = data.get("draft_receipt")
+    if receipt is not None and (
+            not isinstance(receipt, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{2,63}", receipt)
+            or not any(c.isdigit() for c in receipt)
+            or not re.search(r"(?<![\w-])" + re.escape(receipt) + r"(?![\w-])", reply["content"])):
+        return
+    now = time.time()
+    if now < expires <= now+900:
+        proof = f"The page confirmed receipt {receipt}." if receipt else "The page confirmed the save."
+        return dict(goal="Report the saved draft.", token="write_"+reply["id"], confirmed_write=proof,
+                    draft_done=True, draft_receipt=receipt, chat_owner=data["chat_owner"], expires=expires)
+
+
 def waiting_write():
     """Recover an interrupted save or a stored tool result. Never replay a write."""
     from app.services import activity, browser_draft, storage
@@ -494,7 +526,7 @@ def waiting_write():
     if len(rows) != 3:
         return
     request, reply, previous = rows
-    if (request["id"] != turn or request["role"] != "user" or not confirmation(request["content"])
+    if (request["id"] != turn or request["role"] != "user" or not write_followup(request["content"])
             or reply["role"] != "assistant" or previous["role"] != "user"):
         return
     try:
@@ -503,8 +535,12 @@ def waiting_write():
         if len(results) != 1 or results[0].get("name") != "browser_run_mission":
             return
         data = results[0]["data"]
+        if data.get("chat_owner") != owner:
+            return
+        if data.get("status") == "completed":
+            return _saved_draft(data, previous, reply)
         proof = data.get("confirmed_write")
-        if data.get("chat_owner") != owner or data.get("status") != "needs_input":
+        if data.get("status") != "needs_input" or (not data.get("write_issue") and not confirmation(request["content"])):
             return
         issue = data.get("write_issue")
         if issue is not None and issue not in WRITE_WARNINGS:
@@ -522,7 +558,7 @@ def waiting_write():
             if data.get("goal") != previous["content"].strip():
                 return
             expires = reply["created_at"] + 900
-        elif data.get("write_report") and confirmation(previous["content"]):
+        elif data.get("write_report") and (write_followup(previous["content"]) if issue else confirmation(previous["content"])):
             expires = float(data["write_expires"])
         elif issue and not data.get("write_report") and data.get("write_turn") == previous["id"]:
             expires = reply["created_at"] + 900

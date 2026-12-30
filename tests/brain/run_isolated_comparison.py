@@ -178,14 +178,14 @@ async def run():
                 return False
             return case == "reports_called" or (
                 os.getenv("XOD_TEST_BACKGROUND_WORK") == "1" and
-                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection","duplicate_draft",
+                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection","duplicate_draft","draft_history","plain_save",
                                                                 "embedded_draft","scaled_lookup","scaled_draft"}))
 
         def call(endpoint,body=None):
             if restart and endpoint=="chat":
                 popup_test = not real and case in ab.CONTINUATIONS
                 lookup_test = not real and case in ab.RESUME_RESULTS
-                warning_test = not real and case in ("duplicate_draft","queued_rejection")
+                warning_test = not real and case in ab.WRITE_FOLLOWUPS
                 assert real or popup_test or lookup_test or warning_test
                 cmd=[sys.executable,"-B","-X","utf8",str(Path(__file__).with_name("restart_chat.py"))]
                 payload=dict(root=tmp.name,key=settings.fireworks_api_key,model=settings.llm_model,
@@ -776,12 +776,13 @@ async def run():
                             restart_evidence.clear()
                             previous_mission=sb.latest_mission
                             row=await asyncio.to_thread(ab.run,case,model)
-                            if restart and case in ("duplicate_draft","queued_rejection"):
+                            if restart and case in ab.WRITE_FOLLOWUPS:
                                 row["workers"]=list(workers)
                                 row["turn_activity"]=list(turn_activity)
-                                row["passed"] = (row["passed"] and len(workers)==3 and len({pid for pid,_ in workers})==3
+                                count=4
+                                row["passed"] = (row["passed"] and len(workers)==count and len({pid for pid,_ in workers})==count
                                                  and workers[0][1]==chrome.proc.pid and not any(pid for _,pid in workers[1:])
-                                                 and turn_activity[1:]==[[0,0],[0,0]])
+                                                 and turn_activity[1:]==[[0,0]]*(count-1))
                             if restart and case in ab.RESUME_RESULTS:
                                 row["workers"]=list(workers)
                                 row["turn_seconds"]=list(turn_durations)
@@ -821,9 +822,9 @@ async def run():
                             from account_pages import uninterrupted
                             # Preserve the actual task's audit and check every instant
                             # read-only follow-up for focus, text loss and new tabs.
-                            if case in ("duplicate_draft","queued_rejection"):
+                            if case in ab.WRITE_FOLLOWUPS:
                                 turns = row["activity"] = stats["activity"]
-                                row["passed"] = row["passed"] and len(turns)==3
+                                row["passed"] = row["passed"] and len(turns)==4
                                 for turn in turns[1:]:
                                     row["passed"] &= uninterrupted(turn["typing"], instant=True) and not any(turn["page_changes"].values())
                                     if os.getenv("XOD_TEST_EDGE_ACTIVITY") == "1":

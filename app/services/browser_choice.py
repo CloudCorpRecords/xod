@@ -1526,6 +1526,10 @@ class WriteRequestWatch(_ClaimedPage):
         self.jobs = set()
         self.buffer_limits = {}
         self.writes = set()
+        self.write_targets = {}
+        self.finished_targets = set()
+        self.ack_candidates = {}
+        self.buffered_ack = None
         self.accepted_jobs = set()
         self.polls = {}
         self.failure = None
@@ -1573,6 +1577,16 @@ class WriteRequestWatch(_ClaimedPage):
         self.accepted_jobs.add(key)
         self.jobs.add(key)
 
+    def buffer_limit(self, key, response):
+        headers = {k.lower(): v for k, v in response.get("headers", {}).items()}
+        if "content-encoding" in headers or "transfer-encoding" in headers:
+            return
+        length = headers.get("content-length", "")
+        if length.isascii() and length.isdecimal() and len(length) <= 5:
+            self.buffer_limits[key] = int(length)
+        elif "content-length" not in headers and response.get("protocol") == "http/1.0":
+            self.buffer_limits[key] = None
+
     def observe_poll(self, event, key, data):
         method = event["method"]
         if method == "Network.requestWillBeSent":
@@ -1593,13 +1607,7 @@ class WriteRequestWatch(_ClaimedPage):
                     self.polls.pop(key)
                 else:
                     self.polls[key] = job, 0
-                    headers = {k.lower(): v for k, v in r.get("headers", {}).items()}
-                    if not ("content-encoding" in headers or "transfer-encoding" in headers):
-                        length = headers.get("content-length", "")
-                        if length.isascii() and length.isdecimal() and len(length) <= 5:
-                            self.buffer_limits[key] = int(length)
-                        elif "content-length" not in headers and r.get("protocol") == "http/1.0":
-                            self.buffer_limits[key] = None
+                    self.buffer_limit(key, r)
             elif method == "Network.requestServedFromCache":
                 self.polls.pop(key)
             elif method == "Network.dataReceived" and size is not None:
@@ -1612,6 +1620,13 @@ class WriteRequestWatch(_ClaimedPage):
     def buffered_candidates(self):
         # A fetch whose body the page never consumes can lack loadingFinished.
         # Only inspect already received bytes, once, near the end of the wait.
+        # A page can acknowledge a completed write with a second empty
+        # POST and never consume its reply. Never use this for the first write.
+        if len(self.pending) == 1:
+            key = next(iter(self.pending))
+            if (self.ack_candidates.get(key) == 2 and self.pending[key] == 200
+                    and self.buffer_limits.get(key, -1) in (None, 2)):
+                yield key, None, 2
         for key, (job, size) in list(self.polls.items()):
             if (job in self.jobs and size and 0 < size <= 16384
                     and self.buffer_limits.get(key, -1) in (None, size)
@@ -1624,6 +1639,11 @@ class WriteRequestWatch(_ClaimedPage):
             return
         try:
             raw = base64.b64decode(result.get("bufferedData", ""), validate=True)
+            if job is None:
+                if raw.lower() == b"ok":
+                    self.pending.pop(key)
+                    self.buffered_ack = key
+                return
             if len(raw) == size:
                 self.read_status(job, {"body": raw.decode("utf-8")})
         except (ValueError, TypeError):
@@ -1660,16 +1680,28 @@ class WriteRequestWatch(_ClaimedPage):
         key = data.get("requestId")
         if not key:
             return
+        if key == self.buffered_ack and method in ("Network.loadingFailed", "Network.dataReceived"):
+            self.failure = "an unconfirmed response"
         if self.jobs and key not in self.pending:
             job = self.observe_poll(event, key, data)
             if job:
                 return key, job
         if method == "Network.requestWillBeSent":
             if key in self.pending:  # redirected request, wait for the final response
+                self.write_targets.pop(key, None)
+                self.ack_candidates.pop(key, None)
                 self.pending[key] = None
             elif (data.get("type") in ("Fetch", "XHR") and
                   data.get("request", {}).get("method") in ("POST", "PUT", "PATCH", "DELETE")):
                 self.seen = True
+                req = data["request"]
+                if data.get("frameId") and req.get("url"):
+                    target = self.status_key(data["frameId"], req["url"].split("?", 1)[0])
+                    if req.get("hasPostData"):
+                        self.write_targets[key] = target
+                    elif (req["method"] == "POST" and target in self.finished_targets
+                          and not req.get("postDataEntries") and not req.get("postData")):
+                        self.ack_candidates[key] = 0
                 digest = self.write_digest(data)
                 if digest is not None:
                     if digest in self.writes:
@@ -1680,14 +1712,25 @@ class WriteRequestWatch(_ClaimedPage):
             if method == "Network.responseReceived":
                 status = data["response"]["status"]
                 self.pending[key] = status
+                if key in self.ack_candidates:
+                    r = data["response"]
+                    if (status == 200 and r.get("mimeType") == "text/plain"
+                            and not r.get("fromDiskCache") and not r.get("fromServiceWorker")):
+                        self.buffer_limit(key, r)
                 if status == 202:
                     self.accepted(data)
                 elif status >= 400:
                     self.failure = f"HTTP {int(status)}"
+            elif method == "Network.dataReceived" and key in self.ack_candidates:
+                self.ack_candidates[key] += data["dataLength"]
+            elif method == "Network.requestServedFromCache":
+                self.ack_candidates.pop(key, None)
             elif method == "Network.loadingFailed":
                 self.failure = "a failed network request"
             elif method == "Network.loadingFinished":
                 status = self.pending.pop(key)
+                if status in (200, 201, 204) and key in self.write_targets:
+                    self.finished_targets.add(self.write_targets.pop(key))
                 if not status or not 200 <= status < 300:
                     self.failure = self.failure or "an unconfirmed response"
 
@@ -1714,7 +1757,7 @@ class WriteRequestWatch(_ClaimedPage):
                             buffers[self.sequence] = (key, job, size)
                             await self.ws.send(json.dumps(dict(id=self.sequence, method="Network.streamResourceContent",
                                                                params={"requestId": key})))
-                    if probe_at is not None and self.polls:
+                    if probe_at is not None and (self.polls or self.ack_candidates):
                         try:
                             async with asyncio.timeout_at(probe_at):
                                 event = json.loads(await self.ws.recv())
