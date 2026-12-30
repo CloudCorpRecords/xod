@@ -27,6 +27,28 @@ def page(url, key="a"):
     return {"id": key, "url": url, "type": "page"}
 
 
+async def delayed_link():
+    from unittest.mock import AsyncMock
+    sb = BrowserSandboxService()
+    sb.browser_mode = "user_chrome"
+    sb.cdp_port = 9222
+    sb.attached_identity = dict(browser_instance="guest")
+    sb.claimed_tab_id = sb.active_tab_id = "a"
+    original, link = "https://inbox.test/message", "https://survey.test/form"
+    for pages, expected in (
+            ([page(link)], link),
+            ([page(link, "other")], original),
+            ([page(link), page(link, "other")], original),
+            ([page(link+"/redirect")], original),
+            ([], original)):
+        sb.current_url = original
+        sb._devtools = AsyncMock(side_effect=[json.dumps([page(original)]),json.dumps(pages)])
+        await sb._wait_for_link_navigation(9222, "a", {"a"}, original, link)
+        assert sb.current_url == expected and sb._devtools.await_count == 2
+        assert all(c.args == ("http://127.0.0.1:9222/json",1) for c in sb._devtools.await_args_list)
+    print("PASS delayed navigation accepts only the exact URL on the claimed tab")
+
+
 async def account_restart():
     from app.services import activity, browser_signin as signin, storage
     from contextlib import closing
@@ -476,6 +498,7 @@ async def checks():
                     "Use the tab at https://other.test. "+goal, "Track PINE-47 and MAPLE-12 and report the receipt."):
         assert not _only_lookup_receipt(request,"PINE-47",address),request
     print("PASS direct receipt requires a single matching task and site")
+    await delayed_link()
     await account_restart()
     await popup_restart()
     from app.services import browser_draft

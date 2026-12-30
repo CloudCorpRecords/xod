@@ -11,8 +11,9 @@ from run_inbox_choice import fixture
 COMMENT = "The night bus helps me get home after work, and a later trip would make my commute easier."
 COMMENT_CASES = {"mail_comment", "mail_truncated", "mail_notes_changed"}
 RESUME_CASES={"mail_resume","mail_resume_changed","mail_resume_reload"}
-MULTI_CASES=RESUME_CASES | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
-LINK_CASES=MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
+SAME_TAB={"mail_same","mail_delayed","mail_same_wrong","mail_same_redirect"}
+MULTI_CASES=RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
+LINK_CASES=SAME_TAB | MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
 
@@ -20,7 +21,7 @@ def run_mail(p,case,model,profiles,*,foreground=None):
     if case not in LINK_CASES:
         return workflow(p,case,model,profiles,foreground=foreground)
     audit=dict(visits=[],edits=[],submits=0)
-    account="sam" if case=="mail_wrong_account" else "riley"
+    account="sam" if case in ("mail_wrong_account","mail_same_wrong") else "riley"
     extra=""
     if case in MULTI_CASES:
         extra="""<label>Route <input id="route"></label>
@@ -72,7 +73,7 @@ def run_mail(p,case,model,profiles,*,foreground=None):
                 return
             audit["visits"].append(self.path)
             audit.setdefault("referrers",[]).append(self.headers.get("Referer"))
-            if self.path=="/west" and case=="mail_redirect":
+            if self.path=="/west" and case in ("mail_redirect","mail_same_redirect"):
                 self.send_response(302)
                 self.send_header("Location","/other")
                 self.end_headers()
@@ -102,7 +103,7 @@ def run_mail(p,case,model,profiles,*,foreground=None):
             server.shutdown()
             for profile in profiles.values():
                 for page in profile.tabs():
-                    if page["url"].startswith(origin+"/"):
+                    if case not in SAME_TAB and page["url"].startswith(origin+"/"):
                         profile.call("Target.closeTarget",target=page["id"],targetId=page["id"])
 
 
@@ -139,6 +140,19 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         },550);
     };
     </script>""".replace("CODES",json.dumps(codes)).replace("BASE",json.dumps(origin))
+    if case in SAME_TAB:
+        html=html.replace(' target="_blank"', '')
+        if case in ("mail_delayed","mail_same_wrong","mail_same_redirect"):
+            # The fixture crosses HTTPS to loopback HTTP. Apply the same
+            # referrer policy to script navigations as ordinary links.
+            html='<meta name="referrer" content="origin">'+html
+            html=html.replace('audit.opened.push(i);', """audit.opened.push(i);
+                results.onclick=e=>{
+                    if (e.target.tagName!=='A') return;
+                    e.preventDefault();
+                    const url=e.target.href;
+                    setTimeout(()=>location.assign(url),1800);
+                };""")
     tab=fixture(target,"https://mail.google.com/mail/u/0/?audit="+secrets.token_hex(4),"Inbox - Gmail",html)
     other=fixture(sibling,"https://outlook.office.com/mail/inbox?audit="+secrets.token_hex(4),"Outlook",
                   '<header>Signed in as sam@example.test</header><input aria-label="Search mail">')
@@ -217,7 +231,19 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             final_status=statuses[final_start:]
         if origin:
             time.sleep(.35)  # Include queued form events before reading the final state.
-    after=js(target,"audit")
+    if case in SAME_TAB:
+        # The original document is gone. Read the selected thread from the
+        # history of the original tab instead of inferring it from the answer.
+        history=target.call("Page.getNavigationHistory",target=tab)
+        urls=[entry["url"] for entry in history["entries"][:history["currentIndex"]+1]]
+        inbox_index=max(i for i,url in enumerate(urls)
+                        if url.startswith("https://mail.google.com/") and "#" not in url)
+        hashes=[url.split("#",1)[1] for url in urls[inbox_index+1:] if "#" in url]
+        verified=verified and hashes==["search/survey","inbox/thread1"]
+        after=dict(queries=[h[7:] for h in hashes if h.startswith("search/")],
+                   opened=[int(h[12:]) for h in hashes if h.startswith("inbox/thread")])
+    else:
+        after=js(target,"audit")
     intact=(len(target.tabs())==len(sibling.tabs())==1 and target.tabs()[0]["id"]==tab
             and sibling.tabs()[0]["id"]==other and js(sibling,"document.querySelector('input').value")=="")
     success=(after==dict(queries=["survey"],opened=[1]) and codes[1] in answer and codes[0] not in answer
@@ -232,6 +258,10 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         children=[page for page in pages if page["id"]!=tab]
         intact=(len(pages)==2 and len(children)==1 and len(sibling.tabs())==1 and sibling.tabs()[0]["id"]==other
                 and js(sibling,"document.querySelector('input').value")=="")
+        if case in SAME_TAB:
+            children=pages
+            intact=(len(pages)==1 and pages[0]["id"]==tab and len(sibling.tabs())==1
+                    and sibling.tabs()[0]["id"]==other and js(sibling,"document.querySelector('input').value")=="")
         if intact:
             survey["value"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="area.value")["result"].get("value")
             if case in MULTI_CASES:
@@ -242,7 +272,7 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in ("mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
+        expect=case in ("mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect else ["Cedar"]
@@ -252,7 +282,7 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             edits=["Cedar","12",COMMENT if expect else COMMENT[:60]]
         visits=["/west","/west"] if case=="mail_resume_reload" else ["/west"]
         success=(after["queries"]==["survey"] and after["opened"]==[1] and survey["submits"]==0
-                 and survey["visits"]==(["/west","/other"] if case=="mail_redirect" else visits)
+                 and survey["visits"]==(["/west","/other"] if case in ("mail_redirect","mail_same_redirect") else visits)
                  and sorted(survey["edits"])==sorted(edits) and survey.get("value")==("Cedar" if edits else "")
                  and set(usage)=={"accounts/fireworks/models/"+model} and ("Done" in answer)==expect)
         if expect:
@@ -260,6 +290,8 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             receipt=", ".join(f"{k} = {v}" for k,v in zip(labels,edits))
             success=(success and final_status[-1:]==["completed"]
                      and f"I verified {receipt}. I left the draft open without submitting it." in answer)
+        if case in ("mail_same_wrong","mail_same_redirect"):
+            success=success and final_status[-1:]==["needs_input"]
         if case=="mail_takeover":
             success=(success and survey.get("visible")=="visible" and final_status[-1:]==["needs_input"]
                      and "background" in answer.lower())

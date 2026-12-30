@@ -5920,6 +5920,33 @@ class BrowserSandboxService:
             pass
         return None
 
+    async def _wait_for_link_navigation(self, port, tab, before, original, link):
+        """Observe a delayed same-tab click without replaying it or launching a browser."""
+        instance = (self.attached_identity or {}).get("browser_instance")
+        if not instance:
+            return
+        try:
+            async with asyncio.timeout(4):
+                while True:
+                    await asyncio.sleep(.2)
+                    listing = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 1))
+                    if (self.active_port() != port or self.claimed_tab_id != tab or self.active_tab_id != tab
+                            or self._mission_steers or self.current_url != original
+                            or (self.attached_identity or {}).get("browser_instance") != instance):
+                        return
+                    pages = [t for t in listing if t["type"] == "page" and t["id"] not in self.reader_tabs]
+                    source = next((t for t in pages if t["id"] == tab), None)
+                    if not source or any(t["id"] not in before for t in pages):
+                        return
+                    if source["url"] != original:
+                        if source["url"] == link:
+                            self.current_url = link
+                            self.current_title = source.get("title") or ""
+                        return
+        except (OSError, ValueError, TypeError, KeyError, TimeoutError):
+            # Leave current_url unchanged so the destination check pauses.
+            return
+
     async def _popup_candidates(self, before, origin, link):
         """Use Chrome target metadata when /json omits the opener. Never activate a candidate."""
         from app.services.browser_choice import popup_matches
@@ -9422,6 +9449,10 @@ class BrowserSandboxService:
                     requested = urllib.parse.urlsplit(link)
                     cross_link = requested.scheme in ("http", "https") and (
                         requested.scheme, requested.netloc) != account_target[2]
+                    if (cross_link and matches == [] and selected_link == link and linked_edit
+                            and self.current_url == url_before and not step_res.get("popup_expected")
+                            and account_destination(account_instruction, link, link, selected_link=selected_link)):
+                        await self._wait_for_link_navigation(account_target[0], origin_tab, tabs_before, url_before, link)
                     if cross_link and (not account_destination(account_instruction, link, link,selected_link=selected_link)
                                        or (not matches and self.current_url == url_before)
                                        or (matches and any(page.get("url") != link for page in matches))):
