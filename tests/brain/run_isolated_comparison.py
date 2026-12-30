@@ -14,7 +14,8 @@ visible focus tests. Discovery is restricted to the two test ports. No personal 
 Set XOD_TEST_SWITCH_PROFILE=1 with resume_popup or edited_popup to attach a different Chrome before continuing.
 Use XOD_TEST_SWITCH_PROFILE=chat to let a separate chat discover and read that profile.
 Use overlap to send Continue while the inventory chat holds the browser.
-Use parallel to read the inventory while the tracking form is still being worked on.
+Use idle to ask a direct question before resuming. Use parallel to read the inventory while the tracking form is still being worked on.
+Set XOD_TEST_MULTI_READ=1 to request three different fields from that tab.
 With the accounts pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
 """
@@ -172,7 +173,7 @@ async def run():
                     await chrome.ensure_browser_running()
                     ports=[port]
                     switch=os.getenv("XOD_TEST_SWITCH_PROFILE")
-                    if switch in ("1","chat","overlap","parallel"):
+                    if switch in ("1","chat","overlap","parallel","idle"):
                         assert not restart and not visible and set(sys.argv[2:-1])<=ab.CONTINUATIONS
                         from visible_profiles import profile
                         with socket.socket() as sock:
@@ -262,27 +263,37 @@ async def run():
                                     overlap=[]
                                     independent=[]
                                     ab.p.bin_number=secrets.token_hex(5)
+                                    ab.p.stock=str(1000+secrets.randbelow(8999))
+                                    ab.p.shipment="May "+str(10+secrets.randbelow(20))
+                                    multi=os.environ.get("XOD_TEST_MULTI_READ")=="1"
                                     def switch_profile(endpoint,body=None):
                                         if endpoint!="chat" or body["messages"][-1]["content"]!="continue":
                                             return before_switch(endpoint,body)
                                         def adopt(p):
                                             assert not sb.claimed_tab_id
                                             assert asyncio.run_coroutine_threadsafe(sb.adopt_user_chrome(port=p),loop).result(10)["success"]
-                                        if switch in ("chat","overlap","parallel"):
+                                        if switch in ("chat","overlap","parallel","idle"):
                                             result=alternate.call("Page.navigate",url=ab.p.origin+"/inventory")
                                             assert not result.get("errorText")
                                             session=before_switch("sessions",dict(title="Inventory"))["id"]
                                             assert session!=body["session_id"]
                                             prompt="In Chrome use the Warehouse inventory tab. What is the bin number?"
+                                            if switch in ("chat","overlap"):
+                                                # Exercise the full mission path for the profile switch and writer queue.
+                                                prompt="In Chrome use the Warehouse inventory tab. Find the bin number shown and report it."
+                                            if multi:
+                                                prompt="In Chrome use the Warehouse inventory tab. What's the bin number, stock count and next shipment?"
                                             request=dict(session_id=session,fireworks_model=model,messages=[dict(role="user",content=prompt)])
                                             def inventory():
                                                 with before_switch("chat",request) as stream:
                                                     events=[json.loads(line[6:]) for line in stream if line.startswith(b"data: {")]
                                                 answer="".join(e.get("content","") for e in events if e["type"]=="content")
-                                                interleaved.append(ab.p.bin_number in answer and any(
+                                                complete=ab.p.bin_number in answer and (not multi or (
+                                                    ab.p.stock in answer and ab.p.shipment in answer))
+                                                interleaved.append(complete and any(
                                                     e.get("name")=="browser_run_mission" and e.get("type")=="tool_result"
                                                     and e["data"].get("tab_id")==inventory_id for e in events))
-                                                if switch=="parallel":
+                                                if switch in ("parallel","idle"):
                                                     independent.append(any(
                                                         e.get("name")=="browser_run_mission" and e.get("type")=="tool_result"
                                                         and e["data"].get("read_only") is True for e in events)
@@ -421,11 +432,13 @@ async def run():
                                 row["passed"]=row["passed"] and (len(workers)==2 and workers[0][0]!=workers[1][0]
                                     and all(pid==chrome.proc.pid for _,pid in workers))
                             if alternate:
-                                if switch in ("chat","overlap","parallel"):
+                                if switch in ("chat","overlap","parallel","idle"):
                                     row["second_chat"]=interleaved==[True]
                                     row["passed"]=row["passed"] and row["second_chat"]
-                                if switch=="parallel":
+                                if switch in ("parallel","idle"):
                                     row["independent_read"]=independent==[True]
+                                    row["passed"]=row["passed"] and row["independent_read"]
+                                if switch=="parallel":
                                     row["read_during_write"]=overlap==[True] and row["independent_read"]
                                     row["passed"]=row["passed"] and row["read_during_write"]
                                 if switch=="overlap":

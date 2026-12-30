@@ -3195,15 +3195,17 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         owned = _claim["claim_id"] if _claim.get("created") else None
         task = None
         try:
-            if (not _claim["granted"] and owned and _chat and pinned and tab_description
+            if (owned and _chat and pinned and tab_description
                     and not resuming and not allow_submit and not export and not draft_turn
                     and not explicit_private and not named_site and not approval):
                 from app.services.browser_choice import read_labelled_tab
-                fact = await read_labelled_tab(sandbox, goal)
+                idle = (_claim["granted"] and not sandbox.mission_busy and not sandbox.claimed_tab_id
+                        and not sandbox.pending_submit and not getattr(sandbox,"pending_draft_export",None))
+                fact = await read_labelled_tab(sandbox, goal, allow_active=idle)
                 if fact:
                     _resources.release(owned)
                     owned = None
-                    yield {"type":"tool_result","name":"browser_run_mission","summary":"Read a separate Chrome tab",
+                    yield {"type":"tool_result","name":"browser_run_mission","summary":"Read the named Chrome tab",
                            "data":fact,"id":"mission_1"}
                     yield {"type":"plan_step","step_id":1,"status":"completed"}
                     yield {"type":"content","content":fact["final_answer"]}

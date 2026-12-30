@@ -1233,17 +1233,28 @@ async def live():
                 source = await sb.find_or_open_site_tab(url+"/orders",False)
                 await js("""document.title='Order summary'
                     document.body.innerHTML='<p>Delivery date: May 8</p><p hidden>Address: secret</p>'+
+                        '<dl><dt>Carrier</dt><dd>Oak Freight</dd><dt>Alternate</dt><dd>A</dd><dd>B</dd>'+
+                        '<dt>Owner</dt><dd hidden>Private</dd></dl>'+
                         '<p>Ref: 17</p><p>Ref: 25</p><table><tr><th>Status</th><td>In transit</td></tr></table>'
                     true""")
                 target=source["tab_id"]
-                front=await sb.find_or_open_site_tab(url+"/editing",False)
-                await js("""item.focus(); item.value='unsaved';window.changes=0;
-                            document.addEventListener('visibilitychange',()=>changes++);true""")
-                assert (await sb.claim_tab(front["tab_id"]))["success"]
                 async def choose(browser,key,instances):
                     instances[port]="test"
                     return port
                 question="What's the delivery date on the Order summary tab?"
+                with patch.object(bc,"choose_chrome",choose):
+                    assert not await bc.read_labelled_tab(sb,question)
+                    assert (await bc.read_labelled_tab(sb,question,allow_active=True))["tab_id"]==target
+                    assert (await sb.claim_tab(target))["success"]
+                    try:
+                        assert not await bc.read_labelled_tab(sb,question,allow_active=True)
+                    finally:
+                        sb.release_tab_claim()
+                    print("PASS idle active tab is readable only while unclaimed")
+                front=await sb.find_or_open_site_tab(url+"/editing",False)
+                await js("""item.focus(); item.value='unsaved';window.changes=0;
+                            document.addEventListener('visibilitychange',()=>changes++);true""")
+                assert (await sb.claim_tab(front["tab_id"]))["success"]
                 try:
                     with patch.object(bc,"choose_chrome",choose):
                         answer=await bc.read_labelled_tab(sb,question)
@@ -1251,6 +1262,27 @@ async def live():
                         answer=await bc.read_labelled_tab(sb,"In Chrome use the Order summary tab. What is the status?")
                         assert answer and answer["final_answer"].endswith("In transit"),answer
                         print("PASS labelled text and table values from another tab")
+                        multiple="In Chrome use the Order summary tab. What are the status, carrier, and delivery date?"
+                        answer=await bc.read_labelled_tab(sb,multiple)
+                        assert answer and [v.strip() for v in answer["final_answer"].splitlines()]==[
+                            "Status — In transit","Carrier — Oak Freight","Delivery date — May 8"],answer
+                        for label in ("owner","alternate","absent","ref","status"):
+                            assert not await bc.read_labelled_tab(sb,
+                                f"What are the status and {label} on the Order summary tab?"),label
+                        print("PASS multi-field reads require all requested values to be visible and unique")
+                        async def changing(browser,key,instances):
+                            changing.count+=1
+                            if changing.count==2:
+                                import websockets
+                                async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{target}") as ws:
+                                    await sb._send_cdp(ws,"Runtime.evaluate",{
+                                        "expression":"document.querySelector('dd').textContent='New Freight'"})
+                            instances[port]="test"
+                            return port
+                        changing.count=0
+                        with patch.object(bc,"choose_chrome",changing):
+                            assert not await bc.read_labelled_tab(sb,multiple) and changing.count==2
+                        print("PASS one changed field discards the entire read")
                         for text in ("What is the ref on the Order summary tab?",
                                      "Read the address on the Order summary tab",
                                      "Read the delivery date on the Order summary tab and submit",

@@ -116,7 +116,9 @@ def run(case,model):
         def do_GET(self):
             if case in CONTINUATIONS and self.path=="/inventory":
                 return self.reply('<title>Warehouse inventory</title><p>Bin number: '+p.bin_number+
-                                  '</p><input value=unsaved>',"text/html")
+                                  '</p><dl><dt>Stock count</dt><dd>'+p.stock+'</dd></dl>'+
+                                  '<table><tr><th>Next shipment</th><td>'+p.shipment+'</td></tr></table>'+
+                                  '<input value=unsaved>',"text/html")
             if case.startswith("reports_") and self.path=="/notes":
                 other = "Personal dashboard" if case in ("reports_tie","reports_clarify","reports_retry","reports_cancel") else "Notes"
                 return self.reply(f'<title>{other}</title><input autofocus value="unsaved">',"text/html")

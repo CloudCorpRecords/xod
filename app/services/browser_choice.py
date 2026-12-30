@@ -859,12 +859,12 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
 
 
 def labelled_question(goal):
-    """Only a standalone question about a value on an explicitly named tab."""
+    """Extract a bounded list of labels from one question about an explicitly named tab."""
     text = goal.strip()
-    if len(text)>260 or re.search(r"\b(?:and|or|then|password|secret|otp|token|credentials?|signed|logged|account|profile|private|incognito)\b|@", text, re.I):
+    if len(text)>260 or re.search(r"\b(?:or|then|submit|click|press|send|buy|change|edit|delete|save|upload|download|open|close|fill|password|secret|otp|token|credentials?|signed|logged|account|profile|private|incognito)\b|@", text, re.I):
         return
     tab = r"""(?:the |my )?(?:["“][\w .-]{2,90}["”]|[\w-]+(?: [\w-]+){0,5}) tab"""
-    question = r"(?:what(?: is|'s|’s)|tell me|read(?: me)?|show me) (?:the |my )?([\w-]+(?: [\w-]+){0,5}?)"
+    question = r"(?:what(?: is| are|'s|’s)|tell me|read(?: me)?|show me) ([\w ,–-]{1,180}?)"
     chrome = r"(?:(?:in|on) (?:my )?(?:google )?chrome[, ]+)?"
     match = re.fullmatch(chrome+r"(?:use|on|in|from) "+tab+r"[.,:? ]+ *"+question+r"[?.]?",text,re.I)
     if not match:
@@ -872,16 +872,26 @@ def labelled_question(goal):
     if match:
         target, site = tab_reference(text)
         if target.startswith(TITLE_PREFIXES) and not site:
-            return target, match[1]
+            parts = re.split(r"\s*,\s*(?:and\s+)?|\s+and\s+", match[1], flags=re.I)
+            labels = [re.sub(r"^(?:the|my) ", "", part.strip(), flags=re.I) for part in parts]
+            if (1 <= len(labels) <= 6 and len({k.casefold() for k in labels}) == len(labels)
+                    and all(re.fullmatch(r"[\w-]+(?: [\w-]+){0,5}", k) for k in labels)):
+                return target, labels
 
 
-async def read_labelled_tab(sb, goal):
-    """Read one visible field without adopting, activating or driving a browser."""
+async def read_labelled_tab(sb, goal, *, allow_active=False):
+    """Read visible fields without adopting, activating or driving a browser."""
     parsed = labelled_question(goal)
     if not parsed:
         return
     import websockets
-    target, label = parsed
+    target, labels = parsed
+    def in_use(tab):
+        if tab == sb.claimed_tab_id:
+            return True
+        return tab == sb.active_tab_id and (not allow_active or sb.mission_busy or sb.pending_submit
+                                             or sb.pending_draft_export)
+
     async def locate():
         instances = {}
         port = await choose_chrome(sb, target, instances=instances)
@@ -893,7 +903,7 @@ async def read_labelled_tab(sb, goal):
             return
         page = hits[0]
         tab, url = page["id"], page["url"]
-        if (tab in (sb.active_tab_id, sb.claimed_tab_id) or not re.fullmatch(r"[A-Za-z0-9_-]+",tab)
+        if (in_use(tab) or not re.fullmatch(r"[A-Za-z0-9_-]+",tab)
                 or urlsplit(url).scheme not in ("http","https") or urlsplit(url).username is not None):
             return
         return port, instances[port], tab, url, page["title"]
@@ -920,33 +930,52 @@ async def read_labelled_tab(sb, goal):
                 if not frame.get("loaderId"):
                     return
                 world=await call("Page.createIsolatedWorld",frameId=frame["id"],worldName="xod-field-reader")
-                script = r"""([url,title,label])=>{
+                script = r"""([url,title,labels])=>{
                   if(location.href!==url || document.title!==title || document.readyState!=='complete'
                      || !document.body || document.designMode==='on'
                      || document.querySelector('[contenteditable]:not([contenteditable="false"]),textarea')) return null;
-                  const rows=document.body.innerText.split(/\r?\n/);
-                  const hits=[];
-                  for (const row of rows) {
-                    const parts=row.trim().match(/^([^:\t]{1,90}?)\s*[:\t]\s*(.+)$/);
-                    if(parts && parts[1].trim().toLowerCase()===label.toLowerCase())
-                      hits.push(parts[2].trim());
+                  const found=new Map(labels.map(label=>[label.toLowerCase(), []]));
+                  const key=text=>text.trim().replace(/:$/,'').trim().toLowerCase();
+                  for (const row of document.body.innerText.split(/\r?\n/)) {
+                    const pair=row.trim().match(/^([^:\t]{1,90}?)\s*[:\t]\s*(.+)$/);
+                    if(pair) found.get(key(pair[1]))?.push(pair[2].trim());
                   }
-                  return hits.length===1 && hits[0].length<=120 ? hits[0] : null;
+                  // A term can have several definitions. Never guess the first
+                  // or associate a value with an unrelated following paragraph.
+                  const visible=el=>el.checkVisibility({checkOpacity:true,checkVisibilityCSS:true})
+                    && el.getClientRects().length && !el.closest('[aria-hidden="true"]');
+                  for(const term of document.querySelectorAll('dl dt')) {
+                    if(!visible(term)) continue;
+                    const hits=found.get(key(term.innerText));
+                    if(!hits) continue;
+                    const value=term.nextElementSibling;
+                    if(value?.localName!=='dd' || !visible(value)
+                       || value.nextElementSibling?.localName==='dd') return null;
+                    hits.push(value.innerText.trim());
+                  }
+                  const values=[];
+                  for(const hits of found.values()){
+                    if(hits.length!==1 || !hits[0] || hits[0].length>120) return null;
+                    values.push(hits[0]);
+                  }
+                  return values;
                 }"""
                 async def sample():
                     result=await call("Runtime.evaluate",contextId=world["executionContextId"],
-                                      expression="("+script+")("+json.dumps([url,title,label])+")",
+                                      expression="("+script+")("+json.dumps([url,title,labels])+")",
                                       returnByValue=True, silent=True)
                     return result["result"].get("value")
-                value=await sample()
-                if (not value or not re.fullmatch(r"[\w .,/$€£%:+()#'-]+",value)
-                        or await locate()!=binding or await sample()!=value):
+                values=await sample()
+                if (not isinstance(values,list) or len(values)!=len(labels)
+                        or not all(re.fullmatch(r"[\w .,/$€£%:+()#'-]+",value) for value in values)
+                        or await locate()!=binding or await sample()!=values):
                     return
                 after=(await call("Page.getFrameTree"))["frameTree"]["frame"]
-                if after.get("loaderId")!=frame["loaderId"] or tab in (sb.active_tab_id,sb.claimed_tab_id):
+                if after.get("loaderId")!=frame["loaderId"] or in_use(tab):
                     return
                 return dict(status="completed",tab_id=tab,browser_mode="user_chrome",
-                            read_only=True,step_count=1,final_answer=f"{label[0].upper()+label[1:]} — {value}")
+                            read_only=True,step_count=1,final_answer="  \n".join(
+                                f"{label[0].upper()+label[1:]} — {value}" for label,value in zip(labels,values)))
     except Exception:
         # A stale match, navigation or unavailable renderer takes the normal queue.
         return
