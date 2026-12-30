@@ -351,15 +351,71 @@ def remember_popup(saved):
     saved["popup_token"] = token
 
 
+def remember_lookup(owner, saved):
+    """Store opaque page identity and fingerprints, never the URL, query or receipt text."""
+    from app.services import desktop_resume, storage
+    turn, goal, tab, port = saved["turn"], saved["goal"], saved["tab"], saved["port"]
+    token = secrets.token_hex(16)
+    now = time.time()
+    expires = now + min(900, saved["until"] - time.monotonic())
+    prior = saved.get("prior_codes")
+    if prior is None:
+        prior = [token, [_proof(token, tab, port, code.casefold(), "prior") for code in saved["baseline"][1]]]
+    meta = json.dumps([saved["baseline"][0], prior], separators=(",",":"))
+    binding = [owner, turn, saved["mission_id"], saved["instance"], saved["url"], meta, saved["query"].casefold()]
+    page = _proof(token, tab, port, binding, goal)
+    proof = page + ":" + _proof(token, tab, port, saved["form"], page)
+    with closing(storage.get_db_connection()) as db, db:
+        row = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
+                         (owner,)).fetchone()
+        if (not row or row["id"] != turn or row["role"] != "user" or expires <= now or
+                (row["content"].strip() != goal and not desktop_resume.CONTINUE.fullmatch(row["content"].strip()))):
+            return None
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_lookup_wait (
+            session_id TEXT PRIMARY KEY, turn TEXT, token TEXT, tab TEXT, port INTEGER,
+            proof TEXT, expires REAL, meta TEXT)""")
+        db.execute("DELETE FROM chat_lookup_wait WHERE expires<=?", (now,))
+        db.execute("INSERT OR REPLACE INTO chat_lookup_wait VALUES(?,?,?,?,?,?,?,?)",
+                   (owner, turn, token, tab, port, proof, expires, meta))
+    return token
+
+
+def consume_lookup(owner, saved):
+    """A live and a restarted worker must not both consume the same pause."""
+    from app.services import storage
+    token = saved.get("lookup_token")
+    if not token:
+        return True
+    with closing(storage.get_db_connection()) as db, db:
+        return db.execute("DELETE FROM chat_lookup_wait WHERE session_id=? AND token=? AND expires>?",
+                          (owner, token, time.time())).rowcount == 1
+
+
+def prior_lookup_code(saved, code):
+    if not saved.get("prior_codes"):
+        return False
+    salt, codes = saved["prior_codes"]
+    return _proof(salt, saved["tab"], saved["port"], code.casefold(), "prior") in codes
+
+
+def waiting_lookup():
+    return _waiting_tab(lookup=True)
+
+
 def waiting_popup():
+    return _waiting_tab(lookup=False)
+
+
+def _waiting_tab(*, lookup):
     from app.services import activity, browser_draft, desktop_resume, storage
     owner, turn = browser_draft.owner(), activity.chat_turn.get()
     if not owner or not turn:
         return
     with closing(storage.get_db_connection()) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_popup_wait'").fetchone():
+        table = "chat_lookup_wait" if lookup else "chat_popup_wait"
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone():
             return
-        item = db.execute("SELECT * FROM chat_popup_wait WHERE session_id=?", (owner,)).fetchone()
+        item = db.execute(f"SELECT * FROM {table} WHERE session_id=?", (owner,)).fetchone()
         if not item:
             return
         rows = db.execute("SELECT id,role,content,tool_events FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 3",
@@ -376,9 +432,11 @@ def waiting_popup():
                   if e.get("type")=="tool_result" and e.get("name")=="browser_run_mission"]
     except (KeyError, TypeError, ValueError, AttributeError):
         return
-    if (isinstance(pause,dict) and pause.get("popup_handoff") and pause.get("mission_id")
+    if (isinstance(pause,dict) and pause.get("lookup_handoff" if lookup else "popup_handoff") and pause.get("mission_id")
             and pause.get("status")=="needs_input" and pause.get("chat_owner")==owner
-            and pause.get("tab_id")==item["tab"] and pause.get("goal")==previous["content"].strip()):
+            and pause.get("tab_id")==item["tab"] and pause.get("goal")
+            and (pause["goal"]==previous["content"].strip()
+                 or (lookup and desktop_resume.CONTINUE.fullmatch(previous["content"].strip())))):
         return dict(item, goal=pause["goal"], mission_id=pause["mission_id"])
 
 
@@ -392,8 +450,16 @@ def consume_popup(saved):
 
 
 async def recover_popup(browser, mission, goal):
+    return await _recover_tab(browser, mission, goal, lookup=False)
+
+
+async def recover_lookup(browser, mission, goal):
+    return await _recover_tab(browser, mission, goal, lookup=True)
+
+
+async def _recover_tab(browser, mission, goal, *, lookup):
     from app.services import browser_choice
-    item = await asyncio.to_thread(waiting_popup)
+    item = await asyncio.to_thread(waiting_lookup if lookup else waiting_popup)
     if (not item or item["mission_id"]!=mission or item["goal"]!=goal or browser.claimed_tab_id
             or browser.pending_submit or browser.pending_draft_export or browser._mission_steers
             or not time.time() < item["expires"] <= time.time()+900):
@@ -409,6 +475,14 @@ async def recover_popup(browser, mission, goal):
     url = next((p.get("url") for p in pages if p.get("type")=="page" and p.get("id")==tab), None)
     binding = [owner, item["turn"], mission, instance, url]
     page, _, expected = item["proof"].partition(":")
+    if lookup:
+        identity, prior_codes = json.loads(item["meta"])
+        candidates = re.findall(r"[a-zA-Z0-9_-]{4,60}", goal)
+        query = next((v for v in candidates if any(c.isdigit() for c in v)
+                      and page == _proof(item["token"], tab, port, binding + [item["meta"],v.casefold()], goal)), None)
+        if not query:
+            return
+        binding.extend([item["meta"],query.casefold()])
     if (not url or not expected or browser.claimed_tab_id
             or page != _proof(item["token"], tab, port, binding, goal)):
         return
@@ -418,6 +492,11 @@ async def recover_popup(browser, mission, goal):
     form = await browser_choice.form_stamp(browser, port, tab, url, bind_document=True)
     if not form or expected!=_proof(item["token"], tab, port, form, page):
         return
+    if lookup:
+        return dict(mission_id=mission, goal=goal, turn=item["turn"], tab=tab, port=port,
+                    instance=instance, url=url, form=form, context="", query=query,
+                    baseline=(tuple(identity), [], False), prior_codes=prior_codes, lookup_token=item["token"],
+                    until=time.monotonic()+item["expires"]-time.time())
     prior = dict(mission_id=mission, chat_owner=owner, goal=goal,
                  log=["Already opened the linked form. Continue here without reopening it."])
     return dict(previous=prior, popup_token=item["token"], turn=item["turn"], tab=tab, port=port,

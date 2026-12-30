@@ -28,6 +28,7 @@ async def run():
     settings.fixed_inference=True
     sb=browser_sandbox.browser_sandbox_service
     assert not sb.latest_mission and not getattr(sb,"_account_pauses",{})
+    assert not getattr(sb,"_lookup_pauses",{})
     selected=[]
     lookups=[]
     if data.get("popup_test"):
@@ -58,7 +59,7 @@ async def run():
         async def fixture(port):
             assert str(port) in data["profiles"]
             info=await identify(port)
-            assert info["kind"]==("xod_sandbox" if data.get("popup_test") else "other_agent_chrome") and info["is_headless"] and info["pid"]==data["profiles"][str(port)]
+            assert info["kind"]==("xod_sandbox" if data.get("popup_test") or data.get("lookup_test") else "other_agent_chrome") and info["is_headless"] and info["pid"]==data["profiles"][str(port)]
             return dict(info,kind="user_chrome")
         sb.identify_chrome=fixture
     from app.services.llm import BrowserPlanExpired, llm_service
@@ -83,6 +84,8 @@ async def run():
             response.raise_for_status()
     print(json.dumps(dict(worker=os.getpid(),chrome=(sb.attached_identity or {}).get("pid"),
                           selected=selected[0] if selected else None,lookups=lookups,
+                          lookup_evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
+                                           if step.get("framed_lookup")],
                           interruptions=len(interruptions),events=response.text)),flush=True)
     if sb.browser_mode=="sandbox":
         sb.close()

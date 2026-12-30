@@ -101,19 +101,23 @@ async def run():
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
         restart = os.environ.get("XOD_TEST_RESTART")=="1"
         workers = []
+        restart_evidence = []
         def call(endpoint,body=None):
             if restart and endpoint=="chat":
                 popup_test = not real and case in ab.CONTINUATIONS
-                assert real or popup_test
+                lookup_test = not real and case in ab.RESUME_RESULTS
+                assert real or popup_test or lookup_test
                 cmd=[sys.executable,"-B","-X","utf8",str(Path(__file__).with_name("restart_chat.py"))]
                 payload=dict(root=tmp.name,key=settings.fireworks_api_key,model=settings.llm_model,
-                             ports=[port] if popup_test else list(allowed),request=body,
-                             popup_test=popup_test, select_url=ab.p.origin+ab.p.path+"/review" if popup_test and not workers else None,
-                             profiles={str(port):chrome.proc.pid} if popup_test else
+                             ports=[port] if popup_test or lookup_test else list(allowed),request=body,
+                             lookup_test=lookup_test, popup_test=popup_test, select_url=ab.p.origin+ab.p.path+"/review" if popup_test and not workers else None,
+                             profiles={str(port):chrome.proc.pid} if popup_test or lookup_test else
                                       {str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
                              interrupt=case=="site_report_timeout" and not workers)
                 proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=True)
                 response=json.loads(proc.stdout.splitlines()[-1])
+                if lookup_test:
+                    restart_evidence.append(response["lookup_evidence"])
                 if popup_test:
                     if payload["select_url"]:
                         assert response["selected"]
@@ -532,9 +536,19 @@ async def run():
                             else:
                                 row["passed"]=row["passed"] and row["lookup_verified"]
                         else:
+                            workers.clear()
+                            restart_evidence.clear()
                             previous_mission=sb.latest_mission
                             row=await asyncio.to_thread(ab.run,case,model)
-                            if case in ab.FRAME_DELAYS and case!="framed_changed":
+                            if restart and case in ab.RESUME_RESULTS:
+                                row["workers"]=list(workers)
+                                count=3 if case=="framed_retry" else 2
+                                row["distinct_workers"]=len(workers)==len({pid for pid,_ in workers})==count
+                                row["same_browser"]=all(pid==chrome.proc.pid for _,pid in workers)
+                                row["frame_verified"]=restart_evidence[-1]==ab.p.receipts
+                                row["passed"]=row["passed"] and row["distinct_workers"] and row["same_browser"] and (
+                                    row["frame_verified"] if case!="framed_changed" else not restart_evidence[-1])
+                            elif case in ab.FRAME_DELAYS and case!="framed_changed":
                                 evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
                                           if step.get("framed_lookup")]
                                 row["frame_verified"]=bool(sb.latest_mission is not previous_mission and

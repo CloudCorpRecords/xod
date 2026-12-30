@@ -6257,6 +6257,13 @@ class BrowserSandboxService:
                 from app.services import activity
                 stop = dict(status="needs_input", steps=[], lookup_handoff=True, final_answer=(
                     "I couldn't verify the original tab and tracking number. I did not repeat the lookup."))
+                if (not lookup and start_url == "current" and not allow_submit and not approval
+                        and not draft_turn and not popup_return and not signin_receipt and not account_return
+                        and not account_target and not mail_choice and export_fields is None):
+                    try:
+                        lookup = await asyncio.wait_for(browser_signin.recover_lookup(self, lookup_return, goal), 12)
+                    except Exception:
+                        logger.warning("Could not restore the original result panel")
                 if (not lookup or lookup_return != lookup["mission_id"] or lookup["goal"] != goal
                         or start_url != "current" or allow_submit or approval or draft_turn or popup_return
                         or signin_receipt or account_return or account_target or mail_choice or export_fields is not None
@@ -6268,6 +6275,8 @@ class BrowserSandboxService:
                         or await browser_choice.form_stamp(self, lookup["port"], lookup["tab"], lookup["url"],
                                                            bind_document=True) != lookup["form"]
                         or self.claimed_tab_id or self.active_port() != lookup["port"]):
+                    return stop
+                if not await asyncio.to_thread(browser_signin.consume_lookup, owner, lookup):
                     return stop
                 self.active_tab_id, self.current_url = lookup["tab"], lookup["url"]
                 self.current_title = ""
@@ -6870,10 +6879,16 @@ class BrowserSandboxService:
             self._mission_claim_id = None
             return await finish("needs_input", "I could not pin the requested browser tab. Please select it again.")
 
-        def remember_lookup(binding):
+        async def remember_lookup(binding):
+            from app.services import browser_signin
             chat = mission_record["chat_owner"]
             binding = dict(binding, mission_id=mission_record["mission_id"], turn=activity.chat_turn.get())
             mission_record["lookup_handoff"] = True
+            binding.pop("lookup_token", None)
+            try:
+                binding["lookup_token"] = await asyncio.to_thread(browser_signin.remember_lookup, chat, binding)
+            except Exception:
+                logger.warning("Delayed lookup available in memory only")
             self._lookup_pauses[chat] = binding
             def expire_lookup():
                 if self._lookup_pauses.get(chat) is binding:
@@ -6897,9 +6912,11 @@ class BrowserSandboxService:
             code = await panel.fresh(timeout=remaining) if await same_lookup() else None
             if (panel.timed_out and not self._mission_steers and time.monotonic() < saved["until"]
                     and await same_lookup()):
-                remember_lookup(saved)
+                await remember_lookup(saved)
                 return await finish("needs_input", "The result is still pending. Say Continue to check again. I haven't repeated the lookup.")
-            if not code or not await same_lookup() or self._mission_steers:
+            from app.services import browser_signin
+            if (not code or browser_signin.prior_lookup_code(saved, code)
+                    or not await same_lookup() or self._mission_steers):
                 return await finish("needs_input", "I couldn't confirm a new receipt on the unchanged page. I did not repeat the lookup.")
             record("read", True, "Verified the delayed receipt on the original tab.")
             mission_record["steps"][-1].update(framed_lookup=True, lookup_receipt=code, verified="read-back")
@@ -8849,7 +8866,7 @@ class BrowserSandboxService:
                                             and not account_target and not mail_request and not draft_turn
                                             and not allow_submit and export_fields is None and not self.pending_submit
                                             and _only_lookup_receipt(mission_record["goal"], panel.query, url_before)):
-                                        remember_lookup(dict(
+                                        await remember_lookup(dict(
                                             goal=mission_record["goal"], until=time.monotonic()+900, instance=instance,
                                             context=background_chrome.get(), port=panel.port, tab=panel.tab,
                                             url=panel.url, query=panel.query, baseline=panel.baseline,

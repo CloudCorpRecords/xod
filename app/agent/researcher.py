@@ -2952,6 +2952,10 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services import mail_results
         from app.services import browser_signin
         lookup = getattr(sandbox, "_lookup_pauses", {}).get(browser_draft.owner())
+        if not lookup and not last and not pending:
+            from app.services.desktop_resume import CONTINUE
+            if CONTINUE.fullmatch(query):
+                lookup = browser_signin.waiting_lookup()
         if (lookup or last.get("lookup_handoff")) and not pending:
             from app.services.desktop_resume import CONTINUE
             if CONTINUE.fullmatch(query):

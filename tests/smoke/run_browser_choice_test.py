@@ -211,6 +211,62 @@ async def popup_restart():
         activity.chat_turn.reset(turn)
 
 
+async def lookup_restart():
+    from app.services import activity, browser_signin as signin, storage
+    from contextlib import closing
+    from unittest.mock import AsyncMock
+    import time
+    owner = storage.create_session("Lookup restart")["id"]
+    goal, url = "Track PINE-47 and tell me the receipt number.", "https://example.test/secret-url"
+    origin = activity.origin.set("chat:"+owner)
+    turn = activity.chat_turn.set(storage.add_message(owner,"user",goal)["id"])
+    try:
+        saved = dict(mission_id="track", goal=goal, turn=activity.chat_turn.get(), tab="target", port=9222,
+                     instance="instance-A", url=url, form=("loader","fingerprint"), query="PINE-47",
+                     baseline=(("loader","frame","child",73),["OLD-123"],False), until=time.monotonic()+900)
+        saved["lookup_token"] = signin.remember_lookup(owner,saved)
+        assert saved["lookup_token"]
+        with closing(storage.get_db_connection()) as db:
+            row = db.execute("SELECT * FROM chat_lookup_wait WHERE session_id=?",(owner,)).fetchone()
+            assert all(v not in str(dict(row)) for v in (goal,url,"instance-A","fingerprint","PINE-47","OLD-123"))
+        data = dict(mission_id="track", chat_owner=owner, goal=goal, status="needs_input",
+                    lookup_handoff=True, tab_id="target")
+        storage.add_message(owner,"assistant","Paused",tool_events=[
+            dict(type="tool_result",name="browser_run_mission",data=data)])
+        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        assert signin.waiting_lookup()["goal"]==goal and not signin.waiting_popup()
+        other = activity.origin.set("chat:other")
+        assert not signin.waiting_lookup()
+        activity.origin.reset(other)
+        print("PASS persisted lookup excludes raw query, URL, goal and previous receipt and stays in one chat")
+        sb=BrowserSandboxService()
+        sb.identify_chrome=AsyncMock(return_value=dict(kind="user_chrome",browser_instance="instance-A"))
+        sb.adopt_user_chrome=AsyncMock(return_value=dict(success=True))
+        sb._devtools=AsyncMock(return_value=json.dumps([]))
+        with patch.object(bc,"ports",return_value=[9222]), patch.object(bc,"form_stamp",new_callable=AsyncMock) as stamp:
+            for pages in ([],[page(url,"other")],[page(url+"/different","target")]):
+                sb._devtools.return_value=json.dumps(pages)
+                assert not await signin.recover_lookup(sb,"track",goal)
+            sb._devtools.return_value=json.dumps([page(url,"target")])
+            sb.identify_chrome.return_value["browser_instance"]="instance-B"
+            assert not await signin.recover_lookup(sb,"track",goal)
+            sb.adopt_user_chrome.assert_not_awaited()
+            sb.identify_chrome.return_value["browser_instance"]="instance-A"
+            stamp.return_value=("different","fingerprint")
+            assert not await signin.recover_lookup(sb,"track",goal)
+            stamp.return_value=saved["form"]
+            recovered=await signin.recover_lookup(sb,"track",goal)
+            assert recovered and recovered["baseline"][0]==saved["baseline"][0]
+            assert signin.prior_lookup_code(recovered,"old-123") and not signin.prior_lookup_code(recovered,"NEW-124")
+            print("PASS restarted lookup rejects closed and replaced tabs, changed profile, URL, document and prior codes")
+        results=await asyncio.gather(*(asyncio.to_thread(signin.consume_lookup,owner,s) for s in [saved,recovered]))
+        assert sorted(results)==[False,True] and not signin.waiting_lookup()
+        print("PASS live and restarted workers cannot both resume one lookup")
+    finally:
+        activity.origin.reset(origin)
+        activity.chat_turn.reset(turn)
+
+
 async def checks():
     from app.services.browser_sandbox import _only_lookup_receipt
     goal="Track PINE-47 and tell me the receipt number."
@@ -224,6 +280,7 @@ async def checks():
     print("PASS direct receipt requires a single matching task and site")
     await account_restart()
     await popup_restart()
+    await lookup_restart()
     tab_followup()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
