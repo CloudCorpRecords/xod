@@ -2467,15 +2467,30 @@ def evaluate_mission_verdict(
     return base
 
 
+class _TabBindingChanged(RuntimeError):
+    """The caller no longer owns the tab it selected."""
+
+
 class _DocumentResponses:
     """Per-navigation CDP stream. Keep only document status and retry restrictions."""
-    def __init__(self, ws):
-        self.send = ws.send
-        self.recv = ws.recv
+    def __init__(self, ws, check=None):
+        self._ws = ws
+        self._check = check
         self.responses = {}
         self.loaders = {}
         self.target = None
         self.attempts = 0
+
+    async def send(self, data):
+        if self._check:
+            self._check()
+        await self._ws.send(data)
+
+    async def recv(self):
+        data = await self._ws.recv()
+        if self._check:
+            self._check()
+        return data
 
     def observe(self, event):
         params = event.get("params", {})
@@ -3080,6 +3095,9 @@ class BrowserSandboxService:
                 self.last_used = time.time()
                 return True
 
+        if self.claimed_tab_id:
+            raise _TabBindingChanged("The assigned browser is unavailable. I left its session intact.")
+
         # A private temporary directory just allocated by web_watch cannot
         # have a stale Chrome. Never enumerate every Windows process for it.
         # Consume this exemption once. Relaunches retain normal cleanup.
@@ -3178,15 +3196,18 @@ class BrowserSandboxService:
                 return await read(**kwargs)
 
     async def _get_active_tab_ws_url(self) -> str:
+        scope = self._dialog_scope()
         port = self.active_port()
         tabs = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
 
+        if scope != self._dialog_scope():
+            raise _TabBindingChanged("The selected tab or its owner changed during lookup.")
         if self.claimed_tab_id:
             for t in tabs:
                 if t.get("id") == self.claimed_tab_id and t.get("webSocketDebuggerUrl"):
                     self.active_tab_id = self.claimed_tab_id
                     return t["webSocketDebuggerUrl"]
-            raise RuntimeError(
+            raise _TabBindingChanged(
                 f"Claimed tab {self.claimed_tab_id} (owner {self.claim_owner}) is gone; "
                 "refusing to drive a different tab. Release the claim or claim another tab explicitly."
             )
@@ -3196,12 +3217,12 @@ class BrowserSandboxService:
                 if t.get("id") == self.active_tab_id and t.get("webSocketDebuggerUrl"):
                     return t["webSocketDebuggerUrl"]
 
-            raise RuntimeError("The selected tab disappeared. Select the intended tab again.")
+            raise _TabBindingChanged("The selected tab disappeared. Select the intended tab again.")
 
         pages = [t for t in tabs if t.get("type") == "page" and t.get("id")
                  and t["id"] not in self.reader_tabs and t.get("webSocketDebuggerUrl")]
         if len(pages) > 1:
-            raise RuntimeError("Several browser tabs are open. Select the intended page first.")
+            raise _TabBindingChanged("Several browser tabs are open. Select the intended page first.")
         if pages:
             self.active_tab_id = pages[0]["id"]
             return pages[0]["webSocketDebuggerUrl"]
@@ -3211,9 +3232,13 @@ class BrowserSandboxService:
         # If no active page found, spawn a fresh blank tab via CDP HTTP API
         try:
             new_tab = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json/new", 2.0, "PUT", b""))
+            if scope != self._dialog_scope():
+                raise _TabBindingChanged("The binding changed while opening a blank page.")
             if new_tab.get("webSocketDebuggerUrl"):
                 self.active_tab_id = new_tab.get("id")
                 return new_tab["webSocketDebuggerUrl"]
+        except _TabBindingChanged:
+            raise
         except Exception:
             pass
 
@@ -3901,10 +3926,15 @@ class BrowserSandboxService:
             # This mode is sticky for the lifetime of a disposable profile.
             self.inspection_profile = True
         inspect_only = self.inspection_profile
+        pinned = bool(self.claimed_tab_id) or background_chrome.get() is not None
+        original = self._dialog_scope()
         try:
             return await self._navigate_internal(url, inspect_only=inspect_only)
         except (websockets.exceptions.ConnectionClosed, TimeoutError, ConnectionRefusedError, RuntimeError) as nav_err:
-            if self.browser_mode == "user_chrome":
+            if isinstance(nav_err, _TabBindingChanged):
+                return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                        "error": "The working tab or its session changed. Check the original tab before continuing."}
+            if pinned or self.claimed_tab_id or self.browser_mode == "user_chrome":
                 # A CDP timeout can arrive after navigation has already committed.
                 # Never replay it in the user's tab or replace their browser.
                 return {"success": False, "retryable": False, "outcome": "UNKNOWN",
@@ -3913,6 +3943,9 @@ class BrowserSandboxService:
                 from app.services import browser_signin
                 if await browser_signin.reserved_tabs(self):
                     return {"success": False, "error": "Navigation stopped. I kept Chrome open for sign-in."}
+            if self._dialog_scope() != original:
+                return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                        "error": "The browser changed during recovery. I did not restart or replay navigation."}
             logger.warning(f"Browser navigation hit failure ({nav_err}). Self-healing with restart_browser and retrying...")
             await self.restart_browser(clear_profile=False)
             return await self._navigate_internal(url, inspect_only=inspect_only)
@@ -3991,14 +4024,27 @@ class BrowserSandboxService:
                 "retried": retried}
 
     async def _navigate_internal(self, url: str, *, inspect_only: bool = False) -> Dict[str, Any]:
+        def binding():
+            return (self.browser_mode, self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner)
+
+        def check():
+            if binding() != expected:
+                raise _TabBindingChanged("The navigation target changed.")
+
+        expected = binding()
         async with self._lock:
+            check()
             await self.ensure_browser_running()
+            check()
             ws_url = await self._get_active_tab_ws_url()
+            # Initial discovery can bind an unselected sandbox to its first page.
+            expected = binding()
 
             if not url.startswith("http://") and not url.startswith("https://") and not url.startswith("file://") and not url.startswith("about:"):
                 url = f"https://{url}"
 
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
+                ws = _DocumentResponses(ws, check)
                 await self._send_cdp(ws, "Page.enable")
                 await self._send_cdp(ws, "Runtime.enable")
 
@@ -4024,10 +4070,11 @@ class BrowserSandboxService:
 
                     # Keep the native Chrome platform and user agent.
 
-                ws = _DocumentResponses(ws)
                 ws.target = url
                 await self._send_cdp(ws, "Network.enable")
+                check()
                 navigation, retried, status = await self._checked_load(ws, url, inspect_only)
+                check()
                 if inspect_only and status is not None and status >= 400:
                     return {**self._navigation_failed(f"HTTP {status}", retried), "http_status": status}
                 if navigation.get("isDownload") or navigation.get("errorText"):

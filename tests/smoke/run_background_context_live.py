@@ -229,6 +229,73 @@ async def run(root):
                 assert not stale["success"] and not stale.get("tabs")
             assert sb.active_tab_id==sb.claimed_tab_id==secondary and sb.claim_owner=="other"
             print("PASS claim change during inventory discards stale results")
+            assert (await sb.claim_tab(current,owner="other"))["success"]
+            devtools=sb._devtools
+            async def replaced(endpoint,*args,**kwargs):
+                payload=await devtools(endpoint,*args,**kwargs)
+                if endpoint.endswith("/json"):
+                    sb.active_tab_id=sb.claimed_tab_id=unrelated
+                    sb.claim_owner="replacement"
+                return payload
+            with patch.object(sb,"_devtools",replaced):
+                try:
+                    await sb._get_active_tab_ws_url()
+                except RuntimeError:
+                    retargeted=False
+                else:
+                    retargeted=True
+            print("Original lookup accepted a replacement task",retargeted)
+            sb.active_tab_id=sb.claimed_tab_id=current
+            sb.claim_owner="other"
+            for when in ("Network.enable","Page.navigate"):
+                sent=[]
+                async def handoff(ws,method,params=None,**kwargs):
+                    if method=="Page.navigate":
+                        sent.append(method)
+                    result=await send(ws,method,params,**kwargs)
+                    if method==when:
+                        sb.active_tab_id=sb.claimed_tab_id=unrelated
+                        sb.claim_owner="replacement"
+                        sb.current_title="Replacement task"
+                    return result
+                n=len(requests)
+                with patch.object(sb,"_send_cdp",handoff):
+                    result=await sb.navigate(url)
+                assert not result["success"] and not result["retryable"] and result["outcome"]=="UNKNOWN",result
+                assert sb.claimed_tab_id==sb.active_tab_id==unrelated and sb.current_title=="Replacement task"
+                expected=int(when=="Page.navigate")
+                await asyncio.sleep(.25)
+                assert len(requests)-n==expected and len(sent)==expected,(when,sent,requests[n:])
+                assert all(cookie==b"Cookie: fixture=isolated" for cookie in requests[n:])
+                print("PASS owner change after",when,"preserved replacement and sent",expected,"requests")
+                sb.active_tab_id=sb.claimed_tab_id=current
+                sb.claim_owner="other"
+            await call("closeTarget",targetId=current)
+            for _ in range(50):
+                if current not in await target_ids():
+                    break
+                await asyncio.sleep(.05)
+            remaining=await target_ids()
+            assert current not in remaining and {duplicate,unrelated}<=remaining
+            n=len(requests)
+            with patch.object(sb,"restart_browser",side_effect=AssertionError("Attempted restart after losing a claimed tab")):
+                stopped=await sb.navigate(url)
+            assert not stopped["success"] and not stopped["retryable"],stopped
+            assert await target_ids()==remaining and len(requests)==n
+            assert sb.active_tab_id==sb.claimed_tab_id==current and sb.claim_owner=="other"
+            assert not retargeted
+            print("PASS changed owner during lookup and closed mission tab never redirect to another session")
+            sb.release_tab_claim()
+            sb.active_tab_id=None
+            reset=bs.background_chrome.set(None)
+            try:
+                with patch.object(sb,"restart_browser",side_effect=AssertionError("Restart on ambiguity")):
+                    ambiguous=await sb.navigate(url)
+                assert not ambiguous["success"] and not ambiguous["retryable"]
+                assert await target_ids()==remaining and len(requests)==n
+                print("PASS ambiguous unclaimed tabs are preserved without restarting")
+            finally:
+                bs.background_chrome.reset(reset)
     finally:
         server.close()
         # A speculative connection can wait indefinitely for the next request.
