@@ -2527,12 +2527,69 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
+            if "--blank-forms" in sys.argv:
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                task = await sb.find_or_open_site_tab(url + "/work", False)
+                assert await js("""document.body.innerHTML='<form action="/review"><input name="q" value="demo">'+
+                    '<button id="review"><span>Preview</span></button></form>';
+                    window.eventsSeen=[];
+                    document.forms[0].onsubmit=e=>eventsSeen.push([e.isTrusted,e.submitter.id]);true""")
+                front = await sb.find_or_open_site_tab(url + "/typing", False)
+                await js("""item.focus();item.value='draft';window.losses=0;
+                    document.addEventListener('visibilitychange',()=>losses++);true""")
+                token = bc.background.set("Open preview in background")
+                try:
+                    for count,setup in enumerate([
+                        "document.forms[0].target='_blank'",
+                        "document.forms[0].target='_self';review.formTarget='_blank'",
+                        """review.removeAttribute('formtarget');document.forms[0].removeAttribute('target');
+                            document.head.insertAdjacentHTML('beforeend','<base target="_blank">')""",
+                        "document.forms[0].target='_blank'",
+                    ],1):
+                        assert (await sb.claim_tab(task["tab_id"]))["success"]
+                        assert await js(setup+";document.hidden")
+                        before={t["id"] for t in (await sb.manage_tabs("list"))["tabs"]}
+                        if count==4:
+                            result=await sb.fill_form([{"selector":"input[name=q]","value":"filled"}],"#review")
+                        elif count==2:
+                            btn=next(t for t in (await sb.observe())["elements"] if t.get("text")=="Preview")
+                            result=await sb.interact_by_index(index=btn["index"],action="click")
+                        else:
+                            result=await sb.click("#review span")
+                        assert result["success"],result
+                        assert await js("eventsSeen")==[[True,"review"]]*count
+                        children=[t for t in (await sb.manage_tabs("list"))["tabs"]
+                                  if t["type"]=="page" and t["id"] not in before]
+                        expected="filled" if count==4 else "demo"
+                        assert len(children)==1 and children[0]["url"]==url+"/review?q="+expected,children
+                        sb.release_tab_claim()
+                        assert (await sb.manage_tabs("switch",target_id=front["tab_id"]))["success"]
+                        state=await js("[document.visibilityState,document.activeElement.id,item.value,losses]")
+                        assert state==["visible","item","draft",0],state
+                        print("PASS hidden form preview",count)
+                    assert (await sb.claim_tab(task["tab_id"]))["success"]
+                    assert await js("""review.onmousemove=()=>document.querySelector('input').value='unexpected';
+                        document.hidden""")
+                    before={t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
+                    result=await sb.fill_form([{"selector":"input[name=q]","value":"requested"}],"#review")
+                    assert not result["success"] and not result.get("retryable"),result
+                    assert await js("eventsSeen.length===4 && document.querySelector('input').value==='unexpected'")
+                    assert before=={t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
+                    print("PASS changed field on hover blocked batch dispatch")
+                finally:
+                    sb.release_tab_claim()
+                    bc.background.reset(token)
+                return
             if "--popup-only" in sys.argv:
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
                 task = await sb.find_or_open_site_tab(url + "/work", False)
                 await js("""document.body.innerHTML='<a id="link" href="/review" target="_blank"><span>Review</span></a>';
                     window.clicks=0;link.addEventListener('click',()=>clicks++);true""")
+                if "--inherited-target" in sys.argv:
+                    assert await js("""document.head.insertAdjacentHTML('beforeend','<base target="_BLANK">');
+                        link.removeAttribute('target');true""")
                 front = await sb.find_or_open_site_tab(url + "/typing", False)
                 await js("""item.focus();item.value='draft';window.losses=0;
                     document.addEventListener('visibilitychange',()=>losses++);true""")

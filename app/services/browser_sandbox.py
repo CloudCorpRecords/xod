@@ -1019,7 +1019,8 @@ _FORM_DESTINATION = """(el => {
     // A named control can mask form.action or form.elements.
     const base = ['action','method','target','enctype'].map(
         key => Reflect.get(HTMLFormElement.prototype, key, form));
-    return [location.href, ...base, routes];
+    const inherited = el.ownerDocument.querySelector('base[target]')?.getAttribute('target');
+    return [location.href, ...base, routes, inherited];
 })"""
 
 
@@ -1265,7 +1266,21 @@ def browser_idle_minutes() -> int:
 
 # A consistency check for edits between observation and dispatch. Keep the
 # unabridged draft inside a closure, out of the public observation and model.
-_JS_OBSERVED_FIELDS = """
+_JS_BROWSING_TARGET = r"""
+function browsingTarget(node) {
+    if (!node) return null;
+    const link = node.closest('a[href],area[href]');
+    const form = node.form || node.closest('form');
+    if (!link && !form) return null;
+    const target = link ? link.getAttribute('target') :
+        node.getAttribute('formtarget') ?? Element.prototype.getAttribute.call(form, 'target');
+    // The first base with a target supplies the document default. Explicit
+    // overrides (including _self) win, even in a nested frame.
+    return target ?? node.ownerDocument.querySelector('base[target]')?.getAttribute('target') ?? '';
+}
+"""
+
+_JS_OBSERVED_FIELDS = _JS_BROWSING_TARGET + """
 const fieldKey = Symbol.for('xod.observedFields');
 const scanKey = Symbol.for('xod.controlScans');
 function keyboardTarget() {
@@ -1319,7 +1334,7 @@ function fieldState(el, index) {
         el.isContentEditable ? el.innerHTML :
         el.tagName === 'SELECT' ? Array.from(el.options, o=>[o.selected,o.value,o.text,o.disabled]) :
         el.value;
-    return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,
+    return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,browsingTarget(el),
         el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
         el.isContentEditable,el.disabled,el.readOnly,el.checked,el.indeterminate,value]);
 }
@@ -1436,7 +1451,7 @@ el.dispatchEvent(new Event('change',{bubbles:true}));
 """
 
 
-_INPUT_BINDING = _JS_FRAME_GEOMETRY + r"""
+_INPUT_BINDING = _JS_FRAME_GEOMETRY + _JS_BROWSING_TARGET + r"""
 let check, expectedValue, receipt;
 // A wrapped inline link's bounding box can include unrelated controls or
 // empty space. Use a visible fragment and recheck its hit before dispatch.
@@ -1550,7 +1565,7 @@ function bindTarget(el, frames = []) {
         const view = el.ownerDocument.defaultView;
         const action = el.closest('button,input[type=submit],input[type=image]');
         const destination = () => [
-            link?.href, link?.target, link?.getAttribute('download'), link?.rel, link?.referrerPolicy,
+            link?.href, browsingTarget(link), browsingTarget(action), link?.getAttribute('download'), link?.rel, link?.referrerPolicy,
             action?.type, action?.form, action?.form?.action, action?.form?.method, action?.form?.target,
             action?.formAction, action?.formMethod, action?.formTarget
         ];
@@ -1603,7 +1618,7 @@ function bindTarget(el, frames = []) {
     let disarm;
     const handlerForPress = () => disarm ? disarm.boundHandler() : trigger?.onclick;
     const identity = () => [el.id, el.name, el.type, el.href, el.form?.action,
-        el.closest('a[href]'), link?.href, link?.target, link?.download, handlerForPress(),
+        el.closest('a[href]'), link?.href, browsingTarget(el), link?.download, handlerForPress(),
         el.getAttribute('aria-label'), el.isContentEditable ? null : el.textContent];
     const prior = identity();
     const url = location.href;
@@ -1655,10 +1670,14 @@ function bindTarget(el, frames = []) {
                     return 'script-popup';
                 }
             }
-            if (link && actual.closest('a[href]') === link && link.target?.toLowerCase() === '_blank'
+            if (link && actual.closest('a[href]') === link && browsingTarget(link)?.toLowerCase() === '_blank'
                 && !link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)
                 && !actual.closest('button,input,textarea,select,[contenteditable=true]'))
                 return 'new-tab-link';
+            const submitter = actual.closest('button,input[type=submit],input[type=image]');
+            if (submitter?.form && ['submit','image'].includes(submitter.type) &&
+                browsingTarget(submitter)?.toLowerCase() === '_blank')
+                return 'new-tab-form';
             return true;
         }
         if (actual !== el) return false;
@@ -4205,10 +4224,11 @@ class BrowserSandboxService:
             except (TimeoutError, OSError, RuntimeError, websockets.exceptions.ConnectionClosed):
                 logger.debug("Interaction preview unavailable", exc_info=True)
 
-    async def _bound_input(self, ws, script):
+    async def _bound_input(self, ws, script, *, asynchronous=False):
         # Runtime drops remote references when this action's socket closes.
-        expr = "(() => {" + _INPUT_BINDING + "const data = " + script.strip() + "; return {data,check,receipt};})()"
-        remote = await self._send_cdp(ws, "Runtime.evaluate", {"expression": expr})
+        start, wait = ("(async () => {", "await ") if asynchronous else ("(() => {", "")
+        expr = start + _INPUT_BINDING + "const data = " + wait + script.strip() + "; return {data,check,receipt};})()"
+        remote = await self._send_cdp(ws, "Runtime.evaluate", {"expression": expr, "awaitPromise": asynchronous})
         ref = remote.get("result", {}).get("objectId")
         if not ref:
             return {"error": "Could not bind the browser control. Observe again."}, None
@@ -4244,7 +4264,7 @@ class BrowserSandboxService:
             if not hit:
                 return False
         params = {"button": "left", "clickCount": 1, "x": x, "y": y}
-        if background_chrome.get() is not None and hit in ("new-tab-link","script-popup"):
+        if background_chrome.get() is not None and hit in ("new-tab-link","new-tab-form","script-popup"):
             # Chrome's background link gesture, scoped to these two CDP events.
             params["modifiers"] = 4 if sys.platform == "darwin" else 2
         arm = hit == "script-popup" and "modifiers" in params
@@ -4599,7 +4619,7 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "interacted": val,
-                    "popup_expected": pressed in ("new-tab-link","script-popup"),
+                    "popup_expected": pressed in ("new-tab-link","new-tab-form","script-popup"),
                     "script_popup": pressed == "script-popup",
                     "reserved_url": reserved_url,
                     "url": self.current_url,
@@ -4618,7 +4638,9 @@ class BrowserSandboxService:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
 
+            background_submit = submit_index is not None and background_chrome.get() is not None
             fill_params = {
+                "background": background_submit,
                 "fields": fields,
                 "submitTarget": submit_index,
                 "scanToken": self._scan_token(),
@@ -4702,7 +4724,7 @@ class BrowserSandboxService:
                 const originalButton = submitTarget == null ? null : findSubmit();
                 const buttonIdentity = button => button && JSON.stringify([button.type,button.formAction,
                     button.formMethod,button.formTarget,button.formNoValidate,button.form?.action,
-                    button.form?.method,button.form?.target,button.form?.enctype,
+                    button.form?.method,button.form?.target,button.form?.enctype,browsingTarget(button),
                     button.href,button.innerText,button.value,button.getAttribute('aria-label')]);
                 if (originalButton && /^[0-9]+$/.test(String(submitTarget).trim())
                     && !sameControl(params.scanToken, originalButton, String(submitTarget).trim()))
@@ -4850,6 +4872,17 @@ class BrowserSandboxService:
                                 && !(form && form.matches(':invalid'))) {
                                 if (params.receipt && __xodReceipt(params.receipt))
                                     return {verified, submitted:false, reason:'Receipt appeared before submit', filled};
+                                if (params.background && browsingTarget(button)?.toLowerCase() === '_blank' &&
+                                    (button.matches('a[href]') || ['submit','image'].includes(button.type))) {
+                                    bindTarget(button);
+                                    const bound = check;
+                                    check = (...args) => ready() && buttonMatches() && usable(button) &&
+                                        !(form && form.matches(':invalid')) &&
+                                        !(params.receipt && __xodReceipt(params.receipt)) && bound(...args);
+                                    const rect = clickRect(button);
+                                    return {verified, filled_count:filled.length, filled, unmatched, submitted:false,
+                                        point:[Math.round(rect.left+rect.width/2),Math.round(rect.top+rect.height/2)]};
+                                }
                                 button.click();
                                 submitted = true;
                             }
@@ -4871,12 +4904,30 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Page.enable")
                 snap_before = None if receipt else await self._snapshot_page(ws)
 
-                res = await self._send_cdp(ws, "Runtime.evaluate", {
-                    "expression": fill_script,
-                    "returnByValue": True,
-                    "awaitPromise": True,
-                })
-                val = res.get("result", {}).get("value") or {}
+                if background_submit:
+                    val, ref = await self._bound_input(ws, fill_script, asynchronous=True)
+                    point = val.pop("point", None)
+                    if point:
+                        x, y = point
+                        try:
+                            if await self._check_input(ws, ref, "click", x, y) not in ("new-tab-form", "new-tab-link"):
+                                return self._target_changed()
+                            await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved", "x":x, "y":y})
+                            if not await self._press_bound_control(ws, ref, x, y):
+                                return self._target_changed()
+                            val["submitted"] = True
+                        except _RetargetedPress as err:
+                            return err.result()
+                        except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                            return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                                    "error": "Could not verify the submit gesture. Inspect the form before retrying."}
+                else:
+                    res = await self._send_cdp(ws, "Runtime.evaluate", {
+                        "expression": fill_script,
+                        "returnByValue": True,
+                        "awaitPromise": True,
+                    })
+                    val = res.get("result", {}).get("value") or {}
 
                 # A browser run reads fresh state through its claimed tab. Extra screenshot
                 # calls here can lose the dispatch acknowledgement during navigation.
@@ -5220,7 +5271,7 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "clicked_element": val,
-                    "popup_expected": pressed in ("new-tab-link","script-popup"),
+                    "popup_expected": pressed in ("new-tab-link","new-tab-form","script-popup"),
                     "script_popup": pressed == "script-popup",
                     "reserved_url": reserved_url,
                     "delta": delta,
