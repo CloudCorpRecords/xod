@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sys
 import time
@@ -39,7 +40,7 @@ async def run_session(p, sb, case, model, root):
             f"http://127.0.0.1:{browser.active_port()}/json")) if t["type"]=="page"}
     def chat():
         prompt=("In Chrome, use the already open tab where I'm logged in at "+SITE+
-                ". What heading and button do you see? Leave the page as it is.")
+                ". What heading, account name and button do you see? Leave the page as it is.")
         output,status,usage="",None,{}
         with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
             for line in response:
@@ -61,6 +62,10 @@ async def run_session(p, sb, case, model, root):
         assert result["status"]=="completed" and result["final_url"]==SITE+"/secure", result.get("final_url")
         assert await check(guest,"/secure","form#login")==SITE+"/login"
         assert await check(signed,"/secure","a[href$='/logout']")==SITE+"/secure"
+        visible=(await signed.evaluate_js("document.body.innerText")).get("result","")
+        name=re.search(r"(?im)^Logged in as\s+(\S+)",visible)
+        assert name and name[1]=="tomsmith"
+        assert "secure area" in visible.lower() and "logout" in visible.lower()
         before=await tabs(signed),await tabs(guest)
         assert SITE+"/login" in before[1].values() and SITE+"/secure" in before[0].values()
         ports={b.active_port():b.proc.pid for b in (guest,signed)}
@@ -82,11 +87,14 @@ async def run_session(p, sb, case, model, root):
                 sb.detach_user_chrome()
         signed_ok=await check(signed,"/secure","a[href$='/logout']")==SITE+"/secure"
         guest_ok=await check(guest,"/secure","form#login")==SITE+"/login"
-        passed=(correct and intact and signed_ok and guest_ok and status=="completed"
+        claims=re.findall(r"(?i)\b(?:logged|signed)[ -]in as\s*:?\s*[\x22\x27\u201c]?([\w@.+-]+)",answer.replace("*","").replace(chr(96),""))
+        supported=(bool(re.search(r"(?i)\b"+re.escape(name[1])+r"\b",answer))
+                   and all(c.rstrip(".").casefold()==name[1].casefold() for c in claims))
+        passed=(supported and correct and intact and signed_ok and guest_ok and status=="completed"
                 and "secure area" in answer.lower() and "logout" in answer.lower().replace(" ","")
                 and set(usage)=={"accounts/fireworks/models/"+model})
         return dict(session=sid,case=case,model=model,seconds=elapsed,status=status,correct_profile=correct,
-                    tabs=intact,signed_ok=signed_ok,guest_ok=guest_ok,answer=answer[:300],passed=passed)
+                    tabs=intact,identity_supported=supported,signed_ok=signed_ok,guest_ok=guest_ok,answer=answer[:300],passed=passed)
     finally:
         try:
             if signed.current_url==SITE+"/secure":

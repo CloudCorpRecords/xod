@@ -381,6 +381,21 @@ async def scenario_search_result():
 
 
 async def main():
+    from app.services.browser_sandbox import _unsupported_session_identity as unsupported
+    check("Logout alone cannot prove the account name",
+          unsupported("You're logged in as tomsmith.", "Secure Area. Logout"))
+    check("Do not conflate the recipient with the signed-in identity",
+          unsupported("Signed in as **sam@example.net**", "Signed in as riley@example.net. To sam@example.net"))
+    check("A matching account label is supported",
+          not unsupported("You're logged in as sam@example.net.", "Signed in as sam@example.net"))
+    for followup, expected in ((plan("finish",answer="The heading is Form."),"completed"),
+                               (plan("click",index=4),"needs_input")):
+        sb, log = make_service([plan("finish",answer="You're logged in as tomsmith."),followup],FakePage())
+        result = await sb.run_browser_mission("Read the heading in the tab where I'm logged in.",
+                                              start_url="http://t.local/form",max_steps=5)
+        check("Identity correction is read-only and ends "+expected,
+              result["status"]==expected and not log["interacts"] and "tomsmith" not in result["final_answer"],
+              result["final_answer"])
     await scenario_search_result()
     await scenario_public_form()
     await scenario_a()
