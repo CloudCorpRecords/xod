@@ -1293,15 +1293,29 @@ function keyboardTarget() {
     }
     return el;
 }
+function keyboardSubmitter(el) {
+    if (!el.form) return null;
+    if (['submit','image'].includes(el.type)) return el;
+    if (!el.matches('input') || !['text','search','tel','url','email','number','password','date',
+        'month','week','time','datetime-local'].includes(el.type)) return null;
+    // The default submit button can be outside the form and linked via form=.
+    return Array.from(el.getRootNode().querySelectorAll('button,input[type=submit],input[type=image]'))
+        .find(button => button.form === el.form && ['submit','image'].includes(button.type)) || el;
+}
 function bindKeyboardTarget() {
     const el = keyboardTarget();
     if (!el) return () => false;
+    const submitter = keyboardSubmitter(el);
     const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
+        submitter && [submitter.formAction, submitter.formMethod, submitter.formEnctype,
+            submitter.formNoValidate, submitter.matches(':disabled'), browsingTarget(submitter),
+            submitter.name, submitter.type, submitter === el ? null : submitter.value,
+            ...['action','method','target','enctype'].map(k => Reflect.get(HTMLFormElement.prototype,k,el.form))],
         el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
         el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd, el.selectionDirection,
         el.matches('button,[role=button]') ? el.innerText : null]);
     const original = identity();
-    return () => el.isConnected && keyboardTarget() === el && original === identity();
+    return () => el.isConnected && keyboardTarget() === el && keyboardSubmitter(el) === submitter && original === identity();
 }
 function startScan(token) {
     const scans = document[scanKey] ??= new Map();
@@ -4558,18 +4572,9 @@ class BrowserSandboxService:
                                 "error": "Could not confirm pointer movement. Inspect the page again."}
 
                 if act_str == "type" and press_enter:
-                    if not await self._check_input(ws, ref, "enter"):
-                        return self._target_changed()
-                    try:
-                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "keyDown", "windowsVirtualKeyCode": 13, "unmodifiedText": "\r", "text": "\r", "key": "Enter", "code": "Enter"
-                        })
-                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "keyUp", "windowsVirtualKeyCode": 13, "key": "Enter", "code": "Enter"
-                        })
-                    except Exception:
-                        return {"success": False, "outcome": "UNKNOWN",
-                                "error": "Enter dispatch uncertain. Check the page before retrying."}
+                    sent = await self._dispatch_bound_key(ws, 13, "Enter", "Enter", "\r", field_ref=ref)
+                    if not sent["success"]:
+                        return sent
 
                 if act_str == "hover":
                     await asyncio.sleep(0.5)
@@ -5424,26 +5429,9 @@ class BrowserSandboxService:
                         return {"success": False, "retryable": False, "error": "Editor did not confirm the text."}
 
                 if press_enter:
-                    if not await self._check_input(ws, ref, "enter"):
-                        return self._target_changed()
-                    try:
-                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "rawKeyDown",
-                            "windowsVirtualKeyCode": 13,
-                            "unmodifiedText": "\r",
-                            "text": "\r",
-                            "key": "Enter",
-                            "code": "Enter"
-                        })
-                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "keyUp",
-                            "windowsVirtualKeyCode": 13,
-                            "key": "Enter",
-                            "code": "Enter"
-                        })
-                    except Exception:
-                        return {"success": False, "outcome": "UNKNOWN",
-                                "error": "Enter dispatch uncertain. Check the page before retrying."}
+                    sent = await self._dispatch_bound_key(ws, 13, "Enter", "Enter", "\r", field_ref=ref)
+                    if not sent["success"]:
+                        return sent
 
                 await asyncio.sleep(1.5 if press_enter else 0.2)
                 if not press_enter:
@@ -5754,6 +5742,144 @@ class BrowserSandboxService:
                 await asyncio.sleep(0.3)
                 return {"success": True, "drag": val, "url": self.current_url, "title": self.current_title}
 
+    async def _dispatch_bound_key(self, ws, vk_code, key_name, code_name, text_val, modifiers=0,
+                                  observed=None, gmail_query=None, *, field_ref=None):
+        # Bind keydown and the optional character to one focused node.
+        # A handler can move focus, replace the field or consume the key.
+        script = ("(() => {" + _JS_OBSERVED_FIELDS +
+                  "const [token,key,query,printable,mods,code] = " +
+                  json.dumps([observed, key_name, gmail_query, bool(text_val), modifiers, code_name]) + r""";
+            const el = keyboardTarget();
+            if (!el || (token != null && !document[scanKey]?.get(token)?.keyboard?.()))
+                return {error:'Keyboard target changed since observation.'};
+            if (query !== null && (location.origin !== 'https://mail.google.com' ||
+                el !== document.querySelector('input[name=q]') || el.value !== query))
+                return {error:'Gmail search lost focus.'};
+            if (printable && el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]'))
+                return {error:'Protected field. Use the dedicated input flow.'};
+            const stable = bindKeyboardTarget();
+            const view = el.ownerDocument.defaultView;
+            const editing = mods && key !== 'Tab';
+            const editable = () => el.matches('input,textarea') && !el.readOnly &&
+                !el.matches(':disabled,[aria-disabled=true],[aria-readonly=true]') &&
+                !/(one-time-code|password|cc-)/i.test(el.autocomplete) &&
+                ['text','textarea','search','url','tel'].includes(el.type);
+            if (editing && !editable()) return {error:'Focus a writable, unprotected text field first.'};
+            const before = editing ? el.value : null;
+            const lo = el.selectionStart, hi = el.selectionEnd, dir = el.selectionDirection;
+            const verified = () => {
+                const now = keyboardTarget();
+                if (!editing) return !!now && now !== el && !now.matches('body,html');
+                if (now !== el || !editable()) return false;
+                const a = el.selectionStart, b = el.selectionEnd;
+                if (key === 'a') return before === el.value && !a && b === before.length;
+                if (key === 'Backspace' || key === 'Delete') {
+                    if (a !== b || el.value.length >= before.length) return false;
+                    const end = a + before.length - el.value.length;
+                    if (lo !== hi ? a !== lo || end !== hi : key === 'Backspace' ? end !== lo : a !== hi)
+                        return false;
+                    return el.value === before.slice(0,a) + before.slice(end);
+                }
+                const anchor = dir === 'backward' ? hi : lo;
+                const moving = dir === 'backward' ? lo : hi;
+                const backward = el.selectionDirection === 'backward';
+                return el.value === before && (backward ? b : a) === anchor &&
+                    (backward ? a : b) !== moving;
+            };
+            let down, blocked = false;
+            const enter = key === 'Enter';
+            const listen = event => {
+                if (!event.isTrusted || event.key !== key || !event.composedPath().includes(el)) return;
+                if (mods && (event.code !== code || event.ctrlKey !== !!(mods & 2) ||
+                    event.shiftKey !== !!(mods & 8) || event.altKey || event.metaKey)) return;
+                if ((enter || editing) && (!stable() || (editing && !editable()))) {
+                    event.preventDefault();
+                    return;
+                }
+                down = event;
+            };
+            const guard = event => {
+                if (event === down && !event.defaultPrevented && (!stable() || (editing && !editable()))) {
+                    blocked = true;
+                    event.preventDefault();
+                }
+            };
+            // The keypress handler can change the submit action after keydown.
+            // Cancel the native default before Chrome activates the replacement.
+            const guardEnter = event => {
+                if (event.isTrusted && event.key === 'Enter' && !event.defaultPrevented &&
+                    (!event.composedPath().includes(el) || !stable())) {
+                    blocked = true;
+                    event.preventDefault();
+                }
+            };
+            const guardEdit = event => {
+                if (down && event.isTrusted && event.inputType?.startsWith('delete') &&
+                    (!event.composedPath().includes(el) || !stable() || !editable())) event.preventDefault();
+            };
+            const clear = () => {
+                view.removeEventListener('beforeinput',guardEdit,true);
+                view.removeEventListener('keydown',listen,true);
+                view.removeEventListener('keydown',guard);
+                view.removeEventListener('keypress',guardEnter);
+            };
+            if (enter || editing) view.addEventListener('keydown',guard);
+            if (editing) view.addEventListener('beforeinput',guardEdit,true);
+            view.addEventListener('keydown',listen,true);
+            view.setTimeout(clear,3000);
+            check = mode => {
+                if (mode === 'armed') return !down && stable();
+                clear();
+                if (blocked) return mode === 'verify' ? false : 'changed';
+                if (!down) return false;
+                if (mode === 'verify') return !down.defaultPrevented && verified();
+                if (down.defaultPrevented) return 'handled';
+                if (mode === 'afterEnter') return 'delivered';
+                if (!stable()) return 'changed';
+                if (enter) view.addEventListener('keypress',guardEnter);
+                return 'ready';
+            };
+            const anchor = el.matches('a[href],area[href]') ? el : null;
+            const submitter = keyboardSubmitter(el);
+            return {ready:true,
+                backgroundLink: !!anchor && !anchor.hasAttribute('download') &&
+                    ['http:', 'https:'].includes(anchor.protocol) && browsingTarget(anchor)?.toLowerCase()==='_blank',
+                backgroundForm: !!submitter && browsingTarget(submitter)?.toLowerCase()==='_blank'};
+        })()""")
+        state, ref = await self._bound_input(ws, script)
+        if not ref or not state.get("ready"):
+            return {"success": False, "retryable": False,
+                    "error": state.get("error") or "Keyboard target unavailable."}
+        if field_ref and not await self._check_input(ws, field_ref, "enter"):
+            return self._target_changed()
+        if not await self._check_input(ws, ref, "armed"):
+            return self._target_changed()
+        event = {"windowsVirtualKeyCode": vk_code, "key": key_name, "code": code_name, "modifiers": modifiers}
+        # Chromium activates anchors on keydown, but implicit submit on the character.
+        # Never apply the background modifier to a text field's keydown.
+        background = key_name == "Enter" and background_chrome.get() is not None
+        modifier = 4 if sys.platform == "darwin" else 2
+        down_mod = modifier if background and state.get("backgroundLink") else modifiers
+        char_mod = modifier if background and state.get("backgroundForm") else modifiers
+        try:
+            await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "rawKeyDown", **event, "modifiers": down_mod})
+            delivery = await self._check_input(ws, ref, "key")
+            if delivery == "ready" and field_ref and not await self._check_input(ws, field_ref, "enter"):
+                delivery = "changed"
+            if text_val and delivery == "ready":
+                await self._send_cdp(ws, "Input.dispatchKeyEvent", {
+                    "type": "char", **event, "modifiers": char_mod, "unmodifiedText": text_val, "text": text_val})
+                if key_name == "Enter" and await self._check_input(ws, ref, "afterEnter") == "changed":
+                    delivery = "changed"
+            await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "keyUp", **event})
+        except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+            delivery = False
+        if not delivery or (text_val and delivery == "changed"):
+            return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                    "error": "The keyboard target changed or delivery was uncertain. Inspect before retrying."}
+
+        return {"success": True, "ref": ref}
+
     async def press_key(self, key: str, *, observed=None, gmail_query=None) -> Dict[str, Any]:
         """Send one key or a supported shortcut to the current browser target."""
         key_map = {
@@ -5811,109 +5937,13 @@ class BrowserSandboxService:
             ws_url = await self._get_active_tab_ws_url()
 
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
-                # Bind keydown and the optional character to one focused node.
-                # A handler can move focus, replace the field or consume the key.
-                script = ("(() => {" + _JS_OBSERVED_FIELDS +
-                          "const [token,key,query,printable,mods,code] = " +
-                          json.dumps([observed, key_name, gmail_query, bool(text_val), modifiers, code_name]) + r""";
-                    const el = keyboardTarget();
-                    if (!el || (token != null && !document[scanKey]?.get(token)?.keyboard?.()))
-                        return {error:'Keyboard target changed since observation.'};
-                    if (query !== null && (location.origin !== 'https://mail.google.com' ||
-                        el !== document.querySelector('input[name=q]') || el.value !== query))
-                        return {error:'Gmail search lost focus.'};
-                    if (printable && el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]'))
-                        return {error:'Protected field. Use the dedicated input flow.'};
-                    const stable = bindKeyboardTarget();
-                    const view = el.ownerDocument.defaultView;
-                    const editing = mods && key !== 'Tab';
-                    const editable = () => el.matches('input,textarea') && !el.readOnly &&
-                        !el.matches(':disabled,[aria-disabled=true],[aria-readonly=true]') &&
-                        !/(one-time-code|password|cc-)/i.test(el.autocomplete) &&
-                        ['text','textarea','search','url','tel'].includes(el.type);
-                    if (editing && !editable()) return {error:'Focus a writable, unprotected text field first.'};
-                    const before = editing ? el.value : null;
-                    const lo = el.selectionStart, hi = el.selectionEnd, dir = el.selectionDirection;
-                    const verified = () => {
-                        const now = keyboardTarget();
-                        if (!editing) return !!now && now !== el && !now.matches('body,html');
-                        if (now !== el || !editable()) return false;
-                        const a = el.selectionStart, b = el.selectionEnd;
-                        if (key === 'a') return before === el.value && !a && b === before.length;
-                        if (key === 'Backspace' || key === 'Delete') {
-                            if (a !== b || el.value.length >= before.length) return false;
-                            const end = a + before.length - el.value.length;
-                            if (lo !== hi ? a !== lo || end !== hi : key === 'Backspace' ? end !== lo : a !== hi)
-                                return false;
-                            return el.value === before.slice(0,a) + before.slice(end);
-                        }
-                        const anchor = dir === 'backward' ? hi : lo;
-                        const moving = dir === 'backward' ? lo : hi;
-                        const backward = el.selectionDirection === 'backward';
-                        return el.value === before && (backward ? b : a) === anchor &&
-                            (backward ? a : b) !== moving;
-                    };
-                    let down;
-                    const listen = event => {
-                        if (!event.isTrusted || event.key !== key || !event.composedPath().includes(el)) return;
-                        if (mods && (event.code !== code || event.ctrlKey !== !!(mods & 2) ||
-                            event.shiftKey !== !!(mods & 8) || event.altKey || event.metaKey)) return;
-                        if (editing && (!stable() || !editable())) {
-                            event.preventDefault();
-                            return;
-                        }
-                        down = event;
-                    };
-                    const guard = event => {
-                        if (event === down && (!stable() || !editable())) event.preventDefault();
-                    };
-                    const guardEdit = event => {
-                        if (down && event.isTrusted && event.inputType?.startsWith('delete') &&
-                            (!event.composedPath().includes(el) || !stable() || !editable())) event.preventDefault();
-                    };
-                    const clear = () => {
-                        view.removeEventListener('beforeinput',guardEdit,true);
-                        view.removeEventListener('keydown',listen,true);
-                        view.removeEventListener('keydown',guard);
-                    };
-                    if (editing) {
-                        view.addEventListener('keydown',guard);
-                        view.addEventListener('beforeinput',guardEdit,true);
-                    }
-                    view.addEventListener('keydown',listen,true);
-                    view.setTimeout(clear,3000);
-                    check = mode => {
-                        if (mode === 'armed') return !down && stable();
-                        clear();
-                        if (!down) return false;
-                        if (mode === 'verify') return !down.defaultPrevented && verified();
-                        if (down.defaultPrevented) return 'handled';
-                        return stable() ? 'ready' : 'changed';
-                    };
-                    return {ready:true};
-                })()""")
-                state, ref = await self._bound_input(ws, script)
-                if not ref or not state.get("ready"):
-                    return {"success": False, "retryable": False,
-                            "error": state.get("error") or "Keyboard target unavailable."}
-                if not await self._check_input(ws, ref, "armed"):
-                    return self._target_changed()
-                event = {"windowsVirtualKeyCode": vk_code, "key": key_name, "code": code_name, "modifiers": modifiers}
-                try:
-                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "rawKeyDown", **event})
-                    delivery = await self._check_input(ws, ref, "key")
-                    if text_val and delivery == "ready":
-                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                            "type": "char", **event, "unmodifiedText": text_val, "text": text_val})
-                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "keyUp", **event})
-                except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
-                    delivery = False
-                if not delivery or (text_val and delivery == "changed"):
-                    return {"success": False, "retryable": False, "outcome": "UNKNOWN",
-                            "error": "The keyboard target changed or delivery was uncertain. Inspect before retrying."}
-
+                sent = await self._dispatch_bound_key(ws, vk_code, key_name, code_name, text_val,
+                                                      modifiers, observed, gmail_query)
+                if not sent["success"]:
+                    return sent
+                ref = sent["ref"]
                 await asyncio.sleep(0.8)
-                if modifiers and not await self._check_input(ws, ref, "verify"):
+                if modifiers and (await self._check_input(ws, ref, "verify")) is not True:
                     return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                             "error": "Shortcut effect unverified. Inspect focus and field state before retrying."}
 

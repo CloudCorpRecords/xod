@@ -2546,11 +2546,22 @@ async def live():
                         """review.removeAttribute('formtarget');document.forms[0].removeAttribute('target');
                             document.head.insertAdjacentHTML('beforeend','<base target="_blank">')""",
                         "document.forms[0].target='_blank'",
+                        "document.forms[0].target='_self';review.formTarget='_blank'",
+                        "document.forms[0].target='_blank'",
+                        "document.forms[0].target='_blank'",
                     ],1):
                         assert (await sb.claim_tab(task["tab_id"]))["success"]
                         assert await js(setup+";document.hidden")
                         before={t["id"] for t in (await sb.manage_tabs("list"))["tabs"]}
-                        if count==4:
+                        if count==5:
+                            result=await sb.type_text("input[name=q]","selector",press_enter=True)
+                        elif count==6:
+                            idx=next(t["index"] for t in (await sb.observe())["elements"] if t["tag"].lower()=="input")
+                            result=await sb.interact_by_index(index=idx,action="type",text="indexed",press_enter=True)
+                        elif count==7:
+                            await js("review.focus();true")
+                            result=await sb.press_key("Enter")
+                        elif count==4:
                             result=await sb.fill_form([{"selector":"input[name=q]","value":"filled"}],"#review")
                         elif count==2:
                             btn=next(t for t in (await sb.observe())["elements"] if t.get("text")=="Preview")
@@ -2561,7 +2572,7 @@ async def live():
                         assert await js("eventsSeen")==[[True,"review"]]*count
                         children=[t for t in (await sb.manage_tabs("list"))["tabs"]
                                   if t["type"]=="page" and t["id"] not in before]
-                        expected="filled" if count==4 else "demo"
+                        expected={4:"filled",5:"selector",6:"indexed",7:"indexed"}.get(count,"demo")
                         assert len(children)==1 and children[0]["url"]==url+"/review?q="+expected,children
                         sb.release_tab_claim()
                         assert (await sb.manage_tabs("switch",target_id=front["tab_id"]))["success"]
@@ -2574,7 +2585,7 @@ async def live():
                     before={t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
                     result=await sb.fill_form([{"selector":"input[name=q]","value":"requested"}],"#review")
                     assert not result["success"] and not result.get("retryable"),result
-                    assert await js("eventsSeen.length===4 && document.querySelector('input').value==='unexpected'")
+                    assert await js("eventsSeen.length===7 && document.querySelector('input').value==='unexpected'")
                     assert before=={t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
                     print("PASS changed field on hover blocked batch dispatch")
                 finally:
@@ -2616,11 +2627,14 @@ async def live():
                 writer = asyncio.create_task(concurrent_typing())
                 token = bc.background.set("Open review in background")
                 try:
-                    for indexed in (True, False):
+                    for attempt, indexed in enumerate((True, False, None),1):
                         assert (await sb.claim_tab(task["tab_id"]))["success"]
                         assert await js("document.visibilityState") == "hidden"
                         pages = (await sb.manage_tabs("list"))["tabs"]
-                        if indexed:
+                        if indexed is None:
+                            assert await js("link.focus();document.activeElement===link")
+                            result=await sb.press_key("Enter")
+                        elif indexed:
                             link = next(t for t in (await sb.observe())["elements"] if t.get("href","").endswith("/review"))
                             result = await sb.interact_by_index(index=link["index"],action="click")
                         else:
@@ -2633,7 +2647,7 @@ async def live():
                                 break
                             await asyncio.sleep(.1)
                         assert len(matches)==1 and matches[0]["url"] == url+"/review", updated
-                        assert await js("clicks") == (1 if indexed else 2)
+                        assert await js("clicks") == attempt
                         assert (await sb.manage_tabs("switch", target_id=matches[0]["id"]))["success"]
                         await sb._wait_for_page_ready()
                         value = "first" if indexed else "second"

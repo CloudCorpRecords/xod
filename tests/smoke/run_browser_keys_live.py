@@ -43,6 +43,35 @@ async def run(root):
         page=root/"keys.html"
         page.write_text("<!doctype html><title>Keys</title><body></body>")
         await sb.navigate(page.as_uri())
+        await reset()
+        await js("""document.body.insertAdjacentHTML('beforeend','<a href="#expected" id="jump">Open</a>');
+            jump.onkeydown=()=>jump.href='#wrong';jump.focus();true""")
+        result=await sb.press_key("Enter")
+        check("redirected link enter",not result["success"] and await js("!location.hash"))
+        for route in ("selector","index","key"):
+            for name,handler in [
+                ("plain",""),
+                ("cancel","first.onkeydown=e=>e.preventDefault()"),
+                ("redirect","first.onkeydown=()=>second.focus()"),
+                ("late redirect","first.onkeypress=()=>second.focus()"),
+                ("late route","first.onkeypress=()=>document.querySelector('button').formAction='#other'"),
+                ("replace action","first.onkeydown=()=>document.forms[0].action='#other'"),
+                ("replace submitter","first.onkeydown=()=>document.querySelector('button').formAction='#other'"),
+            ]:
+                await reset(handler)
+                if route=="selector":
+                    result=await sb.type_text("#first","query",press_enter=True)
+                elif route=="index":
+                    observed=await sb.observe()
+                    idx=next(e["index"] for e in observed["elements"] if e.get("tag","").lower()=="input")
+                    result=await sb.interact_by_index(index=idx,action="type",text="query",press_enter=True)
+                else:
+                    await js("first.value='query'")
+                    result=await sb.press_key("Enter")
+                state=await js("[first.value,second.value,submits,events.filter(e=>e[1]==='Enter')]")
+                check(route+" enter "+name,state==["query","",int(name=="plain"),[["first","Enter",True]]]
+                      and (result["success"] if name in ("plain","cancel") else
+                           not result["success"] and result.get("retryable") is False),[state,result.get("success")])
         for key,expected in [("Tab",["","","second",0]),("Space",[" ","","first",0]),
                              ("x",["x","","first",0]),("Enter",["","","first",1]),
                              ("ß",["ß","","first",0])]:
