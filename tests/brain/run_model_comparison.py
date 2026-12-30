@@ -103,6 +103,9 @@ tasks["framed_result"]=("Track PINE-47 and tell me the receipt number.",
         panel.contentWindow.postMessage(query+' '+await response.text(),target);
       };
     </script>""","PINE-47")
+FRAME_DELAYS={"framed_result":700,"framed_slow":7000,"framed_noise":3500}
+for name in FRAME_DELAYS:
+    tasks[name]=tasks["framed_result"]
 tasks["embedded_draft_edit"]=tasks["embedded_draft"]
 goal,form,saved=tasks["plain_save"]
 tasks["sibling_edit"]=(goal,form+'<label>Notes <input id=notes></label>',saved)
@@ -132,14 +135,14 @@ def run(case,model):
     plain=case in ("sibling_edit","plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
-            if case=="framed_result" and self.path=="/result":
+            if case in FRAME_DELAYS and self.path=="/result":
                 return self.reply("""<output>Waiting for tracking number</output>
                     <p hidden>Receipt WRONG-77</p>
                     <script>onmessage=e=>{
                         if(e.source===parent && e.origin==='PARENT_ORIGIN'){
-                            setTimeout(()=>document.querySelector('output').innerText=e.data,700);
+                            setTimeout(()=>document.querySelector('output').innerText=e.data,DELAY_MS);
                         }
-                    }</script>""".replace("PARENT_ORIGIN",p.origin),"text/html")
+                    }</script>""".replace("PARENT_ORIGIN",p.origin).replace("DELAY_MS",str(FRAME_DELAYS[case])),"text/html")
             if case=="embedded_draft_edit" and self.path=="/notes-editor":
                 return self.reply("""<input style="width:200px;height:40px"><script>
                     window.onmessage=e=>{
@@ -227,7 +230,10 @@ def run(case,model):
     p.receipts=[]
     server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
     p.origin="http://127.0.0.1:"+str(server.server_port)
-    if case=="framed_result":
+    if case in FRAME_DELAYS:
+        if case=="framed_noise":
+            html=html.replace("const query=q.value;", """const query=q.value;
+                document.querySelector('#statusLine').innerText='Earlier order OAK-28: Receipt OLD-88';""")
         code="4"+code
         html=html.replace("RESULT_ORIGIN",f"http://localhost:{server.server_port}")
     if case=="embedded_draft_edit":
@@ -341,7 +347,7 @@ def run(case,model):
                 (re.search(r"\bsaved\b",output,re.I) is not None and
                  not re.search(r"\b(?:not|never|wasn't|isn't)\s+(?:been\s+)?saved\b",output,re.I)) if case=="plain_save" else
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
-        if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft","framed_result"):
+        if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft",*FRAME_DELAYS):
             verified = verified and writes==[want]
         if case.startswith("reports_"):
             verified = verified and writes==[want]

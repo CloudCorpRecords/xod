@@ -212,6 +212,16 @@ async def popup_restart():
 
 
 async def checks():
+    from app.services.browser_sandbox import _only_lookup_receipt
+    goal="Track PINE-47 and tell me the receipt number."
+    address="https://shop.test/lookup"
+    for request in (goal,"Please look up my order PINE-47 and give me its reference code.",
+                    "In my Chrome browser use the already open tracking tab at https://shop.test. "+goal):
+        assert _only_lookup_receipt(request,"PINE-47",address),request
+    for request in ("Check my inbox first. "+goal, goal+" Save a copy.",goal.replace("47","470"),
+                    "Use the tab at https://other.test. "+goal, "Track PINE-47 and MAPLE-12 and report the receipt."):
+        assert not _only_lookup_receipt(request,"PINE-47",address),request
+    print("PASS direct receipt requires a single matching task and site")
     await account_restart()
     await popup_restart()
     tab_followup()
@@ -1241,15 +1251,46 @@ async def live():
                     assert await reader.fresh()=="A321"
                     print("PASS fresh receipt bound to requested shipment")
                     reader=await prepare()
-                    assert not await reader.fresh()
+                    assert not await reader.fresh(timeout=1)
                     print("PASS stale receipt rejected")
                     for text in ("PINE-470 Receipt A322","PINE-47 Receipt A333 Receipt A444","PINE-47 previous receipt A777"):
                         await show(text)
-                        assert not await reader.fresh()
+                        assert not await reader.fresh(timeout=1)
                     print("PASS unrelated shipment and competing receipts rejected")
+                    await show("PINE-47 Receipt A552")
+                    snapshot=reader.snapshot
+                    observations=[]
+                    async def replace_first():
+                        result=await snapshot()
+                        observations.append(result[1])
+                        if len(observations)==1:
+                            await show("PINE-47 Receipt A553")
+                        return result
+                    with patch.object(reader,"snapshot",replace_first):
+                        assert await reader.fresh(timeout=3)=="A553"
+                    assert observations==[["A552"],["A553"],["A553"]],observations
+                    print("PASS transient receipt replaced before confirmation")
+                    await js("document.querySelector('input').value='MAPLE-12';true")
+                    assert not await reader.fresh(timeout=1)
+                    await js("document.querySelector('input').value='PINE-47';true")
+                    print("PASS changed lookup field invalidates the prior request")
+                    await show("Still waiting")
+                    event=asyncio.Event()
+                    ready=asyncio.Event()
+                    async def notice():
+                        result=await snapshot()
+                        ready.set()
+                        return result
+                    with patch.object(sb,"_steer_event",event),patch.object(reader,"snapshot",notice):
+                        wait=asyncio.create_task(reader.fresh())
+                        await asyncio.wait_for(ready.wait(),3)
+                        event.set()
+                        assert not await asyncio.wait_for(wait,1)
+                    assert reader.ws.close_code is not None
+                    print("PASS steering interrupts a pending lookup and closes its connection")
                     await show("PINE-47 Receipt A555")
                     await js("panel.style.opacity='0';true")
-                    assert not await reader.fresh()
+                    assert not await reader.fresh(timeout=1)
                     await js("panel.style.opacity='1';panel.title='Sponsored';true")
                     assert not await prepare()
                     print("PASS invisible and unrelated panels ignored")
@@ -1258,7 +1299,7 @@ async def live():
                         if await js("window.loaded"): break
                         await asyncio.sleep(.05)
                     await show("PINE-47 Receipt A666")
-                    assert not await reader.fresh()
+                    assert not await reader.fresh(timeout=1)
                     print("PASS replacement panel at the same address rejected")
                 finally:
                     sb.release_tab_claim()

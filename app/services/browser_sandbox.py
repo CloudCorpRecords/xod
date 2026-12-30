@@ -693,6 +693,22 @@ def _lookup_requested(goal, label):
                              label or "", re.I))
 
 
+def _only_lookup_receipt(goal, query, url):
+    """A verified identifier answers this entire turn, even without another model call."""
+    site = urllib.parse.urlsplit(url)
+    origin = re.escape(f"{site.scheme}://{site.netloc}")
+    return bool(query and re.fullmatch(
+        r"\s*(?:(?:in (?:my )?(?:chrome|browser)(?: browser)?[ ,]+)?"
+        r"use (?:the |my )?(?:already )?(?:open )?(?:[\w-]+ ){0,3}tab at "
+        + origin + r"/?[.,]?\s+)?"
+        r"(?:(?:can|could|would) you )?(?:please )?"
+        r"(?:track|check|look ?up|search for) (?:(?:my |the )?(?:package|order|shipment) )?#?"
+        + re.escape(query) + r"\s*,?\s+(?:and |then )?(?:then )?"
+        r"(?:tell me|give me|show me|report|return|find|get me) (?:the |its |my )?"
+        r"(?:receipt(?: (?:number|code|id))?|(?:confirmation|reference) (?:number|code|id))[.!?]?\s*",
+        goal, re.I))
+
+
 def _lookup_receipt(goal, label, before, after):
     """A fresh lookup result is read evidence. It does not imply a save or submission."""
     if not before or not after or not _lookup_requested(goal, label):
@@ -8756,18 +8772,28 @@ class BrowserSandboxService:
                             and url_before == self.current_url and not mission_record["steers"]):
                         found_code = None
                         if watch_lookup and write_before:
-                            lookup_after = await self._write_status_text(after_text)
-                            found_code = _lookup_receipt(goal, label, write_before, lookup_after)
-                            if panel and not found_code:
-                                found_code = await panel.fresh()
+                            if panel:
+                                # Unrelated status updates (for example, order history)
+                                # can arrive before the requested tracking panel updates.
+                                remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
+                                found_code = await panel.fresh(timeout=remaining)
                                 if not found_code or self._mission_steers:
                                     queued.clear()
                                     return await finish("needs_input", "I ran the lookup once but couldn't confirm a new receipt for this number. Please check the results panel.")
                                 mission_record["steps"][-1]["framed_lookup"] = True
+                            else:
+                                lookup_after = await self._write_status_text(after_text)
+                                found_code = _lookup_receipt(goal, label, write_before, lookup_after)
                         if found_code:
                             lookup_result = (origin_tab, url_before, found_code, receipt_key[2], lookup_stamp)
                             mission_record["steps"][-1]["lookup_receipt"] = found_code
                             queued.clear()
+                            if (panel and not self._mission_steers and export_fields is None
+                                    and not account_target and not mail_request and not draft_turn
+                                    and _only_lookup_receipt(mission_record["goal"], panel.query, url_before)):
+                                mission_record["direct_lookup"] = True
+                                record("finish", True, "Read the matching receipt from the results panel.")
+                                return await finish("completed", f"Receipt for {panel.query}: {found_code}")
                 if ok and action in ("type", "select", "choose", "check", "uncheck") and self.current_url == url_before:
                     # Typing doesn't change the page text, so say what the field holds now: otherwise the model
                     # sees "no visible change" and types the same thing again.

@@ -1065,6 +1065,10 @@ class FramedLookup(_ClaimedPage):
         world = await self.call("Page.createIsolatedWorld", frameId=top["id"], worldName="xod-result")
         panel = await self.call("Runtime.evaluate", contextId=world["executionContextId"], expression=r"""
             (() => {
+                const query = """ + json.dumps(self.query) + r""";
+                if (![...document.querySelectorAll('input')].some(el =>
+                    ['text','search','tel','number'].includes(el.type) && el.value.trim()===query &&
+                    el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) return null;
                 const matches = [...document.querySelectorAll("iframe[title]")].filter(f =>
                     !f.contentDocument && /^(?:(?:tracking|order|shipment|search|lookup|package)\s+)?(?:results?|status|receipt)$/i.test(f.title.trim())
                     && f.checkVisibility({opacityProperty:true,visibilityProperty:true})
@@ -1082,8 +1086,9 @@ class FramedLookup(_ClaimedPage):
         session = None
         frame = next((n["frame"] for n in tree.get("childFrames",[]) if n["frame"]["id"]==frame_id),None)
         if not frame:
-            await self.call("Target.setAutoAttach", autoAttach=True, waitForDebuggerOnStart=False,
-                            flatten=True, filter=[{"type":"iframe"}])
+            if not self.children:
+                await self.call("Target.setAutoAttach", autoAttach=True, waitForDebuggerOnStart=False,
+                                flatten=True, filter=[{"type":"iframe"}])
             for child in self.children:
                 candidate = (await self.call("Page.getFrameTree",session=child))["frameTree"]["frame"]
                 if candidate["id"] == frame_id:
@@ -1138,16 +1143,49 @@ class FramedLookup(_ClaimedPage):
         matched = hit.get("matched") is True
         return identity, codes, matched
 
-    async def fresh(self):
-        for delay in (0,.2,.4,.8):
-            if delay:
-                await asyncio.sleep(delay)
-            now = await self.read()
-            if not now or now[0] != self.baseline[0]:
-                break
-            excluded = {code.casefold() for code in [self.query, *self.baseline[1]]}
-            if now[2] and len(now[1]) == 1 and now[1][0].casefold() not in excluded:
-                return now[1][0]
+    async def fresh(self, timeout=12):
+        """Wait on one tab connection. A lookup never needs to be dispatched again."""
+        import websockets
+        if timeout <= 0 or not self.bound() or self.browser.current_url != self.url:
+            return None
+        excluded = {code.casefold() for code in [self.query, *self.baseline[1]]}
+        candidate = None
+        delay = .15
+        try:
+            async with asyncio.timeout(timeout):
+                self.children.clear()
+                async with websockets.connect(
+                        f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",
+                        open_timeout=1, close_timeout=.2) as self.ws:
+                    while self.bound() and self.browser.current_url == self.url:
+                        if self.browser._mission_steers:
+                            return None
+                        async with asyncio.timeout(2):
+                            now = await self.snapshot()
+                        if (not now or now[0] != self.baseline[0] or not self.bound()
+                                or self.browser.current_url != self.url or self.browser._mission_steers):
+                            return None
+                        codes = now[1]
+                        if now[2] and len(codes) == 1 and codes[0].casefold() not in excluded:
+                            if candidate == codes[0]:
+                                return candidate
+                            candidate = codes[0]
+                        else:
+                            candidate = None
+                        # Confirm a candidate promptly, back off while the page is idle.
+                        pause = .15 if candidate else delay
+                        delay = min(1.0, delay * 2)
+                        event = self.browser._steer_event
+                        if event is None:
+                            await asyncio.sleep(pause)
+                        else:
+                            try:
+                                await asyncio.wait_for(event.wait(), pause)
+                                return None
+                            except TimeoutError:
+                                pass
+        except Exception:
+            logging.getLogger(__name__).debug("Embedded lookup wait ended", exc_info=True)
         return None
 
 
