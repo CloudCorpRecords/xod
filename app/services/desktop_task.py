@@ -94,26 +94,41 @@ def _registered_browser(exe):
 
 def _windows_tab_hint(goal):
     """Read only tab-strip labels. Return matching hints, never other tabs or page content."""
-    from app.services.browser_choice import goal_site, destination
+    from app.services.browser_choice import goal_site, destination, mailbox_target
     from app.services.browser_ops import named_surface
-    target = goal_site(goal)
-    if not target:
-        return ""
-    try:
-        from urllib.parse import urlsplit
-        host = urlsplit(destination(target)[0]).hostname.removeprefix("www.")
-    except ValueError:
-        return ""
-    token = {"mail.google.com": "gmail", "docs.google.com": "google docs",
-             "drive.google.com": "google drive", "calendar.google.com": "google calendar",
-             "sheets.google.com": "google sheets", "slides.google.com": "google slides",
-             "meet.google.com": "google meet", "teams.microsoft.com": "teams",
-             "app.asana.com": "asana", "app.slack.com": "slack"}.get(host, host.split(".")[0])
-    if len(token) < 3:
-        return ""
+    if mailbox_target(goal) == "mailbox":
+        host = "Gmail or Outlook"
+        title = re.compile(r"\b(?:gmail|outlook)\b", re.I)
+    else:
+        target = goal_site(goal)
+        if not target:
+            return ""
+        try:
+            from urllib.parse import urlsplit
+            host = urlsplit(destination(target)[0]).hostname.removeprefix("www.")
+        except ValueError:
+            return ""
+        token = {"mail.google.com": "gmail", "docs.google.com": "google docs",
+                 "drive.google.com": "google drive", "calendar.google.com": "google calendar",
+                 "sheets.google.com": "google sheets", "slides.google.com": "google slides",
+                 "meet.google.com": "google meet", "teams.microsoft.com": "teams",
+                 "app.asana.com": "asana", "app.slack.com": "slack"}.get(host, host.split(".")[0])
+        if len(token) < 3:
+            return ""
+        title = re.compile(r"\b" + re.escape(token) + r"\b", re.I)
     requested = named_surface(goal)
     if requested == "your default browser" and desktop.WIN:
         requested = _default_windows_browser()
+        if not requested:
+            return ""
+    elif requested in ("your Chrome profile","Google Chrome (default profile)"):
+        requested = "Google Chrome"
+    elif requested and requested.startswith("your ") and requested.endswith(" profile"):
+        profile = requested.removeprefix("your ").removesuffix(" profile")
+        if profile != "browser":
+            requested = profile
+    if requested in ("Safari","Chromium"):
+        return ""
     hits = []
     deadline = time.monotonic() + 1.6
     for win in desktop._win_windows_raw():
@@ -125,7 +140,7 @@ def _windows_tab_hint(goal):
             break
         labels, _ = desktop._win_elements(tabs_hwnd=win["_hwnd"], budget=min(.55, remaining))
         for el in labels:
-            if el.get("role") == "TabItem" and re.search(r"\b" + re.escape(token) + r"\b", el.get("label", ""), re.I):
+            if el.get("role") == "TabItem" and title.search(el.get("label", "")):
                 hits.append(name)
     if not hits:
         return ""

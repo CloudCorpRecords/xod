@@ -82,10 +82,15 @@ INTERACTIVE = {"AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioBu
                "AXComboBox", "AXSlider", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXTab", "AXTabButton", "AXDisclosureTriangle",
                "AXIncrementor", "AXColorWell", "AXSearchField", "AXCell", "AXRow", "AXSegmentedControl", "AXSwitch", "AXToggle"}
 # Windows UI Automation control types (UIA_*ControlTypeId) in the shape elements() returns on a Mac.
-WIN_CONTROL_ROLES = {50000: "Button", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit", 50008: "ListItem",
-                     50011: "MenuItem", 50013: "RadioButton", 50014: "ScrollBar", 50015: "Slider", 50017: "TabItem",
-                     50018: "TextField", 50019: "ToolBar", 50024: "TreeItem", 50025: "Custom", 50026: "Group",
-                     50031: "SplitButton", 50032: "Tab", 50036: "Thumb", 50037: "DataItem", 50038: "HeaderItem"}
+# https://learn.microsoft.com/windows/win32/winauto/uiauto-controltype-ids
+WIN_TAB_ITEM = 50019
+WIN_CONTROL_ROLES = {
+    50000: "Button", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit", 50005: "Hyperlink",
+    50007: "ListItem", 50011: "MenuItem", 50013: "RadioButton", 50014: "ScrollBar",
+    50015: "Slider", 50016: "Spinner", 50018: "Tab", WIN_TAB_ITEM: "TabItem",
+    50021: "ToolBar", 50024: "TreeItem", 50025: "Custom", 50026: "Group", 50027: "Thumb",
+    50029: "DataItem", 50031: "SplitButton", 50035: "HeaderItem",
+}
 WIN_TEXT_TYPES = {50020, 50030}          # UIA Text / Document: their words are read as screen text, like AXStaticText
 WIN_TERMINAL_EXES = {"windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe", "cmd.exe"}
 WIN_RISKY_KEYS = {"alt+f4", "ctrl+shift+escape", "ctrl+shift+esc", "win+l", "windows+l", "ctrl+alt+delete", "ctrl+alt+del"}
@@ -554,16 +559,19 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             seen += 1
             if el != root and _win_uia_prop(el, 30022) is True:      # IsOffscreen
                 continue
-            rect = _win_uia_prop(el, 30001)                          # BoundingRectangle
             ctype = _win_uia_prop(el, 30003)                         # ControlType
             if tabs_hwnd and ctype == 50030:  # Do not search page content for browser tabs.
                 continue
-            name = _win_uia_prop(el, 30005) or ""
-            name = re.sub(r"\s+", " ", str(name).strip())[:80]
+            # A tab scan needs no other control names. Keep the provider suffix
+            # on long titles locally, while the desktop prompt stays bounded.
+            inspect_control = not tabs_hwnd or ctype == WIN_TAB_ITEM
+            rect = _win_uia_prop(el, 30001) if inspect_control else None
+            name = (_win_uia_prop(el, 30005) or "") if inspect_control else ""
+            name = re.sub(r"\s+", " ", str(name).strip())[:512 if tabs_hwnd else 80]
             frame = None
             if isinstance(rect, list) and len(rect) == 4 and rect[2] > 1 and rect[3] > 1:
                 frame = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
-            if frame is not None and (not tabs_hwnd or ctype == 50017):
+            if frame is not None:
                 protected = _win_uia_prop(el, 30019) is True
                 if ctype in WIN_TEXT_TYPES and not protected:
                     value = _win_uia_prop(el, 30045)                 # Value pattern value
@@ -573,11 +581,11 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                 role = WIN_CONTROL_ROLES.get(int(ctype or 0))
                 if role and len(found) < MAX_ELEMENTS:
                     label = name
-                    if not label and not protected:
+                    if not label and not protected and not tabs_hwnd:
                         value = _win_uia_prop(el, 30045)
                         if isinstance(value, str) and len(value) <= 80:
                             label = re.sub(r"\s+", " ", value.strip())
-                    if not label:
+                    if not label and not tabs_hwnd:
                         label = str(_win_uia_prop(el, 30013) or "")[:80]     # HelpText
                     found.append({"n": len(found) + 1, "role": role, "label": label,
                                   "password": protected, "frame": frame, "_el": None,
