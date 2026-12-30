@@ -2437,6 +2437,30 @@ async def live():
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
 
+                await js("""document.body.innerHTML='<span id="verb" hidden>Review</span>'
+                    + '<span id="item" hidden>shipment</span>'
+                    + '<button aria-label="More" aria-labelledby="verb item" style="width:90px;height:40px"></button>'
+                    + '<button><img alt="Print manifest" width="90" height="40"></button>';
+                    window.presses=0; document.body.onclick=()=>presses++; true""")
+                ax = await sb.extract_accessibility_tree()
+                names = [n["name"] for n in ax["nodes"] if n["role"] == "button"]
+                assert names == ["Review shipment", "Print manifest"], names
+                buttons = [e for e in (await sb.observe())["elements"] if e["tag"] == "button"]
+                labels = [e["label"] for e in buttons]
+                await js("item.textContent='refund';document.querySelector('img').alt='Cancel shipment';true")
+                for button in buttons:
+                    result = await sb.interact_by_index(index=button["index"], action="click")
+                    assert not result["success"] and await js("presses") == 0, (names, labels, result.get("error"))
+                assert labels == names, labels
+                for target in ("Review refund", "Cancel shipment"):
+                    result = await sb.interact_by_index(text_target=target, action="click")
+                    assert result["success"], result.get("error")
+                assert await js("presses") == 2
+                await js("document.body.insertAdjacentHTML('beforeend','<button>Review refund</button>');true")
+                result = await sb.interact_by_index(text_target="Review refund", action="click")
+                assert not result["success"] and await js("presses") == 2
+                print("PASS indexed icon labels match Chrome AX and changed labels block dispatch")
+                await js("document.body.onclick=null;true")
                 await js("""window.changes=0;
                     document.addEventListener("input",()=>changes++);
                     document.addEventListener("change",()=>changes++);true""")

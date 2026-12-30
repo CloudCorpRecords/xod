@@ -20,7 +20,7 @@ def api(path, data=None):
         return [json.loads(line[6:]) for line in resp if line.startswith(b"data: {")]
 
 
-def run(model, swap=False, during=False, focus=False):
+def run(model, swap=False, during=False, focus=False, icons=False):
     assert model in ("minimax-m3p1-flash", "glm-5p3-flash")
     status = api("browser/status")
     assert status["browser_mode"] == "sandbox" and not status["claimed_tab_id"]
@@ -66,8 +66,15 @@ def run(model, swap=False, during=False, focus=False):
                 self.page("ok")
             elif self.path==base+"/orders":
                 visits.append("orders")
-                self.page(f'<p>Signed in as Test Operator</p><h2>Orders</h2>'
-                          f'<p><a href="item1">Order {other}</a></p><p><a href="item2">Order {order}</a></p>')
+                links = f'<p><a href="item1">Order {other}</a></p><p><a href="item2">Order {order}</a></p>'
+                if icons:
+                    links = '<span hidden id="kind">Order</span>' + ''.join(
+                        f'<span hidden id="number{i}">{number}</span>'
+                        f'<a href="item{i}" aria-label="Open" aria-labelledby="kind number{i}" '
+                        f'style="display:inline-block;width:68px;height:48px;background:#eee;margin:8px">'
+                        f'<span aria-hidden="true">▤</span></a>'
+                        for i,number in sorted(((1,other),(2,order)), key=lambda pair: pair[1]))
+                self.page('<p>Signed in as Test Operator</p><h2>Orders</h2>'+links)
             elif self.path in (base+"/item1",base+"/item2"):
                 correct=self.path.endswith("item2")
                 visits.append("target" if correct else "other")
@@ -167,4 +174,5 @@ def run(model, swap=False, during=False, focus=False):
 
 
 if __name__=="__main__":
-    run(sys.argv[1],swap="--swap" in sys.argv[2:],during="--during" in sys.argv[2:],focus="--focus" in sys.argv[2:])
+    run(sys.argv[1],swap="--swap" in sys.argv[2:],during="--during" in sys.argv[2:],focus="--focus" in sys.argv[2:],
+        icons="--icons" in sys.argv[2:])

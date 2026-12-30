@@ -1525,6 +1525,29 @@ function rememberField(el, index) {
     const original = fieldState(el, index);
     document[fieldKey].set(el, (node, id) => node === el && fieldState(node, id) === original);
 }
+// Resolve in the control's own document or shadow root. A referenced
+// label may be hidden on purpose and can change without replacing the control.
+function controlName(el) {
+    const tidy = text => (text || '').trim().replace(/\\s+/g, ' ');
+    const ids = el.getAttribute('aria-labelledby');
+    if (ids) {
+        const root = el.getRootNode();
+        const refs = [...new Set(ids.trim().split(/\\s+/))].map(id => root.getElementById?.(id));
+        const name = tidy(refs.map(node => {
+            if (!node) return '';
+            return node.getAttribute('aria-label') || node.alt || node.innerText || node.textContent;
+        }).join(' '));
+        if (name) return name;
+    }
+    const explicit = tidy(el.getAttribute('aria-label'));
+    if (explicit) return explicit;
+    if (el.matches('input[type=image],img')) return tidy(el.alt);
+    if (!el.matches('button,a,summary,[role=button],[role=link],[role=tab],[role=menuitem]') ||
+        tidy(el.innerText)) return '';
+    const icons = el.querySelectorAll('img[alt],svg[aria-label],svg title');
+    return tidy(Array.from(icons).filter(icon => !icon.closest('[hidden],[aria-hidden=true],[role=presentation],[role=none]'))
+        .map(icon => icon.getAttribute('aria-label') || icon.alt || icon.textContent).join(' '));
+}
 function fieldState(el, index) {
     const sensitive = el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]');
     const value = sensitive ? Boolean(el.value) :
@@ -1534,7 +1557,7 @@ function fieldState(el, index) {
     return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,browsingTarget(el),
         el.matches('a,area') && [el.rel, el.referrerPolicy, el.getAttribute('download'),
             el.getAttribute('ping'), el.getAttribute('attributionsrc')],
-        el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
+        controlName(el),el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
         el.isContentEditable,el.disabled,el.readOnly,el.checked,el.indeterminate,value]);
 }
 """
@@ -2111,7 +2134,7 @@ function resolveAction(query, typing, textOnly = false, hovering = false) {
         return values.includes(q) ? 2 : values.some(v => v.includes(q)) ? 1 : 0;
     };
     if (typing) return collect(inputs, (el, root) => score([el.placeholder, el.name, el.id,
-        el.getAttribute('aria-label'), el.getAttribute('data-testid'), el.title, __xodLabelText(el, root)]),
+        controlName(el), el.getAttribute('data-testid'), el.title, __xodLabelText(el, root)]),
         'semantic_match');
     if (!textOnly) {
         const esc = __xodCssEscape(target);
@@ -2121,9 +2144,11 @@ function resolveAction(query, typing, textOnly = false, hovering = false) {
     }
     const hit = collect(controls+',span,div,h1,h2,h3,li,td'+(hovering ? ',img,figure' : ''), el => {
         const label = norm(el.innerText || el.textContent || el.value || (hovering && el.alt) || '');
-        return label === q ? 2 : label.length < 80 && label.includes(q) ? 1 : 0;
+        const named = el.matches(controls) && norm(controlName(el)) === q;
+        return named || label === q ? 2 : label.length < 80 && label.includes(q) ? 1 : 0;
     }, 'text');
-    if (hit?.el) hit.strategy = norm(hit.el.innerText || hit.el.textContent || hit.el.value) === q
+    if (hit?.el) hit.strategy = norm(controlName(hit.el)) === q ||
+        norm(hit.el.innerText || hit.el.textContent || hit.el.value) === q
         ? 'exact_text' : 'substring_text';
     return hit;
 }
@@ -4340,7 +4365,7 @@ class BrowserSandboxService:
                     labelled = clean(labelled);
                     if (labelled.length > 80) labelled = labelled.slice(0, 77) + '...';
                     let label = clean(
-                        el.getAttribute('aria-label') ||
+                        controlName(el).slice(0, 80) ||
                         labelled ||
                         el.getAttribute('title') ||
                         el.getAttribute('placeholder') ||
