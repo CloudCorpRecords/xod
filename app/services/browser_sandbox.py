@@ -6351,7 +6351,42 @@ class BrowserSandboxService:
             # Leave current_url unchanged so the destination check pauses.
             return
 
-    async def _popup_candidates(self, before, origin, link):
+    async def _form_popup_candidates(self, port, pages, before, origin, submitted):
+        """Match native form tabs even when Chrome omits openerId after a redirect."""
+        context = next((p.get("browserContextId") for p in pages if p["id"] == origin), None)
+        if not context or origin not in before:
+            return None
+        source = urllib.parse.urlsplit(submitted)
+        if source.scheme not in ("http", "https") or not source.hostname or source.username is not None:
+            return None
+        matches = []
+        for page in pages:
+            tab = page["id"]
+            if (tab in before or page.get("browserContextId") != context
+                    or page.get("openerId") not in (None, "", origin)):
+                continue
+            url = page.get("url") or ""
+            dest = urllib.parse.urlsplit(url)
+            if (dest.scheme, dest.netloc) != (source.scheme, source.netloc):
+                continue
+            # No extra request or resubmission. Inspect Chrome's initial history
+            # entry on the new target, never content supplied by the results page.
+            if port != self.active_port():
+                return None
+            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}",
+                                          open_timeout=2, close_timeout=.3) as child:
+                history = await self._send_cdp(child, "Page.getNavigationHistory", timeout=2)
+                info = (await self._send_cdp(child, "Target.getTargetInfo", timeout=2))["targetInfo"]
+            if (info["targetId"] != tab or info.get("browserContextId") != context
+                    or info["url"] != url or port != self.active_port()):
+                return None
+            entries = history.get("entries", [])
+            if (history.get("currentIndex") == 0 and len(entries) == 1
+                    and entries[0].get("url") == url and entries[0].get("userTypedURL") == submitted):
+                matches.append(page)
+        return matches
+
+    async def _popup_candidates(self, before, origin, link, *, native_form=False):
         """Use Chrome target metadata when /json omits the opener. Never activate a candidate."""
         from app.services.browser_choice import popup_matches
         listed = await self.manage_tabs("list")
@@ -6371,6 +6406,8 @@ class BrowserSandboxService:
                                  if t["type"] == "page" and t["targetId"] not in self.reader_tabs]
                         if self.active_port() != port or not any(t["id"] == origin for t in pages):
                             return None
+                        if native_form:
+                            return await self._form_popup_candidates(port, pages, before, origin, link)
                         matches = popup_matches(pages, before, origin, link)
                         if pending and not any(t["id"] == pending for t in matches):
                             return None
@@ -10284,7 +10321,7 @@ class BrowserSandboxService:
                         record(action, False, detail, index)
                         return await finish("needs_input", detail)
                     popup_hint = urls[0]
-                matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint)
+                matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint, native_form=form_armed)
                 # Some launchers create their child only after an async request.
                 # Wait only for controls identified at dispatch, never resend the click.
                 if matches == [] and step_res.get("popup_expected") and self.current_url == url_before:
@@ -10294,9 +10331,11 @@ class BrowserSandboxService:
                         if self.active_tab_id != origin_tab or (mission_claimed and self.claimed_tab_id != origin_tab):
                             matches = None
                             break
-                        matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint)
+                        matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint, native_form=form_armed)
                     if matches == []:
-                        detail = "I tried once but couldn't confirm the new tab opened. Check for a blocked or delayed popup."
+                        detail = ("I submitted once but couldn't verify which results tab belongs to this form. "
+                                  "Check for a redirect or a blocked popup before retrying." if form_armed else
+                                  "I tried once but couldn't confirm the new tab opened. Check for a blocked or delayed popup.")
                         record(action, False, detail, index)
                         return await finish("needs_input", detail)
                 ambiguous = "I found multiple matching tabs. I stopped without repeating the action or entering anything in those tabs."
@@ -10349,7 +10388,6 @@ class BrowserSandboxService:
                 if matches:
                     popup = matches[0]
                     if (self.active_tab_id != origin_tab or not popup.get("url")
-                            or (form_route["urls"] and popup["url"] != popup_hint)
                             or (step_res.get("reserved_url") and popup["url"] != step_res["reserved_url"])):
                         record(action, False, changed_tab, index)
                         return await finish("needs_input", changed_tab)
@@ -10368,7 +10406,7 @@ class BrowserSandboxService:
                     await self._wait_for_page_ready()
                     # A second popup or a target replacement can arrive while
                     # the first tab is loading. Check live browser metadata again.
-                    current = await self._popup_candidates(tabs_before, origin_tab, popup_hint) or []
+                    current = await self._popup_candidates(tabs_before, origin_tab, popup_hint, native_form=form_armed) or []
                     if (len(current) != 1 or current[0]["id"] != popup["id"]
                             or self.active_tab_id != popup["id"]
                             or (mission_claimed and self.claimed_tab_id != popup["id"])

@@ -1036,6 +1036,7 @@ async def live():
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+    redirect_requests = []
     class Handler(BaseHTTPRequestHandler):
         def handle_one_request(self):
             # Chrome may drop a speculative connection before sending any request.
@@ -1047,7 +1048,23 @@ async def live():
                     raise
                 self.close_connection = True
 
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path != "/submit-search":
+                return self.send_error(404)
+            redirect_requests.append((self.command, self.path))
+            self.send_response(303)
+            self.send_header("Location", "/search-complete")
+            self.end_headers()
+
         def do_GET(self):
+            if self.path in ("/find?q=atlas", "/leave?q=atlas"):
+                redirect_requests.append((self.command, self.path))
+                self.send_response(302)
+                self.send_header("Location", "/search-complete" if self.path.startswith("/find")
+                                 else f"http://localhost:{self.server.server_port}/search-complete")
+                self.end_headers()
+                return
             if self.path == "/slow":
                 self.send_response(302)
                 self.send_header("Location", "/delayed")
@@ -2527,7 +2544,7 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
-            if "--mission-form-popup" in sys.argv:
+            if "--mission-form-popup" in sys.argv or "--form-redirect" in sys.argv:
                 from app.services.llm import llm_service
                 sb.headless = True
                 source = await sb.find_or_open_site_tab(url + "/work", False)
@@ -2539,7 +2556,11 @@ async def live():
                 token = bc.background.set("Search in background")
                 failures = []
                 try:
-                    for mode in ("type", "button", "cancel", "click", "cleared", "unrelated"):
+                    modes = (("redirect", "post", "cross") if "--form-redirect" in sys.argv else
+                             ("type", "button", "cancel", "click", "cleared", "unrelated"))
+                    initial = {t["id"] for t in (await sb.manage_tabs("list"))["tabs"]}
+                    destinations = {}
+                    for mode in modes:
                         assert (await sb.claim_tab(source["tab_id"]))["success"]
                         assert await js("""document.body.innerHTML='<form action="/review" target="_blank">'+
                             '<input type="search" name="q" placeholder="Search projects" value="demo">'+
@@ -2551,6 +2572,12 @@ async def live():
                                 setTimeout(()=>document.querySelector("input").value="",20);
                             };go.focus();document.activeElement===go""")
                         await js("window.cancelSearch="+json.dumps(mode in ("cancel", "cleared")))
+                        if mode=="redirect":
+                            await js("document.forms[0].action='/find'")
+                        if mode=="post":
+                            await js("document.forms[0].action='/submit-search';document.forms[0].method='post'")
+                        if mode=="cross":
+                            await js("document.forms[0].action='/leave'")
                         if mode=="cleared":
                             await js("document.forms[0].target='_self'")
                         if mode=="unrelated":
@@ -2579,7 +2606,14 @@ async def live():
                         pages = [t for t in (await sb.manage_tabs("list"))["tabs"]
                                  if t["type"]=="page" and t["id"] not in before]
                         dest = url+"/review?q="+("demo" if mode in ("button","click") else "atlas")
-                        if mode=="unrelated":
+                        if mode in ("redirect","post"):
+                            dest = url+"/search-complete"
+                            destinations[mode] = pages[0]["id"] if len(pages)==1 else None
+                        if mode=="cross":
+                            ok = (len(pages)==1 and pages[0]["url"]==url.replace("127.0.0.1","localhost")+"/search-complete"
+                                  and result["status"]=="needs_input" and len(visited)==1
+                                  and sb.active_tab_id==source["tab_id"])
+                        elif mode=="unrelated":
                             ok = (len(pages)==1 and pages[0]["url"]==url+"/unrelated"
                                   and result["status"]=="needs_input" and len(visited)==1
                                   and sb.active_tab_id==source["tab_id"])
@@ -2597,6 +2631,14 @@ async def live():
                         if not ok:
                             failures.append(mode)
                     assert not failures, failures
+                    if destinations:
+                        for mode, path in (("redirect","/find?q=atlas"), ("post","/submit-search"), ("missing","/other")):
+                            matches = await sb._popup_candidates(initial, source["tab_id"], url+path, native_form=True)
+                            expected = [destinations[mode]] if mode in destinations else []
+                            assert matches is not None and [p["id"] for p in matches]==expected, matches
+                        assert redirect_requests == [("GET","/find?q=atlas"), ("POST","/submit-search"),
+                                                     ("GET","/leave?q=atlas")], redirect_requests
+                        print("PASS identical final URLs resolved by original request, no network replay")
                 finally:
                     sb.release_tab_claim()
                     bc.background.reset(token)
