@@ -3906,17 +3906,7 @@ function initBrowserInteractiveCard(card, initialUri) {
 
   // object-fit: contain centers the screenshot within the image box. Ignore
   // the unused bands and convert only the painted portion to viewport CSS pixels.
-  function previewPoint(e) {
-    if (!preview || img.src !== preview.screenshot_uri || !img.complete || !img.naturalWidth || !img.naturalHeight) return;
-    const rect = img.getBoundingClientRect();
-    const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
-    const width = img.naturalWidth * scale, height = img.naturalHeight * scale;
-    const dx = e.clientX - rect.left, dy = e.clientY - rect.top;
-    const u = (dx - (rect.width - width) / 2) / width;
-    const v = (dy - (rect.height - height) / 2) / height;
-    if (!(u >= 0 && u < 1 && v >= 0 && v < 1)) return;
-    return { x: Math.floor(u * preview.width), y: Math.floor(v * preview.height), dx, dy };
-  }
+  const previewPoint = e => browserPreviewPoint(img, preview, e);
 
   if (hud && coordsReadout && img) {
     hud.addEventListener("mousemove", (e) => {
@@ -4186,6 +4176,66 @@ function initBrowserInteractiveCard(card, initialUri) {
 
   loadBrowserTabs();
   if (window.lucide) lucide.createIcons();
+}
+
+function browserPreviewPoint(img, preview, e) {
+  if (!preview || img.src !== preview.screenshot_uri || !img.complete || !img.naturalWidth || !img.naturalHeight) return;
+  const rect = img.getBoundingClientRect();
+  const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+  const width = img.naturalWidth * scale, height = img.naturalHeight * scale;
+  const dx = e.clientX - rect.left, dy = e.clientY - rect.top;
+  const u = (dx - (rect.width - width) / 2) / width;
+  const v = (dy - (rect.height - height) / 2) / height;
+  if (!(u >= 0 && u < 1 && v >= 0 && v < 1)) return;
+  return { x: Math.floor(u * preview.width), y: Math.floor(v * preview.height), dx, dy };
+}
+
+function bindCockpitPreview(img, frame) {
+  const view = { frame: frame?.preview_token ? frame : null, busy: false };
+  img.__cockpitView = view;
+  img.title = view.frame ? "Click the live preview to interact" : "Click to load an interactive preview";
+  img.onclick = async e => {
+    if (view.busy || img.__cockpitView !== view) return;
+    const point = browserPreviewPoint(img, view.frame, e);
+    if (view.frame && !point) return;
+    view.busy = true;
+    img.style.opacity = "0.7";
+    try {
+      if (point) {
+        const { x, y } = point;
+        const token = view.frame.preview_token;
+        view.frame = null;
+        const response = await fetch("/api/browser/click-coords", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ x, y, preview_token: token })
+        });
+        const result = await response.json();
+        if (img.__cockpitView !== view) return;
+        if (!response.ok || !result.success) showToast(result.error || "The page changed. Check the new preview.");
+        else await new Promise(resolve => setTimeout(resolve, 300));
+      }
+      if (img.__cockpitView !== view) return;
+      const response = await fetch("/api/browser/takeover-preview", { method: "POST" });
+      const next = await response.json();
+      if (img.__cockpitView !== view) return;
+      if (!response.ok || !next.success || !next.preview_token || !next.screenshot_uri ||
+          !(next.width > 0 && next.height > 0)) throw new Error("Preview unavailable");
+      img.src = next.screenshot_uri;
+      await img.decode();
+      if (img.__cockpitView !== view || img.src !== next.screenshot_uri) return;
+      view.frame = next;
+      img.title = "Click the live preview to interact";
+      if (!point) showToast("Live preview ready. Click the control you want.");
+    } catch {
+      if (img.__cockpitView === view) {
+        img.title = "Click to refresh the preview";
+        showToast("Check the browser before trying again. The preview could not be confirmed.");
+      }
+    } finally {
+      if (img.__cockpitView === view) img.style.opacity = "1";
+      view.busy = false;
+    }
+  };
 }
 
 function createAssistantMessageContainer() {
@@ -10695,33 +10745,12 @@ function renderCockpitBrowserState(state) {
     img.src = state.screenshot_uri;
     img.classList.remove("hidden");
     img.classList.add("cursor-crosshair");
-    img.title = "Click directly on page to dispatch click to browser sandbox";
+    img.style.opacity = "1";
     empty.classList.add("hidden");
-
-    if (!img.__click_coords_bound) {
-      img.__click_coords_bound = true;
-      img.addEventListener("click", async (e) => {
-        const rect = img.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return;
-        const x = Math.max(0, Math.min(1280, Math.round((e.clientX - rect.left) * (1280 / rect.width))));
-        const y = Math.max(0, Math.min(800, Math.round((e.clientY - rect.top) * (800 / rect.height))));
-        try {
-          img.style.opacity = "0.7";
-          const res = await fetch("/api/browser/click-coords", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ x, y })
-          });
-          const d = await res.json();
-          if (d.screenshot_uri) img.src = d.screenshot_uri;
-        } catch (err) {
-          console.error("Cockpit click-coords failed:", err);
-        } finally {
-          img.style.opacity = "1";
-        }
-      });
-    }
+    bindCockpitPreview(img, state);
   } else if (img && empty && (!state.screenshot_uri || !state.current_url || state.current_url === "about:blank")) {
+    img.__cockpitView = null;
+    img.onclick = null;
     img.classList.add("hidden");
     empty.classList.remove("hidden");
   }
@@ -10961,16 +10990,12 @@ async function cockpitCaptureSnapshot() {
   if (btn) btn.innerHTML = `<i data-lucide="loader-2" class="size-3.5 text-indigo-400 animate-spin"></i> <span>Capturing...</span>`;
 
   try {
-    const res = await fetch("/api/browser/screenshot", { method: "POST" });
+    const res = await fetch("/api/browser/takeover-preview", { method: "POST" });
     const data = await res.json();
-    if (res.ok && data.screenshot_uri) {
-      renderCockpitBrowserState({
-        current_url: data.url,
-        current_title: data.title,
-        screenshot_uri: data.screenshot_uri
-      });
-      showToast("Fresh snapshot captured");
-    }
+    if (res.ok && data.success && data.preview_token && data.screenshot_uri) {
+      renderCockpitBrowserState({ ...data, current_url: data.url, current_title: data.title });
+      showToast("Interactive preview ready");
+    } else showToast(data.error || "Preview unavailable");
   } catch (err) {
     console.error("Screenshot error:", err);
   } finally {

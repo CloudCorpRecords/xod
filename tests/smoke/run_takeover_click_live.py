@@ -21,6 +21,13 @@ async def run(root):
         port=sock.getsockname()[1]
     sb=bs.BrowserSandboxService(port=port,data_dir=str(root/"chrome"),fresh_profile=True)
     sb.headless=True
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        ui_port=sock.getsockname()[1]
+    display=bs.BrowserSandboxService(port=ui_port,data_dir=str(root/"display"),fresh_profile=True)
+    display.headless=True
+    async def ui_js(code):
+        return (await display.evaluate_js(code))["result"]
     failed=[]
     def check(name,ok,detail=""):
         print("PASS" if ok else "FAIL",name,detail if not ok else "",flush=True)
@@ -75,27 +82,44 @@ async def run(root):
                         const r=pic.getBoundingClientRect();
                         hud.dispatchEvent(new MouseEvent('click',{clientX:r.left+x,clientY:r.top+y}));
                     }
+                    const cockpit=document.createElement("img");
+                    document.body.appendChild(cockpit);
+                    cockpit.src=pic.src;
+                    bindCockpitPreview(cockpit,{});
+                    function aim(x,y){
+                        const r=cockpit.getBoundingClientRect();
+                        cockpit.dispatchEvent(new MouseEvent('click',{clientX:r.left+x,clientY:r.top+y}));
+                    }
                     </script>""",encoding="utf8")
                 origin=sb.active_tab_id
-                opened=await sb.manage_tabs("new",url=ui.as_uri())
+                opened=await display.navigate(ui.as_uri()+"?width="+str(w))
                 assert opened["success"],opened
                 for _ in range(40):
-                    if await js("document.querySelector('.coords-readout')?.textContent==='Ready'"):
+                    if await ui_js("document.querySelector('.coords-readout')?.textContent==='Ready'"):
                         break
                     await asyncio.sleep(.1)
                 else:
                     raise AssertionError("Preview never became ready")
-                await js("hit(1,1);true")
-                check("letterbox "+str(w),await js("requests.length===0"))
+                await ui_js("hit(1,1);aim(10,10);true")
+                for _ in range(40):
+                    if await ui_js("!!cockpit.__cockpitView.frame"): break
+                    await asyncio.sleep(.05)
+                check("cached cockpit image refreshes without dispatch "+str(w),
+                      await ui_js("requests.length===0 && !!cockpit.__cockpitView.frame"))
+                await ui_js("aim(1,1);true")
+                check("letterbox "+str(w),await ui_js("requests.length===0"))
                 scale=min(cw/w,ch/h)
                 x=(cw-w*scale)/2+(.73*w+25)*scale
                 y=(ch-h*scale)/2+(.2*h+20)*scale
-                await js(f"hit({x},{y});hit({x},{y});true")
+                await ui_js(f"hit({x},{y});hit({x},{y});true")
                 await asyncio.sleep(.15)
-                reqs=await js("requests")
+                reqs=await ui_js("requests")
                 check("one request "+str(w),len(reqs)==1,reqs)
-                await sb.manage_tabs("close",target_id=opened["tab"]["id"])
-                assert (await sb.manage_tabs("switch",target_id=origin))["success"]
+                await ui_js(f"requests.length=0;aim({x},{y});aim({x},{y});true")
+                cockpit_reqs=await ui_js("requests")
+                check("same one-use token and coordinates in Cockpit "+str(w),
+                      len(cockpit_reqs)==1 and cockpit_reqs==reqs and cockpit_reqs[0].get("preview_token")==preview["preview_token"])
+                reqs=cockpit_reqs
                 if reqs:
                     result=await sb.click_coordinates(**reqs[-1])
                     duplicate=await sb.click_coordinates(**reqs[-1])
@@ -104,6 +128,28 @@ async def run(root):
                     check("target "+str(w),result["success"] and actual==[["goal",True]],actual)
                 else:
                     check("target "+str(w),False,"no click")
+        from app.services.action_ladder import browser_click_escalated
+        for case in ("changed","reload","stable"):
+            await sb.navigate(page.as_uri()+"?vision="+case)
+            manual=await sb.takeover_preview()
+            called=[]
+            async def locate(target,shot):
+                import base64
+                header=base64.b64decode(shot.split(",")[1][:32])
+                vw,vh=int.from_bytes(header[16:20],"big"),int.from_bytes(header[20:24],"big")
+                coords=await js("[goal.offsetLeft+25,goal.offsetTop+20,innerWidth,innerHeight]")
+                called.append(target)
+                if case=="changed":
+                    await js("goal.style.background='red';goal.textContent='Stop';true")
+                elif case=="reload":
+                    await js("location.reload();true")
+                await asyncio.sleep(.3)
+                return coords[0]*vw/coords[2],coords[1]*vh/coords[3]
+            result=await browser_click_escalated(sb,"#missing",vision_locator=locate)
+            check("fresh visual match "+case,called==["#missing"] and result.get("tier_used")==3,result)
+            check("visual dispatch "+case,result["success"]==(case=="stable") and
+                  await js("hits")==([["goal",True]] if case=="stable" else []),result)
+            check("manual preview retained "+case,sb._takeover_frame[0]==manual["preview_token"])
         if hasattr(sb,"takeover_preview"):
             frame=await sb.takeover_preview()
             tx,ty=await js("[goal.getBoundingClientRect().left+25,goal.getBoundingClientRect().top+20]")
@@ -128,6 +174,7 @@ async def run(root):
                 result=await sb.click_coordinates(tx,ty,preview_token=frame["preview_token"])
                 check("stale "+name,not result["success"] and not result.get("retryable") and await js("!hits.length"))
     finally:
+        display.close()
         sb.close()
         bs.background_chrome.reset(token)
     if failed:

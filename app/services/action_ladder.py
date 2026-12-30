@@ -74,6 +74,11 @@ async def browser_click_escalated(
         return stale()
     # Tier 3: Vision-guided coordinate click
     if vision_locator is not None and hasattr(browser, "click_coordinates"):
+        if callable(getattr(type(browser), "click_visual_target", None)):
+            r3 = await browser.click_visual_target(target, vision_locator)
+            attempts.append({"tier": 3, "method": "vision_coordinates", "ok": bool(r3.get("success")),
+                             "error": r3.get("error")})
+            return {**r3, "tier_used": 3, "attempts": attempts}
         shot = getattr(browser, "latest_screenshot_uri", "") or ""
         try:
             vxy = await vision_locator(target, shot)

@@ -268,6 +268,7 @@ async def run(root):
             assert (await sb.claim_tab(current,owner="other"))["success"]
             print("PASS queued page reads and cached previews stay with their original task")
             from app.services.action_ladder import browser_click_escalated
+            await call("activateTarget",targetId=current)
             async def locate(target,screenshot):
                 assert (await sb.claim_tab(duplicate,owner="other"))["success"]
                 return 10,10
@@ -275,6 +276,8 @@ async def run(root):
                 expired=await browser_click_escalated(sb,"#not-present",vision_locator=locate)
                 assert not dispatched.await_count,"Vision coordinates sent to the replacement page"
                 assert not expired["success"] and not expired["retryable"],expired
+                assert sb.active_tab_id==duplicate
+            await call("activateTarget",targetId=duplicate)
             assert (await sb.claim_tab(current,owner="other"))["success"]
             print("PASS a delayed vision result never dispatches coordinates to a replacement tab")
             assert await fields(current,"document.hidden")

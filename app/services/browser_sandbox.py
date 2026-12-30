@@ -7481,6 +7481,7 @@ class BrowserSandboxService:
 
                 asyncio.get_running_loop().call_later(90, expire)
                 return {"success": True, "preview_token": token, "width": width, "height": height,
+                        "url": before[-1], "title": self.current_title,
                         "screenshot_uri": "data:image/png;base64," + data}
 
     @staticmethod
@@ -7510,7 +7511,42 @@ class BrowserSandboxService:
         frame = await self._consume_preview(ws, token)
         if not frame:
             return self._target_changed()
-        _, _, geometry, data, _ = frame
+        return await self._click_frame(ws, frame[2], frame[3], x, y)
+
+    @_page_action
+    async def click_visual_target(self, target, locator):
+        """Resolve a point in fresh PNG pixels without taking over the manual preview."""
+        async with self._lock:
+            await self.ensure_browser_running()
+            endpoint = await self._get_active_tab_ws_url()
+            async with websockets.connect(endpoint, max_size=50*1024*1024, ping_interval=None) as ws:
+                geometry = await self._preview_geometry(ws)
+                width, height, _, _, _, scale = geometry[6:12]
+                if scale != 1 or not width or not height:
+                    return self._target_changed()
+                data = (await self._capture_frame(ws, {"format": "png"})).get("data")
+                if not data or geometry != await self._preview_geometry(ws):
+                    return self._target_changed()
+        started = time.monotonic()
+        try:
+            point = await locator(target, "data:image/png;base64," + data)
+            if point is None:
+                return {"success": False, "error": "No visual match."}
+            px, py = point
+            header = base64.b64decode(data[:32])
+            x = float(px) * width / int.from_bytes(header[16:20], "big")
+            y = float(py) * height / int.from_bytes(header[20:24], "big")
+        except Exception:
+            return {"success": False, "retryable": False, "error": "Visual lookup failed."}
+        async with self._lock:
+            if time.monotonic() - started > 90 or endpoint != await self._get_active_tab_ws_url():
+                return self._target_changed()
+            async with websockets.connect(endpoint, max_size=50*1024*1024, ping_interval=None) as ws:
+                if geometry != await self._preview_geometry(ws):
+                    return self._target_changed()
+                return await self._click_frame(ws, geometry, data, x, y)
+
+    async def _click_frame(self, ws, geometry, data, x, y):
         width, height = geometry[6:8]
         if not (0 <= x < width and 0 <= y < height):
             return self._target_changed()
@@ -7520,8 +7556,8 @@ class BrowserSandboxService:
             return result.get("backendNodeId")
 
         node = await hit()
-        now = (await self._send_cdp(ws, "Page.captureScreenshot", {"format":"png"}, timeout=4))["data"]
-        if not node or not await asyncio.to_thread(self._same_click_area, data, now, width, height, x, y):
+        now = (await self._capture_frame(ws, {"format":"png"})).get("data")
+        if not node or not now or not await asyncio.to_thread(self._same_click_area, data, now, width, height, x, y):
             return self._target_changed()
         if geometry != await self._preview_geometry(ws) or await hit() != node:
             return self._target_changed()
