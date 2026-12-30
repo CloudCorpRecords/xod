@@ -82,11 +82,68 @@ def check():
                     assert js(last,"document.hidden")
             assert not any(events.values()) and js(other,"document.hidden")
             assert js(editor,"!losses && document.activeElement.value==='unfinished'")
+            from unittest.mock import patch
+            app={"pid":w["_pid"],"hwnd":w["_hwnd"],"name":browser}
+            selected=last if os.environ.get("XOD_TEST_MANY_TABS") else other
+            with p.watch_pages() as changes, patch.object(d,"_ready"), patch.object(d,"_gate",return_value=None):
+                binding=(app,len(controls)-1,d._win_tab_snapshot(controls))
+                with patch.object(d,"front_app",return_value=dict(app,hwnd=-1)):
+                    try:
+                        d._win_select_tab(binding)
+                    except d.DesktopError as exc:
+                        assert "foreground window changed" in str(exc)
+                    else:
+                        raise AssertionError("Wrong window was accepted")
+                assert js(selected,"document.hidden")
+                from unittest.mock import AsyncMock
+                import asyncio
+                from app.services import llm,vision
+                goal="Use "+browser+" to check "+("Outlook" if selected!=other else "Gmail")
+                seen=dict(app=browser,pid=app["pid"],hwnd=app["hwnd"],elements="Tab strip",text="",
+                          terminal=False,windows=[],size=[800,600],screenshot_uri="mock")
+                with patch.object(d,"front_app",return_value=app):
+                    old=js(selected,"document.title")
+                    js(selected,"document.title='Changed account'")
+                    time.sleep(.25)
+                    try:
+                        d._win_select_tab(binding)
+                    except d.DesktopError as exc:
+                        assert "tabs changed" in str(exc)
+                    else:
+                        raise AssertionError("Changed title was accepted")
+                    assert js(selected,"document.hidden")
+                    import json
+                    js(selected,"document.title="+json.dumps(old))
+                    time.sleep(.25)
+                print("PASS rejected wrong window and stale tab before selection")
+                chat=AsyncMock(side_effect=[dict(content='{"action":"select_existing_tab"}'),
+                                            dict(content='{"action":"done","summary":"selected"}'),
+                                            dict(content='{"verified":true}')])
+                with (patch.object(d,"front_app",return_value=app),
+                      patch.object(d,"permissions",return_value=dict(screen=True,accessibility=True)),
+                      patch.object(d,"look",AsyncMock(return_value=seen)),
+                      patch.object(vision,"main_sees",AsyncMock(return_value=True)),
+                      patch.object(llm.llm_service,"chat_completion",chat)):
+                    result=asyncio.run(task.run(goal))
+                    first=chat.await_args_list[0].args[0]
+                    assert "select_existing_tab" in str(first[-1]) and "Private" not in str(first)
+                    if os.getenv("XOD_TEST_TAB_PROMPTS"):
+                        # Only the synthetic controls, never the mock screenshot or a real desktop.
+                        text=first[-1]["content"]
+                        if isinstance(text,list):
+                            text=next(part["text"] for part in text if part["type"]=="text")
+                        assert "mock" not in text and "Notes" not in text
+                        with Path(os.environ["XOD_TEST_TAB_PROMPTS"]).open("a",encoding="utf8") as stream:
+                            stream.write(json.dumps({"browser":browser,"prompt":text})+"\n")
+                assert result["success"],result.get("error")
+                assert js(selected,"document.visibilityState")=="visible"
+                assert js(editor,"document.hidden && document.querySelector('textarea').value==='unfinished'")
+            assert not any(changes.values())
             count=2 if os.environ.get("XOD_TEST_MANY_TABS") else 1
             if f"{browser} ({count})" not in hint:
                 failures.append(browser)
             else:
-                print("PASS",browser,"found inactive tab without changing selection or draft",flush=True)
+                print("PASS",browser,"selected existing tab, preserved draft, no new pages",flush=True)
     assert not failures,failures
 
 

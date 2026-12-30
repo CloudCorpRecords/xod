@@ -510,6 +510,19 @@ def _win_uia_prop(el, prop_id: int):
             return ctypes.cast(ctypes.byref(var, 8), ctypes.POINTER(ctypes.c_uint)).contents.value
         if vt == 11:
             return ctypes.cast(ctypes.byref(var, 8), ctypes.POINTER(ctypes.c_short)).contents.value != 0
+        if vt == 0x2003 and data and prop_id == 30000:  # RuntimeId, SAFEARRAY of LONG
+            lo, hi = ctypes.c_long(), ctypes.c_long()
+            array = ctypes.c_void_p(data)
+            if (oleaut.SafeArrayGetDim(array) != 1 or oleaut.SafeArrayGetLBound(array,1,ctypes.byref(lo))
+                    or oleaut.SafeArrayGetUBound(array,1,ctypes.byref(hi))):
+                return None
+            count = hi.value - lo.value + 1
+            ptr = ctypes.c_void_p()
+            if 1 <= count <= 64 and oleaut.SafeArrayAccessData(array,ctypes.byref(ptr)) == 0:
+                try:
+                    return tuple((ctypes.c_long * count).from_address(ptr.value)) if ptr.value else None
+                finally:
+                    oleaut.SafeArrayUnaccessData(array)
         if vt == 0x2005 and data:                                    # SAFEARRAY of doubles: x, y, width, height
             ptr = ctypes.c_void_p()
             if oleaut.SafeArrayAccessData(data, ctypes.byref(ptr)) == 0 and ptr.value:
@@ -528,7 +541,7 @@ def _win_uia_prop(el, prop_id: int):
             pass
 
 
-def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None) -> Tuple[List[Dict[str, Any]], List[str]]:
     # The front window's controls from UI Automation, in the same shape elements() returns on a Mac.
     # Any failure degrades to no controls: the screenshot and window list still work.
     found: List[Dict[str, Any]] = []
@@ -555,6 +568,7 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             return found, texts
         deadline = time.time() + budget
         stack = [(root, 0)]
+        tab_nodes = []
         seen = 0
         while stack and seen < 4000 and time.time() < deadline:
             el, depth = stack.pop()
@@ -570,7 +584,10 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                 label = re.sub(r"\s+", " ", str(_win_uia_prop(el, 30005) or "").strip())
                 if label and len(found) < MAX_ELEMENTS:
                     size = _win_uia_prop(el, 30153)  # UIA_SizeOfSetPropertyId
+                    tab_nodes.append(el)
                     found.append({"role": "TabItem", "label": label[:512],
+                                  "identity": _win_uia_prop(el,30000),
+                                  "selected": _win_uia_prop(el,30079),
                                   "set_size": size if type(size) is int and size > 0 else 0})
                 continue
             rect = None if tabs_hwnd else _win_uia_prop(el, 30001)
@@ -614,6 +631,12 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                     stack.append((kid, depth + 1))
         if tabs_hwnd and found and (stack or len(found) >= MAX_ELEMENTS):
             found[-1]["incomplete"] = True
+        if tabs_hwnd and tab_action:
+            tab_action(found,tab_nodes)
+    except DesktopError:
+        if tab_action:
+            raise
+        return [], []
     except Exception:
         return [], []
     finally:
@@ -627,6 +650,79 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             except Exception:
                 pass
     return found, texts
+
+
+def _win_tab_digest(label):
+    import hashlib
+    # Chrome appends live memory statistics to otherwise unchanged titles.
+    label = re.sub(r" - Memory usage - [0-9.,]+ [KMG]B$", "", label)
+    return hashlib.sha256(label.encode()).digest()
+
+
+def _win_tab_snapshot(rows):
+    """Local identity for a complete, unambiguous strip. Never put it in the planner prompt."""
+    if (not rows or any(not r.get("identity") or r.get("incomplete") or r.get("set_size",0)>len(rows)
+                        or type(r.get("selected")) is not bool for r in rows)
+            or sum(r["selected"] for r in rows)!=1
+            or len({r["identity"] for r in rows})!=len(rows)):
+        return None
+    return tuple((r["identity"],_win_tab_digest(r["label"]),r["selected"]) for r in rows)
+
+
+def _win_select_tab(binding, cancelled=None):
+    """Select an observed browser tab via UIA. No coordinates, keystrokes or new tabs."""
+    _ready()
+    if not WIN or not binding:
+        raise DesktopError("Stopped: no unique existing browser tab was identified.")
+    app, index, snapshot = binding
+    _same_front(app)
+    held = _gate(app)
+    if held:
+        return held
+    verified = False
+
+    def select(rows,nodes):
+        nonlocal verified
+        if not snapshot or _win_tab_snapshot(rows)!=snapshot:
+            raise DesktopError("Stopped: the browser tabs changed. Check the intended tab again.")
+        node = nodes[index]
+        pattern = ctypes.c_void_p()
+        iid = _win_guid("{a8efa66a-0fda-421a-9194-38021f3578ea}")
+        try:
+            # IUIAutomationElement.GetCurrentPatternAs, SelectionItemPattern
+            hr = _win_vcall(node,14,ctypes.c_long,[ctypes.c_int,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)],
+                            [10010,ctypes.byref(iid),ctypes.byref(pattern)])
+            if hr or not pattern:
+                return
+            def matches_target():
+                label = re.sub(r"\s+", " ", str(_win_uia_prop(node,30005) or "").strip())
+                return (_win_uia_prop(node,30000)==snapshot[index][0]
+                        and _win_tab_digest(label[:512])==snapshot[index][1])
+
+            prior = next(i for i,row in enumerate(snapshot) if row[2])
+            if (not matches_target() or _win_uia_prop(node,30010) is not True
+                    or _win_uia_prop(node,30079) is not snapshot[index][2]
+                    or _win_uia_prop(nodes[prior],30079) is not True):
+                return
+            _check_takeover()
+            _same_front(app)
+            if cancelled is not None and cancelled.is_set():
+                return
+            if not snapshot[index][2] and _win_vcall(pattern,3,ctypes.c_long,[],[]):
+                return
+            for _ in range(12):
+                _same_front(app)
+                if _win_uia_prop(node,30079) is True and matches_target():
+                    verified = True
+                    return
+                time.sleep(.05)
+        finally:
+            _win_release(pattern)
+
+    _win_elements(tabs_hwnd=app["hwnd"],budget=1.6,tab_action=select)
+    if not verified:
+        raise DesktopError("Stopped: I couldn't verify the selected browser tab. Check it before continuing.")
+    return _did("Selected existing browser tab",app)
 
 
 def _win_focus_handle(app: Dict[str, Any]) -> int:

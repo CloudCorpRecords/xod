@@ -41,6 +41,7 @@ Actions:
   scroll {"direction": "down|up|left|right", "amount": 5, "element": n (optional)}
   drag {"from_element": n, "to_element": m}  or with x1, y1, x2, y2
   open_app {"name": "Terminal"}
+  select_existing_tab {}  (Windows only, when a unique tab match offers this action and its browser is in front. Prefer it to opening a new tab. Recheck the page before typing.)
   terminals {}                                        (lists terminal windows (by id) and tabs: Terminal/iTerm on a Mac, Windows Terminal/PowerShell/Command Prompt on Windows; read_terminal is Mac-only for now)
   read_terminal {"app": "Terminal|iTerm", "window": <id>, "tab": n, "lines": 80}
   send_terminal {"text": "a command", "app": "...", "window": <id>, "tab": n}   (types it and presses Return; name the window by its id)
@@ -92,7 +93,7 @@ def _registered_browser(exe):
     return False
 
 
-def _windows_tab_hint(goal):
+def _windows_tab_hint(goal, bindings=None):
     """Read only tab-strip labels. Return matching hints, never other tabs or page content."""
     from app.services.browser_choice import goal_site, destination, mailbox_target
     from app.services.browser_ops import named_surface
@@ -130,6 +131,7 @@ def _windows_tab_hint(goal):
     if requested in ("Safari","Chromium"):
         return ""
     hits = []
+    candidate = None
     incomplete = False
     deadline = time.monotonic() + 1.6
     windows = [win for win in desktop._win_windows_raw() if win.get("app") in WIN_BROWSERS
@@ -145,16 +147,26 @@ def _windows_tab_hint(goal):
         labels, _ = desktop._win_elements(tabs_hwnd=win["_hwnd"], budget=remaining / (len(windows)-index))
         if not labels or any(el.get("incomplete") or el.get("set_size",0)>len(labels) for el in labels):
             incomplete = True
-        for el in labels:
+        for pos, el in enumerate(labels):
             if el.get("role") == "TabItem" and title.search(el.get("label", "")):
                 hits.append(name)
+                if bindings is not None and win.get("_pid") and not el.get("selected"):
+                    snapshot = desktop._win_tab_snapshot(labels)
+                    if snapshot:
+                        app = dict(pid=win["_pid"],hwnd=win["_hwnd"],name=name,bundle=win.get("_bundle",""))
+                        candidate = (app,pos,snapshot)
     warning = ("\nThe Windows tab scan was incomplete. Do not infer a tab is absent or unique. "
                "Check the browser's tab search before opening another tab." if incomplete else "")
     if not hits:
         return warning
     counts = ", ".join(f"{name} ({hits.count(name)})" for name in dict.fromkeys(hits))
+    selection = "Use open_app and inspect its TabItem controls. "
+    if bindings is not None and candidate and len(hits)==1 and not incomplete:
+        bindings.append(candidate)
+        selection = ('Bring the matching browser to the front if needed. Use {"action":"select_existing_tab"} '
+                     'to select the single match without opening a tab. Inspect the resulting page. ')
     return (warning + f"\nPossible {host} tabs by title: {counts}. Respect the requested browser and profile. "
-            "Use open_app and inspect its TabItem controls. Verify the address and account before acting. "
+            + selection + "Verify the address and account before acting. "
             "If several accounts fit, ask which to use.")
 
 
@@ -346,11 +358,13 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
         sees = await vision.main_sees()
         helper = None if sees is not False else await vision.model()
         tab_hint = ""
+        tab_bindings = []
         default_browser = _default_windows_browser() if desktop.WIN else ""
         if desktop.WIN:
             try:
-                tab_hint = await asyncio.wait_for(asyncio.to_thread(_windows_tab_hint, goal), timeout=2)
+                tab_hint = await asyncio.wait_for(asyncio.to_thread(_windows_tab_hint, goal, tab_bindings), timeout=2)
             except Exception:
+                tab_bindings = []  # Discard any late result from the scanner thread.
                 logger.debug("Desktop tab hints unavailable", exc_info=True)
         for step in range(1, max(1, min(int(max_steps), 60)) + 1):
             if time.time() - task["started"] > MAX_SECONDS:
@@ -461,7 +475,20 @@ async def run(goal: str, max_steps: int = MAX_STEPS, *, context: str = "") -> Di
                 break
             task["now"] = f"{thought or act}"
             try:
-                if desktop.WIN and act in ("type", "key", "click", "right_click", "double_click", "scroll", "drag"):
+                if desktop.WIN and act == "select_existing_tab":
+                    if not tab_bindings or step > 3:
+                        raise DesktopError("Stopped: no current unique tab match. Check the intended tab.")
+                    binding = tab_bindings.pop()
+                    tab_hint = ""
+                    if seen.get("hwnd") != binding[0]["hwnd"] or seen.get("pid") != binding[0]["pid"]:
+                        raise DesktopError("Stopped: the intended browser window is not in front.")
+                    import threading
+                    cancelled = threading.Event()
+                    try:
+                        res = await asyncio.to_thread(desktop._win_select_tab, binding, cancelled)
+                    finally:
+                        cancelled.set()
+                elif desktop.WIN and act in ("type", "key", "click", "right_click", "double_click", "scroll", "drag"):
                     target = {"pid": seen.get("pid"), "hwnd": seen.get("hwnd"), "name": seen["app"]}
                     if (act == "key" or act == "type" and a.get("element") in (None, "")) and seen.get("focus") is not None:
                         target["focus"] = seen["focus"]
