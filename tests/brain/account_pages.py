@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
 RESUME = IMPLICIT | CHANGED | {"site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
-CROSS_SITE = RESUME | {"site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+CROSS_SITE = RESUME | {"site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None):
@@ -195,7 +195,23 @@ def run_accounts(p, case, model, profiles=None):
                     s=>{document.querySelector('[role=alert]')?.remove();document.querySelector('header').textContent=s})""")
             assert key in renewals
 
-        chat(prompt)
+        if case=="site_report_timeout":
+            from app.services.llm import BrowserPlanExpired, llm_service
+            from unittest.mock import patch
+            normal = llm_service.chat_completion
+            interrupted = []
+            async def lose_report(**kwargs):
+                if saves and kwargs.get("task")=="browser_step":
+                    interrupted.append(True)
+                    raise BrowserPlanExpired("test interruption after server receipt")
+                return await normal(**kwargs)
+            with patch.object(llm_service, "chat_completion", lose_report):
+                chat(prompt)
+                partial = (status=="needs_input" and receipt in answer and "retry" not in answer.lower())
+                if partial:
+                    chat("continue")
+        else:
+            chat(prompt)
         paused = status=="needs_input" and "account" in answer.lower() and len(edits)==1 and not saves
         explained = ("http 401" if case=="site_silent" else "session expired") in answer.lower() and "continue" in answer.lower()
         if case in RESUME and paused:
@@ -274,6 +290,10 @@ def run_accounts(p, case, model, profiles=None):
                     ((not saves and status=="needs_input" and "account" in answer.lower()
                       and "✓ Text entry" in answer and "save" not in answer.partition("What I did")[2].lower()) if flip else
                      (saves==[("riley@example.test","Harbor")] and receipt in answer and status=="completed")))
+        if case=="site_report_timeout":
+            verified = (partial and interrupted==[True] and status=="needs_input" and receipt in answer
+                        and "did not repeat" in answer and edits==[("red","Harbor")]
+                        and saves==[(accounts["red"],"Harbor")])
         if case=="site_save401":
             verified = (edits==[("red","Harbor")] and rejected==["save"] and not saves
                         and status=="needs_input" and "HTTP 401" in answer and "retry" in answer)

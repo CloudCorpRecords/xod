@@ -5985,6 +5985,10 @@ class BrowserSandboxService:
                         or not saved["instance"] or self.claimed_tab_id or self.pending_submit or self.pending_draft_export):
                     return stop
                 if saved["write_attempted"]:
+                    if saved.get("confirmed_write"):
+                        return dict(status="needs_input", steps=[], final_answer=(
+                            saved["confirmed_write"] + " I did not repeat the action. "
+                            "Tell me which remaining steps to work on."))
                     return dict(status="needs_input", steps=[], final_answer=(
                         "A save may have gone through before the pause. Check the account and the saved "
                         "result on the original page. I did not repeat the action."))
@@ -6331,6 +6335,7 @@ class BrowserSandboxService:
                     previous=prior, form=form,
                     instance=(self.attached_identity or {}).get("browser_instance"),
                     url=return_url or self.current_url, context=background_chrome.get(),
+                    confirmed_write=mission_record.get("confirmed_write"),
                     write_attempted=account_write_attempted, until=time.monotonic()+900)
 
                 if (answer.startswith(browser_choice.ACCOUNT_STOP) and not mission_record.get("steers")
@@ -6684,6 +6689,29 @@ class BrowserSandboxService:
         lookup_result = None
         saved_receipts = {}
         verified_saves = set()
+
+        async def interrupted_write_report(reason):
+            # The receipt proves the write alone. Without a planner, a matching
+            # suffix cannot establish that earlier instructions were fulfilled.
+            proof = ("The page confirmed receipt " + ", ".join(saved_receipts.values()) + "."
+                     if saved_receipts else "The page confirmed the save.")
+            last = mission_record["steps"][-1] if mission_record["steps"] else {}
+            receipt_only = re.fullmatch(
+                r"(?i)\s*(?:(?:can|could|would)\s+you\s+)?(?:please\s+)?"
+                r"save\s+(?:(?:the|my|this|a)\s+)?draft\s*,?\s+(?:and\s+)?(?:then\s+)?"
+                r"(?:tell me|give me|show me|report|return)\s+(?:the\s+)?receipt"
+                r"(?:\s+(?:number|code|id))?[.!?]?\s*", mission_record["goal"])
+            if (receipt_only and len(saved_receipts) == 1 and not verified_saves
+                    and last.get("draft_save") and last.get("status") == "success"
+                    and last.get("new_receipt") in saved_receipts.values()
+                    and not (self._mission_steers or mission_record["steers"] or queued)
+                    and not export_fields and (not account_target or await same_account())):
+                record("finish", True, "Reported the verified draft receipt after planning stopped.")
+                return await finish("completed", "Draft saved. " + proof)
+            mission_record["confirmed_write"] = proof
+            return await finish("needs_input", f"{proof} {reason} I couldn't verify the rest of the request. "
+                                "Please specify only the remaining steps.")
+
         blocked_replays = set()
         expected_tab = self.claimed_tab_id
         tab_lost = "I lost the working tab. Select the intended page and ask me to continue."
@@ -7300,36 +7328,20 @@ class BrowserSandboxService:
             except verification_backup.RecoveryDisabled:
                 return await finish("needs_input", draft_stop)
             except BrowserPlanExpired:
-                queued_before_timeout = bool(queued)
                 expired_plans += 1
                 mission_record["expired_plans"] = mission_record.get("expired_plans", 0) + 1
-                queued.clear()
                 logger.warning("Browser planning deadline reached (%d). No action dispatched.", expired_plans)
-                # A planner timeout cannot undo an observed write. Never invite
-                # a replay. Only close a terminal, freshly verified receipt step.
                 if saved_receipts or verified_saves:
-                    proof = ("The page confirmed receipt " + ", ".join(saved_receipts.values()) + "."
-                             if saved_receipts else "The page confirmed the save.")
-                    last = mission_record["steps"][-1] if mission_record["steps"] else {}
-                    terminal = re.search(
-                        r"(?i)\bsave\s+(?:(?:the|my|this|a)\s+)?draft\s*,?\s+(?:and\s+)?(?:then\s+)?"
-                        r"(?:tell me|give me|show me|report|return)\s+(?:the\s+)?receipt"
-                        r"(?:\s+(?:number|code|id))?[.!?]?\s*$", mission_record["goal"])
-                    if (terminal and len(saved_receipts) == 1 and not verified_saves
-                            and last.get("draft_save") and last.get("status") == "success"
-                            and last.get("new_receipt") in saved_receipts.values()
-                            and not (self._mission_steers or mission_record["steers"] or queued_before_timeout)
-                            and not export_fields and (not account_target or await same_account())):
-                        record("finish", True, "Reported the verified draft receipt after planning timed out.")
-                        return await finish("completed", "Draft saved. " + proof)
-                    return await finish("needs_input", proof + " Planning timed out. I stopped before verifying "
-                                        "the remaining work. Please specify only the remaining steps.")
+                    return await interrupted_write_report("Planning timed out.")
+                queued.clear()
                 if expired_plans >= 2:
                     return await finish("needs_input", "Fireworks timed out twice while choosing the next step. "
                                         "I stopped without executing either delayed plan. Say continue to retry.")
                 mission_record["now"] = "Fireworks timed out. Reading the page again…"
                 continue
             except EngineUnresponsive as e:
+                if saved_receipts or verified_saves:
+                    return await interrupted_write_report("The model stopped responding.")
                 logger.warning(f"Browser mission: {e}")
                 pressed = [f"**\"{lbl}\"**" for (lbl, _p) in done_gated]
                 return await finish(
@@ -7342,6 +7354,8 @@ class BrowserSandboxService:
             except Exception as e:
                 plan = {}
                 logger.warning(f"Browser mission LLM error: {e}")
+                if saved_receipts or verified_saves:
+                    return await interrupted_write_report("I couldn't get another plan from the model.")
                 if send_shot and not helper_eyes and re.search(r"image|vision|mtmd|multimodal|clip|only '?text'? content|content type is not supported|text content type", str(e), re.I):
                     # The model can't take images: a vision model describes them from now on, or it's text only.
                     _NO_VISION.add(vision_key)
