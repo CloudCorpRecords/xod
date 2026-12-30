@@ -73,6 +73,29 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif self.path in ("/Alpha", "/Beta", "/Gamma"):
             body = f"<!doctype html><title>Report</title><h1>{self.path[1:]}</h1>"
+        elif self.path.startswith("/table/"):
+            body = """<!doctype html><title>Reports</title><nav><b aria-current="page">2</b></nav>
+            <table><thead><tr><th>Report</th><th>Owner</th></tr></thead>
+            <tbody>
+            <tr><td><button aria-controls="details" aria-expanded="true">Alpha</button></td><td>Avery</td></tr>
+            <tr><td><button aria-controls="details" aria-expanded="false">Beta</button></td><td>Casey</td></tr>
+            <tr><td><button aria-controls="details" aria-expanded="false">Gamma</button></td><td id="owner">Morgan</td></tr>
+            </tbody></table>
+            <section id="details"><h2>Alpha</h2><dl><dt>Owner</dt><dd>Avery</dd></dl></section>
+            <script>
+            window.hits=0;
+            const scenario=location.pathname.split('/').pop();
+            if(scenario==='shared') owner.textContent='Avery';
+            if(scenario==='wrong_answer') document.querySelector('thead th:last-child').textContent='Reviewer';
+            document.onclick=e=>{
+                if(!e.isTrusted || !e.target.matches('button'))return;
+                hits++;
+                for(const button of document.querySelectorAll('button'))
+                    button.setAttribute('aria-expanded', String(button===e.target));
+                details.querySelector('h2').textContent=e.target.textContent;
+                details.querySelector('dd').textContent=scenario==='conflict'?'Casey':owner.textContent;
+            };
+            </script>"""
         elif self.path.startswith("/pane/"):
             body = """<!doctype html><title>Reports</title><nav><b aria-current="page">2</b></nav>
             <ol><li><button aria-controls="details" aria-expanded="true">Alpha</button></li>
@@ -201,6 +224,65 @@ async def ordered_cases(sb, llm, base):
             )
 
 
+async def table_cases(sb, llm, base):
+    for case in ("shared", "conflict", "wrong_answer", "changed_row"):
+        url = base + "/table/" + case
+
+        calls = 0
+        original_read = sb._wait_for_pane_detail
+
+        async def change_after_read(*args, **kwargs):
+            observed = await original_read(*args, **kwargs)
+            if case == "changed_row":
+                await sb.evaluate_js(
+                    "document.getElementById('owner').textContent='Casey';true"
+                )
+            return observed
+
+        async def respond(messages=None, **kwargs):
+            nonlocal calls
+            calls += 1
+            answer = (
+                "Avery"
+                if case == "shared"
+                else "Casey"
+                if case != "changed_row"
+                else "Morgan"
+            )
+            return {
+                "content": json.dumps({"action": "finish", "answer": answer}),
+                "_provider": "fake",
+                "_example_id": "",
+            }
+
+        llm.llm_service.chat_completion = respond
+        from unittest.mock import patch
+
+        with patch.object(sb, "_wait_for_pane_detail", change_after_read):
+            record = await asyncio.wait_for(
+                sb.run_browser_mission(
+                    "Open the third report on page 2 and leave it open. Who is its owner?",
+                    start_url=url,
+                    max_steps=5,
+                ),
+                60,
+            )
+        state = (
+            await sb.evaluate_js(
+                "[location.href,hits,details.querySelector('h2').textContent]"
+            )
+        )["result"]
+        check(
+            "Table detail " + case,
+            state == [url, 1, "Gamma"]
+            and (record["status"] == "completed") == (case == "shared")
+            and (
+                case != "shared" or ("Avery" in record["final_answer"] and calls == 0)
+            ),
+            (record["status"], state, record.get("final_answer", "")[:100]),
+        )
+
+
 async def pane_cases(sb, llm, base):
     for case in ("owner", "unchanged", "delayed", "open", "stale", "changed", "refreshed", "wrong_code"):
         url = base + "/pane/" + case
@@ -296,6 +378,7 @@ async def main():
                 "Search for hello world, tick Agree, then open See results and report the heading.",
                 start_url=f"{base}/home"),
             timeout=240)
+        await table_cases(sb, llm_mod, base)
         await pane_cases(sb, llm_mod, base)
         await ordered_cases(sb, llm_mod, base)
     finally:

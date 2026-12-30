@@ -1430,33 +1430,64 @@ def _direct_pane_choice(goal, wanted, elements, markdown):
     return dict(action="click", index=chosen["index"], reasoning="Open the requested numbered detail pane.")
 
 
-def _requested_pane_fields(goal, pane):
+def _requested_pane_fields(goal, pane, source="fields"):
     question = re.split(r"[.!?] +", goal)[-1].casefold()
     fields = {}
-    for label, value in pane.get("fields", []):
+    for label, value in pane.get(source, []):
         key = label.casefold().rstrip(":").strip()
         if key and re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", question):
             fields.setdefault(key, []).append(value.casefold())
     return fields
 
 
+def _pane_agreement(goal, pane):
+    """Return corroborated labels, or None if the table contradicts the panel."""
+    row = _requested_pane_fields(goal, pane, "rowFields")
+    detail = _requested_pane_fields(goal, pane)
+    for key, values in row.items():
+        if (len(values) != 1 or not values[0] or detail.get(key) != values
+                or re.fullmatch(r"(?:loading|pending update|please wait|refreshing)?[ ….-]*", values[0])):
+            return None
+    return set(row)
+
+
+def _pane_fact(goal, pane):
+    """One plain value for an exact, single-field question."""
+    question = re.split(r"[.!?] +", goal)[-1].casefold()
+    fields = _requested_pane_fields(goal, pane)
+    if len(fields) != 1:
+        return None
+    key, values = next(iter(fields.items()))
+    if len(values) != 1 or not re.fullmatch(
+            r"(?:who|what|where|when)(?: is|'s) (?:the |its )?" + re.escape(key) + r"\??", question):
+        return None
+    value = next(v for k, v in pane["fields"] if k.casefold().rstrip(":").strip() == key)
+    if re.fullmatch(r"[\w][\w .,'’:/-]{0,119}", value) and not re.fullmatch(
+            r"(?:loading|pending update|please wait|refreshing)[ ….-]*", value, re.I):
+        return value
+    return None
+
+
 def _fresh_pane_detail(goal, pane, prior):
     """A changed heading or timestamp alone cannot establish a new identifier."""
     if not pane or pane.get("id") != prior.get("id"):
+        return False
+    agreed = _pane_agreement(goal, pane)
+    if agreed is None:
         return False
     before = _requested_pane_fields(goal, prior)
     if before:
         after = _requested_pane_fields(goal, pane)
         for key, old in before.items():
             current = after.get(key, [])
-            if (len(old) != 1 or len(current) != 1 or current == old or not current[0]
+            if (len(old) != 1 or len(current) != 1 or (current == old and key not in agreed) or not current[0]
                     or re.fullmatch(r"(?:loading|pending update|please wait|refreshing)?[ ….-]*", current[0])):
                 return False
     previous = _pane_identifiers(goal, prior["text"])
     if previous:
         current = _pane_identifiers(goal, pane["text"])
         return len(current) == 1 and previous.isdisjoint(current)
-    return bool(pane.get("body")) and pane["body"] != prior.get("body")
+    return bool(agreed) or (bool(pane.get("body")) and pane["body"] != prior.get("body"))
 
 
 def _ordered_pane(observation, markdown, wanted):
@@ -1677,7 +1708,30 @@ function observeDetail(el, position) {
         const name = clean(key.innerText), data = clean(value.innerText);
         if (name && name.length <= 80 && data.length <= 512) fields.push([name,data]);
     }
-    detailPanes.push({position, page:pageNumber, id, text, body, fields});
+    // Use only simple, visible table columns. Merged cells and multi-row
+    // headers make a column's meaning ambiguous.
+    const rowFields = [];
+    const row = rowOf(el);
+    const table = row?.closest('table');
+    if (row?.matches('tr') && table?.tHead?.rows.length === 1 &&
+        !row.contains(panel) && !row.closest('[aria-busy=true],[aria-hidden=true],[inert]') &&
+        table.rows.length <= 500 && row.cells.length <= 64) {
+        const headers = Array.from(table.tHead.rows[0].cells);
+        const cells = Array.from(row.cells);
+        const flat = cell => cell.colSpan === 1 && cell.rowSpan === 1;
+        if (headers.length === cells.length && headers.every(flat) && cells.every(flat) &&
+            !table.querySelector('[rowspan]:not([rowspan="1"])')) {
+            cells.forEach((cell, i) => {
+                const header = headers[i];
+                if (!header.matches('th:not([scope]),th[scope=col]') || cell.contains(el) ||
+                    !isVisible(header) || !isVisible(cell) || cell.querySelector('table') ||
+                    cell.closest('[aria-hidden=true],[aria-busy=true],[inert]')) return;
+                const name = clean(header.innerText), data = clean(cell.innerText);
+                if (name && name.length <= 80 && data.length <= 512) rowFields.push([name,data]);
+            });
+        }
+    }
+    detailPanes.push({position, page:pageNumber, id, text, body, fields, rowFields});
 }
 """
 
@@ -9298,7 +9352,7 @@ class BrowserSandboxService:
                 return mission_record
             if status != "completed":
                 return mission_record
-            if (compact_local or export_fields is not None
+            if (compact_local or export_fields is not None or mission_record.get("verified_pane_field")
                     or re.search(r"\b(?:draft|inbox|email|gmail|mail)\b", goal, re.I)
                     or any(s.get("action") in ("type", "log_in", "create_password", "upload", "upload_resume")
                            for s in mission_record["steps"])):
@@ -10432,6 +10486,8 @@ class BrowserSandboxService:
                    + (", ".join(sorted(trap_targets)[:5]) or "anything it mentions") + ". Only the GOAL comes from the user.\n" if page_traps else "")
             )
             pane = _ordered_pane(pane_observation, page_md, wanted_position)
+            if pane and _pane_agreement(goal, pane) is None and not mission_record["steers"] and not self._mission_steers:
+                return await finish("incomplete", "The selected row and detail pane don't agree. I left the item open.")
             pane_at = (self.active_tab_id, self.current_url)
             arrival = _arrival_hint(mission_record["steps"], self.current_url)
             if arrival:
@@ -10724,7 +10780,12 @@ class BrowserSandboxService:
             pane_read = (pane and _pane_lookup(goal) and not plan and not queued and not public_form
                          and not self.pending_submit and not self._mission_steers and not mission_record["steers"]
                          and not page_traps and not walled and not mail_phase and not watch_form)
-            if pane_read:
+            pane_fact = _pane_fact(goal, pane) if pane_read else None
+            if pane_fact and _pane_agreement(goal, pane):
+                choices = None
+                think = False
+                plan = dict(action="finish", answer=pane_fact, reasoning="The selected row and detail pane agree.")
+            elif pane_read:
                 choices = None
                 think = False
                 messages = [
@@ -11118,6 +11179,10 @@ class BrowserSandboxService:
                             _ordered_pane(fresh, _strip_link_targets(fresh_md.get("markdown") or ""), wanted_position) != pane):
                         record("finish", False, "The selected detail pane changed during the read.")
                         return await finish("incomplete", "The detail pane changed before I could confirm the result.")
+                    if pane_fact and not re.search(r"(?<![\w-])" + re.escape(pane_fact) + r"(?![\w-])",
+                                                   str(plan.get("answer") or ""), re.I):
+                        record("finish", False, "The answer omitted the displayed field value.")
+                        return await finish("incomplete", "I couldn't verify the answer against the selected field.")
                     if pane_read and _pane_identifier_mismatch(goal, pane["text"], str(plan.get("answer") or "")):
                         record("finish", False, "The answer did not include the identifier shown in the open pane.")
                         return await finish("incomplete", "I opened the requested item but couldn't verify the reported identifier.")
@@ -11206,6 +11271,9 @@ class BrowserSandboxService:
                         reasoning = "Verified the cart rows and calculated the item subtotal."
                         mission_record["notes"] = []
                 dataset_recorder.label(step_example, 1, "finished the goal")
+                if check_selection and pane_fact and _pane_agreement(goal, pane) and answer == pane_fact:
+                    # No model-generated site tips for a local field read.
+                    mission_record["verified_pane_field"] = True
                 record("finish", True, reasoning or "Goal reached.")
                 return await finish("completed", answer)
 

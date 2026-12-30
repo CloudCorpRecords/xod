@@ -32,6 +32,34 @@ class Preview(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bs._fresh_pane_detail(
             "Who is the owner?", dict(before, body="Second", fields=[["Owner", "Morgan"]]), before))
 
+    def test_table_field_requires_consensus_when_unchanged(self):
+        prior = dict(id="detail", fields=[["Assigned team", "Operations"]], text="Assigned team Operations")
+        goal = "Open the third issue on page 2 and leave it open. What is its assigned team?"
+        current = dict(prior, rowFields=[["Assigned Team:", "Operations"]])
+        self.assertTrue(bs._fresh_pane_detail(goal, current, prior))
+        self.assertEqual(bs._pane_fact(goal, current), "Operations")
+        for fields in ([], [["Team", "Operations"]], [["Assigned team", "Support"]],
+                       [["Assigned team", "Operations"], ["Assigned team", "Operations"]]):
+            with self.subTest(fields=fields):
+                self.assertFalse(bs._fresh_pane_detail(goal, dict(current, rowFields=fields), prior))
+
+    def test_mixed_fields_and_placeholders_are_not_single_facts(self):
+        goal = "Who is the owner?"
+        for value in ("", "Loading...", "Please wait", "Refreshing…", "Pending update"):
+            pane = dict(fields=[["Owner", value]], rowFields=[["Owner", value]])
+            self.assertIsNone(bs._pane_agreement(goal, pane))
+            self.assertIsNone(bs._pane_fact(goal, pane))
+        pane = dict(fields=[["Owner", "Morgan"], ["Team", "East"]])
+        self.assertIsNone(bs._pane_fact("Who is the owner and what is the team?", pane))
+
+    def test_changed_detail_must_match_row(self):
+        goal = "Who is the owner?"
+        prior = dict(id="detail", text="Owner Avery", fields=[["Owner", "Avery"]])
+        pane = dict(id="detail", text="Owner Casey", fields=[["Owner", "Casey"]],
+                    rowFields=[["Owner", "Morgan"]], body="Latest values")
+        self.assertFalse(bs._fresh_pane_detail(goal, pane, prior))
+        self.assertIsNone(bs._pane_agreement(goal, pane))
+
     def test_partial_identifier_change_requires_one_new_code(self):
         prior = dict(id="detail", text="Code 101")
         for text in ("Loading", "Code 101 Updated", "Code 303 Code 101", "Code 303 Code 404"):
