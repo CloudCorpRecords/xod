@@ -12498,8 +12498,8 @@ class BrowserSandboxService:
                         observed = again if again and again[0] == "rejected" else None
                 if not observed or observed[0] == "rejected":
                     if not account_target:
-                        mission_record.update(write_issue="failed" if observed else "uncertain",
-                                              write_turn=activity.chat_turn.get())
+                        issue = "failed" if observed else ("processed" if job_finished else "uncertain")
+                        mission_record.update(write_issue=issue, write_turn=activity.chat_turn.get())
                     if observed:
                         message = "The site reported that the save failed. I did not retry."
                     elif job_finished:

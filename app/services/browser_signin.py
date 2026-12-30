@@ -476,6 +476,7 @@ WRITE_WARNINGS = {
     "disconnect": "The connection failed. Check for a saved result or duplicate before retrying.",
     "queued": "The server accepted the request, but completion is still unverified. Check the job status first.",
     "failed": "The site reported that the operation failed. Check the saved result before retrying.",
+    "processed": "The server reported that processing finished, but the page didn't confirm the result. Check the saved record before trying again.",
     "uncertain": "I couldn't verify the result. Check the original page before retrying.",
 }
 
@@ -494,7 +495,15 @@ def asks_prior_receipt(text):
 
 
 def write_followup(text):
-    return confirmation(text) or bool(_receipt_question(text))
+    # Only standalone questions about the preceding action. A new instruction
+    # or a named target must not be swallowed by the read-only report.
+    return confirmation(text) or bool(_receipt_question(text)) or bool(re.fullmatch(
+        r"(?:did (?:it|that|the (?:save|submission)) (?:save|work|finish|go through|succeed)"
+        r"|did you (?:save|submit) (?:it|that|the draft)"
+        r"|(?:was|is) (?:it|that|the draft) (?:saved|submitted)"
+        r"|has (?:it|that) (?:finished|gone through|been saved|been submitted)"
+        r"|is (?:it|that) (?:still )?(?:pending|processing|queued|done))"
+        r"(?: yet)?[.?!]*", " ".join(text.split()), re.I))
 
 
 def _saved_draft(data, previous, reply, *, last_draft=False):

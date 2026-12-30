@@ -248,6 +248,13 @@ async def run(model, seed):
         port=s.getsockname()[1]
     sb = BrowserSandboxService(port=port,data_dir=os.environ["XOD_DATA_DIR"],session_id="test-"+secrets.token_hex(8))
     sb.headless = True
+    followup = seed.endswith("Chat")
+    if followup:
+        from app.services import activity, storage
+        storage.init_db()
+        owner = storage.create_session("Save recovery")["id"]
+        activity.origin.set("chat:"+owner)
+        activity.chat_turn.set(storage.add_message(owner,"user",goal)["id"])
     start = time.monotonic()
     calls = []
     original = llm_service.chat_completion
@@ -267,6 +274,26 @@ async def run(model, seed):
         async with websockets.connect(await sb._get_active_tab_ws_url(),ping_interval=None) as ws:
             async def send(method,**kwargs):
                 return await sb._send_cdp(ws,method,kwargs)
+            if followup:
+                from app.agent.researcher import AgenticResearcher
+                assert result["chat_owner"]==owner and result["write_turn"]==activity.chat_turn.get()
+                report=result
+                initial=len(calls)
+                for query in ("continue","Did it go through?","did you save it?","keep going"):
+                    storage.add_message(owner,"assistant",report["final_answer"],tool_events=[
+                        dict(type="tool_result",name="browser_run_mission",
+                             data={k:v for k,v in report.items() if k!="steps"})])
+                    activity.chat_turn.set(storage.add_message(owner,"user",query)["id"])
+                    agent=AgenticResearcher()
+                    request=agent._mission_request(query,{})
+                    assert request and request.get("max_steps")==0 and not request["allow_submit"],query
+                    events=[e async for e in agent._stream_browser_mission(**request)]
+                    report=next(e["data"] for e in events if e["type"]=="tool_result")
+                    print("follow-up",query,report["final_answer"],flush=True)
+                    assert report["step_count"]==0 and report["write_report"] and len(calls)==initial
+                    assert report["write_issue"]==result["write_issue"] and len(attempts)==1
+                    if silent:
+                        assert "processing finished" in report["final_answer"]
             if remote:
                 print("mission ended",len(attempts),"attempts",len(stored),"commits",flush=True)
                 if queued:
@@ -294,7 +321,7 @@ async def run(model, seed):
                 assert stored==([] if conflict else [expected])
                 assert data==[url.rstrip("/"),"reload",None if conflict else expected]
                 if silent:
-                    assert "processing finished" in result["final_answer"] and result.get("write_issue")=="uncertain"
+                    assert "processing finished" in result["final_answer"] and result.get("write_issue")=="processed"
                 if conflict or silent:
                     assert result["status"]=="needs_input" and result.get("write_issue")
                     assert not any(step.get("save_verified") for step in result["steps"])

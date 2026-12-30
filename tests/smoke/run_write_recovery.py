@@ -134,6 +134,13 @@ def run():
                 assert item is None,case
             print("PASS earlier receipt",case)
 
+        for prompt in ("Did it go through?", "did you save it?", "IS IT STILL PROCESSING?",
+                       "Has that been saved yet?", "Did the submission succeed?", "Was it submitted?"):
+            assert signin.write_followup(prompt),prompt
+        for prompt in ("Did you save the other project?", "Did it work? Send it again.",
+                       "Save the draft", "Is my package still pending?", "Continue the new draft"):
+            assert not signin.write_followup(prompt),prompt
+        print("PASS recent save questions distinguished from new instructions and other targets")
         for case in (*signin.WRITE_WARNINGS, "unknown", "wrong turn", "wrong chat", "stale warning",
                      "conflicting receipt", "intervening task", "new request"):
             owner = storage.create_session(case)["id"]
