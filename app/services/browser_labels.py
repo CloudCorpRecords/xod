@@ -68,6 +68,48 @@ def other_record(lookup, element):
     return False
 
 
+def record_page(lookup, url, elements, seen):
+    """Follow one explicit next link only on an exact-ID results list."""
+    from urllib.parse import urldefrag, urljoin, urlsplit
+    noun, key = lookup
+    identifier = re.compile(r"(?<![\w-])" + re.escape(key) + r"(?![\w-])", re.I)
+    matches = [e for e in elements if any(identifier.search(str(e.get(k) or ""))
+                                          for k in ("text", "label", "row_context"))]
+    if matches:
+        # Only follow a single unambiguous, plain record link in a list
+        # we've already paged through. Use ordinary guarded click dispatch.
+        link = matches[0]
+        if (not seen or len(matches) != 1 or not link.get("local_link") or link.get("is_disabled")
+                or link.get("next_page") or other_record(lookup, link)
+                or not re.fullmatch(re.escape(noun) + r"\s+#?" + re.escape(key), link.get("text") or "", re.I)
+                or link.get("label") not in ("", None, link["text"])):
+            return None
+    else:
+        if not any(other_record(lookup, e) for e in elements):
+            return None
+        links = [e for e in elements if e.get("next_page") and not e.get("is_disabled")]
+        if len(links) != 1:
+            return None
+        link = links[0]
+    href = link.get("href")
+    if not href or href.endswith("...") or "\\" in href:
+        return None
+    try:
+        current = urldefrag(url).url
+        target = urldefrag(urljoin(url, href)).url
+        src, dst = urlsplit(current), urlsplit(target)
+        if (src.scheme not in ("http", "https") or dst.username is not None or
+                (src.scheme, src.netloc) != (dst.scheme, dst.netloc)):
+            return None
+    except ValueError:
+        return None
+    if target == current or target in seen or current in seen:
+        return {"stop": f"The next link repeats a page I checked. I couldn't verify {noun} {key}."}
+    seen.add(current)
+    reason = "Open the unique exact record link." if matches else "Check the next page for the exact identifier."
+    return dict(action="click", index=link["index"], reasoning=reason)
+
+
 async def record_value(browser, goal):
     """An exact record heading and one unambiguous labelled scalar on the same origin."""
     from urllib.parse import urlsplit

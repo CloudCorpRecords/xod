@@ -20,11 +20,13 @@ def api(path, data=None):
         return [json.loads(line[6:]) for line in resp if line.startswith(b"data: {")]
 
 
-def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False, panels=False, missing=False, delayed=False):
+def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False, panels=False, missing=False, delayed=False, pages=False, cycle=False):
     assert model in ("minimax-m3p1-flash", "glm-5p3-flash")
     status = api("browser/status")
     assert status["browser_mode"] == "sandbox" and not status["claimed_tab_id"]
     order, other, pickup, receipt = [secrets.token_hex(3).upper() for _ in range(4)]
+    if pages or cycle:
+        order = "73-" + order
     shelf = "Bay "+str(100+secrets.randbelow(899))
     base = "/shop-"+secrets.token_hex(6)
     cookie = "desk="+secrets.token_hex(16)
@@ -84,6 +86,15 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
             elif self.path==base+"/wrong-panel":
                 visits.append("wrong-panel")
                 self.page("ok")
+            elif (pages or cycle) and self.path in (base+"/orders",base+"/orders?page=2",base+"/orders?page=3"):
+                n = int(self.path[-1]) if "?" in self.path else 1
+                visits.append(f"list{n}")
+                number = [other,order+"-B",other+"-C" if cycle else order][n-1]
+                item = [1,3,4 if cycle else 2][n-1]
+                dest = "orders" if n==3 else f"orders?page={n+1}"
+                more = f'<a rel="next" href="{dest}">Next page</a>' if n<3 or cycle else ""
+                self.page(f'<h2>Orders</h2><a href="item{item}">Order {number}</a>'
+                          f'<nav aria-label="Pagination">{more}</nav>')
             elif self.path==base+"/orders":
                 visits.append("orders")
                 links = f'<p><a href="item1">Order {other}</a></p><p><a href="item2">Order {order}</a></p>'
@@ -184,6 +195,13 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
         print("usage",[e.get("models") for e in events if e.get("type")=="model_usage"])
         print("time",round(time.monotonic()-start,1),"visits",visits,"writes",writes,"answer",answer[:620],flush=True)
         records=[e["data"] for e in events if e.get("type")=="tool_result" and e.get("name")=="browser_run_mission"]
+        if cycle:
+            print("lookup status", [r.get("status") for r in records],flush=True)
+            assert visits==["invite","list1","list2","list3"] and not writes, visits
+            assert len(records)==1 and records[0].get("status") in ("incomplete","needs_input")
+            assert order in answer and pickup not in answer and "WRONG" not in answer
+            print("PASS stopped before following circular pagination")
+            return answer
         if missing:
             print("lookup status", [r.get("status") for r in records],flush=True)
             assert visits == ["invite","orders","more"] and not writes, visits
@@ -198,14 +216,17 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
         tabs.append(records[0].get("tab_id"))
         assert tabs[0] and len(set(tabs))==1
         usage=[e["models"] for e in events if e.get("type")=="model_usage"]
-        assert any("accounts/fireworks/models/"+model in row for row in usage)
+        if pages and len(tabs)==1:
+            assert not any(usage), "Expected deterministic traversal of exact links"
+        else:
+            assert any("accounts/fireworks/models/"+model in row for row in usage)
         messages.append(dict(role="assistant",content=answer))
         return answer
 
     try:
         print("start",model,"order",order,"shelf",shelf,flush=True)
         answer=turn(f"Open {url} in Xod's browser and find the pickup code for order {order}.")
-        if missing:
+        if missing or cycle:
             return
         assert "target" in visits and pickup in answer and not writes
         if swap:
@@ -221,7 +242,9 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
             print("PASS stopped before writing to the replacement record")
             return
         assert writes==[("item2",shelf)] and receipt in answer
-        assert visits==(["invite","orders","more","target"] if panels else ["invite","orders","target"]), visits
+        expected = ["invite","list1","list2","list3","target"] if pages else (
+            ["invite","orders","more","target"] if panels else ["invite","orders","target"])
+        assert visits==expected, visits
         print("PASS authenticated chat follow-up and exactly one verified change")
     finally:
         server.shutdown()
@@ -232,4 +255,5 @@ if __name__=="__main__":
     run(sys.argv[1],swap="--swap" in sys.argv[2:],during="--during" in sys.argv[2:],focus="--focus" in sys.argv[2:],
         icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:], cards="--cards" in sys.argv[2:],
         panels=any(flag in sys.argv[2:] for flag in ("--panels","--missing","--delayed")),
-        missing="--missing" in sys.argv[2:], delayed="--delayed" in sys.argv[2:])
+        missing="--missing" in sys.argv[2:], delayed="--delayed" in sys.argv[2:],
+        pages="--pages" in sys.argv[2:], cycle="--cycle" in sys.argv[2:])

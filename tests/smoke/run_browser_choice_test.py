@@ -374,6 +374,22 @@ async def previous_chrome_tab():
     assert not _unverified_record_link(lookup, current, current, query, links)
     assert _lookup_scroll(query.replace("A-337","ALPHA"), [dict(name="Projects",below=True,panel=1)], [], "")
     print("PASS exact lookup separates near matches, guessed records, paging and supplied links")
+    from app.services.browser_labels import record_page
+    next_link = dict(links[1], index=5, next_page=True)
+    seen = set()
+    assert record_page(lookup, current, [links[0],next_link], seen)["index"] == 5
+    assert record_page(lookup, current+"?page=2", [links[0],dict(next_link, href=current)], seen)["stop"]
+    for target in ("//other.example/list", "javascript:void(0)", "/partial...", "https://a@example.org/list"):
+        assert not record_page(lookup,current,[links[0],dict(next_link,href=target)],set())
+    for options in ([next_link], [links[0],next_link,next_link], [links[0],dict(next_link,is_disabled=True)],
+                    [links[0],next_link,dict(text="Project A-337")]):
+        assert not record_page(lookup,current,options,set())
+    exact = dict(text="Project A-337", href="/record", local_link=True, index=9)
+    assert record_page(lookup, current, [exact,next_link], {"https://example.org/start"})["index"] == 9
+    for options in ([exact,exact], [dict(exact,href="//another.org/path")],
+                    [dict(exact,label="Print record")], [dict(exact,local_link=False)]):
+        assert not record_page(lookup, current, options, {"https://example.org/start"})
+    print("PASS exact pagination avoids cross-site, partial, duplicate, circular and unnecessary continuations")
     snapshot=dict(url=address,heads=["Workspace", "Project A-337"],fields=["Desk number: G16"])
     sb.evaluate_js=AsyncMock(return_value=dict(result=snapshot))
     assert "G16" in await record_value(sb,query)

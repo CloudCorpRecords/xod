@@ -4509,6 +4509,10 @@ class BrowserSandboxService:
                     if (value && value.length > 160) value = `${{value.slice(0, 100)}} … ${{value.slice(-50)}} (all ${{value.length}} characters are in the field)`;
 
                     let href = el.getAttribute('href');
+                    const localLink = tag === 'a' && win === window && href && href.length <= 80 &&
+                        !el.hasAttribute('download') && !el.hasAttribute('onclick') && !el.hasAttribute('ping') &&
+                        ['', '_self'].includes(browsingTarget(el)) && el.origin === win.location.origin &&
+                        ['http:', 'https:'].includes(el.protocol) && el.ownerDocument.baseURI === win.location.href;
                     if (href && href.length > 80) href = href.slice(0, 77) + '...';
 
                     // Keep the reserved ID only if it is already on this element.
@@ -4543,6 +4547,9 @@ class BrowserSandboxService:
                             (el.willValidate && !el.validity.valid) ||
                             !['', 'false'].includes((el.getAttribute('aria-invalid') || '').trim().toLowerCase())),
                         href: href,
+                        local_link: !!localLink,
+                        next_page: !!localLink && (el.relList.contains('next') || !!el.closest('nav,[role=navigation]')) &&
+                            /^(next( page)?|older( results)?|[›»→])$/i.test(labelled || el.getAttribute('aria-label') || text),
                         is_checked: el.checked || el.getAttribute('aria-checked') === 'true',
                         is_disabled: el.disabled || el.getAttribute('aria-disabled') === 'true',
                         is_in_viewport: top >= 0 && bottom <= window.innerHeight && local.top >= 0 && local.bottom <= win.innerHeight,
@@ -9030,6 +9037,7 @@ class BrowserSandboxService:
         from app.services import browser_labels
         lookup_target = browser_labels.record_lookup(goal)
         lookup_boundary = None
+        lookup_pages = set()
         queued_form = None
         chain_inputs = {}
         # Keep verified text local to this mission. The planner only sees
@@ -9870,6 +9878,12 @@ class BrowserSandboxService:
                     and not last_failed and len(tried_menus) < 3):
                 if panels and sum(s.get("action") == "scroll" for s in mission_record["steps"]) < 6:
                     plan = _lookup_scroll(goal, panels, elements, page_md)
+                if not plan and lookup_target and elements:
+                    continuation = browser_labels.record_page(lookup_target, self.current_url, elements, lookup_pages)
+                    if continuation and continuation.get("stop"):
+                        mission_record["notes"] = []
+                        return await finish("incomplete", continuation["stop"])
+                    plan = continuation
                 if not plan and lookup_target and panels and elements:
                     noun, key = lookup_target
                     lists = [p for p in panels if p.get("name", "").strip().casefold()
