@@ -6574,7 +6574,8 @@ class BrowserSandboxService:
                 except Exception:
                     ok = False
                 if not ok:
-                    return dict(status="needs_input",signin_return=True,steps=[],final_answer=browser_signin.STOP)
+                    return dict(status="needs_input", signin_return=True, chat_owner=owner,
+                                goal=goal, tab_id=None, steps=[], final_answer=browser_signin.STOP)
             self.application_question = None
             # A new chat turn runs in a new task. Restore background operation
             # before touching the page, including optional screenshot capture.
@@ -6989,6 +6990,9 @@ class BrowserSandboxService:
                 asyncio.get_running_loop().call_later(900, expire_pause)
             mission_record["status"] = status
             mission_record["final_answer"] = answer
+            # Capture the page while the mission still owns the browser.
+            mission_record["tab_id"] = self.active_tab_id
+            mission_record["browser_mode"] = self.browser_mode
             mission_record["elapsed_sec"] = round(time.time() - start_time, 2)
             mission_record["latest_screenshot_uri"] = self.latest_screenshot_uri
             self.latest_mission = mission_record

@@ -3018,8 +3018,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if item:
                 return dict(goal=item["goal"], start_url="current", allow_submit=False,
                             account_return=item["token"], max_steps=25, resuming=True)
-        if (not last and not pending and browser_signin.signin_reply(query)
-                and browser_signin.idle_after_other_chat(sandbox, browser_draft.owner())):
+        # Bind this request before waiting for the browser. Another chat
+        # can finish and replace latest_mission while we are queued.
+        if (not last or last.get("signin_return")) and not pending and browser_signin.signin_reply(query):
             receipt = browser_signin.waiting()
             if receipt:
                 return dict(goal=receipt["goal"], start_url="current", allow_submit=False,
@@ -3550,7 +3551,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                       # browser slot. Let other chats use their own tab now.
                       or (overall == "needs_input" and result.get("signin_return")
                           and sandbox.browser_mode == "sandbox" and not sandbox.claimed_tab_id
-                          and (getattr(sandbox, "_signin_return", None) or {}).get("token"))
+                          and (signin_receipt or (getattr(sandbox, "_signin_return", None) or {}).get("token")))
                       or result.get("lookup_handoff") or lookup_return
                       or result.get("popup_handoff") or popup_return
                       or (overall == "incomplete" and not result.get("pending_tab")
@@ -3559,8 +3560,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 and not sandbox.pending_submit and not getattr(sandbox, "pending_draft_export", None)):
             _resources.release(owned)
         report_data = {**result, "status": overall, "step_count": len(result.get("steps", [])),
-                       "tab_id": getattr(sandbox,"active_tab_id",None),
-                       "browser_mode": getattr(sandbox,"browser_mode",None)}
+                       "tab_id": result.get("tab_id", getattr(sandbox,"active_tab_id",None)),
+                       "browser_mode": result.get("browser_mode", getattr(sandbox,"browser_mode",None))}
         yield {"type": "tool_result", "name": "browser_run_mission",
                "summary": f"{overall} after {len(result.get('steps', []))} steps",
                "data": {k: v for k, v in report_data.items() if k != "steps"}, "id": "mission_1"}

@@ -86,6 +86,9 @@ async def exercise(app):
             assert result["_provider"]=="underkeel"
             planned.append(kwargs.get("task"))
             return result
+        async def reject_stream(*args, **kwargs):
+            attempts.append("unexpected stream")
+            raise AssertionError("A sign-in update must not start a new model task")
         async def send(prompt, session=sid):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url="http://127.0.0.1") as client:
                 response=await asyncio.wait_for(client.post("/api/chat",json={"session_id":session,
@@ -98,6 +101,7 @@ async def exercise(app):
         try:
             with patch.object(bs,"browser_sandbox_service",sb),patch.object(bs,"load_user_profile",return_value={}), \
                  patch.object(bs.credential_vault,"describe_login",return_value=None), \
+                 patch.object(llm.LLMService, "stream_chat_completion", reject_stream), \
                  patch.object(llm.llm_service,"chat_completion",checked):
                 result=await send("Go to https://the-internet.herokuapp.com/secure and tell me the main heading on the page.")
                 assert sb.current_url==site+"/login" and "sign in" in result.lower() and not planned
@@ -120,6 +124,19 @@ async def exercise(app):
                     tab=await restart_chrome(sb,folder,site+"/login")
                     assert tab!=old
                     assert key and key==(await sb.evaluate_js("navigation.currentEntry.key"))["result"]
+                if "--two-logins" in sys.argv:
+                    other = storage.create_session("Second sign-in")["id"]
+                    answer = await send("Go to https://the-internet.herokuapp.com/secure and tell me the page title.", other)
+                    side = sb.active_tab_id
+                    assert "sign in" in answer.lower() and side != tab and sb.current_url == site+"/login"
+                    assert sb.latest_mission.get("signin_return") and not attempts
+                    with closing(storage.get_db_connection()) as db:
+                        assert dict(db.execute("SELECT session_id,tab FROM chat_signin_wait")) == {sid:tab,other:side}
+                    print("PASS two chats paused on distinct login tabs", flush=True)
+                    if "--retry-first" in sys.argv:
+                        assert "original tab" in await send("Continue")
+                        assert sb.active_tab_id == side and not attempts
+                    assert (await sb.manage_tabs("switch", target_id=tab))["success"]
                 if "--second-task" in sys.argv:
                     other = storage.create_session("Independent browser task")["id"]
                     url, heading = (("https://docs.python.org/3.12/library/graphlib.html", "graphlib") if "--external" in sys.argv
@@ -141,6 +158,44 @@ async def exercise(app):
                 step=await run_browser_steps(sb,[dict(action="click",target="button[type=submit]",once=True,
                     expect={"url_contains":"/secure"})],owner="practice",max_recoveries=0)
                 assert step["status"]=="completed" and sb.current_url==site+"/secure"
+                if "--two-logins" in sys.argv:
+                    try:
+                        assert (await sb.manage_tabs("switch", target_id=side))["success"]
+                        # The demo profile now has a session. Return the second
+                        # login tab to the identical requested URL as well.
+                        await sb.navigate(site+"/secure")
+                        assert sb.current_url == site+"/secure"
+                        expected = [(sid,tab,"secure area"), (other,side,"the internet")]
+                        if "--reverse" in sys.argv:
+                            expected.reverse()
+                            assert (await sb.manage_tabs("switch", target_id=tab))["success"]
+                        concurrent = "--simultaneous" in sys.argv
+                        if concurrent:
+                            started = asyncio.get_running_loop().time()
+                            results = await asyncio.gather(*(send("I'm signed in now", k) for k,_,_ in expected))
+                            elapsed = asyncio.get_running_loop().time()-started
+                            print("Concurrent resumes", round(elapsed,2), flush=True)
+                            assert elapsed < 30
+                        for i, (owner, original_tab, label) in enumerate(expected):
+                            result = results[i] if concurrent else await send("I'm signed in now", owner)
+                            assert label in result.lower(), result[:150]
+                            if not concurrent:
+                                assert sb.active_tab_id == original_tab and sb.current_url == site+"/secure"
+                            events = storage.get_session_messages(owner)[-1]["tool_events"]
+                            report, = [e["data"] for e in events if e.get("type") == "tool_result" and e.get("name") == "browser_run_mission"]
+                            assert report["chat_owner"] == owner and report["tab_id"] == original_tab
+                            assert report["status"] == "completed" and report["verified_read"] == "labels"
+                            assert not attempts and not sb.claimed_tab_id
+                            with closing(storage.get_db_connection()) as db:
+                                remaining = dict(db.execute("SELECT session_id,tab FROM chat_signin_wait"))
+                                assert remaining == ({} if concurrent else {k:t for k,t,_ in expected[i+1:]})
+                            print("PASS resumed only the requested chat and tab", label, flush=True)
+                        pages = (await sb.manage_tabs("list"))["tabs"]
+                        assert {t["id"]:t["url"] for t in pages if t["type"]=="page"} == {tab:site+"/secure",side:site+"/secure"}
+                    finally:
+                        assert (await sb.manage_tabs("switch", target_id=tab))["success"]
+                        await verify_logout(sb,tab,site)
+                    return
                 if "--after-login" in sys.argv:
                     old=tab
                     tab=await restart_chrome(sb,folder,site+"/secure")

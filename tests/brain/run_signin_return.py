@@ -104,6 +104,26 @@ async def run():
         browser.latest_mission = dict(chat_owner="two", status=status)
         assert S.idle_after_other_chat(browser, "one") == (status=="completed")
         assert not S.idle_after_other_chat(browser, "two")
+    browser.latest_mission = dict(chat_owner="two", goal="title", status="needs_input", signin_return=True)
+    browser._signin_return = dict(owner="two", goal="title", token="ticket", mode="sandbox")
+    browser.claimed_tab_id = browser.pending_submit = browser.pending_draft_export = None
+    assert S.idle_after_other_chat(browser, "one")
+    for key in ("claimed_tab_id", "pending_submit", "pending_draft_export"):
+        setattr(browser, key, "busy")
+        assert not S.idle_after_other_chat(browser, "one")
+        setattr(browser, key, None)
+    for key in ("token", "owner", "goal", "mode"):
+        with patch.dict(browser._signin_return, {key:None}):
+            assert not S.idle_after_other_chat(browser, "one")
+    browser.browser_mode, browser._mission_steers = "sandbox", []
+    item = dict(session_id="two", goal="title", token="ticket", expires=time.time()+60)
+    with patch.object(S, "waiting", return_value=item):
+        assert await S.reconnect(browser, "ticket", "title")
+        assert not await S.reconnect(browser, "stale", "title")
+        assert not await S.reconnect(browser, "ticket", "heading")
+        browser._signin_return["token"] = "different"
+        assert not await S.reconnect(browser, "ticket", "title")
+    print("PASS overlapping login pauses reject a busy tab, changed token or unrelated goal")
     print("PASS short login updates require the same pause and never authorize submission")
     target="https://portal.example/account"
     assert not browser_labels.requested_url(f"Go to {target} and tell me the title and submit")

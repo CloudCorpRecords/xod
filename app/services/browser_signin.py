@@ -45,8 +45,21 @@ def resume_signin(browser, text):
 
 def idle_after_other_chat(browser, owner):
     last = browser.latest_mission
-    return not last or bool(owner and last.get("chat_owner") and last["chat_owner"] != owner
-                            and last.get("status") == "completed")
+    if not last:
+        return True
+    other = last.get("chat_owner")
+    if not owner or not other or other == owner:
+        return False
+    if last.get("status") == "completed":
+        return True
+    # Changing the in-memory mission is safe only when the other login
+    # can be recovered independently after this chat has finished.
+    saved = getattr(browser, "_signin_return", None) or {}
+    return bool(last.get("status") == "needs_input" and last.get("signin_return")
+                and saved.get("owner") == other and saved.get("token")
+                and saved.get("mode") == "sandbox" and saved.get("goal") == last.get("goal")
+                and not browser.claimed_tab_id and not browser.pending_submit
+                and not getattr(browser, "pending_draft_export", None))
 
 
 async def _entries(browser, tab, url, initial):
@@ -283,12 +296,22 @@ def waiting():
 async def reconnect(browser, token, goal):
     """Under the mission lock, recover only an existing sandbox tab. Never navigate."""
     from app.services import browser_draft
-    if (not idle_after_other_chat(browser, browser_draft.owner()) or browser.pending_submit or browser.claimed_tab_id
+    if (browser.pending_submit or browser.claimed_tab_id or getattr(browser, "pending_draft_export", None)
             or browser.browser_mode!="sandbox" or browser._mission_steers):
         return False
     item = waiting()
     if (not item or token!=item["token"] or goal!=item["goal"]
             or not time.time()<item["expires"]<=time.time()+900):
+        return False
+    last = browser.latest_mission or {}
+    saved = getattr(browser, "_signin_return", None) or {}
+    if last.get("chat_owner") == item["session_id"]:
+        # The existing restore path still checks the page, tab and expiry,
+        # and consumes the same single-use token after claiming the tab.
+        return bool(last.get("signin_return") and last.get("status") == "needs_input"
+                    and last.get("goal") == goal and saved.get("token") == token
+                    and saved.get("owner") == item["session_id"])
+    if not idle_after_other_chat(browser, browser_draft.owner()):
         return False
     if await asyncio.to_thread(browser._probe_devtools,2.5)!="ready":
         return False
