@@ -3836,6 +3836,7 @@ function initBrowserInteractiveCard(card, initialUri) {
   const rippleContainer = card.querySelector(".click-ripple-container");
   const directInput = card.querySelector(".direct-input");
   const sendBtn = card.querySelector(".btn-send-direct");
+  const enterBtn = card.querySelector(".btn-enter-direct");
   const dismissBtn = card.querySelector(".btn-dismiss-popups");
   const tabPills = card.querySelector(".tab-pills");
   const newTabBtn = card.querySelector(".btn-new-tab");
@@ -3903,39 +3904,48 @@ function initBrowserInteractiveCard(card, initialUri) {
     });
   }
 
-  async function submitDirectText() {
-    if (!directInput || !directInput.value) return;
+  let typing = false;
+  async function submitDirectText(pressEnter) {
+    if (typing || !directInput?.value) return;
     const text = directInput.value;
-    directInput.value = "";
+    typing = true;
+    directInput.readOnly = true;
     if (sendBtn) sendBtn.disabled = true;
-
+    if (enterBtn) enterBtn.disabled = true;
     try {
       img.style.opacity = "0.7";
       const res = await fetch("/api/browser/type-direct", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, press_enter: true })
+        body: JSON.stringify({ text, press_enter: pressEnter })
       });
       const data = await res.json();
-      if (data.screenshot_uri) {
-        img.src = data.screenshot_uri;
+      if (!res.ok || !data.success) {
+        showToast(data.error || "Typing could not be confirmed. Check the page before trying again.");
+        return;
       }
-    } catch (err) {
-      console.error("Direct type failed:", err);
+      if (directInput.value === text) directInput.value = "";
+      if (data.screenshot_uri) img.src = data.screenshot_uri;
+      else showToast(pressEnter ? "Text entered and Enter pressed." : "Text entered.");
+    } catch {
+      showToast("Typing could not be confirmed. Check the page before trying again.");
     } finally {
       img.style.opacity = "1";
+      directInput.readOnly = false;
       if (sendBtn) sendBtn.disabled = false;
+      if (enterBtn) enterBtn.disabled = false;
+      typing = false;
     }
   }
 
-  if (directInput) {
-    directInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") submitDirectText();
-    });
-  }
-  if (sendBtn) {
-    sendBtn.addEventListener("click", submitDirectText);
-  }
+  directInput?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) submitDirectText(false);
+  });
+  sendBtn?.addEventListener("click", () => submitDirectText(false));
+  enterBtn?.addEventListener("click", () => submitDirectText(true));
 
   if (dismissBtn) {
     dismissBtn.addEventListener("click", async () => {
@@ -4995,14 +5005,16 @@ function createAssistantMessageContainer() {
             </div>
 
             <!-- Direct Human-in-the-Loop Take-Over Bar -->
-            <div class="takeover-bar p-2 bg-surface-900 border-t border-surface-750 flex items-center gap-1.5 text-xs font-mono">
-              <div class="flex-1 flex items-center gap-1.5 bg-surface-850 border border-surface-700/80 rounded-lg px-2.5 py-1 focus-within:border-emerald-500">
+            <div class="takeover-bar flex-wrap p-2 bg-surface-900 border-t border-surface-750 flex items-center gap-1.5 text-xs font-mono">
+              <div class="min-w-0 flex-1 flex items-center gap-1.5 bg-surface-850 border border-surface-700/80 rounded-lg px-2.5 py-1 focus-within:border-emerald-500">
                 <i data-lucide="keyboard" class="size-3.5 text-emerald-400 shrink-0"></i>
-                <input type="text" placeholder="Type text / CAPTCHA directly into focused field..." class="direct-input w-full bg-transparent text-[11px] text-white placeholder:text-zinc-500 focus:outline-none" />
+                <input type="text" placeholder="Type in the focused field" autocomplete="off" spellcheck="false" aria-label="Text for the focused browser field" class="direct-input min-w-0 w-full bg-transparent text-[11px] text-white placeholder:text-zinc-500 focus:outline-none" />
               </div>
               <button type="button" class="btn-send-direct px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold shrink-0 flex items-center gap-1 transition-colors">
-                <span>Send</span>
-                <i data-lucide="corner-down-left" class="size-3"></i>
+                <span>Type</span>
+              </button>
+              <button type="button" class="btn-enter-direct px-2 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] shrink-0 font-semibold" title="Type the text and press Enter on the page">
+                Type + Enter
               </button>
               <button type="button" class="btn-dismiss-popups px-2 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] shrink-0 font-medium transition-colors" title="Auto-dismiss cookie banners & popups">
                 <span>Clear Popups</span>

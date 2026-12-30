@@ -5743,12 +5743,13 @@ class BrowserSandboxService:
                 return {"success": True, "drag": val, "url": self.current_url, "title": self.current_title}
 
     async def _dispatch_bound_key(self, ws, vk_code, key_name, code_name, text_val, modifiers=0,
-                                  observed=None, gmail_query=None, *, field_ref=None):
+                                  observed=None, gmail_query=None, *, field_ref=None, manual_enter=False):
         # Bind keydown and the optional character to one focused node.
         # A handler can move focus, replace the field or consume the key.
         script = ("(() => {" + _JS_OBSERVED_FIELDS +
                   "const [token,key,query,printable,mods,code] = " +
-                  json.dumps([observed, key_name, gmail_query, bool(text_val), modifiers, code_name]) + r""";
+                  json.dumps([observed, key_name, gmail_query, bool(text_val) and not (manual_enter and field_ref and key_name == 'Enter'),
+                              modifiers, code_name]) + r""";
             const el = keyboardTarget();
             if (!el || (token != null && !document[scanKey]?.get(token)?.keyboard?.()))
                 return {error:'Keyboard target changed since observation.'};
@@ -6606,63 +6607,111 @@ class BrowserSandboxService:
         }
 
     async def type_direct(self, text: str, press_enter: bool = False) -> Dict[str, Any]:
-        """
-        Sends keystrokes directly into whatever DOM element currently has focus.
-        Essential for human-in-the-loop intervention (e.g. typing CAPTCHAs, search boxes, or logins).
-        """
+        """Apply a takeover edit to one focused control, then optionally press Enter."""
+        def stop(message, uncertain=False):
+            return {"success": False, "retryable": False, "error": message,
+                    "outcome": "UNKNOWN" if uncertain else "NOT_SENT"}
+
+        if not text:
+            return stop("Enter some text first.")
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
-
+            scope = self._dialog_scope()
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
-                for ch in text:
-                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                        "type": "keyDown",
-                        "text": ch,
-                        "unmodifiedText": ch
-                    })
-                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                        "type": "keyUp",
-                        "text": ch,
-                        "unmodifiedText": ch
-                    })
-                    await asyncio.sleep(0.015)
-
-                if press_enter:
-                    await asyncio.sleep(0.05)
-                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                        "type": "rawKeyDown",
-                        "windowsVirtualKeyCode": 13,
-                        "key": "Enter",
-                        "code": "Enter"
-                    })
-                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                        "type": "keyUp",
-                        "windowsVirtualKeyCode": 13,
-                        "key": "Enter",
-                        "code": "Enter"
-                    })
-
-        await asyncio.sleep(0.35)
-        ss = await self.take_screenshot()
-
-        action_record = {
-            "action": "type_direct",
-            "text": text,
-            "press_enter": press_enter,
-            "timestamp": time.time(),
-            "url": self.current_url
-        }
-        self.action_history.append(action_record)
-
-        return {
-            "success": True,
-            "action": "type_direct",
-            "text": text,
-            "url": self.current_url,
-            "title": self.current_title,
-            "screenshot_uri": ss.get("screenshot_uri")
-        }
+                # Keep the expected value inside the page. A single insertion prevents
+                # an input handler from redirecting the rest of a password elsewhere.
+                script = "(() => {" + _JS_OBSERVED_FIELDS + "const text=" + json.dumps(text) + r""";
+                    const el = keyboardTarget();
+                    if (!el) return {};
+                    const rich = el.isContentEditable;
+                    const writable = () => !el.readOnly && !el.matches(':disabled,[aria-disabled=true],[aria-readonly=true]') &&
+                        (rich ? el.isContentEditable : el.matches('textarea,input') &&
+                            ['text','textarea','search','url','tel','email','password','number'].includes(el.type));
+                    if (!writable()) return {};
+                    const view = el.ownerDocument.defaultView;
+                    const sensitive = el.type==='password' || /password|one-time-code|cc-/i.test(el.autocomplete);
+                    const value = () => rich ? el.textContent : el.value;
+                    const before = value();
+                    const selection = () => {
+                        if (!rich) {
+                            if (el.selectionStart != null) return [el.selectionStart,el.selectionEnd];
+                            return value()==='' ? [0,0] : null;
+                        }
+                        const sel = view.getSelection();
+                        if (!sel || sel.rangeCount!==1) return null;
+                        const range = sel.getRangeAt(0);
+                        if (!el.contains(range.commonAncestorContainer)) return null;
+                        const prefix = range.cloneRange();
+                        prefix.selectNodeContents(el);
+                        prefix.setEnd(range.startContainer,range.startOffset);
+                        const start = prefix.toString().length;
+                        return [start,start+range.toString().length];
+                    };
+                    const span = selection();
+                    if (!span) return {};
+                    const expected = before.slice(0,span[0])+text+before.slice(span[1]);
+                    if (!rich && el.maxLength>=0 && expected.length>el.maxLength)
+                        return {error:'The entry exceeds the field limit. Nothing was typed.'};
+                    const submitter = keyboardSubmitter(el);
+                    const form = el.form;
+                    const route = () => JSON.stringify([location.href,el.ownerDocument.URL,el.type,el.id,el.name,
+                        el.autocomplete,el.getAttribute('aria-label'),el.getAttribute('placeholder'),
+                        form && ['action','method','target','enctype'].map(k=>Reflect.get(HTMLFormElement.prototype,k,form)),
+                        submitter?.formAction,submitter?.formMethod,submitter?.formEnctype,
+                        browsingTarget(submitter),submitter?.disabled]);
+                    const original = route();
+                    const intact = () => el.isConnected && keyboardTarget()===el && writable() &&
+                        el.form===form && keyboardSubmitter(el)===submitter && route()===original;
+                    const armed = () => intact() && value()===before && String(selection())===String(span);
+                    let received=false;
+                    const guard = e => {
+                        if (e.isTrusted && (!e.composedPath().includes(el) || !armed())) e.preventDefault();
+                    };
+                    const read = e => {
+                        if (e.isTrusted && e.composedPath().includes(el)) { received=true; clear(); }
+                    };
+                    const clear = () => {
+                        view.removeEventListener('beforeinput',guard,true);
+                        view.removeEventListener('beforeinput',guard);
+                        view.removeEventListener('input',read,true);
+                    };
+                    view.addEventListener('beforeinput',guard,true);
+                    view.addEventListener('beforeinput',guard);
+                    view.addEventListener('input',read,true);
+                    view.setTimeout(clear,2000);
+                    check = mode => {
+                        if (mode==='armed' && armed()) return true;
+                        clear();
+                        return mode==='enter' && received && intact() && value()===expected;
+                    };
+                    return {ready:true,sensitive};
+                })()"""
+                state, ref = await self._bound_input(ws, script)
+                if not ref or not state.get("ready"):
+                    return stop(state.get("error") or "Focus an editable text field with a visible caret first.")
+                if not await self._check_input(ws, ref, "armed") or scope != self._dialog_scope():
+                    return self._target_changed()
+                try:
+                    await self._send_cdp(ws, "Input.insertText", {"text": text})
+                    await asyncio.sleep(.2)
+                    if not await self._check_input(ws, ref, "enter") or scope != self._dialog_scope():
+                        return stop("The field changed or the text could not be verified. Check it before retrying.", True)
+                    if press_enter:
+                        sent = await self._dispatch_bound_key(ws, 13, "Enter", "Enter", "\r",
+                                                              field_ref=ref, manual_enter=True)
+                        if not sent["success"]:
+                            return stop("Text was entered. Check the page before pressing Enter again.", True)
+                        await asyncio.sleep(.35)
+                except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                    return stop("Typing was interrupted. Check the page before retrying.", True)
+                self.latest_screenshot_uri = None
+                if not state.get("sensitive") and scope == self._dialog_scope():
+                    await self._input_preview(ws)
+                self.action_history.append({"action": "type_direct", "press_enter": press_enter,
+                                            "timestamp": time.time()})
+                return {"success": True, "action": "type_direct", "pressed_enter": press_enter,
+                        "screenshot_uri": self.latest_screenshot_uri}
 
     async def wait_for_condition(
         self,
