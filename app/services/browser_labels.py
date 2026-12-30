@@ -68,6 +68,37 @@ def other_record(lookup, element):
     return False
 
 
+def result_ids(lookup, elements):
+    """Ignore clocks, counters, loading indicators and row order."""
+    noun, _ = lookup
+    pattern = re.compile(re.escape(noun) + r"\s+#?([\w-]{3,48})", re.I)
+    return frozenset(m[1].casefold() for e in elements for k in ("text","row_context","label")
+                     if (m := pattern.fullmatch(str(e.get(k) or "").strip()))
+                     and (any(c.isdigit() for c in m[1]) or m[1].isupper()))
+
+
+async def wait_for_results(browser, lookup, seen, tab, url, owner):
+    """A same-document pager click must yield a new, stable set of records."""
+    def intact():
+        return (tab and tab == browser.active_tab_id == browser.claimed_tab_id and
+                owner == browser.claim_owner and browser.current_url == url and not browser._mission_steers)
+    previous = None
+    try:
+        async with asyncio.timeout(6):
+            while intact():
+                snapshot = await browser.observe(max_results=70)
+                if not intact() or snapshot.get("url") != url:
+                    return False
+                ids = result_ids(lookup, snapshot.get("elements") or [])
+                if ids and (url, ids) not in seen and previous == ids:
+                    return True
+                previous = ids
+                await asyncio.sleep(.3)
+    except (TimeoutError, ConnectionError, RuntimeError):
+        pass
+    return False
+
+
 def record_page(lookup, url, elements, seen):
     """Follow one explicit next link only on an exact-ID results list."""
     from urllib.parse import urldefrag, urljoin, urlsplit
@@ -87,10 +118,18 @@ def record_page(lookup, url, elements, seen):
     else:
         if not any(other_record(lookup, e) for e in elements):
             return None
-        links = [e for e in elements if e.get("next_page") and not e.get("is_disabled")]
+        links = [e for e in elements if (e.get("next_page") or e.get("page_button")) and not e.get("is_disabled")]
         if len(links) != 1:
             return None
         link = links[0]
+        if link.get("page_button"):
+            ids = result_ids(lookup, elements)
+            if not ids:
+                return None
+            if (url, ids) in seen:
+                return {"stop": f"The same results appeared again. I couldn't verify {noun} {key}."}
+            seen.add((url, ids))
+            return dict(action="click", index=link["index"], reasoning="Load the next set of records.")
     href = link.get("href")
     if not href or href.endswith("...") or "\\" in href:
         return None

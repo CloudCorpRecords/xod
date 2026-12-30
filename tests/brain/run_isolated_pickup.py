@@ -49,7 +49,8 @@ async def run():
             panels = "--panels" in sys.argv or missing or delayed
             await asyncio.to_thread(pickup.run,sys.argv[1],rows=not (cards or panels),cards=cards,
                                     panels=panels,missing=missing,delayed=delayed,
-                                    pages="--pages" in sys.argv,cycle="--cycle" in sys.argv)
+                                    pages="--pages" in sys.argv,cycle="--cycle" in sys.argv,
+                                    dynamic="--dynamic" in sys.argv,stalled="--stalled" in sys.argv)
         finally:
             await asyncio.to_thread(browser.close)
 

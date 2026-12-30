@@ -20,11 +20,13 @@ def api(path, data=None):
         return [json.loads(line[6:]) for line in resp if line.startswith(b"data: {")]
 
 
-def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False, panels=False, missing=False, delayed=False, pages=False, cycle=False):
+def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False, panels=False, missing=False, delayed=False, pages=False, cycle=False, dynamic=False, stalled=False):
     assert model in ("minimax-m3p1-flash", "glm-5p3-flash")
     status = api("browser/status")
     assert status["browser_mode"] == "sandbox" and not status["claimed_tab_id"]
     order, other, pickup, receipt = [secrets.token_hex(3).upper() for _ in range(4)]
+    if dynamic or stalled:
+        pages = True
     if pages or cycle:
         order = "73-" + order
     shelf = "Bay "+str(100+secrets.randbelow(899))
@@ -86,6 +88,30 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
             elif self.path==base+"/wrong-panel":
                 visits.append("wrong-panel")
                 self.page("ok")
+            elif (dynamic or stalled) and self.path.startswith(base+"/batch?"):
+                n = int(self.path.split("?")[1])
+                visits.append(f"list{n}")
+                if n > 3 or stalled:
+                    return self.page("unchanged")
+                time.sleep(2.5)
+                self.page(f'<a href="item3">Order {order}-B</a>' if n==2 else
+                          f'<a href="item2">Order {order}</a>')
+            elif (dynamic or stalled) and self.path==base+"/orders":
+                visits.append("list1")
+                self.page(f'<h2>Orders</h2><main><a href="item1">Order {other}</a></main>'
+                    + """<nav aria-label="Pagination"><button type="button">Next page</button></nav>
+                    <output></output><script>
+                    let page=1;
+                    document.querySelector("button").onclick=async()=>{
+                        const n=++page;
+                        document.querySelector("output").textContent="Request "+n;
+                        const result=await (await fetch("batch?"+n)).text();
+                        if (!result.includes("unchanged")) {
+                            document.querySelector("main").innerHTML=result;
+                            if(n===3) document.querySelector("button").disabled=true;
+                        }
+                    };
+                    </script>""")
             elif (pages or cycle) and self.path in (base+"/orders",base+"/orders?page=2",base+"/orders?page=3"):
                 n = int(self.path[-1]) if "?" in self.path else 1
                 visits.append(f"list{n}")
@@ -195,6 +221,12 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
         print("usage",[e.get("models") for e in events if e.get("type")=="model_usage"])
         print("time",round(time.monotonic()-start,1),"visits",visits,"writes",writes,"answer",answer[:620],flush=True)
         records=[e["data"] for e in events if e.get("type")=="tool_result" and e.get("name")=="browser_run_mission"]
+        if stalled:
+            assert visits == ["invite","list1","list2"] and not writes, visits
+            assert len(records)==1 and records[0].get("status") in ("incomplete","needs_input")
+            assert order in answer and pickup not in answer
+            print("PASS unchanged results did not repeat Next")
+            return answer
         if cycle:
             print("lookup status", [r.get("status") for r in records],flush=True)
             assert visits==["invite","list1","list2","list3"] and not writes, visits
@@ -226,7 +258,7 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
     try:
         print("start",model,"order",order,"shelf",shelf,flush=True)
         answer=turn(f"Open {url} in Xod's browser and find the pickup code for order {order}.")
-        if missing or cycle:
+        if missing or cycle or stalled:
             return
         assert "target" in visits and pickup in answer and not writes
         if swap:
@@ -256,4 +288,5 @@ if __name__=="__main__":
         icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:], cards="--cards" in sys.argv[2:],
         panels=any(flag in sys.argv[2:] for flag in ("--panels","--missing","--delayed")),
         missing="--missing" in sys.argv[2:], delayed="--delayed" in sys.argv[2:],
-        pages="--pages" in sys.argv[2:], cycle="--cycle" in sys.argv[2:])
+        pages="--pages" in sys.argv[2:], cycle="--cycle" in sys.argv[2:],
+        dynamic="--dynamic" in sys.argv[2:], stalled="--stalled" in sys.argv[2:])

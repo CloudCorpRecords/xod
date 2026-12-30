@@ -390,6 +390,26 @@ async def previous_chrome_tab():
                     [dict(exact,label="Print record")], [dict(exact,local_link=False)]):
         assert not record_page(lookup, current, options, {"https://example.org/start"})
     print("PASS exact pagination avoids cross-site, partial, duplicate, circular and unnecessary continuations")
+    from app.services.browser_labels import wait_for_results, result_ids
+    button = dict(index=8,page_button=True,text="Next page")
+    before = [links[0],dict(text="Project A-337-C"),button]
+    seen = set()
+    assert record_page(lookup, current, before, seen)["index"] == 8
+    assert record_page(lookup, current, list(reversed(before)), seen)["stop"]
+    assert not record_page(lookup, current, before+[next_link], set())
+    assert result_ids(lookup,before+[dict(text="Loading 3")]) == result_ids(lookup,before)
+    from types import SimpleNamespace
+    view = SimpleNamespace(active_tab_id="test",claimed_tab_id="test",claim_owner="chat",current_url=current,
+                           _mission_steers=[],observe=AsyncMock(side_effect=[
+                               dict(url=current,elements=before),
+                               dict(url=current,elements=[exact]),
+                               dict(url=current,elements=[exact])]))
+    assert await wait_for_results(view,lookup,seen,"test",current,"chat")
+    assert view.observe.await_count == 3
+    view.active_tab_id = "changed"
+    assert not await wait_for_results(view,lookup,seen,"test",current,"chat")
+    assert view.observe.await_count == 3
+    print("PASS same-URL pagination requires two stable reads and rejects a lost tab or reordered results")
     snapshot=dict(url=address,heads=["Workspace", "Project A-337"],fields=["Desk number: G16"])
     sb.evaluate_js=AsyncMock(return_value=dict(result=snapshot))
     assert "G16" in await record_value(sb,query)

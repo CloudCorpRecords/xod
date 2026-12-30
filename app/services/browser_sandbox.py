@@ -4547,6 +4547,9 @@ class BrowserSandboxService:
                             (el.willValidate && !el.validity.valid) ||
                             !['', 'false'].includes((el.getAttribute('aria-invalid') || '').trim().toLowerCase())),
                         href: href,
+                        page_button: tag === 'button' && win === window && !el.form &&
+                            !!el.closest('nav,[role=navigation]') && !el.hasAttribute('aria-haspopup') &&
+                            /^(next page|next results|older results)$/i.test(controlName(el) || text),
                         local_link: !!localLink,
                         next_page: !!localLink && (el.relList.contains('next') || !!el.closest('nav,[role=navigation]')) &&
                             /^(next( page)?|older( results)?|[›»→])$/i.test(labelled || el.getAttribute('aria-label') || text),
@@ -9315,6 +9318,7 @@ class BrowserSandboxService:
             hidden_page = False
             panels = []
             panel_hint = ""
+            pager_index = None
             if mail_phase == "results":
                 mail_state = await mail_results.settled(self, before_search, mail_request)
                 if not mail_state:
@@ -9884,6 +9888,8 @@ class BrowserSandboxService:
                         mission_record["notes"] = []
                         return await finish("incomplete", continuation["stop"])
                     plan = continuation
+                    if plan and any(e.get("page_button") and e.get("index")==plan["index"] for e in elements):
+                        pager_index = plan["index"]
                 if not plan and lookup_target and panels and elements:
                     noun, key = lookup_target
                     lists = [p for p in panels if p.get("name", "").strip().casefold()
@@ -11302,6 +11308,16 @@ class BrowserSandboxService:
             # primitive that reported success but did not land is a failed step.
             landed, landing_detail, landing_kind = await self._mission_step_landing(
                 action, plan, index, step_res, url_before, len(tabs_before))
+            if pager_index is not None and action == "click" and index == pager_index:
+                advanced = step_res.get("success") and await browser_labels.wait_for_results(
+                    self, lookup_target, lookup_pages, observed_page[0], url_before, write_owner)
+                if not advanced:
+                    noun, key = lookup_target
+                    mission_record["notes"] = []
+                    record(action, False, "No verified change to the displayed records.", index)
+                    return await finish("incomplete", f"I couldn't confirm new results for {noun} {key}. "
+                                        "I stopped before pressing Next again.")
+                landed, landing_detail, landing_kind = True, "Verified new record identifiers twice.", "read-back"
             if step_res.get("reused_existing_tab") and landed:
                 key = (step_res["target_id"], step_res["url"])
                 if (not reuse_proofs.get(key) or reuse_proofs[key] != await browser_choice.form_stamp(
