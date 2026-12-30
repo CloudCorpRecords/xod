@@ -2445,6 +2445,55 @@ async def live():
                                 assert not result["success"] and result.get("retryable") is False
                                 assert await js("editor.getContents().ops")==changed
                                 print("PASS changed link with identical visible text blocks stale edit")
+                    failures=[]
+                    for mode in ("index","selector"):
+                        for case in ("paragraphs","empty","link","styled-link","trailing","windows","lost-line"):
+                            text="Hi Zo\u00eb,\n\nSent from Tokyo \u6771\u4eac \U0001f4e6\nThanks"
+                            if case=="windows":
+                                text=text.replace("\n","\r\n")
+                            if case=="trailing":
+                                text+="\n"
+                            clear=case not in ("link","styled-link")
+                            if not clear:
+                                text=" tomorrow\nThanks"
+                            setup={"empty":"editor.setText('')","link":"editor.setContents([{insert:'Open '},{insert:'report',attributes:{link:'https://example.org/'}}])"}.get(case if clear else "link","editor.setText('Old draft')")
+                            await js("document.body.innerHTML='<div id=compose></div>';window.editor=new Quill('#compose',{modules:{toolbar:false}});"+setup+
+                                     ";window.keys=[];editor.root.onkeydown=e=>keys.push(e.key);true")
+                            if case=="styled-link":
+                                await js("editor.root.style.whiteSpace='pre-wrap';true")
+                            if case=="lost-line":
+                                # Inject a page edit after readback without relying on throttled background timers.
+                                check_input=sb._check_input
+                                async def drop_line(ws,ref,action,*args,**kwargs):
+                                    value=await check_input(ws,ref,action,*args,**kwargs)
+                                    if action=="read":
+                                        await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
+                                            r"editor.setText(editor.getText().replace('\n\n','\n'));true"})
+                                    return value
+                            from contextlib import nullcontext
+                            with patch.object(sb,"_check_input",drop_line) if case=="lost-line" else nullcontext():
+                                if mode=="index":
+                                    await sb.observe()
+                                    index=await js("editor.root.getAttribute('data-xod-idx')")
+                                    result=await sb.interact_by_index(index=index,action="type",text=text,clear_first=clear)
+                                else:
+                                    result=await sb.type_text(".ql-editor",text,clear_first=clear)
+                            await asyncio.sleep(.25)
+                            actual,ops,keys,visible=await js("[editor.getText(),editor.getContents().ops,keys,editor.root.innerText]")
+                            expected=("" if clear else "Open report")+text.replace("\r\n","\n")+"\n"
+                            linked=[op["insert"] for op in ops if op.get("attributes",{}).get("link")]
+                            assert await js("editor.root.getAnimations().length===0 && getComputedStyle(editor.root).whiteSpace")==("pre-wrap" if case=="styled-link" else "normal")
+                            if case=="lost-line":
+                                assert actual==expected.replace("\n\n","\n") and not keys, (case,ascii(actual))
+                                assert not result["success"] and result.get("retryable") is False, result
+                                print("PASS draft",mode,"dropped blank line rejected")
+                                continue
+                            if actual!=expected or keys or not result["success"] or linked!=([] if clear else ["report"]):
+                                failures.append((mode,case))
+                                print("FAIL draft",mode,case,ascii(actual),ascii(visible),keys,linked,result.get("error"))
+                            else:
+                                print("PASS draft",mode,case)
+                    assert not failures, failures
                 finally:
                     sb.release_tab_claim()
                     bc.background.reset(token)

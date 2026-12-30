@@ -2186,6 +2186,17 @@ if (!recordStable()) return afterEdit;
 
 _INPUT_BINDING = _JS_FRAME_GEOMETRY + _JS_BROWSING_TARGET + r"""
 let check, expectedValue, receipt;
+// innerText adds layout spacing around paragraphs and counts a placeholder
+// <br> as content. Read flat line-based editors one block at a time.
+function inputValue(el) {
+    if (!el.isContentEditable) return el.value;
+    const lines = Array.from(el.childNodes);
+    if (!lines.length || !lines.every(n => n.nodeType === 1 && n.matches('p,div') &&
+        n.getClientRects().length && !n.querySelector('p,div,table,ul,ol,pre,blockquote')))
+        return el.innerText;
+    return lines.map(n => n.childNodes.length === 1 && n.firstChild.nodeName === 'BR'
+        ? '' : n.innerText).join('\n');
+}
 // A wrapped inline link's bounding box can include unrelated controls or
 // empty space. Use a visible fragment and recheck its hit before dispatch.
 function clickRect(el) {
@@ -2392,7 +2403,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
             if (frames.some(frame => !frame.isConnected) ||
                 el.ownerDocument !== (frames.length ? frames.at(-1).contentDocument : document)) return false;
             return expectedValue !== undefined &&
-                (el.isContentEditable ? el.innerText : el.value) === expectedValue;
+                inputValue(el) === expectedValue;
         }
         const deepest = () => {
             let root = doc, node;
@@ -2439,12 +2450,12 @@ function bindTarget(el, frames = [], draftStable = () => true) {
         }
         if (actual !== el) return false;
         if (mode === 'enter' && expectedValue !== undefined &&
-            (el.isContentEditable ? el.innerText : el.value) !== expectedValue) return false;
+            inputValue(el) !== expectedValue) return false;
         if (mode === 'editor') {
             const selection = doc.getSelection();
             if (!selection || !el.contains(selection.anchorNode) || !el.contains(selection.focusNode)) return false;
         }
-        if (mode === 'read') return {text: el.isContentEditable ? el.innerText : el.value};
+        if (mode === 'read') return {text: inputValue(el)};
         return true;
     };
 }
@@ -2601,11 +2612,12 @@ const __xodLabelText = (inp, root) => {
 
 # Direct and recovery actions use the same uniqueness rules. Read-only queries
 # can still use __xodQuerySelector to inspect the first match.
-_JS_RICH_INSERT = """
+_JS_RICH_INSERT = r"""
 // Input.insertText targets the focused editor, which can change after our
 // last CDP check. Validate the actual beforeinput path and selection.
 function prepareRich(el, clear, text, stable) {
-    expectedValue = clear ? text : el.innerText + text;
+    text = text.replace(/\r\n?/g, '\n');
+    expectedValue = clear ? text : inputValue(el) + text;
     const selection = el.ownerDocument.defaultView.getSelection();
     const range = el.ownerDocument.createRange();
     range.selectNodeContents(el);
@@ -2620,11 +2632,12 @@ function protectInsertion(el, selection, originalCheck, text) {
         selection.focusNode, selection.focusOffset, el.innerHTML];
     const before = position();
     const intact = () => originalCheck('editor') && position().every((v,i)=>v===before[i]);
-    const originalText = el.innerText;
-    let delivered = false, blocked = false, detach, timer, insertion;
+    const originalText = inputValue(el);
+    let delivered = false, blocked = false, detach, timer, insertion, spacing;
     const views = new Set();
     const clear = () => {
         clearTimeout(timer);
+        spacing?.cancel();
         detach?.();
         for (const view of views) {
             view.removeEventListener('beforeinput', capture, true);
@@ -2645,6 +2658,16 @@ function protectInsertion(el, selection, originalCheck, text) {
         if (!blocked) {
             insertion = event;
             detach = guardEventPath(event, guard);
+            // Chrome can turn a leading space after inline formatting into
+            // NBSP. Preserve spaces during native insertion without rewriting
+            // the editor's attributes or disturbing its undo history.
+            if (text.startsWith(' ') && selection.isCollapsed && el.animate &&
+                el.ownerDocument.defaultView.getComputedStyle(el).whiteSpace === 'normal') {
+                try {
+                    spacing = el.animate([{whiteSpace:'pre-wrap'}, {whiteSpace:'pre-wrap'}],
+                        {duration:1500, fill:'backwards'});
+                } catch {} // Exact readback still required on older browsers.
+            }
         }
     };
     const read = event => {
@@ -2668,7 +2691,7 @@ function protectInsertion(el, selection, originalCheck, text) {
             // Some editors consume beforeinput and update their model directly.
             // Require a real change to the exact intended value on this field.
             const handled = insertion?.defaultPrevented && originalText !== expectedValue &&
-                el.innerText === expectedValue;
+                inputValue(el) === expectedValue;
             if (blocked || (!delivered && !handled && text)) return false;
         }
         return originalCheck(mode,...args);
@@ -5438,6 +5461,7 @@ class BrowserSandboxService:
     async def _insert_rich(self, ws, ref, text, clear_first, info):
         if not await self._check_input(ws, ref, "editor"):
             return self._target_changed()
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
         # Replace the selected range directly. No blind click, Backspace or second insertion.
         try:
             await self._send_cdp(ws, "Input.insertText", {"text": text})
