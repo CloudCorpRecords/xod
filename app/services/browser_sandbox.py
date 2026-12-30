@@ -10849,8 +10849,10 @@ class BrowserSandboxService:
                     # Even without a visible receipt, distinguish accepted work
                     # from a missing response. Do not start a second long wait.
                     budget = min(.75, wall_sec - (time.time() - start_time)) if wall_sec else .75
-                    if budget > 0 and await requests_watch.settle(budget) == requests_watch.QUEUED:
-                        failure = requests_watch.QUEUED
+                    if budget > 0:
+                        issue = await requests_watch.settle(budget)
+                        if issue in (requests_watch.QUEUED, requests_watch.REPEATED):
+                            failure = issue
                 await requests_watch.close()
                 if account_target:
                     # A successful click can be followed by a different signed-in
@@ -10884,7 +10886,14 @@ class BrowserSandboxService:
                 if failure:
                     message = (f"The page showed confirmation, but I saw {failure} during the action. "
                                "I couldn't verify the result and didn't retry. Check the site before trying again.")
-                    if failure == requests_watch.QUEUED:
+                    if failure == requests_watch.REPEATED:
+                        message = ("I clicked once, but the page sent matching requests more than once. "
+                                   "There may be a duplicate submission. Check the site before trying again.")
+                    elif failure == "a failed network request":
+                        message = ("I clicked once, but the connection failed. The site may have received the "
+                                   "request, possibly more than once if the browser retried. Check the site "
+                                   "for a saved result or duplicate before trying again.")
+                    elif failure == requests_watch.QUEUED:
                         message = ("The server accepted the request for processing, but I couldn't verify completion. "
                                    "I didn't send it again. Check the job status before retrying.")
                     record(action, False, message, target)

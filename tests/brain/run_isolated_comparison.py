@@ -178,7 +178,7 @@ async def run():
                 return False
             return case == "reports_called" or (
                 os.getenv("XOD_TEST_BACKGROUND_WORK") == "1" and
-                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection",
+                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection","duplicate_draft",
                                                                 "embedded_draft","scaled_lookup","scaled_draft"}))
 
         def call(endpoint,body=None):

@@ -1493,6 +1493,30 @@ class WriteRequestWatch(_ClaimedPage):
     """Use write failures as a veto, never a successful HTTP status as proof."""
 
     QUEUED = "accepted but unverified"
+    REPEATED = "possible duplicate submission"
+
+    @staticmethod
+    def write_digest(data):
+        # Match only complete visible payloads within this click. The browser
+        # can omit file data, so an absent payload isn't an empty submission.
+        from hashlib import sha256
+        req = data["request"]
+        if not data.get("frameId") or not req.get("url"):
+            return
+        entries = req.get("postDataEntries")
+        if entries:
+            if any("bytes" not in entry for entry in entries):
+                return
+            payload = [entry["bytes"] for entry in entries]
+        elif req.get("hasPostData") or "postData" in req:
+            if "postData" not in req:
+                return
+            payload = req["postData"]
+        else:
+            payload = None
+        content_type = next((v for k, v in req.get("headers", {}).items() if k.lower() == "content-type"), "")
+        return sha256(json.dumps([data["frameId"], req["method"], req["url"], content_type,
+                                  payload], separators=(",", ":")).encode()).digest()
 
     async def start(self):
         import websockets
@@ -1501,6 +1525,7 @@ class WriteRequestWatch(_ClaimedPage):
         self.pending = {}
         self.jobs = set()
         self.buffer_limits = {}
+        self.writes = set()
         self.accepted_jobs = set()
         self.polls = {}
         self.failure = None
@@ -1645,6 +1670,11 @@ class WriteRequestWatch(_ClaimedPage):
             elif (data.get("type") in ("Fetch", "XHR") and
                   data.get("request", {}).get("method") in ("POST", "PUT", "PATCH", "DELETE")):
                 self.seen = True
+                digest = self.write_digest(data)
+                if digest is not None:
+                    if digest in self.writes:
+                        self.failure = self.REPEATED
+                    self.writes.add(digest)
                 self.pending[key] = None
         elif key in self.pending:
             if method == "Network.responseReceived":
@@ -1659,7 +1689,7 @@ class WriteRequestWatch(_ClaimedPage):
             elif method == "Network.loadingFinished":
                 status = self.pending.pop(key)
                 if not status or not 200 <= status < 300:
-                    self.failure = "an unconfirmed response"
+                    self.failure = self.failure or "an unconfirmed response"
 
     async def settle(self, timeout):
         # Drain events through a CDP reply, even when the first write ended
@@ -1673,7 +1703,9 @@ class WriteRequestWatch(_ClaimedPage):
                 checks = {}
                 buffers = {}
                 loop = asyncio.get_running_loop()
-                probe_at = loop.time() + timeout - .75 if timeout > 1.5 else None
+                deadline = loop.time() + timeout
+                probe_at = deadline - .75 if timeout > 1.5 else None
+                checked_retry = False
                 while self.bound():
                     if probe_at is not None and loop.time() >= probe_at:
                         probe_at = None
@@ -1706,7 +1738,21 @@ class WriteRequestWatch(_ClaimedPage):
                         checks[self.sequence] = job
                         await self.ws.send(json.dumps(dict(id=self.sequence, method="Network.getResponseBody",
                                                            params={"requestId": key})))
-                    if self.failure or (barrier and not self.pending and not self.jobs and not checks):
+                    if self.failure == self.REPEATED:
+                        return self.failure
+                    if barrier and (self.failure or (not self.pending and not self.jobs and not checks)):
+                        # A page may retry even if the initial request failed or
+                        # already showed a receipt. Drain through a second barrier.
+                        if self.seen and not checked_retry and deadline - loop.time() > .55:
+                            checked_retry = True
+                            await asyncio.sleep(.4)
+                            if not self.bound():
+                                break
+                            self.sequence += 1
+                            barrier_id = self.sequence
+                            barrier = False
+                            await self.ws.send(json.dumps(dict(id=barrier_id, method="Page.getFrameTree")))
+                            continue
                         return self.failure
         except Exception:
             pass

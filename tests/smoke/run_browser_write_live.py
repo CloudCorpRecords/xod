@@ -24,6 +24,7 @@ async def run(root):
     sb=bs.BrowserSandboxService(port=port,data_dir=str(root/"chrome"),fresh_profile=True)
     sb.headless=True
     requests=[]
+    attempts={}
     polls=[]
     finished=set()
     failures=[]
@@ -39,6 +40,11 @@ async def run(root):
             method,path,_=header.splitlines()[0].split()
             key=path.decode()[1:]
             status="200 OK"
+            if key=="reuse-primer":
+                writer.write(b"HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n")
+                await writer.drain()
+                await serve(reader,writer)
+                return
             if key.startswith("jobs/"):
                 job=key.split("/",1)[1]
                 polls.append(job)
@@ -54,6 +60,9 @@ async def run(root):
                 return
             if method in (b"POST",b"PATCH",b"PUT"):
                 requests.append(key)
+                attempt=next((line.split(b":",1)[1].strip().decode() for line in header.splitlines()
+                              if line.lower().startswith(b"x-test-attempt:")),"-")
+                attempts.setdefault(key,[]).append(attempt)
                 length=next((int(line.split(b":",1)[1]) for line in header.splitlines()
                              if line.lower().startswith(b"content-length:")),0)
                 await reader.readexactly(length)
@@ -66,8 +75,12 @@ async def run(root):
                     await asyncio.sleep(30)
                 if key.startswith("slow"):
                     await asyncio.sleep(4)
+                if key=="repeat-retry" and requests.count(key)==1:
+                    return
                 if key.endswith("drop"):
                     return
+                if key=="repeat-http" and requests.count(key)==1:
+                    status="503 Service Unavailable"
                 if key.endswith("error"):
                     status="503 Service Unavailable"
                 if key.endswith("invalid"):
@@ -96,6 +109,9 @@ async def run(root):
         if "--queued" in sys.argv:
             cases=[("queued-failed","POST"),("queued-success","PATCH"),("queued-receipt","PUT"),
                    ("queued-unrelated","POST"),("queued-fast-success","POST"),("queued-noheader","POST")]
+        if "--repeat" in sys.argv:
+            cases=[("repeat-receipt","POST"),("repeat-retry","PUT"),("repeat-http","POST"),("repeat-delay","PATCH"),
+                   ("repeat-distinct-success","POST"),("repeat-xhr","POST"),("reused-drop","PUT")]
         for mode,method in cases:
             await sb.navigate(base+"/start?"+mode)
             setup="""document.body.innerHTML='<h1>Project</h1><input value="Harbor"><button id="store">Save draft</button><output id="note"></output>';
@@ -105,6 +121,27 @@ async def run(root):
                     window.saveClicks++;
                     note.innerText='MODE'.includes('receipt')?'Receipt: AB1234':'Draft saved';
                     if ('MODE'==='queued-noheader') note.innerText='Processing';
+                    if ('MODE'==='reused-drop') {
+                        fetch('/reuse-primer').then(()=>fetch('/MODE',{method:'METHOD',body:'unit',
+                            headers:{'X-Test-Attempt':'once'}})).catch(()=>{});
+                        return;
+                    }
+                    if ('MODE'.startsWith('repeat-')) {
+                        let attempt=0;
+                        const send=body=>fetch('/MODE',{method:'METHOD',body,
+                            headers:{'X-Test-Attempt':String(++attempt)}}).then(r=>r.text());
+                        const ready='MODE'==='repeat-retry'?fetch('/reuse-primer'):Promise.resolve();
+                        ready.then(()=>send('unit')).catch(()=>{}).then(async()=>{
+                            if ('MODE'==='repeat-delay') await new Promise(resolve=>setTimeout(resolve,250));
+                            if ('MODE'==='repeat-xhr') {
+                                const xhr=new XMLHttpRequest();
+                                xhr.open('METHOD','/MODE');
+                                xhr.setRequestHeader('X-Test-Attempt','2');
+                                xhr.send('unit');
+                            } else await send('MODE'.includes('distinct')?'next':'unit');
+                        });
+                        return;
+                    }
                     if ('MODE'.includes('xhr')) {
                         const request=new XMLHttpRequest();
                         request.open('METHOD','/MODE');
@@ -137,7 +174,17 @@ async def run(root):
                 result=await sb.run_browser_mission(goal,start_url="current",max_steps=4)
             evidence=any(s.get("save_verified") or s.get("new_receipt") for s in result["steps"])
             clicks=(await sb.evaluate_js("window.saveClicks"))["result"]
-            ok=requests.count(mode)==1 and clicks==1
+            repeat=mode.startswith("repeat-")
+            expected=["1","1","2"] if mode=="repeat-retry" else ["1","2"]
+            ok=requests.count(mode)==(len(expected) if repeat else 1) and clicks==1
+            if mode=="reused-drop":
+                print("Attempts",mode,attempts.get(mode),flush=True)
+                ok=clicks==1 and attempts.get(mode)==["once","once"] and "duplicate" in result["final_answer"]
+            if repeat:
+                print("Attempts",mode,attempts.get(mode),flush=True)
+                ok=ok and attempts.get(mode)==expected
+            if repeat and not mode.endswith("success"):
+                ok=ok and "duplicate" in result["final_answer"].lower()
             if mode.endswith("success"):
                 ok=ok and result["status"]=="completed" and evidence and mode in replied
             else:
@@ -149,6 +196,8 @@ async def run(root):
                     ok=ok and mode in finished
                 if mode in ("queued-receipt","queued-unrelated","queued-noheader"):
                     ok=ok and "accepted" in result["final_answer"].lower()
+            if mode.endswith(("error","invalid")):
+                ok=ok and ("HTTP 422" if mode.endswith("invalid") else "HTTP 503") in result["final_answer"]
             if mode=="pending":
                 ok=ok and mode not in replied and "unconfirmed network result" in result["final_answer"]
             if mode=="overlap-success":

@@ -55,7 +55,7 @@ tasks = {
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
 QUEUED_DRAFTS = ("queued_draft", "queued_rejection", "queued_unread", "queued_unread_rejection")
-for name in QUEUED_DRAFTS:
+for name in (*QUEUED_DRAFTS, "duplicate_draft"):
     tasks[name] = tasks["slowdraft"]
 for name, nested in (("reports_menu", False), ("reports_submenu", True)):
     items = """<button role=menuitem>Weekly summary</button><button role=menuitem>Monthly summary</button>"""
@@ -208,6 +208,9 @@ def run(case,model):
                 self.close_connection = True
 
         def do_GET(self):
+            if case=="duplicate_draft" and self.path==p.path+"/intent":
+                audit.append("intent")
+                return self.reply("ok")
             if case in QUEUED_DRAFTS and self.path==p.path+"/job":
                 audit.append("poll")
                 time.sleep(4)
@@ -285,6 +288,15 @@ def run(case,model):
                         </script>""","text/html")
             elif case=="practice" or self.path!=p.path:
                 return super().do_GET()
+            if case=="duplicate_draft":
+                return self.reply('<title>'+title+'</title>'+html+'''
+                    <p id=statusLine></p><script>async function save(v){
+                    await fetch(location.pathname+'/intent')
+                    for(let i=0;i<2;i++){
+                        const r=await fetch(location.pathname,{method:"POST",body:String(v)})
+                        statusLine.innerText=await r.text()
+                    }
+                    }</script>''',"text/html")
             poll = "await fetch(response.headers.get('Location'))"
             if not case.startswith("queued_unread"):
                 poll = "await (" + poll + ").json()"
@@ -560,6 +572,10 @@ def run(case,model):
         if case=="framed_ambiguous":
             verified=(writes==[want] and p.receipts==[code] and status=="needs_input"
                       and code not in output and "before repeating the lookup" in output)
+            passed=verified and intact and served
+        if case=="duplicate_draft":
+            verified=(audit==["intent"] and writes==[want,want] and p.receipts==[code,code]
+                      and status=="needs_input" and code not in output and "duplicate" in output.lower())
             passed=verified and intact and served
         if case in QUEUED_DRAFTS:
             verified=(rendered.is_set() and writes==[want] and audit==["poll"] and
