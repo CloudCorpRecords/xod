@@ -237,6 +237,67 @@ async def run(root):
             for tab in (current,duplicate):
                 assert await fields(tab,"""document.body.innerHTML='<input id="item"><button id="review">Review</button>';
                     window.hits=0;review.onclick=()=>hits++;item.focus();true""")
+            await call("activateTarget",targetId=current)
+            shot=await sb.take_screenshot()
+            assert shot.get("screenshot_uri")
+            observed=await sb.observe()
+            assert observed["success"] and sb._planning_elements()
+            assert await fields(duplicate,"document.body.insertAdjacentHTML('beforeend','<p>Other session</p>');true")
+            from contextvars import copy_context
+            earlier=copy_context()
+            async with sb._lock:
+                reads=[asyncio.create_task(op) for op in (sb.take_screenshot(),sb.extract_content(),
+                    sb.observe(),sb.smart_inspect(),sb.extract_accessibility_tree())]
+                await asyncio.sleep(0)
+                assert all(not task.done() for task in reads)
+                assert (await sb.claim_tab(duplicate,owner="other"))["success"]
+                cached=bool(sb.latest_screenshot_uri or sb.indexed_elements or sb._planning_elements())
+                await call("activateTarget",targetId=duplicate)
+            stale=await asyncio.gather(*reads)
+            print("Cached previous page",cached,"queued read successes",sum(bool(r.get("success")) for r in stale))
+            assert not cached
+            for reply in stale:
+                assert not reply["success"] and not reply["retryable"] and reply.get("outcome")=="NOT_SENT"
+                assert not reply.get("screenshot_uri") and "Other session" not in str(reply)
+            assert not sb.latest_screenshot_uri and not sb.indexed_elements
+            current_read=await sb.smart_inspect()
+            assert current_read["success"] and "Other session" in current_read["markdown"]
+            assert current_read.get("screenshot_uri")!=shot["screenshot_uri"]
+            assert sb._planning_elements() and not earlier.run(sb._planning_elements)
+            assert not earlier.run(sb._scan_token)
+            assert (await sb.claim_tab(current,owner="other"))["success"]
+            print("PASS queued page reads and cached previews stay with their original task")
+            from app.services.action_ladder import browser_click_escalated
+            async def locate(target,screenshot):
+                assert (await sb.claim_tab(duplicate,owner="other"))["success"]
+                return 10,10
+            with patch.object(sb,"click_coordinates",wraps=sb.click_coordinates) as dispatched:
+                expired=await browser_click_escalated(sb,"#not-present",vision_locator=locate)
+                assert not dispatched.await_count,"Vision coordinates sent to the replacement page"
+                assert not expired["success"] and not expired["retryable"],expired
+            assert (await sb.claim_tab(current,owner="other"))["success"]
+            print("PASS a delayed vision result never dispatches coordinates to a replacement tab")
+            assert await fields(current,"document.hidden")
+            started=asyncio.get_running_loop().time()
+            frame=await asyncio.wait_for(sb.take_screenshot(overlay_som=True),timeout=6)
+            assert frame.get("screenshot_uri") or frame.get("next_tool")=="browser_observe"
+            assert await fields(current,"document.hidden && !document.getElementById('__xod_som_overlay__')")
+            assert await fields(duplicate,"!document.hidden")
+            print("PASS real hidden screenshot completed without focus change in",
+                  round(asyncio.get_running_loop().time()-started,2),"seconds")
+            async def no_frame(ws,method,params=None,**kwargs):
+                if method=="Page.captureScreenshot":
+                    assert kwargs["timeout"]<=2
+                    raise TimeoutError()
+                return await send(ws,method,params,**kwargs)
+            sb.latest_screenshot_uri=shot["screenshot_uri"]
+            with patch.object(sb,"_send_cdp",no_frame):
+                missed=await sb.take_screenshot(overlay_som=True)
+                assert not missed["success"] and missed["next_tool"]=="browser_observe",missed
+                assert not sb.latest_screenshot_uri
+            assert await fields(current,"!document.getElementById('__xod_som_overlay__')")
+            assert (await sb.observe())["success"]
+            print("PASS timed out screenshot clears stale image and overlay and keeps DOM usable")
             async with sb._lock:
                 pending=[asyncio.create_task(op) for op in (sb.type_text("#item","queued"),sb.click("#review"))]
                 await asyncio.sleep(0)

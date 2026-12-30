@@ -2609,6 +2609,14 @@ class BrowserSandboxService:
         self._msg_id = 0
         self._lock = asyncio.Lock()
 
+    def _invalidate_page_view(self):
+        self._tab_epoch += 1
+        self.latest_screenshot_uri = None
+        self.indexed_elements = []
+        self._takeover_frame = None
+        self._chat_scans.clear()
+        self._scan.set(None)
+
     @property
     def active_tab_id(self):
         return self._active_tab_id
@@ -2617,7 +2625,7 @@ class BrowserSandboxService:
     def active_tab_id(self, tab):
         # Switching away and back must still invalidate queued input.
         if self._active_tab_id != tab:
-            self._tab_epoch += 1
+            self._invalidate_page_view()
             self._active_tab_id = tab
 
     def active_port(self) -> int:
@@ -4317,6 +4325,15 @@ class BrowserSandboxService:
                     "action": action_record
                 }
 
+    async def _capture_frame(self, ws, params):
+        # Hidden targets sometimes never paint. Leave them hidden and allow DOM reads.
+        timeout = 2.0 if background_chrome.get() is not None else 15.0
+        try:
+            return await self._send_cdp(ws, "Page.captureScreenshot", params, timeout=timeout)
+        except TimeoutError:
+            return {}
+
+    @_page_action
     async def take_screenshot(self, format: str = "jpeg", quality: int = 80, overlay_som: bool = False) -> Dict[str, Any]:
         """
         Captures a screenshot of the current page viewport, optionally with Set-of-Marks (SoM)
@@ -4398,6 +4415,7 @@ class BrowserSandboxService:
                             container.appendChild(badge);
                         });
                         document.body.appendChild(container);
+                        setTimeout(() => container.remove(), 20000);
                         return generated;
                     })()
                     """
@@ -4405,17 +4423,20 @@ class BrowserSandboxService:
                     if overlay.get("result", {}).get("value") is True:
                         self._bind_scan(scan_token)
 
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": format, "quality": quality})
-
-                if overlay_som:
-                    await self._send_cdp(ws, "Runtime.evaluate", {
-                        "expression": "document.getElementById('__xod_som_overlay__')?.remove()"
-                    })
+                try:
+                    ss_res = await self._capture_frame(ws, {"format": format, "quality": quality})
+                finally:
+                    if overlay_som:
+                        await self._send_cdp(ws, "Runtime.evaluate", {
+                            "expression": "document.getElementById('__xod_som_overlay__')?.remove()"
+                        })
 
                 b64 = ss_res.get("data", "")
                 uri = f"data:image/{format};base64,{b64}" if b64 else None
-                if uri:
-                    self.latest_screenshot_uri = uri
+                self.latest_screenshot_uri = uri
+                if not uri:
+                    return {"success": False, "retryable": False, "next_tool": "browser_observe",
+                            "error": "Chrome did not return a screenshot. Read the page controls instead."}
 
                 return {
                     "success": True,
@@ -4425,6 +4446,7 @@ class BrowserSandboxService:
                     "som_overlaid": overlay_som
                 }
 
+    @_page_action
     async def capture_full_page_screenshot(self, quality: int = 80) -> Dict[str, Any]:
         """Captures a full scrollable height screenshot of the entire web page."""
         async with self._lock:
@@ -4457,21 +4479,20 @@ class BrowserSandboxService:
                     "mobile": False
                 })
 
-                await asyncio.sleep(0.5)
-
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {
-                    "format": "jpeg",
-                    "quality": quality,
-                    "captureBeyondViewport": True
-                })
-
-                # Reset emulation back to normal viewport
-                await self._send_cdp(ws, "Emulation.clearDeviceMetricsOverride")
+                try:
+                    await asyncio.sleep(0.5)
+                    ss_res = await self._capture_frame(ws, {
+                        "format": "jpeg", "quality": quality, "captureBeyondViewport": True
+                    })
+                finally:
+                    await self._send_cdp(ws, "Emulation.clearDeviceMetricsOverride")
 
                 b64 = ss_res.get("data", "")
                 uri = f"data:image/jpeg;base64,{b64}" if b64 else None
-                if uri:
-                    self.latest_screenshot_uri = uri
+                self.latest_screenshot_uri = uri
+                if not uri:
+                    return {"success": False, "retryable": False, "next_tool": "browser_observe",
+                            "error": "Chrome did not return a screenshot. Read the page controls instead."}
 
                 return {
                     "success": True,
@@ -4485,6 +4506,7 @@ class BrowserSandboxService:
     # ------------------------------------------------------------------
     # Set-of-Marks (SoM) Perception & Interactive Indexing Engine
     # ------------------------------------------------------------------
+    @_page_action
     async def observe(self, filter_type: Optional[str] = None, max_results: int = 50, **kwargs) -> Dict[str, Any]:
         """
         Scans page for all visible interactive elements (buttons, inputs, links, dropdowns),
@@ -5594,6 +5616,7 @@ class BrowserSandboxService:
         except Exception:
             return {}
 
+    @_page_action
     async def find_element_box(self, selector_or_text: str) -> Optional[Dict[str, Any]]:
         """Locate an element's viewport center (cx, cy) across document, Shadow DOM, and iframes
         for Tier-2 coordinate escalation in action_ladder."""
@@ -5616,6 +5639,7 @@ class BrowserSandboxService:
                 v = r.get("result", {}).get("value")
                 return v if isinstance(v, dict) else None
 
+    @_page_action
     async def smart_inspect(self) -> Dict[str, Any]:
         """
         Single-shot perceptual grounding engine. Gathers Set-of-Marks tags,
@@ -5634,6 +5658,7 @@ class BrowserSandboxService:
             "markdown": md.get("markdown", "")
         }
 
+    @_page_action
     async def snoop_network(self, filter_url: Optional[str] = None, limit: int = 20) -> Dict[str, Any]:
         """
         Inspects intercepted background XHR/Fetch API calls and pristine JSON payloads,
@@ -5671,6 +5696,7 @@ class BrowserSandboxService:
                     "url": self.current_url
                 }
 
+    @_page_action
     async def manage_cookies(self, action: str = "get", cookies: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         """
         Manages browser cookies via CDP Network domain ('get', 'set', 'clear').
@@ -5720,6 +5746,7 @@ class BrowserSandboxService:
                         ]
                     }
 
+    @_page_action
     async def extract_structured_data(self, instruction: str, schema_description: Optional[str] = None) -> Dict[str, Any]:
         """
         Stagehand-style extraction primitive. Synthesizes clean structured JSON data from the current page
@@ -6701,6 +6728,7 @@ class BrowserSandboxService:
 
         return {"success": False, "target": selector_or_text, "found": False, "error": f"Timed out after {timeout_sec}s"}
 
+    @_page_action
     async def extract_clean_markdown(self, max_length: int = 40000) -> Dict[str, Any]:
         """
         Parses the active page DOM into structured, clean GitHub-flavored Markdown
@@ -6828,6 +6856,7 @@ class BrowserSandboxService:
                     "total_chars": data.get("length", len(md_text))
                 }
 
+    @_page_action
     async def extract_content(self, max_length: int = 30000) -> Dict[str, Any]:
         """Extracts readable text, headings, meta tags, and interactive elements from current page."""
         async with self._lock:
@@ -6940,7 +6969,7 @@ class BrowserSandboxService:
             return {"success": False, "error": f"Tab {tab_id} not found among open page tabs",
                     "claimed_tab_id": self.claimed_tab_id}
         if self.claimed_tab_id != tab_id:
-            self._tab_epoch += 1
+            self._invalidate_page_view()
         self.claimed_tab_id = tab_id
         self._next_dialog_policy = None
         self.claim_owner = owner
@@ -6955,7 +6984,7 @@ class BrowserSandboxService:
         self._next_dialog_policy = None
         was = self.claimed_tab_id
         if was is not None:
-            self._tab_epoch += 1
+            self._invalidate_page_view()
         self.claimed_tab_id = None
         self.claim_owner = None
         return {"success": True, "action": "release", "released_tab_id": was}
@@ -7402,9 +7431,11 @@ class BrowserSandboxService:
         return (self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner,
                 frame["id"], frame["loaderId"], *metrics)
 
+    @_page_action
     async def takeover_preview(self):
         """A one-use frame for a manual click. CSS pixels can differ from PNG pixels."""
         async with self._lock:
+            self._check_action_binding()
             self._takeover_frame = None
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
@@ -7766,6 +7797,7 @@ class BrowserSandboxService:
             "url": self.current_url
         }
 
+    @_page_action
     async def export_pdf(
         self,
         filename: Optional[str] = None,
@@ -8004,6 +8036,7 @@ class BrowserSandboxService:
             f.pop("mtime", None)
         return {"success": True, "count": len(files), "downloads": files[:100]}
 
+    @_page_action
     async def extract_accessibility_tree(self, max_nodes: int = 60) -> Dict[str, Any]:
         """
         Extracts semantic Accessibility (AX) Tree via CDP Accessibility.getFullAXTree.
@@ -12910,7 +12943,7 @@ class BrowserSandboxService:
     def _bind_scan(self, token, elements=None):
         from app.services.activity import origin
         owner = origin.get()
-        self._scan.set((owner, token, elements))
+        self._scan.set((owner, token, elements, self._tab_epoch))
         # Tool calls from one chat can run in separate asyncio tasks. Only
         # retain an opaque reference here, never a global copy of its fields.
         if owner.startswith("chat:"):
@@ -12924,6 +12957,8 @@ class BrowserSandboxService:
         from app.services.activity import origin
         owner = origin.get()
         scan = self._scan.get()
+        if scan and scan[3] != self._tab_epoch:
+            return ""
         if scan and scan[0] == owner and scan[1]:
             return scan[1]
         return self._chat_scans.get(owner, "" if owner.startswith("chat:") else None)
@@ -12931,6 +12966,8 @@ class BrowserSandboxService:
     def _planning_elements(self):
         from app.services.activity import origin
         scan = self._scan.get()
+        if scan and scan[3] != self._tab_epoch:
+            return []
         if scan and scan[0] == origin.get() and scan[2] is not None:
             return scan[2]
         return self.indexed_elements

@@ -32,27 +32,46 @@ async def browser_click_escalated(
     """Execute a browser click with automatic 3-tier escalation."""
     attempts: List[Dict[str, Any]] = []
 
+    # A locator may outlive the tab that supplied its screenshot or coordinates.
+    binding = getattr(type(browser), "_page_binding", None)
+    original = (binding(browser), browser.current_url) if callable(binding) else None
+
+    def changed():
+        return original is not None and original != (binding(browser), browser.current_url)
+
+    def stale():
+        return {"success": False, "retryable": False, "outcome": "NOT_SENT", "attempts": attempts,
+                "error": "The page changed during lookup. Inspect it again before clicking."}
+
     # Tier 1: Semantic DOM / CSS selector click
     r1 = await browser.click(target)
     attempts.append({"tier": 1, "method": "dom_click", "ok": bool(r1.get("success")), "error": r1.get("error")})
     if r1.get("success") or _stop_click(r1):
         return {**r1, "tier_used": 1, "attempts": attempts}
 
+    if changed():
+        return stale()
     # Tier 2: Coordinate click from explicit hint or bounding-box lookup
     xy = coords_hint
     if xy is None and hasattr(browser, "find_element_box"):
         try:
             box = await browser.find_element_box(target)
+            if box and _stop_click(box):
+                return {**box, "attempts": attempts}
             if box and box.get("cx") is not None and box.get("cy") is not None:
                 xy = (float(box["cx"]), float(box["cy"]))
         except Exception:
             xy = None
+    if changed():
+        return stale()
     if xy is not None and hasattr(browser, "click_coordinates"):
         r2 = await browser.click_coordinates(xy[0], xy[1])
         attempts.append({"tier": 2, "method": "box_coordinates", "xy": list(xy), "ok": bool(r2.get("success")), "error": r2.get("error")})
         if r2.get("success") or _stop_click(r2):
             return {**r2, "tier_used": 2, "attempts": attempts}
 
+    if changed():
+        return stale()
     # Tier 3: Vision-guided coordinate click
     if vision_locator is not None and hasattr(browser, "click_coordinates"):
         shot = getattr(browser, "latest_screenshot_uri", "") or ""
@@ -61,6 +80,8 @@ async def browser_click_escalated(
         except Exception as e:
             vxy = None
             attempts.append({"tier": 3, "method": "vision_locate", "ok": False, "error": str(e)})
+        if changed():
+            return stale()
         if vxy is not None:
             r3 = await browser.click_coordinates(float(vxy[0]), float(vxy[1]))
             attempts.append({"tier": 3, "method": "vision_coordinates", "xy": [float(vxy[0]), float(vxy[1])],
