@@ -11,6 +11,9 @@ import websockets
 
 async def run_search(p, chrome, case, model):
     module = case.removeprefix("public_search_")
+    duplicate = module=="duplicate"
+    if duplicate:
+        module="zoneinfo"
     contextual = module=="context"
     follow = module=="follow" or contextual
     if follow:
@@ -40,14 +43,27 @@ async def run_search(p, chrome, case, model):
                         status=event["data"].get("status")
         return answer, usage, actions, status
 
+    changes=[]
+    def watched_chat(message):
+        if not duplicate:
+            return chat(message)
+        from visible_profiles import Profile
+        with Profile(chrome.proc,chrome.active_port()).watch_pages() as events:
+            result=chat(message)
+        changes.append(events)
+        assert not any(events.values()),events
+        return result
+
     other=None
     if dual:
-        rival=await chrome.manage_tabs("new",url="https://docs.python.org/3/")
+        rival=await chrome.manage_tabs("new",url=url if duplicate else "https://docs.python.org/3/")
         assert rival["success"], rival.get("error")
         other=rival["tab"]["id"]
     created=await chrome.manage_tabs("new",url=url)
     assert created["success"], created.get("error")
     tab=created["tab"]["id"]
+    if duplicate:
+        tab,other=other,tab
     async def tabs():
         return {t["id"]:t["url"] for t in json.loads(await chrome._devtools(
             f"http://127.0.0.1:{chrome.active_port()}/json")) if t["type"]=="page"}
@@ -65,14 +81,32 @@ async def run_search(p, chrome, case, model):
                 await asyncio.sleep(.15)
             print("Loaded",initial["title"],initial["search"],flush=True)
             assert initial["search"],str(initial.get("text"))[:230]
+            if duplicate:
+                for _ in range(100):
+                    pages=json.loads(await chrome._devtools(f"http://127.0.0.1:{chrome.active_port()}/json"))
+                    if sum(t.get("url")==url and t.get("title")==initial["title"] for t in pages)==2:
+                        break
+                    await asyncio.sleep(.15)
+                else:
+                    raise AssertionError("Expected two identical loaded documentation tabs")
             before=await tabs()
             start=time.monotonic()
             clarification=None
-            answer,usage,actions,status=await asyncio.to_thread(chat,prompt)
+            answer,usage,actions,status=await asyncio.to_thread(watched_chat,prompt)
             if module=="zoneinfo":
                 clarification=answer[:300]
                 if before==await tabs() and "tab" in answer.lower() and not actions:
-                    answer,usage,actions,status=await asyncio.to_thread(chat,"the 3.12 one")
+                    if duplicate:
+                        # An unrelated active tab must not transfer the task or prompt inference.
+                        unrelated=next(t for t in before if t not in (tab,other))
+                        async with websockets.connect(f"ws://127.0.0.1:{chrome.active_port()}/devtools/page/{unrelated}") as scratch:
+                            await chrome._send_cdp(scratch,"Page.bringToFront",{})
+                            notice,cost,tools,outcome=await asyncio.to_thread(watched_chat,"use the selected tab")
+                            assert not cost and not tools and not outcome and "tab" in notice and before==await tabs(),notice
+                        # Only the test user brings the older of the two tabs forward.
+                        await chrome._send_cdp(ws,"Page.bringToFront",{})
+                        assert (await chrome._send_cdp(ws,"Runtime.evaluate",{"expression":"document.visibilityState"}))["result"]["value"]=="visible"
+                    answer,usage,actions,status=await asyncio.to_thread(watched_chat,"use the tab I selected" if duplicate else "the 3.12 one")
                 else:
                     clarification="failed"
             elapsed=round(time.monotonic()-start,2)
@@ -139,7 +173,7 @@ async def run_search(p, chrome, case, model):
                         stale_stop=(not extra and not outcome and "previous Chrome tab" in notice
                                     and "didn't open" in notice and changed==await tabs())
                         passed=passed and stale_stop
-            return dict(first=first,stale_stop=stale_stop,session=sid,case=case,model=model,seconds=elapsed,status=status,tools=actions,
+            return dict(tab_events=changes,first=first,stale_stop=stale_stop,session=sid,case=case,model=model,seconds=elapsed,status=status,tools=actions,
                         clarification=clarification,transitions=transitions,history=urls,answer=answer[:450],tabs=intact,searched=searched,landed=landed,
                         proof=proof,models=list(usage),passed=passed)
     finally:

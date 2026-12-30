@@ -320,6 +320,36 @@ async def previous_chrome_tab():
     print("PASS same-tab follow-up checks chat, age, newer turns, exact URL, browser and original tab ID")
 
 
+async def selected_tab_checks():
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    tabs=[dict(page("https://example.org/docs",key),title="Docs") for key in ("one","two")]
+    pick={"text":bc.SELECTED_TAB,"options":[bc.tab_stamp("chrome",t) for t in tabs]}
+    states={"one":"hidden","two":"visible"}
+    async def send(key,method,args=None):
+        if method=="Page.getFrameTree":
+            return {"frameTree":{"frame":{"id":key}}}
+        if method=="Page.createIsolatedWorld":
+            return {"executionContextId":key}
+        assert method=="Runtime.evaluate" and args["contextId"]==key
+        if states[key]=="lost":
+            raise ConnectionError()
+        return {"result":{"value":[tabs[0]["url"],"Docs",states[key]]}}
+    async def resolve(matches=tabs,instance="chrome"):
+        return await bc.resolve_tab_pick(SimpleNamespace(_send_cdp=send),1,matches,instance,pick)
+    with patch("websockets.connect",side_effect=lambda url,**k:nullcontext(url.split("/")[-1])):
+        assert await resolve()==[tabs[1]] and await resolve(tabs[::-1])==[tabs[1]]
+        assert not await resolve(instance="another")
+        assert not await resolve([tabs[1]])
+        assert not await resolve([dict(tabs[0],id="new"),tabs[1]])
+        for state in ("visible","lost","unknown"):
+            states["one"]=state
+            assert not await resolve()
+        states.update(one="hidden",two="hidden")
+        assert not await resolve()
+    print("PASS selected tab requires one visible original, stable browser, full readable candidate set")
+
+
 def tab_followup():
     import time
     from app.services import storage
@@ -351,6 +381,9 @@ def tab_followup():
         selected = bc.tab_reply(*prompt(text))
         assert selected and selected["tab_pick"]["text"].casefold()=="team", text
     assert bc.tab_reply(*prompt('"Team dashboard"'))["tab_pick"]["text"] == "Team dashboard"
+    for text in ("use the tab I selected","the active tab","Use the selected tab please."):
+        assert bc.tab_reply(*prompt(text))["tab_pick"]["text"]==bc.SELECTED_TAB
+    assert bc._tab_clue("don't use the selected tab")!=bc.SELECTED_TAB
     print("PASS one-word and natural title clues keep the original task")
     def respond(args, text):
         reply = bc.tab_reply(*args)
@@ -559,6 +592,7 @@ async def checks():
     await lookup_restart()
     await lookup_restart("alright, resume")
     tab_followup()
+    await selected_tab_checks()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
     from app.services import browser_draft

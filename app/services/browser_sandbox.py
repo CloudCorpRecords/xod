@@ -2607,13 +2607,15 @@ class BrowserSandboxService:
                     candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
                     matches = named_candidates(site_or_url, candidates, self.reader_tabs, site=named_site)
                     matches = await account_tabs(self, port, matches, account, mode="user_chrome")
-                    from app.services.browser_choice import tab_stamp, narrow_tabs
+                    from app.services.browser_choice import tab_stamp, resolve_tab_pick, SELECTED_TAB
                     if tab_pick:
                         observed = {tab_stamp(instances[port],t) for t in matches}
-                        matches = narrow_tabs(matches,instances[port],tab_pick)
+                        matches = await resolve_tab_pick(self,port,matches,instances[port],tab_pick)
                         if not matches and observed == set(tab_pick["options"]):
                             return {"success":False,"opened":False,"tab_unresolved":True,
-                                    "error":"That clue didn't identify exactly one of the original tabs."}
+                                    "error":("I couldn't verify a single visible matching tab. Select just one of the "
+                                             "original tabs in Chrome and reply “use the selected tab”." if tab_pick["text"]==SELECTED_TAB
+                                             else "That clue didn't identify exactly one of the original tabs.")}
                         if not matches:
                             return {"success":False,"error":"I couldn't verify that choice against the original tabs. "
                                     "Please give the full tab title and task again.","opened":False}
@@ -2621,7 +2623,8 @@ class BrowserSandboxService:
                         if 2 <= len(matches) <= 32 and instances.get(port):
                             return {"success":False,"opened":False,
                                     "error":"I found multiple matching tabs. Which one should I use? "
-                                            "Reply with a unique word from the title or paste the exact page URL. "
+                                            "Select one in Chrome and reply “use the selected tab”, "
+                                            "give a unique word from the title or paste the exact page URL. "
                                             "No tab was opened.",
                                     "tab_options":[tab_stamp(instances[port],t) for t in matches]}
                         detail = ("I found multiple matching tabs. Give a more specific title or the page URL."
@@ -2655,7 +2658,7 @@ class BrowserSandboxService:
                 if not hits or port != self.active_port() or self.claimed_tab_id:
                     return {"success": False, "error": ACCOUNT_STOP, "opened": False}
             if tab_pick and by_title:
-                hits = narrow_tabs(hits,instances[port],tab_pick)
+                hits = await resolve_tab_pick(self,port,hits,instances[port],tab_pick)
             if len(hits) > 1:
                 return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
                         "next_tool": "browser_tabs", "matches": [t["id"] for t in hits]}

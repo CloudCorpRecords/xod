@@ -777,10 +777,46 @@ def tab_stamp(instance, tab):
     return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode()).hexdigest()
 
 
+SELECTED_TAB = ":selected-tab:"
+
+
+async def resolve_tab_pick(sb, port, matches, instance, pick):
+    """Read visibility only on the original named candidates. Never activate a tab."""
+    if pick["text"] != SELECTED_TAB:
+        return narrow_tabs(matches, instance, pick)
+    if (not instance or not 2 <= len(matches) <= 32 or len(matches) != len(pick["options"])
+            or {tab_stamp(instance,t) for t in matches} != set(pick["options"])):
+        return []
+    import websockets
+
+    async def visibility(tab):
+        async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
+                                      open_timeout=2, close_timeout=.2) as ws:
+            frame = (await sb._send_cdp(ws,"Page.getFrameTree"))["frameTree"]["frame"]
+            world = await sb._send_cdp(ws,"Page.createIsolatedWorld",
+                                       {"frameId":frame["id"], "worldName":"xod-tab-choice"})
+            value = (await sb._send_cdp(ws,"Runtime.evaluate",{
+                "contextId":world["executionContextId"], "returnByValue":True,
+                "expression":"[location.href,document.title,document.visibilityState]"}))["result"]["value"]
+            if value[:2] != [tab["url"],tab["title"]] or value[2] not in ("visible","hidden"):
+                return None
+            return value[2]
+    try:
+        async with asyncio.timeout(3):
+            states = await asyncio.gather(*(visibility(t) for t in matches),return_exceptions=True)
+        if states.count("visible")==1 and states.count("hidden")==len(matches)-1:
+            return [matches[states.index("visible")]]
+    except Exception:
+        pass
+    return []
+
+
 def narrow_tabs(matches, instance, pick):
     if not pick:
         return matches
     text = pick["text"]
+    if text == SELECTED_TAB:
+        return []
     if text.startswith(("https://", "http://")):
         narrowed = [t for t in matches if t.get("url") == text]
     else:
@@ -806,6 +842,8 @@ def _tab_clue(text):
         return ""
     if re.fullmatch(r"(?:open|close|create|make|delete|switch to) .+", text, re.I):
         return None
+    if re.fullmatch(r"(?:please )?(?:use )?(?:the )?(?:tab I (?:just )?selected|selected tab|active tab)(?: please)?",text,re.I):
+        return SELECTED_TAB
     provider = re.fullmatch(r"(?:(?:use|pick|choose) )?(?:my |the )?(gmail|outlook)(?: inbox| mailbox| account)?(?: please)?", text, re.I)
     if provider:
         return provider[1]
