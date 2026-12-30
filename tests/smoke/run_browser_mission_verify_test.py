@@ -398,6 +398,17 @@ async def main():
         check("Identity correction is read-only and ends "+expected,
               result["status"]==expected and not log["interacts"] and "tomsmith" not in result["final_answer"],
               result["final_answer"])
+    sb, log = make_service([plan("click",index=4),plan("click",index=4)],FakePage())
+    sb.active_tab_id = "tab1"
+    press = sb.interact_by_index
+    async def blocked_popup(*args, **kwargs):
+        return dict(await press(*args, **kwargs), popup_expected=True)
+    sb.interact_by_index = blocked_popup
+    result = await sb.run_browser_mission("Open More details in the linked tab.",
+                                          start_url="http://t.local/form", max_steps=4)
+    check("Blocked popup stops without replaying the launcher",
+          result["status"]=="needs_input" and "delayed popup" in result["final_answer"]
+          and len(log["interacts"])==1, result["final_answer"])
     await scenario_search_result()
     await scenario_public_form()
     await scenario_a()

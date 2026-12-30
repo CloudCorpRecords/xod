@@ -201,7 +201,7 @@ async def run():
                         elif case.startswith("public_search_"):
                             from public_search import run_search
                             row = await run_search(ab.p, chrome, case, model)
-                        elif case=="script_popup":
+                        elif case in ab.POPUPS:
                             observed=[]
                             identify_receipt=bs._lookup_receipt
                             def capture(*args):
@@ -209,8 +209,32 @@ async def run():
                                 if value:
                                     observed.append(value)
                                 return value
-                            with patch.object(bs,"_lookup_receipt",capture):
+                            with ExitStack() as checks:
+                                checks.enter_context(patch.object(bs,"_lookup_receipt",capture))
+                                if case=="busy_popup":
+                                    import websockets
+                                    noise=[]
+                                    press=sb._press_bound_control
+                                    async def concurrent(ws,*args):
+                                        hit=await press(ws,*args)
+                                        if hit=="new-tab-link":
+                                            other=await sb._send_cdp(ws,"Target.createTarget",{
+                                                "url":"data:text/html,<title>Notes</title><input value=unsaved>",
+                                                "background":True})
+                                            noise.append(other["targetId"])
+                                        return hit
+                                    checks.enter_context(patch.object(sb,"_press_bound_control",concurrent))
                                 row=await asyncio.to_thread(ab.run,case,model)
+                                if case=="busy_popup":
+                                    row["notes_preserved"]=False
+                                    if len(noise)==1:
+                                        async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{noise[0]}") as ws:
+                                            note=await sb._send_cdp(ws,"Runtime.evaluate",{
+                                                "expression":"document.title==='Notes' && document.querySelector('input')?.value==='unsaved'",
+                                                "returnByValue":True})
+                                            row["notes_preserved"]=note["result"].get("value") is True
+                                            await sb._send_cdp(ws,"Target.closeTarget",{"targetId":noise[0]})
+                                    row["passed"]=row["passed"] and row["notes_preserved"]
                             row["lookup_verified"]=observed==ab.p.receipts and len(observed)==1
                             row["passed"]=row["passed"] and row["lookup_verified"]
                         else:

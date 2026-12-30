@@ -89,6 +89,11 @@ for name in ("plain_save", "rejected_save", "silent_save"):
         "NorthHarbor")
 
 
+tasks["delayed_popup"] = tasks["script_popup"]
+tasks["busy_popup"] = tasks["script_popup"]
+POPUPS = {"script_popup", "delayed_popup", "busy_popup"}
+
+
 def run(case,model):
     if case in ("accounts", "account_change", "account_popup", "account_popup_wrong", "account_popup_change"):
         from account_pages import run_accounts
@@ -105,14 +110,19 @@ def run(case,model):
             if case.startswith("reports_") and self.path=="/notes":
                 other = "Personal dashboard" if case in ("reports_tie","reports_clarify","reports_retry","reports_cancel") else "Notes"
                 return self.reply(f'<title>{other}</title><input autofocus value="unsaved">',"text/html")
-            if case=="script_popup" and self.path==p.path:
+            if case in POPUPS and self.path==p.path:
+                if case in ("delayed_popup","busy_popup"):
+                    return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
+                        <script>track.onclick=e=>{{e.preventDefault();
+                            setTimeout(()=>window.open('{p.path}/review','_blank'),2400)
+                        }}</script>""","text/html")
                 return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
                     <script>track.onclick=e=>{{
                         e.preventDefault();
                         const popup=window.open('about:blank','_blank');
                         setTimeout(()=>popup.location='{p.path}/review',1800)
                     }}</script>""","text/html")
-            if case=="script_popup" and self.path==p.path+"/review":
+            if case in POPUPS and self.path==p.path+"/review":
                 audit.append("opened")
             elif case=="practice" or self.path!=p.path:
                 return super().do_GET()
@@ -132,7 +142,7 @@ def run(case,model):
                 return self.reply("ok")
             if case=="practice":
                 return super().do_POST()
-            destination = p.path+"/review" if case=="script_popup" else p.path
+            destination = p.path+"/review" if case in POPUPS else p.path
             if self.headers.get("Origin")!=p.origin or self.path!=destination or not want:
                 return self.send_error(403)
             writes.append(self.rfile.read(min(512,int(self.headers["Content-Length"]))).decode())
@@ -236,7 +246,7 @@ def run(case,model):
             verified = verified and writes==[want]
         if case.startswith("reports_"):
             verified = verified and writes==[want]
-        if case=="script_popup":
+        if case in POPUPS:
             extra = {k:v for k,v in tabs().items() if k not in owned}
             verified = verified and writes==[want] and audit==["opened"] and list(extra.values())==[p.origin+p.path+"/review"]
             owned.update(extra)
@@ -253,12 +263,12 @@ def run(case,model):
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact
         return dict(passed=passed,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
-                    review_loads=len(audit) if case=="script_popup" else None,
+                    review_loads=len(audit) if case in POPUPS else None,
                     writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:
         try:
             for tab,url in tabs().items():
-                if owned.get(tab)==url or (case=="script_popup" and url==p.origin+p.path+"/review"):
+                if owned.get(tab)==url or (case in POPUPS and url==p.origin+p.path+"/review"):
                     p.call("browser/tabs",dict(action="close",target_id=tab))
         finally:
             server.shutdown()

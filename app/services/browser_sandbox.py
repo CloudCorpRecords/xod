@@ -3664,7 +3664,7 @@ class BrowserSandboxService:
             params["modifiers"] = 4 if sys.platform == "darwin" else 2
         for event in ("mousePressed", "mouseReleased"):
             await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": event, **params})
-        return True
+        return hit
 
     @staticmethod
     def _target_changed():
@@ -3862,6 +3862,7 @@ class BrowserSandboxService:
                 x = val.get("x", 0)
                 y = val.get("y", 0)
 
+                pressed = False
                 # Dispatch true CDP mouse events at coordinates
                 if val.get("needs_mouse_click") or act_str == "hover":
                     if x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y):
@@ -3869,7 +3870,8 @@ class BrowserSandboxService:
                     try:
                         await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                         if act_str in ("click", "check", "uncheck") and val.get("needs_mouse_click"):
-                            if not await self._press_bound_control(ws, ref, x, y):
+                            pressed = await self._press_bound_control(ws, ref, x, y)
+                            if not pressed:
                                 return self._target_changed()
                     except Exception as cdp_err:
                         if val.get("needs_mouse_click"):
@@ -3928,6 +3930,7 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "interacted": val,
+                    "popup_expected": pressed == "new-tab-link",
                     "url": self.current_url,
                     "title": self.current_title,
                     "screenshot_uri": self.latest_screenshot_uri
@@ -4507,7 +4510,8 @@ class BrowserSandboxService:
                     return {"success": False, "retryable": False, "error": "Control is covered or outside the viewport."}
                 await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                 try:
-                    if not await self._press_bound_control(ws, ref, x, y):
+                    pressed = await self._press_bound_control(ws, ref, x, y)
+                    if not pressed:
                         return self._target_changed()
                 except Exception:
                     return {"success": False, "outcome": "UNKNOWN",
@@ -4541,6 +4545,7 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "clicked_element": val,
+                    "popup_expected": pressed == "new-tab-link",
                     "delta": delta,
                     "url": self.current_url,
                     "title": self.current_title,
@@ -8060,6 +8065,20 @@ class BrowserSandboxService:
                 href = (element or {}).get("href")
                 link = urllib.parse.urljoin(url_before, href) if href else ""
                 matches = await self._popup_candidates(tabs_before, origin_tab, link)
+                # Some launchers create their child only after an async request.
+                # Wait only for controls identified at dispatch, never resend the click.
+                if matches == [] and step_res.get("popup_expected") and self.current_url == url_before:
+                    deadline = time.monotonic() + 4
+                    while matches == [] and time.monotonic() < deadline:
+                        await asyncio.sleep(.2)
+                        if self.active_tab_id != origin_tab or (mission_claimed and self.claimed_tab_id != origin_tab):
+                            matches = None
+                            break
+                        matches = await self._popup_candidates(tabs_before, origin_tab, link)
+                    if matches == []:
+                        detail = "I clicked once but couldn't confirm the new tab opened. Check for a blocked or delayed popup."
+                        record(action, False, detail, index)
+                        return await finish("needs_input", detail)
                 ambiguous = "I found multiple matching tabs. I stopped without repeating the click or entering anything in those tabs."
                 changed_tab = "The linked tab changed or disappeared. I stopped before repeating the click."
                 site_stop = ("I couldn't verify the destination for this account. I stopped before entering anything "
