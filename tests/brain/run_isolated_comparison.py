@@ -89,6 +89,16 @@ if any(c.startswith("attach_") for c in sys.argv[2:-1]):
                          .replace("DELAY","1300" if case=="attach_invalid" else "220"),"submitted")
 
 
+    a, b = Path(tmp.name)/"Draft A.txt", Path(tmp.name)/"Draft B.txt"
+    a.write_bytes(b"Sample letter")
+    b.write_bytes(b"Sample Riley Park")
+    goal = f'Attach "{b}" as my resume and "{a}" as my cover letter. Leave the form open without submitting.'
+    _, form, want = ab.tasks["attach_cv"]
+    ab.tasks["attach_pair"] = goal, form, want
+    ab.tasks["attach_changed"] = goal, form, want
+    ab.tasks["attach_partial"] = goal, form.replace("Cover letter", "References"), want
+
+
 async def run():
     outcomes = []
     storage.init_db()
@@ -265,6 +275,16 @@ async def run():
                         return ok
                     stack.enter_context(patch.object(sb,"_bound_input",traced_bind))
                     stack.enter_context(patch.object(sb,"_check_input",traced_check))
+                if os.getenv("XOD_TEST_ATTACHMENT_TIMEOUT") == "1":
+                    from app.services.llm import llm_service, BrowserPlanExpired
+                    assert all(case.startswith("attach_") for case in sys.argv[2:-1])
+                    async def timeout_attachment(**kwargs):
+                        assert kwargs.get("task") == "browser_step"
+                        if case=="attach_changed":
+                            changed = await sb.evaluate_js("document.forms[0].action='/other'")
+                            assert changed.get("result")=="/other"
+                        raise BrowserPlanExpired("Attachment planning timeout fixture")
+                    stack.enter_context(patch.object(llm_service, "chat_completion", timeout_attachment))
                 for case in sys.argv[2:-1]:
                     for model in ab.models:
                         print(case,model,flush=True)

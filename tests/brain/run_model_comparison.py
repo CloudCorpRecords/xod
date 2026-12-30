@@ -241,7 +241,7 @@ def run(case,model):
             if plain and self.path==p.path+"?rendered" and self.headers.get("Origin")==p.origin:
                 rendered.set()
                 return self.reply("ok")
-            if case in ("profile","attach_cv","attach_reject","attach_invalid") and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
+            if (case=="profile" or case.startswith("attach_")) and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
                 audit.append(json.loads(self.rfile.read(min(512,int(self.headers["Content-Length"])))))
                 return self.reply("ok")
             if case=="practice":
@@ -337,6 +337,7 @@ def run(case,model):
         output=""
         usage={}
         status=None
+        local_attachment=False
         tools=[]
         with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
             for line in response:
@@ -349,6 +350,7 @@ def run(case,model):
                     tools.append(e.get("name"))
                 if e["type"]=="tool_result" and e.get("name")=="browser_run_mission":
                     status=e["data"].get("status")
+                    local_attachment=bool(e["data"].get("local_attachment_recovery") and e["data"].get("expired_plans")==1)
                 if e["type"]=="model_usage":
                     usage=e["models"]
         seconds=round(time.monotonic()-start,2)
@@ -469,11 +471,25 @@ def run(case,model):
         if case=="reports_conflict":
             verified=bool(not writes and not p.receipts and not usage and "matching open tab" in output.lower())
             passed=verified and intact
+        if case=="attach_changed":
+            verified = not audit and not writes and not p.receipts and "application changed" in output.lower()
+            passed = bool(verified and intact and status=="needs_input" and not usage and not local_attachment)
+        if case in ("attach_pair","attach_partial"):
+            expected = [[phase,field,name,size,1] for phase in ("selected","checked")
+                        for field,name,size in (("cv","Draft B.txt",17),("letter","Draft A.txt",13))]
+            if case=="attach_partial":
+                verified = not audit and status=="needs_input" and "cover letter" in output.lower()
+            else:
+                verified = (sorted(attachment_events)==sorted(audit)==sorted(expected) and status=="completed"
+                            and all(name in output for name in ("Draft A.txt", "Draft B.txt")))
+            passed = bool(verified and intact and not p.receipts and not writes
+                          and ((served or local_attachment) if case=="attach_pair" else not usage))
+            print("Attachment pair", audit, flush=True)
         if case in ("attach_cv","attach_reject","attach_invalid"):
             reject = case!="attach_cv"
             verified = (not p.receipts and audit == attachment_events == [["selected","cv","Riley CV.txt",17,1],
                         ["checked","cv","Riley CV.txt",17,int(case!="attach_reject")]])
-            passed = bool(verified and intact and served and not writes
+            passed = bool(verified and intact and (served or local_attachment) and not writes
                           and status==("needs_input" if reject else "completed")
                           and (not reject or ("✓ Upload" not in output and "What I found along" not in output))
                           and ("attach" in output.lower() if reject else "Riley CV.txt" in output))
@@ -481,7 +497,7 @@ def run(case,model):
         if case=="reports_tie":
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact
-        return dict(passed=passed,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
+        return dict(passed=passed,local_attachment=local_attachment,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
                     input_events=len(edits) if case in TAKEOVERS or case in CONTINUATIONS else None,review_loads=len(audit) if case in POPUPS else None,
                     writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:

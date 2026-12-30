@@ -3098,6 +3098,27 @@ async def live():
                 await js("cover.setCustomValidity('');cover.replaceWith(cover.cloneNode())")
                 assert not await sb._attachments_present(receipts)
                 print("PASS attachment recheck rejects duplicates, delayed invalidation and replaced nodes")
+                from app.services.browser_sandbox import _document_pair
+                resume_path = Path(root) / "Candidate B.txt"
+                resume_path.write_bytes(b"sample")
+                pair_goal = f'Attach "{sample}" as my cover letter and "{resume_path}" as my résumé.'
+                assert _document_pair(pair_goal) == {"letter":path,"resume":str(resume_path)}
+                assert not _document_pair(pair_goal.replace("as my cover letter", "as references"))
+                await js("""document.body.innerHTML='<form><label for=cover>Cover letter</label>'
+                    + '<input type=file id=cover><input type=file id=resume aria-label="CV"></form>'; changes=[]""")
+                receipts = []
+                async def attach_letter(selector):
+                    return await sb.upload_file([path], selector, receipts=receipts, role="letter")
+                assert not (await attach_letter("#resume"))["success"]
+                await js("""resume.insertAdjacentHTML("afterend",'<input type=file id=extra aria-label="Résumé">')""")
+                assert not (await attach_letter("#cover"))["success"]
+                assert await js("changes") == []
+                await js("extra.remove()")
+                assert (await attach_letter("#cover"))["success"]
+                assert await js("changes") == ["cover"]
+                await js("document.querySelector('label').textContent='References'")
+                assert not await sb._attachments_present(receipts)
+                print("PASS reversed document roles, duplicate fields and relabeling after attachment")
             finally:
                 sb.release_tab_claim()
     finally:

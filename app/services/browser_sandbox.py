@@ -914,6 +914,88 @@ _UPLOAD_PATH = re.compile(
 )
 
 
+def _document_pair(goal):
+    """Only bind paths whose document roles were explicitly assigned by the user."""
+    paths = list(_UPLOAD_PATH.finditer(goal or ""))
+    if len(paths) != 2 or not re.search(r"\b(?:attach|upload|add)\b", goal, re.I):
+        return {}
+    pair = {}
+    for match in paths:
+        role = re.match(r"\s+(?:as|for)\s+(?:(?:my|the)\s+)?(r[eé]sum[eé]|cv|curriculum vitae|cover[ -]letter)\b",
+                        goal[match.end():], re.I)
+        if not role:
+            return {}
+        path = os.path.expanduser(match["quoted"] or match["bare"].rstrip(".,;:)]}"))
+        pair["letter" if role[1].lower().startswith("cover") else "resume"] = path
+    return pair if len(pair)==2 else {}
+
+
+def _distinct_documents(pair):
+    paths = list(pair.values())
+    try:
+        return (len(paths) == 2 and all(os.path.isabs(p) and not p.startswith(("//", "\\\\"))
+                and os.path.isfile(p) for p in paths) and not os.path.samefile(*paths))
+    except OSError:
+        return False
+
+
+def _attachment_order(goal, url, owner, turn):
+    """A timeout may only use a complete, current, user-authored file order."""
+    from contextlib import closing
+    from app.services import storage
+    if not owner or not turn:
+        return {}
+    text = _UPLOAD_PATH.sub("FILE", goal)
+    role = r"(?:r[eé]sum[eé]|cv|cover[ -]letter)"
+    command = re.fullmatch(
+        r"(?:in (?:my )?chrome(?: browser)?[, ]+)?(?:use (?:the |my )?(?:already )?open "
+        r"(?:[\w-]+ )?tab at (https?://\S+?)\. )?(?:please )?(?:attach|upload) FILE as (?:my |the )?"
+        + role + r"(?: and FILE as (?:my |the )?" + role + r")?"
+        r"(?: and |\. )leave the form open(?: without submitting|\. do not submit)[.!]?", text, re.I)
+    if not command or (command[1] and command[1] != url and command[1] != urllib.parse.urlsplit(url)._replace(
+            path="", query="", fragment="").geturl()):
+        return {}
+    with closing(storage.get_db_connection()) as db:
+        row = db.execute("SELECT id,content FROM messages WHERE session_id=? AND role='user' ORDER BY rowid DESC LIMIT 1",
+                         (owner,)).fetchone()
+    if not row or row[0]!=turn or row[1].strip()!=goal:
+        return {}
+    if len(list(_UPLOAD_PATH.finditer(goal))) == 2:
+        return _document_pair(goal)
+    path = _extract_explicit_file_path({}, goal)
+    if not path:
+        return {}
+    return {"letter" if re.search(r"cover[ -]letter", text, re.I) else "resume":path}
+
+
+# Resolve labels afresh in the page. A filename or element ID by itself is
+# not evidence that the form accepts that document in this field.
+_DOCUMENT_FIELDS = r"""(() => {
+    const groups = {resume:[], letter:[]};
+    for (const el of document.querySelectorAll('input[type=file]')) {
+        const ids = (el.getAttribute('aria-labelledby') || '').split(/\s+/);
+        const text = [...Array.from(el.labels || [], l=>l.innerText), el.getAttribute('aria-label'),
+            ...ids.map(id=>document.getElementById(id)?.innerText)].join(' ').normalize('NFKD')
+            .replace(/[\u0300-\u036f]/g,'').toLowerCase();
+        if (/\b(resume|cv|curriculum vitae)\b/.test(text)) groups.resume.push(el);
+        if (/\bcover[ -]+letter\b/.test(text)) groups.letter.push(el);
+    }
+    const a = groups.resume[0], b = groups.letter[0];
+    if (groups.resume.length !== 1 || groups.letter.length !== 1 || a === b || a.form !== b.form ||
+        !a.matches(':enabled') || !b.matches(':enabled')) return null;
+    return {resume:a, letter:b};
+})()"""
+_DOCUMENT_STATE = """(() => {
+    const fields = """ + _DOCUMENT_FIELDS + """;
+    if (!fields || fields.letter.files.length || fields.resume.files.length) return null;
+    return [location.href, ...Object.values(fields).map(el=>[
+        el.form?.action,el.form?.method,el.id,el.name,el.accept,el.multiple,el.getAttribute('data-xod-idx')
+    ])];
+})()"""
+_DOCUMENT_STOP = ("I couldn't verify separate resume and cover letter fields and their files. "
+                  "Please check the document fields before continuing.")
+
+
 def _extract_explicit_file_path(plan: Dict[str, Any], goal: str) -> Optional[str]:
     """A model can choose among named files, never substitute a different file."""
     named = {}
@@ -6197,10 +6279,12 @@ class BrowserSandboxService:
                     "title": self.current_title
                 }
 
-    async def _attachment_matches(self, ws, obj_id, expected):
+    async def _attachment_matches(self, ws, obj_id, expected, role=None):
         result = await self._send_cdp(ws, "Runtime.callFunctionOn", {
             "objectId": obj_id, "returnByValue": True,
-            "functionDeclaration": """function() {
+            "arguments": [{"value":role}],
+            "functionDeclaration": """function(role) {
+                if (role && (""" + _DOCUMENT_FIELDS + """)?.[role] !== this) return false;
                 return this.isConnected && this.matches('input[type=file]') &&
                     this.validity.valid && this.getAttribute('aria-invalid') !== 'true' &&
                     Array.from(this.files, f => [f.name, f.size]);
@@ -6217,11 +6301,11 @@ class BrowserSandboxService:
                 ws_url = await self._get_active_tab_ws_url()
                 async with websockets.connect(ws_url, close_timeout=.2) as ws:
                     await self._send_cdp(ws, "DOM.enable")
-                    for tab, url, node, expected, _ in receipts:
+                    for tab, url, node, expected, _, role in receipts:
                         if tab != self.claimed_tab_id or tab != self.active_tab_id or url != self.current_url:
                             return False
                         obj = await self._send_cdp(ws, "DOM.resolveNode", {"backendNodeId":node})
-                        if not await self._attachment_matches(ws, obj["object"]["objectId"], expected):
+                        if not await self._attachment_matches(ws, obj["object"]["objectId"], expected, role):
                             return False
                     return True
         except Exception:
@@ -6230,7 +6314,7 @@ class BrowserSandboxService:
     async def upload_file(
         self,
         file_paths: List[str],
-        selector_or_index: Optional[Any] = None, *, receipts=None
+        selector_or_index: Optional[Any] = None, *, receipts=None, role=None
     ) -> Dict[str, Any]:
         """
         Attaches local files to an <input type="file"> DOM element via CDP DOM.setFileInputFiles,
@@ -6270,6 +6354,12 @@ class BrowserSandboxService:
                 }})()
                 """.strip()
 
+                if role:
+                    eval_expr = ("(() => {const el = " + eval_expr + "; const fields = " + _DOCUMENT_FIELDS
+                                 + ";return el && fields && fields[" + json.dumps(role)
+                                 + "]===el && !el.files.length"
+                                 + ("" if receipts else " && !fields.resume.files.length && !fields.letter.files.length")
+                                 + " ? el : null;})()")
                 res = await self._send_cdp(ws, "Runtime.evaluate", {
                     "expression": eval_expr,
                     "returnByValue": False
@@ -6278,6 +6368,8 @@ class BrowserSandboxService:
                 remote_obj = res.get("result", {})
                 obj_id = remote_obj.get("objectId")
                 if not obj_id or remote_obj.get("subtype") == "null":
+                    if role:
+                        return {"success":False, "retryable":False, "error":_DOCUMENT_STOP}
                     return {"success": False, "error": "Could not find file input element on page"}
 
                 if receipts is not None:
@@ -6293,11 +6385,11 @@ class BrowserSandboxService:
                     await self._send_cdp(ws, "DOM.setFileInputFiles", {
                         "files": valid_files, "objectId": obj_id})
                     settle_until = time.monotonic() + 2.5
-                    verified = await self._attachment_matches(ws, obj_id, expected)
+                    verified = await self._attachment_matches(ws, obj_id, expected, role)
                     if verified:
                         # Sites often run file validation after the change event.
                         await asyncio.sleep(.55)
-                        verified = await self._attachment_matches(ws, obj_id, expected)
+                        verified = await self._attachment_matches(ws, obj_id, expected, role)
                 except Exception:
                     verified = False
                 if not verified:
@@ -6305,7 +6397,7 @@ class BrowserSandboxService:
                             "error": "I couldn't verify the attachment after the form processed it. Please check it before retrying."}
 
                 if receipts is not None:
-                    receipts.append((self.claimed_tab_id, self.current_url, node, expected, settle_until))
+                    receipts.append((self.claimed_tab_id, self.current_url, node, expected, settle_until, role))
                 return {
                     "success": True,
                     "attachment_verified": True,
@@ -6850,6 +6942,10 @@ class BrowserSandboxService:
 
         from app.services import browser_download
         attachments = []
+        document_pair = _document_pair(goal)
+        checked_documents = None
+        recovery_order = {}
+        original_document = original_fields = None
         download_ext = browser_download.requested(goal)
         download_receipt = None
         previous_receipts = set()
@@ -7876,6 +7972,31 @@ class BrowserSandboxService:
                     record("finish",True,"Verified the requested page labels twice on the same tab.")
                     return await finish("completed",label_answer)
 
+            if document_pair and not attachments and any(e.get("type") == "file" for e in elements):
+                check = await self.evaluate_js("(() => {const fields=" + _DOCUMENT_FIELDS +
+                    ";return !!fields && !fields.resume.files.length && !fields.letter.files.length;})()")
+                if check.get("result") is not True:
+                    return await finish("needs_input", "I need separate, empty resume and cover letter fields. "
+                                        "I left both files untouched.")
+                if not await asyncio.to_thread(_distinct_documents, document_pair):
+                    return await finish("needs_input", "I need two different, available files for the resume "
+                                        "and cover letter. I haven't attached either.")
+
+                checked_documents = (self.claimed_tab_id, self.current_url)
+
+            if (self.browser_mode == "user_chrome" and mission_claimed and not attachments and not recovery_order
+                    and not expired_plans and not allow_submit and not draft_turn and not mail_request
+                    and not self.pending_submit and not walled and not page_traps and not self._mission_steers
+                    and not mission_record["steers"] and _UPLOAD_PATH.search(goal)
+                    and any(e.get("type")=="file" for e in elements)):
+                recovery_order = await asyncio.to_thread(_attachment_order, goal, self.current_url,
+                                                         browser_draft.owner(), activity.chat_turn.get())
+                if recovery_order:
+                    original_fields = (await self.evaluate_js(_DOCUMENT_STATE)).get("result")
+                    if original_fields:
+                        original_document = await browser_choice.form_stamp(
+                            self, self.active_port(), self.claimed_tab_id, self.current_url, bind_document=True)
+
             if restored_read:
                 return await finish("needs_input","I could not verify the requested text on the restored tab.")
             if catalog_scan is not None:
@@ -8187,6 +8308,31 @@ class BrowserSandboxService:
                      'if the information is missing or the user wants anything entered.'},
                     {"role":"user","content":json.dumps({"request":goal,"opened_url":self.current_url,"opened_title":self.current_title,"visible_form":public_form})},
                 ]
+            if expired_plans and recovery_order and original_document:
+                if (plan or self.pending_submit or self._mission_steers or mission_record["steers"] or page_traps
+                        or walled or not mission_claimed or self.active_tab_id != self.claimed_tab_id
+                        or recovery_order != await asyncio.to_thread(_attachment_order, goal, self.current_url,
+                                                                     browser_draft.owner(), activity.chat_turn.get())):
+                    return await finish("needs_input", _DOCUMENT_STOP)
+                if not attachments and (
+                        original_fields != (await self.evaluate_js(_DOCUMENT_STATE)).get("result")
+                        or original_document != await browser_choice.form_stamp(
+                            self, self.active_port(), self.claimed_tab_id, self.current_url, bind_document=True)):
+                    return await finish("needs_input", "The application changed while waiting. I left the files untouched.")
+                mission_record["local_attachment_recovery"] = True
+                roles = [key for key in recovery_order if not any(r[5]==key for r in attachments)]
+                if roles:
+                    field = (await self.evaluate_js("(() => {const fields=" + _DOCUMENT_FIELDS
+                        + ";return fields?.[" + json.dumps(roles[0]) + "]?.getAttribute('data-xod-idx')})()")).get("result")
+                    if not str(field).isdigit():
+                        return await finish("needs_input", _DOCUMENT_STOP)
+                    plan = dict(action="upload", index=int(field), file_path=recovery_order[roles[0]],
+                                reasoning="Using the exact file and field specified in chat after a planner timeout.")
+                else:
+                    summary = ", ".join(os.path.basename(path) + " as the " +
+                                       ("cover letter" if key=="letter" else "resume") for key,path in recovery_order.items())
+                    plan = dict(action="finish", answer="After a model timeout I verified " + summary +
+                                " on the form locally. I left it open without submitting.")
             retry_menu = False
             if think and not escalate_reason:
                 escalate_reason = ("the user just approved a click; check what the page shows now" if just_approved_before
@@ -8206,7 +8352,10 @@ class BrowserSandboxService:
                 from contextlib import nullcontext
                 notice = engine_notice.set(engine_note)
                 try:
-                    async with browser_choice.FormEditWatch(self) if watch_form else nullcontext():
+                    # For an exact order with a local recovery path, cap only
+                    # the first plan. Allow ordinary planning elsewhere.
+                    deadline = asyncio.timeout(12) if original_document and not attachments else nullcontext()
+                    async with deadline, (browser_choice.FormEditWatch(self) if watch_form else nullcontext()):
                         llm_reply = await draft_model(
                             messages=messages,
                             temperature=0.1,
@@ -8217,6 +8366,10 @@ class BrowserSandboxService:
                             json_object=not choices,
                             group_id=mission_record["mission_id"],
                         )
+                except TimeoutError as exc:
+                    if original_document and not attachments and deadline.expired():
+                        raise BrowserPlanExpired("Document planning deadline") from exc
+                    raise
                 finally:
                     engine_notice.reset(notice)
                 expired_plans = 0
@@ -8269,6 +8422,8 @@ class BrowserSandboxService:
                 if saved_receipts or verified_saves:
                     return await interrupted_write_report("Planning timed out.")
                 queued.clear()
+                if attachments and not document_pair:
+                    return await finish("needs_input", "The planner timed out after file selection. Check the attachment before continuing.")
                 if expired_plans >= 2:
                     return await finish("needs_input", "Fireworks timed out twice while choosing the next step. "
                                         "I stopped without executing either delayed plan. Say continue to retry.")
@@ -8375,6 +8530,9 @@ class BrowserSandboxService:
                             break
                 record("verify_attachment", False, detail)
                 return await finish("needs_input", detail)
+            if document_pair and action == "finish" and {r[5] for r in attachments} != set(document_pair):
+                mission_record["notes"] = []
+                return await finish("needs_input", _DOCUMENT_STOP)
             if mission_record.get("identity_retry") and action != "finish":
                 return await finish("needs_input", "I couldn't verify the account name on this page.")
             if public_form and (action != "finish" or not str(plan.get("answer") or "").strip()
@@ -8923,6 +9081,14 @@ class BrowserSandboxService:
                     dst_idx = plan.get("target_index")
                     dst_sel = plan.get("target") or (f'[data-xod-idx="{dst_idx}"]' if dst_idx is not None else "")
                     step_res = await self.drag_and_drop(src_sel, dst_sel)
+                elif (document_pair or mission_record.get("local_attachment_recovery")) and action in ("upload", "upload_resume"):
+                    chosen = _extract_explicit_file_path(plan, goal)
+                    role = next((key for key, path in (document_pair or recovery_order).items() if path == chosen), None)
+                    if not role or (document_pair and checked_documents != (self.claimed_tab_id, self.current_url)):
+                        mission_record["notes"] = []
+                        return await finish("needs_input", _DOCUMENT_STOP)
+                    step_res = await self.upload_file([chosen], selector_or_index=index,
+                                                      receipts=attachments, role=role)
                 elif action == "upload":
                     explicit_file = _extract_explicit_file_path(plan, goal)
                     if explicit_file:
