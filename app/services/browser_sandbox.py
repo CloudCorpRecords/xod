@@ -2017,7 +2017,14 @@ def evaluate_mission_verdict(
     succeeded = [s for s in action_steps if s.get("status") == "success"]
     failed = [s for s in action_steps if s.get("status") == "failed"]
     mutating_actions = {"type", "click", "check", "uncheck", "select", "choose", "upload", "fill", "drag", "drag_and_drop"}
-    mutating = [s for s in action_steps if str(s.get("action") or "").lower() in mutating_actions]
+    # A verified keyboard write counts even if a redundant click was blocked.
+    # Ordinary navigation keys cannot establish a successful mutation.
+    mutating = [
+        s for s in action_steps
+        if str(s.get("action") or "").lower() in mutating_actions
+        or (s.get("action") == "press_key" and s.get("verified") == "read-back"
+            and (s.get("save_verified") or s.get("new_receipt")))
+    ]
     mutating_ok = [s for s in mutating if s.get("status") == "success"]
     verified_ok = [s for s in succeeded if s.get("verified") in ("read-back", "state-read")]
 
@@ -9653,8 +9660,13 @@ class BrowserSandboxService:
             approved_now = False
             bound_click = False
             receipt_key = (self.active_tab_id, page_path, (label or "").strip().casefold())
-            wait_receipt = action == "click" and _receipt_requested(goal, label)
-            plain_save = action == "click" and _save_button(label) and not wait_receipt
+            # Enter and Space on a focused button can issue the same write
+            # as a pointer click. Share receipt tracking across input methods.
+            write_activation = action == "click" or (activates and not (
+                requested_key.lower() == "space" and element.get("tag") == "a"
+                and element.get("role") != "button"))
+            wait_receipt = write_activation and _receipt_requested(goal, label)
+            plain_save = write_activation and _save_button(label) and not wait_receipt
             same_page = any(key[:2] == receipt_key[:2] for key in (*verified_saves, *saved_receipts))
             lookup_here = lookup_result and lookup_result[:2] == (self.active_tab_id, self.current_url)
             reload_page = ((same_page or lookup_here) and not mission_record["steers"]
@@ -9662,7 +9674,7 @@ class BrowserSandboxService:
                            and ((action == "navigate" and (plan.get("url") or plan.get("target")) == self.current_url)
                                 or (action == "press_key" and requested_key.lower() in
                                     ("f5", "ctrl+r", "control+r", "cmd+r", "meta+r"))))
-            repeat_write = action == "click" and (receipt_key in verified_saves or receipt_key in saved_receipts)
+            repeat_write = write_activation and (receipt_key in verified_saves or receipt_key in saved_receipts)
             lookup_stamp = None
             repeat_lookup = False
             watch_lookup = action == "click" and _lookup_requested(goal, label) and not mission_record["steers"]
@@ -9914,7 +9926,7 @@ class BrowserSandboxService:
                     direct_form = stamp
             if (watch_write or watch_lookup) and (not write_before or not expected_tab or self.claimed_tab_id != expected_tab
                                 or self.active_tab_id != expected_tab or origin_tab != receipt_key[0]):
-                return await finish("needs_input", "I could not verify the original page before the click.")
+                return await finish("needs_input", "I could not verify the original page before acting.")
             _harvest(text_before)
 
             # --- AGE-116: expected-account verification before acting -------
@@ -10211,7 +10223,7 @@ class BrowserSandboxService:
                         queued.clear()  # do not continue an unverifiable chain
             if watch_write and not step_res.get("success"):
                 record(action, False, "Could not confirm dispatch.", index)
-                return await finish("needs_input", "I could not confirm whether the click went through. Check the page before retrying.")
+                return await finish("needs_input", "I could not confirm whether the action went through. Check the page before retrying.")
             if step_res.get("outcome") == "UNKNOWN" or step_res.get("retryable") is False:
                 if action in ("upload", "upload_resume"):
                     mission_record["notes"] = []
@@ -10461,7 +10473,7 @@ class BrowserSandboxService:
                         message = "The site reported that the save failed. I did not retry."
                     else:
                         what = "the save" if plain_save else "a new receipt"
-                        message = f"I clicked once but could not verify {what}. Check the site before retrying."
+                        message = f"I tried once but could not verify {what}. Check the site before retrying."
                     record(action, False, message, target)
                     mission_record["steps"][-1]["verification"] = "rejected" if observed else "unconfirmed"
                     return await finish("needs_input", message)

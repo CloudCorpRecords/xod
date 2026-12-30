@@ -2527,6 +2527,52 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
+            if "--keyboard-save" in sys.argv:
+                sb.headless = True
+                from app.services.llm import llm_service
+                opened = await sb.find_or_open_site_tab(url + "/work", False)
+                assert opened["success"],opened
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                failures=[]
+                for first,second,signal in [
+                    ("Enter","Space","Draft saved"),
+                    ("Space","click","Saved"),
+                    ("click","Enter","Changes saved"),
+                    ("Enter","Enter","Save failed"),
+                    ("Enter","click","Receipt: AB1234"),
+                ]:
+                    assert await js("""document.body.innerHTML='<button type="button" id="store">Save draft</button><p>Project draft</p><p id="statusline"></p>';
+                        window.saves=0;store.focus();store.onclick=e=>{
+                            if(!e.isTrusted)return;
+                            saves++;
+                            setTimeout(()=>statusline.textContent="""+json.dumps(signal)+""",2200)
+                        }; document.activeElement===store""")
+                    plans=iter([first,second])
+                    async def choose(**kwargs):
+                        key=next(plans,None)
+                        button=next(e["index"] for e in sb.indexed_elements if e["tag"]=="button")
+                        action=({"action":"press_key","key":key} if key and key!="click" else
+                                {"action":"click","index":button} if key else
+                                {"action":"finish","answer":signal})
+                        return {"content":json.dumps(action)}
+                    goal="Save my draft." if "Receipt" not in signal else "Save my draft and report the receipt number."
+                    with patch.object(llm_service,"chat_completion",choose):
+                        result=await sb.run_browser_mission(goal,start_url="current",max_steps=5)
+                    count=await js("saves")
+                    evidence=any(step.get("new_receipt")=="AB1234" if "Receipt" in signal else
+                                 step.get("verification")=="rejected" if signal=="Save failed" else step.get("save_verified")
+                                 for step in result["steps"])
+                    ok=count==1 and evidence and result["status"]==("needs_input" if signal=="Save failed" else "completed")
+                    print("PASS" if ok else "FAIL",first,second,signal,count,result["status"],evidence,
+                          result["final_answer"][:120],flush=True)
+                    if not ok:
+                        failures.append((first,second,signal))
+                    await asyncio.sleep(2.3)
+                assert not failures, failures
+                return
             if "--blank-forms" in sys.argv:
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
@@ -3580,6 +3626,13 @@ async def planner_deadlines():
 
 
 async def main():
+    from app.services.browser_sandbox import evaluate_mission_verdict
+    for partial in ({"verified": "read-back"}, {"save_verified": True}, {"new_receipt": "AB1234"}):
+        steps = [{"action": "press_key", "status": "success", **partial},
+                 {"action": "click", "status": "failed"}]
+        verdict = evaluate_mission_verdict({"steps": steps}, "https://example.test/draft")
+        assert not verdict["passed"] and verdict["reason"] == "no_verified_mutation", verdict
+    print("PASS ordinary keys and incomplete save evidence cannot mask a failed click")
     await planner_deadlines()
     await account_read_recovery()
     await checks()
