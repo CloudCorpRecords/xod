@@ -1297,6 +1297,8 @@ def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
         bits = [f"[{el.get('index')}] {tag} \"{text}\""]
         if label and label.lower() not in text.lower() and len(label) < 80:
             bits.append(f"({label})")
+        if el.get("row_context"):
+            bits.append("row=" + json.dumps(el["row_context"], ensure_ascii=False))
         if el.get("menu_trigger"):
             bits.append("[opens menu]")
         if el.get("role") in ("menuitem", "menuitemcheckbox", "menuitemradio"):
@@ -1485,8 +1487,8 @@ function bindEditRecord(field) {
                 h.checkVisibility({visibilityProperty:true,opacityProperty:true}))
             .map(h => (h.innerText || h.getAttribute('aria-label') || '').trim())
     ]));
-    const before = snapshot();
-    return () => snapshot() === before;
+    const before = snapshot(), row = rowContext(field);
+    return () => rowContext(field) === row && snapshot() === before;
 }
 function bindDraft(fields, collect) {
     // A hidden record ID or external submitter can reroute an otherwise identical draft.
@@ -1548,6 +1550,25 @@ function controlName(el) {
     return tidy(Array.from(icons).filter(icon => !icon.closest('[hidden],[aria-hidden=true],[role=presentation],[role=none]'))
         .map(icon => icon.getAttribute('aria-label') || icon.alt || icon.textContent).join(' '));
 }
+// Grids often recycle a button and its parent row on sort or scroll.
+function rowContext(el) {
+    if (!el.closest) return '';
+    const row = el.closest('tr,[role=row]');
+    if (!row) return '';
+    const cells = row.cells || row.querySelectorAll('[role=rowheader],[role=cell],[role=gridcell]');
+    const preview = [];
+    for (const cell of cells) {
+        if (cell.closest('tr,[role=row]') !== row || cell.contains(el) ||
+            cell.closest('[hidden],[aria-hidden=true]') ||
+            cell.querySelector('button,input,select,textarea,[contenteditable],[role=button],[role=checkbox]') ||
+            !cell.getClientRects().length || !cell.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
+        const value = cell.innerText.trim().replace(/\\s+/g, ' ');
+        if (!value) continue;
+        if (cell.matches('th[scope=row],[role=rowheader]')) return value;
+        if (preview.length < 3) preview.push(value);
+    }
+    return preview.join(' | ');
+}
 function fieldState(el, index) {
     const sensitive = el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]');
     const value = sensitive ? Boolean(el.value) :
@@ -1557,7 +1578,7 @@ function fieldState(el, index) {
     return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,browsingTarget(el),
         el.matches('a,area') && [el.rel, el.referrerPolicy, el.getAttribute('download'),
             el.getAttribute('ping'), el.getAttribute('attributionsrc')],
-        controlName(el),el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
+        rowContext(el),controlName(el),el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
         el.isContentEditable,el.disabled,el.readOnly,el.checked,el.indeterminate,value]);
 }
 """
@@ -4411,6 +4432,7 @@ class BrowserSandboxService:
                         type: inputType,
                         text: text || label || '(unlabeled)',
                         label: label,
+                        row_context: rowContext(el).slice(0, 100),
                         value: value,
                         // Reading validity has no side effects. checkValidity() fires invalid events.
                         ...(tag === 'select' ? {{selected_label: el.multiple && {json.dumps(bool(kwargs.get("linked_draft")))}

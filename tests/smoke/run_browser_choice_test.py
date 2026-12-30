@@ -2461,6 +2461,35 @@ async def live():
                 assert not result["success"] and await js("presses") == 2
                 print("PASS indexed icon labels match Chrome AX and changed labels block dispatch")
                 await js("document.body.onclick=null;true")
+                for markup in (
+                    "<table><tr><th scope=row>Order A</th><td><button>Open</button></td></tr></table>",
+                    "<table><tr><td>Order A</td><td><button>Open</button></td></tr></table>",
+                    "<div role=row><span role=rowheader>Order A</span><button>Open</button></div>",
+                ):
+                    await js("document.body.innerHTML="+json.dumps(markup)+""";
+                        window.presses=0;document.querySelector('button').onclick=()=>presses++;true""")
+                    button = next(e for e in (await sb.observe())["elements"] if e["tag"] == "button")
+                    await js("document.querySelector('th,td,[role=rowheader]').textContent='Order B';true")
+                    result = await sb.interact_by_index(index=button["index"], action="click")
+                    assert not result["success"] and await js("presses") == 0, (markup, button)
+                    assert button["row_context"] == "Order A"
+                    fresh = next(e for e in (await sb.observe())["elements"] if e["tag"] == "button")
+                    assert fresh["row_context"] == "Order B"
+                    assert (await sb.interact_by_index(index=fresh["index"], action="click"))["success"]
+                    assert await js("presses") == 1
+                from app.services.browser_sandbox import _compact_element_map
+                await js("""document.body.innerHTML='<table><tr><td>Pending</td><td>Order Z</td>'
+                    + '<td><button>Open</button></td></tr></table>';
+                    window.presses=0;
+                    const btn=document.querySelector('button');
+                    btn.onmousemove=()=>document.querySelectorAll('td')[1].textContent='Order Y';
+                    btn.onclick=()=>presses++;true""")
+                button = next(e for e in (await sb.observe())["elements"] if e["tag"] == "button")
+                assert 'row="Pending | Order Z"' in _compact_element_map([button])
+                result = await sb.interact_by_index(index=button["index"], action="click")
+                assert not result["success"] and await js("presses") == 0
+                assert await js("document.querySelectorAll('td')[1].textContent") == "Order Y"
+                print("PASS reused table and ARIA row buttons require a fresh observation")
                 await js("""window.changes=0;
                     document.addEventListener("input",()=>changes++);
                     document.addEventListener("change",()=>changes++);true""")

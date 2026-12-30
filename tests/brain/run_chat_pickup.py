@@ -20,7 +20,7 @@ def api(path, data=None):
         return [json.loads(line[6:]) for line in resp if line.startswith(b"data: {")]
 
 
-def run(model, swap=False, during=False, focus=False, icons=False):
+def run(model, swap=False, during=False, focus=False, icons=False, rows=False):
     assert model in ("minimax-m3p1-flash", "glm-5p3-flash")
     status = api("browser/status")
     assert status["browser_mode"] == "sandbox" and not status["claimed_tab_id"]
@@ -32,6 +32,16 @@ def run(model, swap=False, during=False, focus=False, icons=False):
     change, changed = threading.Event(), threading.Event()
 
     class Desk(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            # Chrome can discard a speculative socket without sending a request.
+            self.raw_requestline = None
+            try:
+                super().handle_one_request()
+            except ConnectionResetError:
+                if self.raw_requestline is not None:
+                    raise
+                self.close_connection = True
+
         def log_message(self, *args):
             pass
 
@@ -67,7 +77,14 @@ def run(model, swap=False, during=False, focus=False, icons=False):
             elif self.path==base+"/orders":
                 visits.append("orders")
                 links = f'<p><a href="item1">Order {other}</a></p><p><a href="item2">Order {order}</a></p>'
-                if icons:
+                if rows:
+                    numbers = [(1,other),(2,order)] + [(i,secrets.token_hex(3).upper()) for i in range(3,8)]
+                    secrets.SystemRandom().shuffle(numbers)
+                    links = '<table>' + ''.join(
+                        f'<tr><th scope="row">Order {number}</th><td>'
+                        f'<button onclick="location.href=\'item{i}\'">Open</button></td></tr>'
+                        for i,number in numbers) + '</table>'
+                elif icons:
                     links = '<span hidden id="kind">Order</span>' + ''.join(
                         f'<span hidden id="number{i}">{number}</span>'
                         f'<a href="item{i}" aria-label="Open" aria-labelledby="kind number{i}" '
@@ -75,7 +92,7 @@ def run(model, swap=False, during=False, focus=False, icons=False):
                         f'<span aria-hidden="true">▤</span></a>'
                         for i,number in sorted(((1,other),(2,order)), key=lambda pair: pair[1]))
                 self.page('<p>Signed in as Test Operator</p><h2>Orders</h2>'+links)
-            elif self.path in (base+"/item1",base+"/item2"):
+            elif self.path in tuple(base+f"/item{i}" for i in range(1,8)):
                 correct=self.path.endswith("item2")
                 visits.append("target" if correct else "other")
                 script = """<script>
@@ -175,4 +192,4 @@ def run(model, swap=False, during=False, focus=False, icons=False):
 
 if __name__=="__main__":
     run(sys.argv[1],swap="--swap" in sys.argv[2:],during="--during" in sys.argv[2:],focus="--focus" in sys.argv[2:],
-        icons="--icons" in sys.argv[2:])
+        icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:])
