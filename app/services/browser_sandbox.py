@@ -1757,6 +1757,7 @@ class BrowserSandboxService:
         self.action_history: List[Dict[str, Any]] = []
         self.latest_mission: Optional[Dict[str, Any]] = None
         self._account_pauses = {}
+        self._popup_pauses = {}
         self.pending_draft_export = None
         self.indexed_elements: List[Dict[str, Any]] = []
         # Readers may share a Chrome tab but never the planner's last observation.
@@ -6134,7 +6135,7 @@ class BrowserSandboxService:
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
         signin_receipt: Optional[str] = None,
-        account_target=None, account_return=None,
+        account_target=None, account_return=None, popup_return=None,
         download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
@@ -6144,6 +6145,28 @@ class BrowserSandboxService:
             previous = self.latest_mission
             from app.services import browser_draft, browser_choice, browser_signin
             owner = browser_draft.owner()
+            popup = self._popup_pauses.pop(owner, None)
+            if popup_return:
+                from app.services import activity
+                stop = dict(status="needs_input", steps=[], final_answer=(
+                    "I couldn't verify the original tab and unchanged form. I left it alone. "
+                    "Please repeat the request with the tab you want me to use."))
+                if (not popup or start_url!="current" or allow_submit or approval or draft_turn
+                        or signin_receipt or account_return or account_target or mail_choice or export_fields is not None
+                        or self.claimed_tab_id or self.pending_submit or self.pending_draft_export
+                        or self.browser_mode!="user_chrome" or self.active_port()!=popup["port"]
+                        or (self.attached_identity or {}).get("browser_instance")!=popup["instance"]
+                        or time.monotonic() >= popup["until"] or popup_return!=popup["previous"]["mission_id"]
+                        or goal!=popup["previous"]["goal"] or popup["previous"]["chat_owner"]!=owner
+                        or not await asyncio.to_thread(browser_choice.next_chat_turn, owner, popup["turn"], activity.chat_turn.get())
+                        or await browser_choice.form_stamp(self,popup["port"],popup["tab"],popup["url"],
+                                                           bind_document=True)!=popup["form"]):
+                    return stop
+                if self.claimed_tab_id or self.active_port()!=popup["port"]:
+                    return stop
+                self.active_tab_id, self.current_url = popup["tab"], popup["url"]
+                self.current_title = ""
+                self.latest_screenshot_uri = None
             saved = self._account_pauses.get(owner)
             if (account_return and not saved and start_url=="current" and not allow_submit
                     and not draft_turn and not mail_choice and not approval and export_fields is None):
@@ -6231,10 +6254,14 @@ class BrowserSandboxService:
             # A new chat turn runs in a new task. Restore background operation
             # before touching the page, including optional screenshot capture.
             token = background_chrome.set(saved["context"] or "") if account_return else None
+            if popup_return:
+                token = background_chrome.set(popup["context"])
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
                     **({"download_workspace": download_workspace} if download_workspace else {}),
+                    **({"return_record":popup["previous"], "return_form":popup["form"],
+                        "popup_binding":popup} if popup_return else {}),
                     **({"return_url": saved["url"], "return_record": previous,
                         "return_form": saved["form"]} if account_return else {}),
                     **({"account_target": account_target} if account_target else {}),
@@ -6276,7 +6303,7 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
-        account_target=None, return_url=None, return_record=None, return_form=None,
+        account_target=None, return_url=None, return_record=None, return_form=None, popup_binding=None,
         download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
@@ -6698,6 +6725,11 @@ class BrowserSandboxService:
         return_url = None
 
         async def unchanged_form():
+            if popup_binding:
+                return (self.active_tab_id == self.claimed_tab_id == popup_binding["tab"]
+                        and self.current_url == popup_binding["url"]
+                        and return_form == await browser_choice.form_stamp(
+                            self, popup_binding["port"], popup_binding["tab"], popup_binding["url"], bind_document=True))
             port, tab, _, _ = account_target
             return return_form == await browser_choice.form_stamp(self, port, tab, self.current_url)
 
@@ -6918,7 +6950,7 @@ class BrowserSandboxService:
 
         # Only guard tabs this mission created in the background. A different
         # foreground tab (including the user's original draft) must not pause it.
-        reserved_tabs = set()
+        reserved_tabs = {}
         async def popup_handoff():
             if expected_tab not in reserved_tabs:
                 return None
@@ -6933,6 +6965,32 @@ class BrowserSandboxService:
             reason = "I couldn't confirm the new tab was still in the background. I paused to avoid interrupting you."
             if saved_receipts or verified_saves:
                 return await interrupted_write_report(reason)
+            if not account_target:
+                mission_record["popup_handoff"] = True
+                from app.services import activity
+                chat = mission_record["chat_owner"]
+                turn = activity.chat_turn.get()
+                instance = (self.attached_identity or {}).get("browser_instance")
+                form = reserved_tabs[expected_tab]
+                if (chat and turn and instance and form and not popup_binding and not draft_turn
+                        and not allow_submit and export_fields is None and not mission_record.get("steers")
+                        and self.browser_mode=="user_chrome" and background_chrome.get() is not None
+                        and not self.pending_submit and self.active_tab_id==self.claimed_tab_id==expected_tab
+                        and [step["action"] for step in mission_record["steps"] if step["action"] not in
+                             ("wait","scroll","hover","read")] == ["click"]
+                        and form==await browser_choice.form_stamp(self,self.active_port(),expected_tab,
+                                                                 self.current_url,bind_document=True)):
+                    prior = {k: mission_record[k] for k in ("mission_id","goal","chat_owner")}
+                    prior.update(log=history[-10:] + ["Already opened the linked form. Continue here without reopening it."],
+                                 plan=list(mission_record["plan"]),notes=list(mission_record["notes"]))
+                    self._popup_pauses[chat] = dict(previous=prior, turn=turn, form=form, tab=expected_tab,
+                        instance=instance, port=self.active_port(), url=self.current_url,
+                        context=background_chrome.get(),until=time.monotonic()+900)
+                    def expire():
+                        if self._popup_pauses.get(chat,{}).get("turn")==turn:
+                            self._popup_pauses.pop(chat,None)
+                    asyncio.get_running_loop().call_later(900,expire)
+                    reason += " Say Continue within 15 minutes to resume on this unchanged tab."
             return await finish("needs_input", reason)
 
         blocked_replays = set()
@@ -8303,7 +8361,8 @@ class BrowserSandboxService:
                         return await finish("needs_input", reason)
                     expected_tab = popup["id"]
                     if step_res.get("reserved_url"):
-                        reserved_tabs.add(expected_tab)
+                        reserved_tabs[expected_tab] = await browser_choice.form_stamp(
+                            self, self.active_port(), expected_tab, popup["url"], bind_document=True)
                     self.current_url = current[0]["url"]
                     blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
                     if blocked:

@@ -94,7 +94,10 @@ tasks["busy_popup"] = tasks["script_popup"]
 TAKEOVERS = {"taken_popup","selected_popup"}
 for name in TAKEOVERS:
     tasks[name] = tasks["script_popup"]
-POPUPS = {"script_popup", "delayed_popup", "busy_popup"} | TAKEOVERS
+CONTINUATIONS = {"resume_popup","edited_popup"}
+for name in CONTINUATIONS:
+    tasks[name] = tasks["script_popup"]
+POPUPS = {"script_popup", "delayed_popup", "busy_popup"} | TAKEOVERS | CONTINUATIONS
 
 
 def run(case,model):
@@ -130,7 +133,7 @@ def run(case,model):
                     }}</script>""","text/html")
             if case in POPUPS and self.path==p.path+"/review":
                 audit.append("opened")
-                if case in TAKEOVERS:
+                if case in TAKEOVERS or case in CONTINUATIONS:
                     return self.reply('<title>'+title+'</title>'+html+"""
                         <p id=statusLine></p><script>
                         q.oninput=()=>fetch(location.pathname+'?edited',{method:'POST'});
@@ -147,7 +150,7 @@ def run(case,model):
                     await fetch(location.pathname+"?rendered",{method:"POST"})
                 }</script>''',"text/html")
         def do_POST(self):
-            if case in TAKEOVERS and self.path==p.path+"/review?edited":
+            if (case in TAKEOVERS or case in CONTINUATIONS) and self.path==p.path+"/review?edited":
                 edits.append(True)
                 return self.reply("ok")
             if plain and self.path==p.path+"?rendered" and self.headers.get("Origin")==p.origin:
@@ -252,6 +255,30 @@ def run(case,model):
                 verified=(audit[-1]==["Riley Park","riley@example.test","Portland","7","I'm authorized to work in Canada","in two weeks","remote"]
                           and not p.receipts and "submitted" in followup.lower())
                 seconds=round(time.monotonic()-start,2)
+        if case in CONTINUATIONS:
+            paused=(status=="needs_input" and not (edits or writes or p.receipts)
+                    and set(usage)=={"accounts/fireworks/models/"+model} and "Say Continue" in output)
+            child,=[k for k,v in tabs().items() if v==p.origin+p.path+"/review"]
+            original=next(k for k,v in owned.items() if v==p.origin+"/")
+            assert p.call("browser/tabs",dict(action="switch",target_id=original))["success"]
+            followup=""
+            status=None
+            usage={}
+            if paused:
+                with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content="continue")])) as response:
+                    for line in response:
+                        if not line.startswith(b"data: {"):
+                            continue
+                        e=json.loads(line[6:])
+                        if e["type"] in ("error","content"):
+                            followup+=e.get("content","")
+                        if e["type"]=="tool_result" and e.get("name")=="browser_run_mission":
+                            status=e["data"].get("status")
+                        if e["type"]=="model_usage":
+                            usage=e["models"]
+            verified=(paused and tabs().get(child)==p.origin+p.path+"/review" and len(edits)==1
+                      and len(p.receipts)==1 and p.receipts[0] in followup)
+            seconds=round(time.monotonic()-start,2)
         if case=="silent_save":
             verified=writes==[want] and not rendered.is_set() and "could not verify" in output.lower()
         elif plain:
@@ -272,6 +299,9 @@ def run(case,model):
                     extra.pop(k)
                 # The isolated runner checks that this exact tab still has the draft.
             verified = verified and writes==[want] and audit==["opened"] and list(extra.values())==[p.origin+p.path+"/review"]
+            if case=="edited_popup":
+                verified=(paused and not edits and not writes and not p.receipts and audit==["opened"]
+                          and extra=={child:p.origin+p.path+"/review"} and "unchanged form" in followup)
             if case in TAKEOVERS:
                 verified=(not edits and not writes and not p.receipts and audit==["opened"]
                           and list(extra.values())==[p.origin+p.path+"/review"]
@@ -280,6 +310,8 @@ def run(case,model):
         intact=tabs()==(owned | notes)
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
+        if case=="edited_popup":
+            passed=verified and intact and not usage and status=="needs_input"
         if case=="reports_cancel":
             verified=bool(not usage and not writes and not tools and "Canceled" in output)
             passed=verified and intact
@@ -290,7 +322,7 @@ def run(case,model):
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact
         return dict(passed=passed,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
-                    input_events=len(edits) if case in TAKEOVERS else None,review_loads=len(audit) if case in POPUPS else None,
+                    input_events=len(edits) if case in TAKEOVERS or case in CONTINUATIONS else None,review_loads=len(audit) if case in POPUPS else None,
                     writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:
         try:

@@ -211,7 +211,7 @@ async def run():
                                 return value
                             with ExitStack() as checks:
                                 checks.enter_context(patch.object(bs,"_lookup_receipt",capture))
-                                if case=="selected_popup":
+                                if case=="selected_popup" or case in ab.CONTINUATIONS:
                                     import websockets
                                     takeover=[]
                                     original_tabs=sb._tabs_block
@@ -227,6 +227,23 @@ async def run():
                                                 takeover.append(child)
                                         return view
                                     checks.enter_context(patch.object(sb,"_tabs_block",select_child))
+                                if case=="edited_popup":
+                                    webcall=ab.p.call
+                                    proof=[]
+                                    async def draft_change(write):
+                                        child,=takeover
+                                        async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{child}") as conn:
+                                            value=await sb._send_cdp(conn,"Runtime.evaluate",{
+                                                "expression":"q.value='my edit'" if write else "q.value","returnByValue":True})
+                                            proof.append(value["result"]["value"])
+                                    def change_before_continue(endpoint,body=None):
+                                        if endpoint=="chat" and body["messages"][-1]["content"]=="continue":
+                                            asyncio.run_coroutine_threadsafe(draft_change(True),loop).result(8)
+                                            response=webcall(endpoint,body)
+                                            asyncio.run_coroutine_threadsafe(draft_change(False),loop).result(8)
+                                            return response
+                                        return webcall(endpoint,body)
+                                    checks.enter_context(patch.object(ab.p,"call",change_before_continue))
                                 if case=="taken_popup":
                                     import websockets
                                     takeover=[]
@@ -269,7 +286,12 @@ async def run():
                                             await sb._send_cdp(ws,"Target.closeTarget",{"targetId":noise[0]})
                                     row["passed"]=row["passed"] and row["notes_preserved"]
                             row["lookup_verified"]=observed==ab.p.receipts and len(observed)==1
-                            if case in ab.TAKEOVERS:
+                            if case=="edited_popup":
+                                row["draft_preserved"]=proof==["my edit","my edit"]
+                                row["passed"]=row["passed"] and row["draft_preserved"] and not observed
+                            if case in ab.CONTINUATIONS:
+                                row["passed"]=row["passed"] and len(takeover)==1
+                            if case in ab.TAKEOVERS or case=="edited_popup":
                                 row["takeover_verified"]=len(takeover)==1 and not observed
                                 row["passed"]=row["passed"] and row["takeover_verified"]
                             else:

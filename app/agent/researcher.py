@@ -2951,6 +2951,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             last = {}
         from app.services import mail_results
         from app.services import browser_signin
+        popup = getattr(sandbox, "_popup_pauses", {}).get(browser_draft.owner())
+        if (popup or last.get("popup_handoff")) and not pending:
+            from app.services.desktop_resume import CONTINUE
+            if CONTINUE.fullmatch(query):
+                prior = popup["previous"] if popup else last
+                return dict(goal=prior["goal"], start_url="current", allow_submit=False,
+                            popup_return=prior["mission_id"], max_steps=25, resuming=True)
+            if last.get("popup_handoff"):
+                last = {}
         paused = getattr(sandbox, "_account_pauses", {}).get(browser_draft.owner())
         if paused and browser_signin.confirmation(query):
             last = paused["previous"]
@@ -3069,7 +3078,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         messages: Optional[List[Dict[str, Any]]] = None, draft_turn: Optional[str] = None,
         workspace: Optional[str] = None, user_request: Optional[str] = None,
         mail_choice: Optional[Dict[str, Any]] = None, approval: Optional[Dict[str, Any]] = None,
-        signin_receipt: Optional[str] = None, account_return: Optional[str] = None,
+        signin_receipt: Optional[str] = None, account_return: Optional[str] = None, popup_return: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
@@ -3273,6 +3282,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 **({"download_workspace": workspace} if workspace else {}),
                 **({"account_target": account_target} if account_target else {}),
                 **({"account_return": account_return} if account_return else {}),
+                **({"popup_return": popup_return} if popup_return else {}),
                 **({"signin_receipt": signin_receipt} if signin_receipt else {}),
                 **({"approval": approval} if approval else {}),
                 **({"draft_turn": draft_turn} if draft_turn else {}),

@@ -9,7 +9,9 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
+checkout = Path(__file__).resolve().parents[2]
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", str(checkout))).resolve()
+sys.path[:0] = [str(backend), str(checkout)]
 sandbox_dir = tempfile.TemporaryDirectory(prefix="xod_choice_", ignore_cleanup_errors=True)
 root = sandbox_dir.name
 os.environ.update(XOD_DATA_DIR=root, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off",
@@ -18,6 +20,7 @@ os.environ.update(XOD_DATA_DIR=root, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off",
 from app.services import browser_choice as bc, browser_ops, desktop_task
 from app.services.browser_sandbox import BrowserSandboxService
 from app.agent import tools
+assert Path(bc.__file__).resolve().parents[2] == backend
 
 
 def page(url, key="a"):
@@ -1265,6 +1268,20 @@ async def live():
                     await sb._wait_for_page_ready()
                     current = await sb._popup_candidates(before, origin, url+"/start")
                     assert current and [t["id"] for t in current] == [popup]
+                    if "--delayed-popup" in sys.argv:
+                        async def stamp():
+                            return await bc.form_stamp(sb,port,popup,url+"/review",bind_document=True)
+                        old = await stamp()
+                        assert old and await stamp()==old
+                        async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{popup}") as conn:
+                            await sb._send_cdp(conn,"Page.reload")
+                        for _ in range(40):
+                            await asyncio.sleep(.1)
+                            new = await stamp()
+                            if new and new[0]!=old[0]:
+                                break
+                        assert new and new[1]==old[1] and new[0]!=old[0]
+                        print("PASS same URL and form after reload cannot inherit a paused tab")
                     assert (await sb.type_text("#item","reviewed"))["success"]
                     assert (await sb.click("#go"))["success"]
                     assert await js("document.querySelector('output').textContent") == "reviewed"

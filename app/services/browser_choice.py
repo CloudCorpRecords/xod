@@ -40,7 +40,19 @@ FORM_STOP = ("I couldn't verify that the form still matches the paused draft. I 
              "Review your changes and tell me what you want saved.")
 
 
-async def form_stamp(sb, port, tab, url):
+def next_chat_turn(owner, prior, current):
+    """A short continuation only refers to the immediately preceding request."""
+    from contextlib import closing
+    from app.services.storage import get_db_connection
+    if not owner or not prior or not current or prior == current:
+        return False
+    with closing(get_db_connection()) as db:
+        rows = db.execute("""SELECT id FROM messages WHERE session_id=? AND role='user'
+                             ORDER BY created_at DESC,rowid DESC LIMIT 2""", (owner,)).fetchall()
+    return [row[0] for row in rows] == [current, prior]
+
+
+async def form_stamp(sb, port, tab, url, *, bind_document=False):
     """Compare draft controls without sending their contents over CDP or to the planner."""
     import websockets
     if not tab or not url or port != sb.active_port():
@@ -89,7 +101,15 @@ async def form_stamp(sb, port, tab, url):
                     "contextId": world["executionContextId"], "expression": script,
                     "awaitPromise": True, "returnByValue": True}, timeout=2)
                 value = result["result"]["value"]
-                return value if isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) else None
+                if not isinstance(value, str) or not re.fullmatch("[0-9a-f]{64}", value):
+                    return None
+                if bind_document:
+                    loader = tree["frameTree"]["frame"].get("loaderId")
+                    after = await sb._send_cdp(ws, "Page.getFrameTree", timeout=2)
+                    if not loader or after["frameTree"]["frame"].get("loaderId") != loader:
+                        return None
+                    return (loader, value)
+                return value
     except Exception:
         return None
 
