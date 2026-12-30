@@ -150,7 +150,19 @@ def run(case,model):
     if case in ("accounts", "account_change", "account_popup", "account_popup_wrong", "account_popup_change"):
         from account_pages import run_accounts
         return run_accounts(p, case, model)
-    goal,html,want=tasks[case]
+    passage_case = case in ("passage_bottom","passage_long","passage_frame","passage_shadow")
+    goal,html,want=tasks["lookup" if passage_case else case]
+    if passage_case:
+        detail = f"Weekend collection requires token {secrets.token_hex(6)} at the north entrance."
+        content = f"<p>{detail}</p>"
+        if case!="passage_bottom":
+            html += """<script>addEventListener('DOMContentLoaded',()=>document.body.prepend(statusLine))</script>"""
+        if case in ("passage_bottom","passage_long"):
+            html += '<section id="archive"></section><script>archive.textContent="Earlier delivery instructions. ".repeat(6000)</script>'+content
+        elif case=="passage_frame":
+            html += f'<iframe title="Collection instructions" srcdoc="{content}"></iframe>'
+        else:
+            html += f"""<div id="notice"></div><script>notice.attachShadow({{mode:'open'}}).innerHTML='{content}'</script>"""
     code=secrets.token_hex(5)
     title=("Team dashboard " if case.startswith("reports_") else "Training desk ")+secrets.token_hex(3)
     audit=[]
@@ -286,7 +298,7 @@ def run(case,model):
     p.receipts=[]
     server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
     p.origin="http://127.0.0.1:"+str(server.server_port)
-    if case in INLINE_RESULTS:
+    if passage_case or case in INLINE_RESULTS:
         code="4"+code
     if case in FRAME_DELAYS:
         if case in RESUME_RESULTS:
@@ -467,6 +479,24 @@ def run(case,model):
         intact=tabs()==(owned | notes)
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
+        if passage_case and passed:
+            original=next(t for t,u in owned.items() if u==p.origin+"/")
+            assert p.call("browser/tabs",dict(action="switch",target_id=original))["success"]
+            prompt="What does that page say about weekend collection? Quote the sentence."
+            with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
+                events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+            followup="".join(e.get("content","") for e in events if e["type"]=="content")
+            missions=[e["data"] for e in events if e["type"]=="tool_result" and e.get("name")=="browser_run_mission"]
+            status=missions[0].get("status") if len(missions)==1 else None
+            intact=tabs()==owned
+            verified=(detail in followup and status=="completed" and missions[0].get("verified_read")=="passage"
+                      and writes==[want] and p.receipts==[code])
+            follow_models={key for e in events if e["type"]=="model_usage" for key in e.get("models",{})}
+            # First turn must serve the selected model. Exact quotes are read locally.
+            passed=bool(verified and intact and served and not follow_models)
+            seconds=round(time.monotonic()-start,2)
+        elif passage_case:
+            print("First lookup failed",status,output[:140],flush=True)
         if case in RESUME_RESULTS:
             passed=verified and intact and served
         if case in INLINE_RESULTS:

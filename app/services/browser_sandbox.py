@@ -717,7 +717,7 @@ def _only_lookup_receipt(goal, query, url):
         r"(?:track|check|look ?up|search for) (?:(?:my |the )?(?:package|order|shipment) )?#?"
         + re.escape(query) + r"\s*,?\s+(?:and |then )?(?:then )?"
         r"(?:tell me|give me|show me|report|return|find|get me) (?:the |its |my )?"
-        r"(?:receipt(?: (?:number|code|id))?|(?:confirmation|reference) (?:number|code|id))[.!?]?\s*",
+        r"(?:(?:tracking )?receipt(?: (?:number|code|id))?|(?:confirmation|reference) (?:number|code|id))[.!?]?\s*",
         goal, re.I))
 
 
@@ -8847,7 +8847,7 @@ class BrowserSandboxService:
                 lookup_stamp = await browser_choice.form_stamp(
                     self, self.active_port(), self.claimed_tab_id, self.current_url)
                 if lookup_here and lookup_stamp and lookup_result[3:] == (receipt_key[2], lookup_stamp):
-                    live = await self._write_status_text(await self._page_text_snapshot())
+                    live = await self._lookup_status_text(await self._page_text_snapshot())
                     repeat_lookup = (lookup_result[2] in _receipt_ids(live) or any(
                         (step.get("framed_lookup") or step.get("inline_lookup")) and step.get("lookup_receipt") == lookup_result[2]
                         for step in mission_record["steps"]))
@@ -9030,7 +9030,8 @@ class BrowserSandboxService:
             url_before = self.current_url
             watch_write = wait_receipt or plain_save
             text_before = await self._page_text_snapshot()
-            write_before = await self._write_status_text(text_before) if watch_write or watch_lookup else None
+            write_before = (await self._lookup_status_text(text_before) if watch_lookup else
+                            await self._write_status_text(text_before) if watch_write else None)
             write_owner = self.claim_owner
             panel = None
             lookup_query = None
@@ -9038,7 +9039,7 @@ class BrowserSandboxService:
                 reader = browser_choice.FramedLookup if has_frames else browser_choice.InlineLookup
                 lookup_query = reader.query_from(elements, goal)
                 panel = await reader.prepare(self, elements, goal)
-            if watch_write and (not write_before or not expected_tab or self.claimed_tab_id != expected_tab
+            if (watch_write or watch_lookup) and (not write_before or not expected_tab or self.claimed_tab_id != expected_tab
                                 or self.active_tab_id != expected_tab or origin_tab != receipt_key[0]):
                 return await finish("needs_input", "I could not verify the original page before the click.")
             _harvest(text_before)
@@ -9635,7 +9636,7 @@ class BrowserSandboxService:
                                     return await finish("needs_input", message)
                                 mission_record["steps"][-1]["framed_lookup" if has_frames else "inline_lookup"] = True
                             else:
-                                lookup_after = await self._write_status_text(after_text)
+                                lookup_after = await self._lookup_status_text(after_text)
                                 found_code = _lookup_receipt(goal, label, write_before, lookup_after, query=lookup_query)
                         if (watch_lookup and not panel and not found_code
                                 and not account_target and not mail_request and not draft_turn
@@ -9932,6 +9933,22 @@ class BrowserSandboxService:
             return str((await self.evaluate_js(js)).get("result") or "")
         except Exception:
             return ""
+
+    async def _lookup_status_text(self, body):
+        # The planner snapshot stops at 20k. Compare the complete rendered text
+        # locally so a receipt below that cutoff is neither missed nor mistaken for new.
+        if body and len(body.encode("utf-16-le", "surrogatepass")) >= 40000:
+            try:
+                full = (await self.evaluate_js("(() => {" + _JS_DEEP_QUERY_HELPERS + r"""
+                    const text = [document.body?.innerText || '', __xodEmbeddedText()].join('\n').trim();
+                    return text.length <= 1500000 ? text : null;
+                })()""")).get("result")
+                if not isinstance(full, str) or not full.startswith(body):
+                    return ""
+                body = full
+            except Exception:
+                return ""
+        return await self._write_status_text(body)
 
     async def _write_status_text(self, body):
         # Inline button and status text can run together in body.innerText.

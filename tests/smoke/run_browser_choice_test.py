@@ -443,7 +443,7 @@ async def checks():
     from app.services.browser_sandbox import _only_lookup_receipt
     goal="Track PINE-47 and tell me the receipt number."
     address="https://shop.test/lookup"
-    for request in (goal,"Please look up my order PINE-47 and give me its reference code.",
+    for request in (goal,"Look up PINE-47 and tell me its tracking receipt.","Please look up my order PINE-47 and give me its reference code.",
                     "In my Chrome browser use the already open tracking tab at https://shop.test. "+goal):
         assert _only_lookup_receipt(request,"PINE-47",address),request
     for request in ("Check my inbox first. "+goal, goal+" Save a copy.",goal.replace("47","470"),
@@ -1984,6 +1984,70 @@ async def live():
                     with patch.object(llm_service,"chat_completion",side_effect=change):
                         assert not await passage(sb,question)
                     print("PASS reject missing evidence, invented model text and page changes during inference")
+                    sentence="Weekend collection requires a blue voucher."
+                    question="What does that page say about weekend collection?"
+                    calls=[]
+                    async def pick(**kwargs):
+                        calls.append(kwargs["messages"][-1]["content"])
+                        return {"content":"1"}
+                    async def check_quote():
+                        calls.clear()
+                        with patch.object(llm_service,"chat_completion",side_effect=pick):
+                            assert await passage(sb,question)=="> "+sentence
+                        assert len(calls)==1 and "1. "+sentence in calls[0] and "private" not in calls[0]
+
+                    await sb.evaluate_js("""document.body.textContent=Array.from({length:6000},
+                        (_,i)=>'Earlier delivery instructions for item '+i+'. ').join('')+"""
+                        +json.dumps(sentence)+";true")
+                    await check_quote()
+                    literal=question+" Quote the sentence."
+                    with patch.object(llm_service,"chat_completion",return_value={"content":"0"}) as model:
+                        assert await passage(sb,literal)=="> "+sentence
+                        model.assert_not_called()
+                    await sb.evaluate_js("document.body.append(document.createElement('p'));document.body.lastChild.textContent='Weekend collection might be closed.';true")
+                    with patch.object(llm_service,"chat_completion",return_value={"content":"0"}) as model:
+                        assert not await passage(sb,literal)
+                        model.assert_called_once()
+                    print("PASS exact subject skips inference only with a unique matching sentence")
+                    print("PASS quote ranked beyond 180k characters in one text node")
+                    from app.services.browser_sandbox import _lookup_receipt
+                    await sb.evaluate_js("document.body.innerText+='\\nReceipt OLD-123';true")
+                    before=await sb._lookup_status_text(await sb._page_text_snapshot())
+                    assert "OLD-123" in before
+                    await sb.evaluate_js("document.body.innerText+='\\nSuccess. Receipt NEW-429';true")
+                    after=await sb._lookup_status_text(await sb._page_text_snapshot())
+                    goal="Look up PINE-47 and tell me its tracking receipt."
+                    assert _lookup_receipt(goal,"Look up",before,after,query="PINE-47")=="NEW-429"
+                    assert not _lookup_receipt(goal,"Look up",before,before,query="PINE-47")
+                    await sb.evaluate_js("document.body.textContent='x'.repeat(1500001);true")
+                    assert not await sb._lookup_status_text(await sb._page_text_snapshot())
+                    print("PASS distinguish fresh and stale receipts below the cutoff and reject oversized pages")
+
+                    await sb.evaluate_js("""document.body.innerHTML='<div id="host"><p>private note</p><p slot="show"></p></div>';
+                        host.lastChild.textContent="""+json.dumps(sentence)+""";
+                        host.attachShadow({mode:'open'}).innerHTML='<slot name="show"></slot><p hidden>private</p>';true""")
+                    await check_quote()
+                    print("PASS only rendered slotted content reaches excerpt selection")
+                    setup="""const frame=document.createElement('iframe');
+                        frame.id='guide';
+                        document.querySelector('#guide').replaceWith(frame);
+                        frame.contentDocument.body.textContent="""+json.dumps(sentence)+";true"
+                    await sb.evaluate_js("""document.body.innerHTML='<div id="guide"></div><iframe id="secret"></iframe><iframe style="opacity:0" id="hiddenFrame"></iframe>';
+                        secret.contentDocument.body.innerHTML='<input type=password><p>private password notice</p>';
+                        hiddenFrame.contentDocument.body.textContent='private hidden notice';
+                        """+setup)
+                    await check_quote()
+                    async def replace_frame(**kwargs):
+                        await asyncio.sleep(.03)
+                        await sb.evaluate_js("(()=>{"+setup+"})()")
+                        return await pick(**kwargs)
+                    calls.clear()
+                    with patch.object(llm_service,"chat_completion",side_effect=replace_frame):
+                        assert not await passage(sb,question)
+                    assert len(calls)==1
+                    await check_quote()
+                    print("PASS skip hidden and password frames and reject same-text frame replacement")
+
                 finally:
                     sb.release_tab_claim()
                 return

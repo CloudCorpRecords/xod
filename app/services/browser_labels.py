@@ -152,55 +152,91 @@ async def module_version(browser, goal):
 # Collect rendered prose only. Keep inline markup together, but never
 # stitch a sentence across a hidden region or include form controls.
 _PASSAGES = r"""(() => {
-    const root = document.querySelector('main,[role=main],article') || document.body;
-    if (!root || document.readyState !== 'complete' ||
-        root.closest('[hidden],[aria-hidden=true],[inert],[role=textbox]') || root.isContentEditable) return null;
-    const parts = [];
-    let length = 0;
-    function visit(el) {
-        if (length > 80000) return;
+    const parts = [], documents = [];
+    let length = 0, nodes = 0, overflow = false;
+    function collect(doc, depth) {
+        const root = doc.querySelector('main,[role=main],article') || doc.body;
+        if (!root || doc.readyState !== 'complete' || root.isContentEditable ||
+            root.closest('[hidden],[aria-hidden=true],[inert],[role=textbox]')) return;
+        if (depth && doc.querySelector('input[type=password]')) return;
+        documents.push([doc.location.href, doc.defaultView.performance.timeOrigin]);
+        visit(root, depth, 0);
+    }
+    function visit(el, depth, level) {
+        if (++nodes>60000 || level>180) { overflow=true; return; }
+        const display=el.ownerDocument.defaultView.getComputedStyle(el).display;
         if (el.isContentEditable || el.matches('script,style,noscript,template,input,textarea,select,button,nav,footer,[hidden],[aria-hidden=true],[inert],[role=textbox]') ||
-            !el.checkVisibility({opacityProperty:true,visibilityProperty:true}) && getComputedStyle(el).display!=='contents') {
+            (display!=='contents' && !el.checkVisibility({opacityProperty:true,visibilityProperty:true}))) {
             parts.push('\n');
             return;
         }
-        const block = el.localName==='br' || !getComputedStyle(el).display.startsWith('inline');
+        if (el.localName==='iframe') {
+            parts.push('\n');
+            // Chrome exposes contentDocument only for same-origin frames.
+            // Never follow a frame URL, read sandboxed editors or open new tabs.
+            if (depth<3 && !el.hasAttribute('sandbox') && el.clientWidth && el.clientHeight &&
+                el.contentDocument) collect(el.contentDocument, depth+1);
+            parts.push('\n');
+            return;
+        }
+        const block = el.localName==='br' || (!display.startsWith('inline') && display!=='contents');
         if (block) parts.push('\n');
-        for (const node of el.childNodes) {
+        const assigned=el.localName==='slot' ? el.assignedNodes({flatten:true}) : [];
+        const children=assigned.length ? assigned : (el.shadowRoot || el).childNodes;
+        for (const node of children) {
+            if (overflow) return;
             if (node.nodeType===Node.TEXT_NODE) {
                 length+=node.data.length;
-                if (length>80000) break;
+                if (length>1500000) { overflow=true; return; }
                 parts.push(node.data.replace(/\s+/g,' '));
-            } else if (node.nodeType===Node.ELEMENT_NODE) visit(node);
+            } else if (node.nodeType===Node.ELEMENT_NODE) visit(node, depth, level+1);
         }
         if (block) parts.push('\n');
     }
-    visit(root);
-    return [location.href,parts.join('').split(/\n+/).map(t=>t.trim()).filter(Boolean)];
+    collect(document,0);
+    if (overflow || !documents.length) return null;
+    return [location.href,documents,parts.join('').split(/\n+/).map(t=>t.trim()).filter(Boolean)];
 })()"""
 
 
 async def passage(browser, question):
-    """The model selects evidence by number. Only text read back from the page can be returned."""
+    """Select by exact subject or model-ranked number. Only text read back from the page can be returned."""
     from app.services.llm import llm_service
     from app.services.web_watch import _plain
     tab,url = browser.claimed_tab_id,browser.current_url
     async def read_lines():
-        data = (await browser.evaluate_js(_PASSAGES)).get("result")
+        try:
+            data = (await browser.evaluate_js(_PASSAGES)).get("result")
+        except Exception:
+            return None
         if (tab and tab==browser.claimed_tab_id==browser.active_tab_id and browser.current_url==url
-                and isinstance(data,list) and len(data)==2 and data[0]==url and isinstance(data[1],list)):
-            if all(isinstance(line,str) for line in data[1]):
-                return data[1]
-    lines = await read_lines()
-    if not lines:
+                and isinstance(data,list) and len(data)==3 and data[0]==url and isinstance(data[2],list)):
+            if all(isinstance(line,str) for line in data[2]):
+                return data
+    snapshot = await read_lines()
+    if not snapshot:
         return
     candidates = []
-    for line in lines:
+    for line in snapshot[2]:
         for part in re.split(r'(?<=[.!?])\s+(?=[A-Z0-9])', ' '.join(line.split())):
             if 4<=len(part)<=600:
                 candidates.append(part)
+    candidates = list(dict.fromkeys(candidates))
     if not candidates:
         return
+    # An explicit request for one quote with a unique, literal subject needs
+    # no inference. Check the whole page for competing mentions, even in lines
+    # too long to offer as candidates. Keep the same freshness check.
+    literal = re.fullmatch(
+        r"\s*what does (?:that|this|the) page say about ([\w-]+(?: [\w-]+){1,7})\?\s*"
+        r"(?:please )?quote the sentence[.!]?\s*", question, re.I)
+    if literal:
+        subject = re.compile(r"(?<!\w)" + re.escape(literal[1]) + r"(?!\w)", re.I)
+        if sum(1 for line in snapshot[2] for _ in subject.finditer(line)) == 1:
+            sentence = next((part for part in candidates if subject.match(part)), "")
+            if (sentence.endswith(".")
+                    and len(sentence) > len(literal[1])+4):
+                return "> "+_plain(sentence) if await read_lines()==snapshot else None
     terms=set(re.findall(r'\w{4,}',question.lower()))-{'what','does','that','page','this','quote','sentence'}
     ranked=sorted(range(len(candidates)),key=lambda i:-len(terms.intersection(re.findall(r'\w+',candidates[i].lower()))))
     excerpts=[]
@@ -223,7 +259,7 @@ async def passage(browser, question):
         return
     if not re.fullmatch(r'[1-9][0-9]{0,2}',choice) or int(choice)>len(excerpts):
         return
-    if await read_lines()!=lines:
+    if await read_lines()!=snapshot:
         return
     selected=excerpts[int(choice)-1]
     # When the same statement appears twice, keep a unique explicit caveat
