@@ -2527,6 +2527,80 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
+            if "--mission-form-popup" in sys.argv:
+                from app.services.llm import llm_service
+                sb.headless = True
+                source = await sb.find_or_open_site_tab(url + "/work", False)
+                assert source["success"], source
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                token = bc.background.set("Search in background")
+                failures = []
+                try:
+                    for mode in ("type", "button", "cancel", "click", "cleared", "unrelated"):
+                        assert (await sb.claim_tab(source["tab_id"]))["success"]
+                        assert await js("""document.body.innerHTML='<form action="/review" target="_blank">'+
+                            '<input type="search" name="q" placeholder="Search projects" value="demo">'+
+                            '<button id="go">Search</button></form>';
+                            window.submits=0;
+                            document.forms[0].onsubmit=e=>{
+                                if(e.isTrusted) submits++;
+                                if(window.cancelSearch)e.preventDefault();
+                                setTimeout(()=>document.querySelector("input").value="",20);
+                            };go.focus();document.activeElement===go""")
+                        await js("window.cancelSearch="+json.dumps(mode in ("cancel", "cleared")))
+                        if mode=="cleared":
+                            await js("document.forms[0].target='_self'")
+                        if mode=="unrelated":
+                            await js("""document.forms[0].addEventListener("submit", e=>{
+                                e.preventDefault(); window.open('/unrelated','_blank');
+                            });true""")
+                        sb.release_tab_claim()
+                        visited = []
+                        before = {t["id"] for t in (await sb.manage_tabs("list"))["tabs"]}
+                        async def choose(**kwargs):
+                            visited.append(sb.current_url)
+                            if len(visited)>1:
+                                action = {"action":"finish","answer":"Opened the project search results."}
+                            elif mode=="button":
+                                action = {"action":"press_key","key":"Enter"}
+                            elif mode=="click":
+                                idx = next(e["index"] for e in sb.indexed_elements if e["tag"]=="button")
+                                action = {"action":"click","index":idx}
+                            else:
+                                idx = next(e["index"] for e in sb.indexed_elements if e["tag"]=="input")
+                                action = {"action":"type","index":idx,"text":"atlas","press_enter":True}
+                            return {"content": json.dumps(action)}
+                        with patch.object(llm_service,"chat_completion",choose):
+                            result = await sb.run_browser_mission("Search projects and open the results.",
+                                                                  start_url="current",max_steps=4)
+                        pages = [t for t in (await sb.manage_tabs("list"))["tabs"]
+                                 if t["type"]=="page" and t["id"] not in before]
+                        dest = url+"/review?q="+("demo" if mode in ("button","click") else "atlas")
+                        if mode=="unrelated":
+                            ok = (len(pages)==1 and pages[0]["url"]==url+"/unrelated"
+                                  and result["status"]=="needs_input" and len(visited)==1
+                                  and sb.active_tab_id==source["tab_id"])
+                        elif mode in ("cancel","cleared"):
+                            ok = (not pages and result["status"]=="needs_input" and len(visited)==1
+                                  and sb.active_tab_id==source["tab_id"])
+                        else:
+                            ok = (len(pages)==1 and pages[0]["url"]==dest and sb.active_tab_id==pages[0]["id"]
+                                  and result["status"]=="completed" and set(visited[1:])=={dest})
+                        assert (await sb.claim_tab(source["tab_id"]))["success"]
+                        count = await js("submits")
+                        ok = ok and count==1
+                        print("PASS" if ok else "FAIL", mode, count, result["status"], visited,
+                              [t["url"] for t in pages], result["final_answer"][:110], flush=True)
+                        if not ok:
+                            failures.append(mode)
+                    assert not failures, failures
+                finally:
+                    sb.release_tab_claim()
+                    bc.background.reset(token)
+                return
             if "--keyboard-popup" in sys.argv:
                 from app.services.llm import llm_service
                 sb.headless = True

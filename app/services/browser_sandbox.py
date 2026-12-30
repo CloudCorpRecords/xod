@@ -2185,6 +2185,7 @@ class BrowserSandboxService:
         self.indexed_elements: List[Dict[str, Any]] = []
         # Readers may share a Chrome tab but never the planner's last observation.
         self._scan = ContextVar("browser_control_scan", default=None)
+        self._form_route = ContextVar("browser_form_route", default=None)
         self._chat_scans = {}
         self.active_workspace_path: Optional[str] = None
         self.active_tab_id: Optional[str] = None
@@ -2942,6 +2943,13 @@ class BrowserSandboxService:
             data = json.loads(raw)
             if isinstance(ws, _DocumentResponses) and data.get("method") in ("Network.responseReceived", "Network.requestWillBeSent"):
                 ws.observe(data)
+            if data.get("method") == "Page.frameRequestedNavigation":
+                route = self._form_route.get()
+                nav = data.get("params") or {}
+                if (route and route.get("socket") is ws and nav.get("frameId") == route["origin"]
+                        and nav.get("disposition") == "newTab"
+                        and nav.get("reason") in ("formSubmissionGet", "formSubmissionPost")):
+                    route["urls"].append(nav.get("url") or "")
             if data.get("method") == "Page.javascriptDialogOpening":
                 dp = data.get("params") or {}
                 policy = self._consume_dialog(ws, dp)
@@ -4310,6 +4318,9 @@ class BrowserSandboxService:
                 if await self._check_input(ws, ref, "click", x, y) != hit:
                     return False
                 params.update(x=x, y=y)
+            route = self._form_route.get()
+            if route and hit == "new-tab-form":
+                route["socket"] = ws
             for event in ("mousePressed", "mouseReleased"):
                 await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": event, **params})
             try:
@@ -4583,6 +4594,8 @@ class BrowserSandboxService:
                     sent = await self._dispatch_bound_key(ws, 13, "Enter", "Enter", "\r", field_ref=ref)
                     if not sent["success"]:
                         return sent
+                    if sent.get("popup_expected"):
+                        pressed = "new-tab-form"
 
                 if act_str == "hover":
                     await asyncio.sleep(0.5)
@@ -5860,6 +5873,10 @@ class BrowserSandboxService:
         if not ref or not state.get("ready"):
             return {"success": False, "retryable": False,
                     "error": state.get("error") or "Keyboard target unavailable."}
+        route = self._form_route.get()
+        if route and key_name == "Enter" and state.get("backgroundForm"):
+            await self._send_cdp(ws, "Page.enable")
+            route["socket"] = ws
         if field_ref and not await self._check_input(ws, field_ref, "enter"):
             return self._target_changed()
         if not await self._check_input(ws, ref, "armed"):
@@ -5891,6 +5908,8 @@ class BrowserSandboxService:
         result = {"success": True, "ref": ref}
         if key_name == "Enter" and state.get("backgroundLink"):
             result.update(popup_expected=True, keyboard_link=state["backgroundLink"])
+        elif key_name == "Enter" and state.get("backgroundForm"):
+            result["popup_expected"] = True
         return result
 
     async def press_key(self, key: str, *, observed=None, gmail_query=None) -> Dict[str, Any]:
@@ -10036,6 +10055,10 @@ class BrowserSandboxService:
             if from_queue:
                 mission_record["chained_steps"] = mission_record.get("chained_steps", 0) + 1
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
+            # Native _blank forms may omit openerId. Keep Chrome's actual
+            # submitted URL local to this dispatch, never the model/tool log.
+            form_route = {"origin": origin_tab, "urls": []}
+            route_token = self._form_route.set(form_route)
             try:
                 if account_target and watch_write:
                     save_watch = browser_choice.SaveResultWatch(self)
@@ -10198,6 +10221,9 @@ class BrowserSandboxService:
                     await self._wait_for_page_ready()
             except Exception as e:
                 step_res = {"success": False, "error": str(e) or type(e).__name__}
+            finally:
+                self._form_route.reset(route_token)
+                form_armed = form_route.pop("socket", None) is not None
 
             if linked_edit and action == "select" and linked_combo and not step_res.get("success"):
                 if (handoff := await popup_handoff()) is not None:
@@ -10242,12 +10268,22 @@ class BrowserSandboxService:
 
             # Only follow keyboard links identified on the actual bound control.
             keyboard_link = step_res.get("keyboard_link") if action == "press_key" else None
-            if (action in ("click", "choose") or keyboard_link) and step_res.get("success") and origin_tab in tabs_before:
+            keyboard_popup = action in ("press_key", "type") and step_res.get("popup_expected")
+            if (action in ("click", "choose") or keyboard_popup) and step_res.get("success") and origin_tab in tabs_before:
                 href = keyboard_link or (element or {}).get("href")
                 link = urllib.parse.urljoin(url_before, href) if href else ""
                 # A scripted opener may cancel the link and open a different URL later.
                 # The href alone must never route input to another person's new tab.
                 popup_hint = "" if step_res.get("script_popup") else link
+                if form_armed:
+                    # A cancelled submit can still launch an unrelated popup.
+                    # Opener identity alone cannot prove it contains results.
+                    urls = form_route["urls"]
+                    if len(urls) != 1 or not urls[0].startswith(("https://", "http://")):
+                        detail = "I couldn't verify one new tab destination for the form. I stopped without retrying."
+                        record(action, False, detail, index)
+                        return await finish("needs_input", detail)
+                    popup_hint = urls[0]
                 matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint)
                 # Some launchers create their child only after an async request.
                 # Wait only for controls identified at dispatch, never resend the click.
@@ -10313,6 +10349,7 @@ class BrowserSandboxService:
                 if matches:
                     popup = matches[0]
                     if (self.active_tab_id != origin_tab or not popup.get("url")
+                            or (form_route["urls"] and popup["url"] != popup_hint)
                             or (step_res.get("reserved_url") and popup["url"] != step_res["reserved_url"])):
                         record(action, False, changed_tab, index)
                         return await finish("needs_input", changed_tab)
@@ -10340,6 +10377,9 @@ class BrowserSandboxService:
                         record(action, False, reason, index)
                         return await finish("needs_input", reason)
                     expected_tab = popup["id"]
+                    if keyboard_popup:
+                        step_res["verified_child"] = expected_tab
+                        queued.clear()
                     # Ctrl-clicked links also open background tabs. A user who
                     # selects that child takes over, just as for a scripted popup.
                     if step_res.get("reserved_url") or (
@@ -10400,6 +10440,12 @@ class BrowserSandboxService:
             if draft_guard is not None and (not step_res.get("success") or not landed):
                 record(action, False, batch_stop, index)
                 return await finish("needs_input", batch_stop)
+            # A site can clear the field after accepting Enter. Replaying the
+            # input could submit twice even if the source field now looks empty.
+            if action == "type" and plan.get("press_enter") and not landed:
+                detail = "I couldn't verify the result after typing. I stopped before repeating the input."
+                record(action, False, detail, index)
+                return await finish("needs_input", detail)
             if not bound_click and not mail_step and not landed and action in _MISSION_RECOVERABLE:
                 step_res2 = await self._mission_step_recover(action, plan, index, element, step_res)
                 if step_res2 is not None:
@@ -11127,6 +11173,8 @@ class BrowserSandboxService:
                     return False, f"navigated to {got!r}, want {want!r}", "read-back"
                 return True, "on the target URL", "read-back"
             if action == "type":
+                if step_res.get("verified_child") and step_res["verified_child"] == self.active_tab_id:
+                    return True, "Verified the new results tab after Enter", "read-back"
                 if self.current_url != url_before:
                     return True, "page moved after typing; read-back not applicable", "state-read"
                 want = str(plan.get("text", ""))
@@ -11206,12 +11254,11 @@ class BrowserSandboxService:
                     return None
                 new_index = match.get("index")
                 if action == "type":
-                    # Enter only where the primary dispatch would have allowed it:
-                    # a search box. A form field retry never submits by accident.
-                    press_enter = bool(plan.get("press_enter", False)) and _looks_like_search_box(match)
+                    if plan.get("press_enter"):
+                        return None
                     return await self.interact_by_index(
                         index=new_index, action="type", text=str(plan.get("text", "")),
-                        press_enter=press_enter)
+                        press_enter=False)
                 if action == "select":
                     return await self.interact_by_index(index=new_index, action="select",
                                                         text=str(plan.get("text", "")))
