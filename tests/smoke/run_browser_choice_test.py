@@ -4002,7 +4002,39 @@ async def planner_deadlines():
     print("PASS Fireworks browser deadlines cancel stalled plans and leave other tasks unchanged")
 
 
+def buffered_jobs():
+    import base64
+    from types import SimpleNamespace
+    watch = bc.WriteRequestWatch(SimpleNamespace(claimed_tab_id="a", active_port=lambda: 1, claim_owner="test"))
+    url = "https://example.test/job"
+    job = watch.status_key("f", url)
+    complete = b'{"status":"completed"}'
+    def check(raw=complete, headers=None, protocol="http/1.0", *, extra=False, late=False):
+        watch.jobs, watch.failure, watch.buffer_limits = {job}, None, {}
+        watch.polls = {"p": (job, None)}
+        watch.observe_poll({"method":"Network.responseReceived"}, "p", dict(frameId="f", response=dict(
+            url=url, status=200, mimeType="application/json", headers=headers or {}, protocol=protocol)))
+        watch.observe_poll({"method":"Network.dataReceived"}, "p", dict(dataLength=len(raw)))
+        if extra:
+            watch.polls["q"] = (job, None)
+        for key, target, size in watch.buffered_candidates():
+            if late:
+                watch.observe_poll({"method":"Network.loadingFailed"}, key, {})
+            watch.read_buffer(key, target, size, dict(bufferedData=base64.b64encode(raw).decode()))
+        return not watch.jobs and not watch.failure
+    assert check() and check(headers={"Content-Length":str(len(complete))}, protocol="h2")
+    assert not check(protocol="h2") and not check(extra=True) and not check(late=True)
+    for header in ({"Content-Length":"99"}, {"Transfer-Encoding":"chunked"}, {"Content-Encoding":"gzip"}):
+        assert not check(headers=header)
+    for payload in (complete[:-1], complete + b'{}', b'{"status":"failed","status":"completed"}',
+                    b'{"status":"completed","errors":["failed"]}', b'{"status":"completed","success":false}',
+                    b'{"status":"completed","value":NaN}', b'{"status":"running"}', b'{"status":"failed"}', complete + b' ' * 16384):
+        assert not check(payload)
+    print("PASS unread job results require one matching bounded JSON object without failure or ambiguity")
+
+
 async def main():
+    buffered_jobs()
     from app.services.browser_sandbox import evaluate_mission_verdict
     for partial in ({"verified": "read-back"}, {"save_verified": True}, {"new_receipt": "AB1234"}):
         steps = [{"action": "press_key", "status": "success", **partial},

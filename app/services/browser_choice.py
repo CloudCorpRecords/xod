@@ -1500,6 +1500,7 @@ class WriteRequestWatch(_ClaimedPage):
             return False
         self.pending = {}
         self.jobs = set()
+        self.buffer_limits = {}
         self.accepted_jobs = set()
         self.polls = {}
         self.failure = None
@@ -1567,6 +1568,13 @@ class WriteRequestWatch(_ClaimedPage):
                     self.polls.pop(key)
                 else:
                     self.polls[key] = job, 0
+                    headers = {k.lower(): v for k, v in r.get("headers", {}).items()}
+                    if not ("content-encoding" in headers or "transfer-encoding" in headers):
+                        length = headers.get("content-length", "")
+                        if length.isascii() and length.isdecimal() and len(length) <= 5:
+                            self.buffer_limits[key] = int(length)
+                        elif "content-length" not in headers and r.get("protocol") == "http/1.0":
+                            self.buffer_limits[key] = None
             elif method == "Network.requestServedFromCache":
                 self.polls.pop(key)
             elif method == "Network.dataReceived" and size is not None:
@@ -1576,18 +1584,45 @@ class WriteRequestWatch(_ClaimedPage):
                 if method == "Network.loadingFinished" and size and 0 < size <= 16384:
                     return job
 
+    def buffered_candidates(self):
+        # A fetch whose body the page never consumes can lack loadingFinished.
+        # Only inspect already received bytes, once, near the end of the wait.
+        for key, (job, size) in list(self.polls.items()):
+            if (job in self.jobs and size and 0 < size <= 16384
+                    and self.buffer_limits.get(key, -1) in (None, size)
+                    and sum(j == job for j, _ in self.polls.values()) == 1):
+                yield key, job, size
+
+    def read_buffer(self, key, job, size, result):
+        import base64
+        if (key, job, size) not in self.buffered_candidates():
+            return
+        try:
+            raw = base64.b64decode(result.get("bufferedData", ""), validate=True)
+            if len(raw) == size:
+                self.read_status(job, {"body": raw.decode("utf-8")})
+        except (ValueError, TypeError):
+            return
+
     def read_status(self, job, result):
         body = result.get("body", "")
         if result.get("base64Encoded") or len(body) > 16384:
             return
         try:
-            data = json.loads(body)
-        except ValueError:
+            def unique(pairs):
+                obj = dict(pairs)
+                if len(obj) != len(pairs):
+                    raise ValueError("ambiguous job response")
+                return obj
+            def invalid(value):
+                raise ValueError("invalid JSON number")
+            data = json.loads(body, object_pairs_hook=unique, parse_constant=invalid)
+        except (ValueError, RecursionError):
             return
         if not isinstance(data, dict):
             return
         state = str(data.get("status", "")).strip().lower()
-        if state in ("failed", "rejected", "cancelled", "canceled", "error") or data.get("error"):
+        if state in ("failed", "rejected", "cancelled", "canceled", "error") or data.get("error") or data.get("errors"):
             self.failure = "a failed background job"
         elif state in ("completed", "succeeded") and data.get("success", True) is True:
             self.jobs.discard(job)
@@ -1636,13 +1671,32 @@ class WriteRequestWatch(_ClaimedPage):
                 barrier = False
                 barrier_id = self.sequence
                 checks = {}
+                buffers = {}
+                loop = asyncio.get_running_loop()
+                probe_at = loop.time() + timeout - .75 if timeout > 1.5 else None
                 while self.bound():
-                    event = json.loads(await self.ws.recv())
+                    if probe_at is not None and loop.time() >= probe_at:
+                        probe_at = None
+                        for key, job, size in self.buffered_candidates():
+                            self.sequence += 1
+                            buffers[self.sequence] = (key, job, size)
+                            await self.ws.send(json.dumps(dict(id=self.sequence, method="Network.streamResourceContent",
+                                                               params={"requestId": key})))
+                    if probe_at is not None and self.polls:
+                        try:
+                            async with asyncio.timeout_at(probe_at):
+                                event = json.loads(await self.ws.recv())
+                        except TimeoutError:
+                            continue
+                    else:
+                        event = json.loads(await self.ws.recv())
                     command = event.get("id")
                     if command == barrier_id:
                         if "error" in event:
                             break
                         barrier = True
+                    elif command in buffers:
+                        self.read_buffer(*buffers.pop(command), event.get("result", {}))
                     elif command in checks:
                         self.read_status(checks.pop(command), event.get("result", {}))
                     poll = self.observe(event)

@@ -54,7 +54,7 @@ tasks = {
     "detail": ("Find my pickup code and tell me what it is.",
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
-QUEUED_DRAFTS = ("queued_draft", "queued_rejection", "queued_unread")
+QUEUED_DRAFTS = ("queued_draft", "queued_rejection", "queued_unread", "queued_unread_rejection")
 for name in QUEUED_DRAFTS:
     tasks[name] = tasks["slowdraft"]
 for name, nested in (("reports_menu", False), ("reports_submenu", True)):
@@ -211,7 +211,7 @@ def run(case,model):
             if case in QUEUED_DRAFTS and self.path==p.path+"/job":
                 audit.append("poll")
                 time.sleep(4)
-                state="failed" if case=="queued_rejection" else "completed"
+                state="failed" if case.endswith("rejection") else "completed"
                 if state=="completed":
                     p.receipts.append(code)
                 rendered.set()
@@ -286,7 +286,7 @@ def run(case,model):
             elif case=="practice" or self.path!=p.path:
                 return super().do_GET()
             poll = "await fetch(response.headers.get('Location'))"
-            if case != "queued_unread":
+            if not case.startswith("queued_unread"):
                 poll = "await (" + poll + ").json()"
             self.reply('<title>'+title+'</title>'+html.replace('CODE',code)+'''
                 <p id=statusLine></p><script>async function save(v){
@@ -563,7 +563,7 @@ def run(case,model):
             passed=verified and intact and served
         if case in QUEUED_DRAFTS:
             verified=(rendered.is_set() and writes==[want] and audit==["poll"] and
-                      ((p.receipts==[code] and code in output and status=="completed") if case!="queued_rejection" else
+                      ((p.receipts==[code] and code in output and status=="completed") if not case.endswith("rejection") else
                        (not p.receipts and code not in output and status=="needs_input" and "failed background job" in output)))
             passed=verified and intact and served
         if case=="edited_popup":
