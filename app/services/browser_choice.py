@@ -705,8 +705,15 @@ SAME_TAB_STOP = "I couldn't verify the previous Chrome tab. Please name the open
 _SAME_TAB = re.compile(r"^(?:now[,\s]+)?(?:(?:in|on|from|use|using|stay (?:in|on))\s+)(?:that (?:same )?|the same |this same )tab[,.:\s]+(?=\S)",re.I)
 
 
-def same_tab_reply(sid, turn, text):
-    """An explicit follow-up may refer to the last completed Chrome turn only."""
+_DRAFT_EDIT = re.compile(
+    r"(?:(?:actually|now|please|instead)[, ]+){0,2}(?:change|rename|update|set) "
+    r"(?:it|that|the name|its name) to (?P<value>[\w.-]+(?: [\w.-]+){0,5}|\"[^\"\n]{1,100}\")"
+    r"(?:,? and |, | then )save(?: it| the draft)?(?: again)?"
+    r"(?P<receipt>(?:[.,] | and )(?:what's|what is|tell me|give me|show me) the new receipt(?: number)?)?[.?!]?", re.I)
+
+
+def same_tab_reply(sid, turn, text, edit=None):
+    """Resolve a reference only against the immediately preceding Chrome turn."""
     import time
     from contextlib import closing
     from app.services.storage import get_db_connection
@@ -723,11 +730,15 @@ def same_tab_reply(sid, turn, text):
                             END
                             FROM messages WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 3""",
                           (sid,)).fetchall()
+    if edit and len(rows)<3:
+        return None
     if (len(rows)!=3 or [r[1] for r in rows]!=["user","assistant","user"]
             or rows[0][0]!=turn or rows[0][2].strip()!=text.strip()):
         return stop
     try:
         results = json.loads(rows[1][3] or "[]")
+        if edit and not any(r.get("prior") for r in results):
+            return None
         if len(results)!=1 or results[0].get("name")!="browser_run_mission":
             return stop
         data = results[0]
@@ -741,7 +752,19 @@ def same_tab_reply(sid, turn, text):
         prior = saved.get("account")
         if prior and account and prior!=account:
             return stop
-        return dict(goal=text,content=text,surface="your Chrome profile",
+        goal = text
+        if edit:
+            field = saved.get("draft_field")
+            if not field or not re.fullmatch(r"[\w -]{2,50}", field):
+                return stop
+            value = edit["value"]
+            if not value.startswith('"') and re.search(r"\b(?:and|then|or|but|instead|don't|not|without)\b",value,re.I):
+                return stop
+            goal = f"In that same tab, change the {field} to {value}, save the draft"
+            if edit["receipt"]:
+                goal += " and tell me the new receipt number"
+            goal += "."
+        return dict(goal=goal,content=text,surface="your Chrome profile",
                     prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid})
     except (ValueError,TypeError,KeyError,AttributeError):
         return stop
@@ -807,6 +830,9 @@ def tab_reply(sid, turn, text):
         return same_tab_reply(sid,turn,text)
     if len(text)>500:
         return
+    edit = _DRAFT_EDIT.fullmatch(text.strip())
+    if edit:
+        return same_tab_reply(sid,turn,text,edit)
     clue = _tab_clue(text)
     if clue is None:
         return

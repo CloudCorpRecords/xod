@@ -6692,6 +6692,9 @@ class BrowserSandboxService:
         download_receipt = None
         previous_receipts = set()
         saved_receipts = {}
+        verified_saves = set()
+        draft_entries = []
+        saved_field = None
 
         async def finish(status: str, answer: str) -> Dict[str, Any]:
             if status == "completed" and previous_receipts:
@@ -6723,6 +6726,8 @@ class BrowserSandboxService:
                 if proof and self.claimed_tab_id==self.active_tab_id==tab and self.current_url==url:
                     mission_record["chrome_followup"] = dict(
                         turn=activity.chat_turn.get(), at=time.time(), port=port, document=proof,
+                        draft_field=(saved_field[2] if saved_field and len(draft_entries)==1
+                                     and saved_field[:2]==(tab,url) and len(saved_receipts)+len(verified_saves)==1 else None),
                         account=account_target[3] if account_target and isinstance(account_target[3],str) else None,
                         stamp=browser_choice.tab_stamp(self.attached_identity["browser_instance"],dict(id=tab,url=url)))
             # The mission's tab claim (AGE-100) ends with the mission, on every
@@ -7268,7 +7273,6 @@ class BrowserSandboxService:
         mission_record["steers"] = []
         consecutive_stuck = 0
         lookup_result = None
-        verified_saves = set()
 
         async def interrupted_write_report(reason):
             # The receipt proves the write alone. Without a planner, a matching
@@ -8883,6 +8887,14 @@ class BrowserSandboxService:
             else:
                 detail = f"{reasoning} (failed: {step_res.get('error') or step_res.get('message') or 'unknown'})"
             target = index if index is not None else (plan.get("url") or plan.get("tab") or plan.get("text"))
+            if action == "type" and ok and draft_guard and draft_guard is observed_guard:
+                fields = draft_guard["state"][2]
+                if len(fields)==1 and str(fields[0][1])==str(index):
+                    for raw in (fields[0][9], *fields[0][13]):
+                        name = " ".join((raw or "").split()).rstrip(":")
+                        if re.fullmatch(r"[\w -]{2,50}",name) and re.search(r"\b"+re.escape(name)+r"\b",goal,re.I):
+                            draft_entries.append((self.active_tab_id,url_before,name))
+                            break
             write_effect = ""
             if watch_write:
                 queued.clear()
@@ -8902,6 +8914,9 @@ class BrowserSandboxService:
                     record(action, False, message, target)
                     mission_record["steps"][-1]["verification"] = "rejected" if observed else "unconfirmed"
                     return await finish("needs_input", message)
+                if (len(draft_entries)==1 and draft_entries[0][:2]==(self.active_tab_id,url_before)
+                        and re.fullmatch(r"save(?: draft)?",label.strip(),re.I)):
+                    saved_field = draft_entries[0]
                 if plain_save:
                     verified_saves.add(receipt_key)
                     write_effect = "The page confirmed the save. Do not repeat this action."

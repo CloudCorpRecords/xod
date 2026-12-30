@@ -9,7 +9,8 @@ from http.server import ThreadingHTTPServer
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
 RESUME = IMPLICIT | CHANGED | {"site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
-FOLLOW_DRAFT = {"site_follow_quoted","site_follow_restore","site_follow","site_follow_reload","site_follow_edit"}
+NATURAL = {"site_follow_natural","site_follow_manual"}
+FOLLOW_DRAFT = NATURAL | {"site_follow_quoted","site_follow_restore","site_follow","site_follow_reload","site_follow_edit"}
 CROSS_SITE = RESUME | FOLLOW_DRAFT | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
@@ -394,18 +395,26 @@ def run_accounts(p, case, model, profiles=None):
                 assert loader()!=first_loader and profile.value(editor_id)==""
             if case=="site_follow_restore":
                 profile.call("Runtime.evaluate",target=editor_id,expression="document.querySelector('#project').value='Harbor'")
-            if case=="site_follow_edit":
+            if case in {"site_follow_edit","site_follow_manual"}:
                 profile.call("Runtime.evaluate",target=editor_id,expression="document.querySelector('#project').value='Personal notes'")
             before=profile.value(editor_id)
-            assert before=={"site_follow_quoted":"Harbor","site_follow":"Harbor","site_follow_restore":"Harbor","site_follow_reload":"","site_follow_edit":"Personal notes"}[case]
+            assert before=={"site_follow_reload":"","site_follow_edit":"Personal notes","site_follow_manual":"Personal notes"}.get(case,"Harbor")
             assert tabs()==owned
             name="Cedar, Inc." if case=="site_follow_quoted" else "Cedar"
             requested=f'"{name}"' if case=="site_follow_quoted" else name
-            chat(f"In that same tab, change the project name to {requested}, save the draft and tell me the new receipt number.")
+            if case in NATURAL:
+                profile.call("Page.bringToFront",target=parent)
+                assert profile.call("Runtime.evaluate",target=editor_id,expression="document.hidden")["result"]["value"]
+                chat("Actually change it to Cedar and save it again. What's the new receipt?")
+            else:
+                chat(f"In that same tab, change the project name to {requested}, save the draft and tell me the new receipt number.")
             after=profile.value(editor_id)
             intact=(tabs()==owned and profile.value(parent)=="untouched" and profiles["blue"].value()=="untouched")
             other=dict(before=before,after=after,reloaded=first_loader!=loader())
-            if case in {"site_follow","site_follow_quoted"}:
+            if case in NATURAL:
+                other["hidden"]=profile.call("Runtime.evaluate",target=editor_id,expression="document.hidden")["result"]["value"]
+                intact = intact and other["hidden"]
+            if case in {"site_follow","site_follow_quoted","site_follow_natural"}:
                 verified=(edits==[("red","Harbor"),("red",name)] and saves==[(accounts["red"],"Harbor"),(accounts["red"],name)]
                           and status=="completed" and second_receipt in answer and receipt not in answer and after==name)
             else:

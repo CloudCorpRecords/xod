@@ -108,17 +108,25 @@ async def previous_chrome_tab():
     goal = "In that same tab, search for the new report"
     address = "https://example.org/search"
     pick = dict(port=9224,account=None,document="d"*64,stamp=bc.tab_stamp("chrome-A",dict(id="origin",url=address)))
-    def request(age=0):
+    def request(age=0,goal=goal,field=None):
         owner=storage.create_session("Previous Chrome page")["id"]
         old=storage.add_message(owner,"user","Read the site in Chrome")["id"]
         data=dict(status="completed",browser_mode="user_chrome",latest_screenshot_uri="x"*150000,
-                  chrome_followup=dict(pick,turn=old,at=time.time()-age))
+                  chrome_followup=dict(pick,turn=old,at=time.time()-age,draft_field=field))
         storage.add_message(owner,"assistant","Done",tool_events=[
             dict(type="tool_result",name="browser_run_mission",data=data)])
         current=storage.add_message(owner,"user",goal)["id"]
         return owner,current,goal
     args=request()
     entry=bc.tab_reply(*args)["prior_tab"]
+    simple = "Actually change it to Cedar and save it again. What's the new receipt?"
+    resumed = bc.tab_reply(*request(goal=simple,field="Project"))
+    assert resumed["goal"] == "In that same tab, change the Project to Cedar, save the draft and tell me the new receipt number."
+    assert resumed["content"]==simple
+    assert bc.tab_reply(*request(901,simple,"Project"))["notice"]==bc.SAME_TAB_STOP
+    assert bc.tab_reply(*request(goal=simple))["notice"]==bc.SAME_TAB_STOP
+    assert bc.tab_reply(*request(goal="Change it to Cedar and save it but don't click",field="Project")) is None
+    assert bc.tab_reply(*request(goal="Change it to Cedar or Oak and save it",field="Project"))["notice"]==bc.SAME_TAB_STOP
     assert bc.tab_reply(*request(901))["notice"]==bc.SAME_TAB_STOP
     assert bc.tab_reply(request()[0],*args[1:])["notice"]==bc.SAME_TAB_STOP
     sb=BrowserSandboxService()
