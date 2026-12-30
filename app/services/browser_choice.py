@@ -96,11 +96,15 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False, record=False, h
         """ + _JS_BROWSING_TARGET + r"""
         if (location.href !== expected || document.readyState === 'loading') return null;
         const state = [];
+        let listRoot = 0;
         function scan(root, depth) {
             if (depth > 12) throw Error();
-            if (record) {
+            if (record && root.querySelector(recordRows)) {
+                // Count even unselected lists so identical rows in sibling editors stay distinct.
+                const position = listRoot++;
+                const host = root.host || root.defaultView?.frameElement;
                 for (const selection of selectedRecords(root)) {
-                    state.push(['selected',selection]);
+                    state.push(['selected',position,host?.id,host?.getAttribute('aria-label'),selection]);
                     if (state.length>512) throw Error();
                 }
             }

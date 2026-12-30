@@ -2489,7 +2489,10 @@ async def live():
                 async def identity():
                     return await bc.form_stamp(sb,sb.active_port(),sb.active_tab_id,sb.current_url,
                                                bind_document=True,headings_only=True)
-                for event in ("focus","observe","duplicate","recycle","input","stable","other"):
+                cases = [(layout, event) for layout in ("shadow","frame","nested-editor")
+                         for event in ("focus","observe","stable")]
+                cases.extend(("plain",event) for event in ("focus","observe","duplicate","recycle","input","stable","other"))
+                for layout,event in cases:
                     await js("""document.body.innerHTML='<div role="grid"><div role="row" aria-selected="true">Juniper</div>'
                         + '<div role="row" aria-selected="false">Maple</div></div><h2>Edit note</h2>'
                         + '<textarea id=q></textarea><div role=listbox><span role=option aria-selected=false>Blue</span></div>';
@@ -2501,6 +2504,16 @@ async def live():
                         };
                         q.oninput=()=>writes.push(Array.from(rowsNow).findIndex(row=>row.ariaSelected==='true'));
                         true""")
+                    if layout=="frame":
+                        await js("""const panel=document.createElement('iframe');
+                            document.body.append(panel);
+                            panel.contentDocument.body.append(rowsNow[0].parentElement);true""")
+                    elif layout in ("shadow","nested-editor"):
+                        await js("""const host=document.createElement('div');
+                            document.body.append(host);
+                            const panel=host.attachShadow({mode:'open'});
+                            window.q=document.querySelector('textarea');
+                            panel.append("""+("q" if layout=="nested-editor" else "rowsNow[0].parentElement")+");true")
                     if event in ("focus","input"):
                         await js("q.addEventListener("+json.dumps(event)+",swap);true")
                     if event=="duplicate":
@@ -2519,11 +2532,27 @@ async def live():
                     actual=await js("[q.value,writes]")
                     stable=event in ("stable","other")
                     expected=["Draft",[0]] if stable or event=="input" else ["",[]]
-                    assert actual==expected, (event,actual,result.get("success"))
+                    assert actual==expected, (layout,event,actual,result.get("success"))
                     assert bool(result.get("success"))==stable and (stable or result.get("retryable") is False),event
                     after=await identity()
                     assert after and (before==after)==stable,event
-                    print("PASS selected editor",event)
+                    print("PASS selected editor",layout,event)
+                    await js("delete window.q;true")
+                await js("""document.body.innerHTML='<textarea id=q></textarea>';
+                    window.twins=[];
+                    for (const selected of ['true','false']) {
+                        const host=document.body.appendChild(document.createElement('div'));
+                        const root=host.attachShadow({mode:'open'});
+                        root.innerHTML='<div role=treeitem>Juniper</div>';
+                        root.firstChild.ariaSelected=selected;
+                        twins.push(root.firstChild);
+                    }
+                    true""")
+                before=await identity()
+                await js("twins[0].ariaSelected='false';twins[1].ariaSelected='true';true")
+                after=await identity()
+                assert before and after and before!=after,"selection moved between identical components"
+                print("PASS identical tree labels in separate components remain distinct across turns")
                 return
             if "--edit-race" in sys.argv:
                 await sb.find_or_open_site_tab(url + "/work", False)

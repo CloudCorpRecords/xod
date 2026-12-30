@@ -1846,22 +1846,48 @@ function keyboardSubmitter(el) {
     return Array.from(el.getRootNode().querySelectorAll('button,input[type=submit],input[type=image]'))
         .find(button => button.form === el.form && ['submit','image'].includes(button.type)) || el;
 }
-function bindKeyboardTarget() {
+// The selected list can be in a sibling component or same-origin frame.
+function bindPageSelection() {
+    function read() {
+        const selections = [];
+        const roots = new Set([document]);
+        for (const root of roots) {
+            const records = selectedRecords(root);
+            if (records.length) selections.push([root, JSON.stringify(records)]);
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+            for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+                const shadow = el.shadowRoot;
+                if (shadow?.nodeType === 11) roots.add(shadow);
+                if (el.localName === 'iframe' && el.contentDocument) roots.add(el.contentDocument);
+            }
+        }
+        return selections;
+    }
+    const before = read();
+    return () => {
+        const current = read();
+        return current.length === before.length && current.every(([root, state], i) =>
+            root === before[i][0] && state === before[i][1]);
+    };
+}
+function bindKeyboardTarget(selectionStable = bindPageSelection()) {
     const el = keyboardTarget();
     if (!el) return () => false;
     const submitter = keyboardSubmitter(el);
-    const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL, selectedRecords(el.getRootNode()),
+    const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
         submitter && [submissionRoute(submitter), submitter.matches(':disabled')],
         el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
         el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd, el.selectionDirection,
         el.matches('button,[role=button]') ? el.innerText : null]);
     const original = identity();
-    return () => el.isConnected && keyboardTarget() === el && keyboardSubmitter(el) === submitter && original === identity();
+    return () => el.isConnected && keyboardTarget() === el && keyboardSubmitter(el) === submitter &&
+        original === identity() && selectionStable();
 }
 function startScan(token) {
     const scans = document[scanKey] ??= new Map();
     const controls = new WeakMap();
-    controls.keyboard = bindKeyboardTarget();
+    controls.selectionStable = bindPageSelection();
+    controls.keyboard = bindKeyboardTarget(controls.selectionStable);
     scans.set(token, controls);
     // A stale task must re-read the page if its observation has expired.
     if (scans.size > 8) scans.delete(scans.keys().next().value);
@@ -1879,7 +1905,7 @@ function bindEditRecord(field) {
     }
     const selector = 'h1,h2,h3,h4,h5,h6,[role=heading],legend,[aria-current=page],[role=tab][aria-selected=true]';
     const snapshot = () => JSON.stringify(roots.map(root => [
-        root.URL, selectedRecords(root),
+        root.URL,
         Array.from(root.querySelectorAll(recordSelector)).filter(editorMarker).map(recordMarker),
         Array.from(root.querySelectorAll(selector))
             .filter(h => !h.closest('[hidden],[aria-hidden=true]') && h.getClientRects().length &&
@@ -1887,7 +1913,9 @@ function bindEditRecord(field) {
             .map(h => (h.innerText || h.getAttribute('aria-label') || '').trim())
     ]));
     const before = snapshot(), row = rowContext(field), scope = JSON.stringify(recordScope(field));
-    return () => rowContext(field) === row && JSON.stringify(recordScope(field)) === scope && snapshot() === before;
+    const selectionStable = bindPageSelection();
+    return () => rowContext(field) === row && JSON.stringify(recordScope(field)) === scope &&
+        snapshot() === before && selectionStable();
 }
 function bindDraft(fields, collect) {
     // A hidden record ID or external submitter can reroute an otherwise identical draft.
@@ -1917,10 +1945,8 @@ function rememberControl(controls, el, index) {
         el.matches('button,a,[role=button],[role=link],[role=menuitem]') ? el.innerText : null]);
     const original = signature();
     const root = el.getRootNode();
-    const selections = controls.selections ??= new WeakMap();
-    if (!selections.has(root)) selections.set(root, JSON.stringify(selectedRecords(root)));
     controls.set(el, id => String(index) === String(id) && button?.form === form && original === signature()
-        && el.getRootNode() === root && selections.get(root) === JSON.stringify(selectedRecords(root)));
+        && el.getRootNode() === root && controls.selectionStable());
 }
 function sameControl(token, el, index) {
     return token == null || document[scanKey]?.get(token)?.get(el)?.(index) === true;
