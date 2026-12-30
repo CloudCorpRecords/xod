@@ -103,7 +103,8 @@ tasks["framed_result"]=("Track PINE-47 and tell me the receipt number.",
         panel.contentWindow.postMessage(query+' '+await response.text(),target);
       };
     </script>""","PINE-47")
-FRAME_DELAYS={"framed_result":700,"framed_slow":7000,"framed_noise":3500}
+RESUME_RESULTS={"framed_resume","framed_changed","framed_retry"}
+FRAME_DELAYS={"framed_retry":0,"framed_resume":0,"framed_changed":0,"framed_result":700,"framed_slow":7000,"framed_noise":3500}
 for name in FRAME_DELAYS:
     tasks[name]=tasks["framed_result"]
 tasks["embedded_draft_edit"]=tasks["embedded_draft"]
@@ -132,15 +133,28 @@ def run(case,model):
     writes=[]
     edits=[]
     rendered=threading.Event()
+    release=threading.Event()
     plain=case in ("sibling_edit","plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
+            if case in RESUME_RESULTS and self.path=="/pending":
+                return self.reply("ready" if release.wait(75) else "expired")
+            if case in RESUME_RESULTS and self.path=="/shown":
+                rendered.set()
+                return self.reply("ok")
             if case in FRAME_DELAYS and self.path=="/result":
                 return self.reply("""<output>Waiting for tracking number</output>
                     <p hidden>Receipt WRONG-77</p>
                     <script>onmessage=e=>{
                         if(e.source===parent && e.origin==='PARENT_ORIGIN'){
-                            setTimeout(()=>document.querySelector('output').innerText=e.data,DELAY_MS);
+                            if(DELAY_MS===0){
+                                fetch('/pending').then(r=>r.text()).then(state=>{
+                                    if(state==='ready'){
+                                        document.querySelector('output').innerText=e.data;
+                                        parent.postMessage('shown',e.origin)
+                                    }
+                                })
+                            }else setTimeout(()=>document.querySelector('output').innerText=e.data,DELAY_MS);
                         }
                     }</script>""".replace("PARENT_ORIGIN",p.origin).replace("DELAY_MS",str(FRAME_DELAYS[case])),"text/html")
             if case=="embedded_draft_edit" and self.path=="/notes-editor":
@@ -231,6 +245,13 @@ def run(case,model):
     server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
     p.origin="http://127.0.0.1:"+str(server.server_port)
     if case in FRAME_DELAYS:
+        if case in RESUME_RESULTS:
+            html+="""<script>window.addEventListener('message',e=>{
+                if(e.source===panel.contentWindow && e.data==='shown'){
+                    CHANGE_FIELD
+                    fetch('/shown')
+                }
+            })</script>""".replace('CHANGE_FIELD',"q.value='OAK-28';" if case=="framed_changed" else "")
         if case=="framed_noise":
             html=html.replace("const query=q.value;", """const query=q.value;
                 document.querySelector('#statusLine').innerText='Earlier order OAK-28: Receipt OLD-88';""")
@@ -316,6 +337,27 @@ def run(case,model):
                 verified=(audit[-1]==["Riley Park","riley@example.test","Portland","7","I'm authorized to work in Canada","in two weeks","remote"]
                           and not p.receipts and "submitted" in followup.lower())
                 seconds=round(time.monotonic()-start,2)
+        if case in RESUME_RESULTS:
+            paused=status=="needs_input" and writes==[want] and p.receipts==[code]
+            original=next(k for k,v in owned.items() if v==p.origin+"/")
+            assert p.call("browser/tabs",dict(action="switch",target_id=original))["success"]
+            def check_again():
+                with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content="continue")])) as response:
+                    events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                text="".join(e.get("content","") for e in events if e["type"] in ("content","error"))
+                outcome=next((e["data"]["status"] for e in events if e["type"]=="tool_result" and e.get("name")=="browser_run_mission"),None)
+                return text,outcome,any(e.get("models") for e in events)
+            if case=="framed_retry":
+                note,interim,used=check_again()
+                paused=paused and interim=="needs_input" and "still pending" in note and not used and writes==[want]
+            release.set()
+            assert rendered.wait(8),"receipt did not appear"
+            followup,status,used=check_again()
+            verified=(paused and "Say Continue" in output and not used and writes==[want] and p.receipts==[code]
+                      and ((case!="framed_changed" and code in followup and status=="completed")
+                           or (case=="framed_changed" and code not in followup and status=="needs_input"
+                               and "did not repeat" in followup)))
+            seconds=round(time.monotonic()-start,2)
         if case in CONTINUATIONS:
             paused=(status=="needs_input" and not (edits or writes or p.receipts)
                     and set(usage)=={"accounts/fireworks/models/"+model} and "Say Continue" in output)
@@ -372,6 +414,8 @@ def run(case,model):
         intact=tabs()==(owned | notes)
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
+        if case in RESUME_RESULTS:
+            passed=verified and intact and served
         if case=="edited_popup":
             passed=verified and intact and not usage and status=="needs_input"
         if case=="embedded_draft_edit":
@@ -398,6 +442,7 @@ def run(case,model):
                 if owned.get(tab)==url or (case in POPUPS and url==p.origin+p.path+"/review"):
                     p.call("browser/tabs",dict(action="close",target_id=tab))
         finally:
+            release.set()
             server.shutdown()
             server.server_close()
 

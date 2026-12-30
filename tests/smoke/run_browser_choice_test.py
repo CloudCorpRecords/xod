@@ -231,6 +231,30 @@ async def checks():
     sb = BrowserSandboxService()
     sb.browser_mode, sb.cdp_port, sb.active_tab_id = "user_chrome", 4321, "a"
     sb.attached_identity = dict(browser_instance="original")
+    lookup=dict(mission_id="read",goal=goal,port=4321,tab="a",url=address,turn="first",
+                instance="original",form=("loader","digest"),until=float("inf"),context="original")
+    with (patch.object(browser_draft,"owner",return_value="mine") as who,
+          patch.object(bc,"next_chat_turn",return_value=True) as next_turn,
+          patch.object(bc,"form_stamp",return_value=lookup["form"]) as fingerprint,
+          patch.object(sb,"_run_browser_mission_unlocked",new_callable=mock.AsyncMock) as dispatch):
+        async def read_again(**change):
+            sb._lookup_pauses["mine"]={**lookup,**change}
+            result=await sb.run_browser_mission(goal,start_url="current",lookup_return="read")
+            assert result["status"]=="needs_input",result
+            dispatch.assert_not_called()
+        for change in (dict(port=4322),dict(instance="wrong"),dict(until=0),dict(mission_id="other"),dict(goal="different")):
+            await read_again(**change)
+        next_turn.return_value=False
+        await read_again()
+        next_turn.return_value=True
+        who.return_value="unrelated"
+        await read_again()
+        assert "mine" in sb._lookup_pauses
+        who.return_value="mine"
+        fingerprint.return_value=("new-loader","digest")
+        await read_again()
+        assert not sb._lookup_pauses
+        print("PASS delayed lookup rejects wrong chat, turn, mission, goal, instance, port, document and expiry")
     sb.latest_mission = dict(mission_id="m", chat_owner="mine", account_return=True, goal="rename")
     saved = dict(form="original", previous=sb.latest_mission, mission="m", instance="original", target=(4321,"a",("https","a.test"),"me@example.test"),
                  url="https://a.test/item", context="original context", until=float("inf"), write_attempted=False)

@@ -1837,6 +1837,7 @@ class BrowserSandboxService:
         self.latest_mission: Optional[Dict[str, Any]] = None
         self._account_pauses = {}
         self._popup_pauses = {}
+        self._lookup_pauses = {}
         self.pending_draft_export = None
         self.indexed_elements: List[Dict[str, Any]] = []
         # Readers may share a Chrome tab but never the planner's last observation.
@@ -6241,7 +6242,7 @@ class BrowserSandboxService:
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
         signin_receipt: Optional[str] = None,
-        account_target=None, account_return=None, popup_return=None,
+        account_target=None, account_return=None, popup_return=None, lookup_return=None,
         download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """One browser task at a time: chat and background tasks share this browser, so the next one waits."""
@@ -6251,6 +6252,26 @@ class BrowserSandboxService:
             previous = self.latest_mission
             from app.services import browser_draft, browser_choice, browser_signin
             owner = browser_draft.owner()
+            lookup = self._lookup_pauses.pop(owner, None)
+            if lookup_return:
+                from app.services import activity
+                stop = dict(status="needs_input", steps=[], lookup_handoff=True, final_answer=(
+                    "I couldn't verify the original tab and tracking number. I did not repeat the lookup."))
+                if (not lookup or lookup_return != lookup["mission_id"] or lookup["goal"] != goal
+                        or start_url != "current" or allow_submit or approval or draft_turn or popup_return
+                        or signin_receipt or account_return or account_target or mail_choice or export_fields is not None
+                        or self.pending_submit or self.pending_draft_export or self.claimed_tab_id
+                        or self.browser_mode != "user_chrome" or self.active_port() != lookup["port"]
+                        or (self.attached_identity or {}).get("browser_instance") != lookup["instance"]
+                        or time.monotonic() >= lookup["until"]
+                        or not await asyncio.to_thread(browser_choice.next_chat_turn, owner, lookup["turn"], activity.chat_turn.get())
+                        or await browser_choice.form_stamp(self, lookup["port"], lookup["tab"], lookup["url"],
+                                                           bind_document=True) != lookup["form"]
+                        or self.claimed_tab_id or self.active_port() != lookup["port"]):
+                    return stop
+                self.active_tab_id, self.current_url = lookup["tab"], lookup["url"]
+                self.current_title = ""
+                self.latest_screenshot_uri = None
             popup = self._popup_pauses.pop(owner, None)
             if popup_return:
                 from app.services import activity
@@ -6376,10 +6397,13 @@ class BrowserSandboxService:
             token = background_chrome.set(saved["context"] or "") if account_return else None
             if popup_return:
                 token = background_chrome.set(popup["context"])
+            if lookup_return:
+                token = background_chrome.set(lookup["context"])
             try:
                 return await self._run_browser_mission_unlocked(
                     goal, start_url, max_steps, allow_submit,
                     **({"download_workspace": download_workspace} if download_workspace else {}),
+                    **({"lookup_binding": lookup} if lookup_return else {}),
                     **({"return_record":popup["previous"], "return_form":popup["form"],
                         "popup_binding":popup} if popup_return else {}),
                     **({"return_url": saved["url"], "return_record": previous,
@@ -6431,7 +6455,7 @@ class BrowserSandboxService:
         export_fields: Optional[Dict[str, Any]] = None,
         mail_choice: Optional[Dict[str, Any]] = None,
         approval: Optional[Dict[str, Any]] = None,
-        account_target=None, return_url=None, return_record=None, return_form=None, popup_binding=None,
+        account_target=None, return_url=None, return_record=None, return_form=None, popup_binding=None, lookup_binding=None,
         download_workspace: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
@@ -6845,6 +6869,43 @@ class BrowserSandboxService:
         if not mission_claimed:
             self._mission_claim_id = None
             return await finish("needs_input", "I could not pin the requested browser tab. Please select it again.")
+
+        def remember_lookup(binding):
+            chat = mission_record["chat_owner"]
+            binding = dict(binding, mission_id=mission_record["mission_id"], turn=activity.chat_turn.get())
+            mission_record["lookup_handoff"] = True
+            self._lookup_pauses[chat] = binding
+            def expire_lookup():
+                if self._lookup_pauses.get(chat) is binding:
+                    self._lookup_pauses.pop(chat, None)
+            asyncio.get_running_loop().call_later(max(0, binding["until"] - time.monotonic()), expire_lookup)
+
+        if lookup_binding:
+            # Continue is strictly a read of the original document. Never enter
+            # the planning loop or re-click the lookup, even on a failed read.
+            saved = lookup_binding
+            mission_record["lookup_handoff"] = True
+            panel = browser_choice.FramedLookup(self, saved["query"])
+            panel.baseline = saved["baseline"]
+            async def same_lookup():
+                return (self.browser_mode == "user_chrome" and panel.bound()
+                        and panel.tab == saved["tab"] and panel.url == saved["url"] and panel.port == saved["port"]
+                        and (self.attached_identity or {}).get("browser_instance") == saved["instance"]
+                        and await browser_choice.form_stamp(self, panel.port, panel.tab, panel.url,
+                                                            bind_document=True) == saved["form"] and panel.bound())
+            remaining = min(12, saved["until"] - time.monotonic())
+            code = await panel.fresh(timeout=remaining) if await same_lookup() else None
+            if (panel.timed_out and not self._mission_steers and time.monotonic() < saved["until"]
+                    and await same_lookup()):
+                remember_lookup(saved)
+                return await finish("needs_input", "The result is still pending. Say Continue to check again. I haven't repeated the lookup.")
+            if not code or not await same_lookup() or self._mission_steers:
+                return await finish("needs_input", "I couldn't confirm a new receipt on the unchanged page. I did not repeat the lookup.")
+            record("read", True, "Verified the delayed receipt on the original tab.")
+            mission_record["steps"][-1].update(framed_lookup=True, lookup_receipt=code, verified="read-back")
+            mission_record["direct_lookup"] = True
+            mission_record.pop("lookup_handoff", None)
+            return await finish("completed", f"Receipt for {panel.query}: {code}")
 
         from app.services.browser_choice import account_matches, account_child, account_destination, ACCOUNT_STOP
         account_instruction = goal
@@ -8779,7 +8840,24 @@ class BrowserSandboxService:
                                 found_code = await panel.fresh(timeout=remaining)
                                 if not found_code or self._mission_steers:
                                     queued.clear()
-                                    return await finish("needs_input", "I ran the lookup once but couldn't confirm a new receipt for this number. Please check the results panel.")
+                                    message = "I ran the lookup once but couldn't confirm a new receipt for this number."
+                                    chat = mission_record["chat_owner"]
+                                    turn = activity.chat_turn.get()
+                                    instance = (self.attached_identity or {}).get("browser_instance")
+                                    if (panel.timed_out and lookup_stamp and chat and turn and instance
+                                            and self.browser_mode == "user_chrome" and not self._mission_steers
+                                            and not account_target and not mail_request and not draft_turn
+                                            and not allow_submit and export_fields is None and not self.pending_submit
+                                            and _only_lookup_receipt(mission_record["goal"], panel.query, url_before)):
+                                        remember_lookup(dict(
+                                            goal=mission_record["goal"], until=time.monotonic()+900, instance=instance,
+                                            context=background_chrome.get(), port=panel.port, tab=panel.tab,
+                                            url=panel.url, query=panel.query, baseline=panel.baseline,
+                                            form=(panel.baseline[0][0], lookup_stamp)))
+                                        message += " Say Continue within 15 minutes to check this tab again without repeating the lookup."
+                                    else:
+                                        message += " Please check the results panel."
+                                    return await finish("needs_input", message)
                                 mission_record["steps"][-1]["framed_lookup"] = True
                             else:
                                 lookup_after = await self._write_status_text(after_text)

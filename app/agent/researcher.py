@@ -2951,6 +2951,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             last = {}
         from app.services import mail_results
         from app.services import browser_signin
+        lookup = getattr(sandbox, "_lookup_pauses", {}).get(browser_draft.owner())
+        if (lookup or last.get("lookup_handoff")) and not pending:
+            from app.services.desktop_resume import CONTINUE
+            if CONTINUE.fullmatch(query):
+                prior = lookup or last
+                return dict(goal=prior["goal"], start_url="current", allow_submit=False,
+                            lookup_return=prior["mission_id"], max_steps=3, resuming=True)
+            if last.get("lookup_handoff"):
+                last = {}
         popup = getattr(sandbox, "_popup_pauses", {}).get(browser_draft.owner())
         if not popup and not last and not pending:
             from app.services.desktop_resume import CONTINUE
@@ -3086,6 +3095,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         workspace: Optional[str] = None, user_request: Optional[str] = None,
         mail_choice: Optional[Dict[str, Any]] = None, approval: Optional[Dict[str, Any]] = None,
         signin_receipt: Optional[str] = None, account_return: Optional[str] = None, popup_return: Optional[str] = None,
+        lookup_return: Optional[str] = None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
@@ -3312,6 +3322,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 **({"download_workspace": workspace} if workspace else {}),
                 **({"account_target": account_target} if account_target else {}),
                 **({"account_return": account_return} if account_return else {}),
+                **({"lookup_return": lookup_return} if lookup_return else {}),
                 **({"popup_return": popup_return} if popup_return else {}),
                 **({"signin_receipt": signin_receipt} if signin_receipt else {}),
                 **({"approval": approval} if approval else {}),
@@ -3475,6 +3486,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         releasable = (overall in ("completed", "failed") or result.get("account_return") or account_return
                       or (allow_submit and overall=="needs_input" and not sandbox.claimed_tab_id
                           and not result.get("signin_return") and not result.get("pending_tab"))
+                      or result.get("lookup_handoff") or lookup_return
                       or result.get("popup_handoff") or popup_return
                       or (overall == "incomplete" and not result.get("pending_tab")
                           and not result.get("signin_return") and not sandbox.claimed_tab_id))

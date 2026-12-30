@@ -534,7 +534,7 @@ async def run():
                         else:
                             previous_mission=sb.latest_mission
                             row=await asyncio.to_thread(ab.run,case,model)
-                            if case in ab.FRAME_DELAYS:
+                            if case in ab.FRAME_DELAYS and case!="framed_changed":
                                 evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
                                           if step.get("framed_lookup")]
                                 row["frame_verified"]=bool(sb.latest_mission is not previous_mission and

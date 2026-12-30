@@ -1027,6 +1027,7 @@ class FramedLookup(_ClaimedPage):
         self.url = browser.current_url
         self.query = query
         self.baseline = None
+        self.timed_out = False
 
     @classmethod
     async def prepare(cls, browser, elements, goal):
@@ -1146,13 +1147,14 @@ class FramedLookup(_ClaimedPage):
     async def fresh(self, timeout=12):
         """Wait on one tab connection. A lookup never needs to be dispatched again."""
         import websockets
+        self.timed_out = False
         if timeout <= 0 or not self.bound() or self.browser.current_url != self.url:
             return None
         excluded = {code.casefold() for code in [self.query, *self.baseline[1]]}
         candidate = None
         delay = .15
         try:
-            async with asyncio.timeout(timeout):
+            async with asyncio.timeout(timeout) as deadline:
                 self.children.clear()
                 async with websockets.connect(
                         f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",
@@ -1184,6 +1186,9 @@ class FramedLookup(_ClaimedPage):
                                 return None
                             except TimeoutError:
                                 pass
+        except TimeoutError:
+            # Only a clean deadline may be resumed, never a failed CDP read.
+            self.timed_out = deadline.expired() and self.bound() and self.browser.current_url == self.url
         except Exception:
             logging.getLogger(__name__).debug("Embedded lookup wait ended", exc_info=True)
         return None
