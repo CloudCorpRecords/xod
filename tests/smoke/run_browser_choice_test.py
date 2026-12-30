@@ -319,6 +319,46 @@ async def checks():
         return json.dumps(tabs[int(url.split(":")[-1].split("/")[0])])
     sb.identify_chrome, sb._devtools = identity, read
     with patch.object(bc, "ports", return_value=list(tabs)), patch.dict(os.environ, XOD_USER_CHROME_PORT=""):
+        phrase = bc.named_tab("In Chrome use the dashboard tab.", phrases=True)
+        exact = bc.named_tab('Use the "dashboard" tab', phrases=True)
+        board = dict(page("https://example.org/reports","board"), title="Team Dashboard | Work")
+        duplicate = dict(board, id="second", title="Dashboard")
+        assert bc.named_candidates(phrase, [board, duplicate], []) == [board,duplicate]
+        assert bc.named_candidates(exact, [board, duplicate], []) == [duplicate]
+        assert not bc.named_candidates(phrase, [board,dict(duplicate,title="Dashboards")], ["board"])
+        assert not bc.named_candidates(phrase, [dict(board,title="MyDashboard"),dict(board,type="worker")], [])
+        assert not bc.named_tab("use the other tab", phrases=True)
+        assert not bc.named_tab("use my first tab or the last tab", phrases=True)
+        assert bc.named_candidates(bc.named_tab("Use the team dashboard tab",phrases=True),[board],[]) == [board]
+        print("PASS unquoted title phrases, exact quotes, reader exclusions and competing matches")
+        with patch.dict(tabs,{1:[board],2:[duplicate]}), patch.dict(os.environ,XOD_USER_CHROME_PORT="1"):
+            try:
+                await bc.choose_chrome(sb,phrase)
+            except ValueError as exc:
+                assert "Multiple Chrome profiles" in str(exc)
+            else:
+                raise AssertionError("profile preference displaced a competing named tab")
+        print("PASS partial tab names cannot silently choose between Chrome profiles")
+        for stage in ("before", "after", "same_url"):
+            named = BrowserSandboxService()
+            named.identify_chrome = mock.AsyncMock(return_value=dict(kind="user_chrome", pid=1,
+                exe="chrome.exe", browser_instance="test"))
+            named._devtools = mock.AsyncMock(return_value=json.dumps([board]))
+            named.adopt_user_chrome = mock.AsyncMock(return_value={"success":True})
+            async def select(action, target_id=None):
+                if action=="list":
+                    current = dict(board,title="Notes") if stage=="before" else board
+                    return {"success":True,"tabs":[current,dict(duplicate,title="Notebook")]}
+                assert action=="switch" and target_id=="board" and stage!="before"
+                named.active_tab_id=target_id
+                named.current_title="Notes" if stage=="after" else board["title"]
+                named.current_url=board["url"]
+                return {"success":True}
+            named.manage_tabs = select
+            with patch.object(bc,"ports",return_value=[1]):
+                outcome=await named.find_tab(phrase)
+            assert outcome["success"] == (stage=="same_url"), (stage,outcome)
+        print("PASS title rechecked before and after switching including same-URL tabs")
         assert await bc.choose_chrome(sb, target) == 2
         assert bc.existing_tab_request("Use my open Chrome tab at the reports site")
         attached = BrowserSandboxService()

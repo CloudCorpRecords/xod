@@ -370,22 +370,42 @@ def existing_tab_request(goal):
         goal,re.I))
 
 
-def named_tab(goal):
-    # Unquoted titles still need explicit tab wording and an exact live match.
+TITLE_PREFIXES = ("title:", "title-words:")
+
+
+def named_tab(goal, *, phrases=False):
+    # Only explicit, unquoted tab descriptions may match part of a title.
+    prefix = "title:"
     titles = re.findall(r"""["“']([^"”'\n]{2,100})["”']\s+tab\b""", goal, re.I)
     if not titles and len(re.findall(r"\btabs?\b",goal,re.I))==1:
         titles = re.findall(
             r"\b(?:my|the|that) (?:already open |existing )?([\w-]+(?: (?!my |the |that )[\w-]+){0,5}) tab\b",goal,re.I)
+        if phrases and titles and len(titles[0]) >= 4 and any(c.isalpha() for c in titles[0]):
+            prefix = "title-words:"
         if titles and re.search(r"\b(?:current|active|other|first|next|previous|any|new|blank|last|open|chrome|browser|or)\b", titles[0],re.I):
             return ""
     if len(titles)==1 and titles[0].strip():
-        return "title:" + titles[0].strip()
+        return prefix + titles[0].strip()
     return ""
 
 
-def title_tabs(title, tabs, excluded):
+def title_tabs(title, tabs, excluded, *, words=False):
+    # Treat an exact title and a longer matching title as competing candidates.
+    # Never rank a recent tab above a second valid match.
+    needle = title.strip().casefold()
+    if not needle:
+        return []
+    pattern = re.compile(r"(?<!\w)" + re.escape(needle) + r"(?!\w)") if words else None
+    def matches(tab):
+        label = (tab.get("title") or "").strip().casefold()
+        return pattern.search(label) if pattern else label == needle
     return [t for t in tabs if t.get("type")=="page" and t.get("id")
-            and t["id"] not in excluded and (t.get("title") or "").strip().casefold()==title.casefold()]
+            and t["id"] not in excluded and matches(t)]
+
+
+def named_candidates(target, tabs, excluded):
+    kind, _, title = target.partition(":")
+    return title_tabs(title, tabs, excluded, words=kind=="title-words")
 
 
 def background_site(goal, surface):
@@ -479,8 +499,8 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
                 return None
             verified = True
             tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1.5))
-            if isinstance(target,str) and target.startswith("title:"):
-                hits = title_tabs(target[6:], tabs, sb.reader_tabs)
+            if isinstance(target,str) and target.startswith(TITLE_PREFIXES):
+                hits = named_candidates(target, tabs, sb.reader_tabs)
                 rank = int(bool(hits))
             elif target is None:
                 hits = inbox_tabs(tabs, sb.reader_tabs)
@@ -513,7 +533,7 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
     best = [p for n, p in results if n == rank]
     if account and len(best) > 1:
         raise ValueError("Multiple Chrome profiles show that account. Select the intended profile first.")
-    if isinstance(target,str) and target.startswith("title:") and len(best)>1:
+    if isinstance(target,str) and target.startswith(TITLE_PREFIXES) and len(best)>1:
         raise ValueError("Multiple Chrome profiles. Give the exact page URL.")
     configured = os.getenv("XOD_USER_CHROME_PORT", "")
     if configured.isdigit() and int(configured) in best:

@@ -3137,7 +3137,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 yield {"type": "content", "content": f"{target.name} already exists. Choose a new filename. I left the browser and file untouched."}
                 yield {"type": "done"}
                 return
-        from app.services.browser_choice import goal_site, needs_session, existing_tab_request
+        from app.services.browser_choice import goal_site, needs_session, existing_tab_request, TITLE_PREFIXES
         prefer_chrome = get_setting("prefer_live_chrome", "1") != "0"
         target_hint = start_url or goal_site(goal)
         personal = needs_session(goal, target_hint)
@@ -3146,7 +3146,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         pinned = background.get() is not None
         if pinned:
             from app.services.browser_choice import mailbox_target, named_tab
-            target_hint = mailbox_target(goal) or target_hint or named_tab(goal)
+            target_hint = mailbox_target(goal) or target_hint or named_tab(goal, phrases=True)
         use_session = pinned or (prefer_chrome and personal and not explicit_private and bool(target_hint))
 
 
@@ -3206,7 +3206,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         yield {"type": "content", "content": str(exc)}
                         return
                     kwargs = {"account":account} if account else {}
-                    if (target_hint or "").startswith("title:") or existing_tab_request(goal):
+                    if (target_hint or "").startswith(TITLE_PREFIXES) or existing_tab_request(goal):
                         selection = await sandbox.find_tab(target_hint, **kwargs)
                     else:
                         selection = await sandbox.find_or_open_site_tab(target_hint, **kwargs)

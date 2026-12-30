@@ -68,6 +68,9 @@ for name, nested in (("reports_menu", False), ("reports_submenu", True)):
             if(e.isTrusted && over && b.offsetWidth)save(b.textContent+' '+document.visibilityState)
         })</script>""","Weekly summary hidden")
 
+tasks["reports_short"] = tasks["reports_submenu"]
+tasks["reports_tie"] = tasks["reports_menu"]
+
 for name, source in (("scaled_lookup","embedded"), ("scaled_draft","embedded_draft")):
     prompt, page_html, expected = tasks[source]
     tasks[name] = (prompt, """<style>iframe {transform-origin:0 0; transform:scale(.65);
@@ -95,7 +98,8 @@ def run(case,model):
     class Fixture(p.Handler):
         def do_GET(self):
             if case.startswith("reports_") and self.path=="/notes":
-                return self.reply('<title>Notes</title><input autofocus value="unsaved">',"text/html")
+                other = "Personal dashboard" if case=="reports_tie" else "Notes"
+                return self.reply(f'<title>{other}</title><input autofocus value="unsaved">',"text/html")
             if case=="script_popup" and self.path==p.path:
                 return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
                     <script>track.onclick=e=>{{
@@ -161,6 +165,8 @@ def run(case,model):
         prompt=f"In my Chrome browser use the already open practice tab at {p.origin}. "+goal
         if case=="vague" or case.startswith("reports_"):
             prompt=f'In my Chrome browser on the {title} tab. '+goal
+        if case in ("reports_short","reports_tie"):
+            prompt="In Chrome use the dashboard tab. "+goal
         start=time.monotonic()
         output=""
         usage={}
@@ -212,6 +218,9 @@ def run(case,model):
         intact=tabs()==owned
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
+        if case=="reports_tie":
+            verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
+            passed=verified and intact
         return dict(passed=passed,followup=followup,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
                     review_loads=len(audit) if case=="script_popup" else None,
                     writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
