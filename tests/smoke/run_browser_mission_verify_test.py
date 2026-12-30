@@ -357,7 +357,31 @@ async def scenario_public_form():
         check("No interaction or false success at a protected form",result["status"]=="incomplete" and not log["interacts"],str(result["status"]))
 
 
+async def scenario_search_result():
+    url = "https://docs.example.org/search.html?q=harbor"
+    detail = "https://docs.example.org/library/harbor.html"
+    goal = "Search for harbor, open its module page and tell me the version."
+    early = plan("finish", answer="The module page says version 4.")
+    sb, _ = make_service([early, plan("navigate",url=detail),early], FakePage())
+    rec = await sb.run_browser_mission(goal,start_url=url,max_steps=6)
+    check("Search snippet cannot replace opening the requested page",
+          sb.current_url==detail and rec["status"]=="completed")
+    sb, _ = make_service([early]*4, FakePage())
+    rec = await sb.run_browser_mission(goal,start_url=url,max_steps=6)
+    check("Repeated snippet-only claims stop without a false completion",rec["status"]=="needs_input")
+    sb, _ = make_service([early], FakePage())
+    rec = await sb.run_browser_mission("Search for harbor and summarize the results.",start_url=url)
+    check("A results-only request may end on search",rec["status"]=="completed")
+    sb, _ = make_service([plan("finish",answer="No matching results were found.")], FakePage())
+    async def empty_results(**kwargs):
+        return {"markdown":"Search results. No matching results."}
+    sb.extract_clean_markdown = empty_results
+    rec = await sb.run_browser_mission(goal,start_url=url,max_steps=3)
+    check("A verified empty search may end without an opened result",rec["status"]=="completed")
+
+
 async def main():
+    await scenario_search_result()
     await scenario_public_form()
     await scenario_a()
     await scenario_b()
