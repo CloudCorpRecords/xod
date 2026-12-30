@@ -94,7 +94,12 @@ class Form(BaseHTTPRequestHandler):
         document.querySelector('[name=shift]').addEventListener('change', () => setTimeout(() => {
           document.querySelector('[name=email]').value='changed@example.test';
         }, 210));
-        </script>""" if "--reset" in sys.argv else b""))
+        </script>""" if "--reset" in sys.argv else b"")
+        + (b"""<script>
+        document.querySelector('[name=shift]').addEventListener('change', () => setTimeout(() => {
+          document.querySelector('button').formAction='/different-job';
+        }, 210));
+        </script>""" if "--late-route" in sys.argv else b""))
 
     def do_POST(self):
         posts.append((self.path, self.rfile.read(int(self.headers["Content-Length"]))))
@@ -493,6 +498,8 @@ async def run():
                         activity.origin.reset(other)
                     if "--change" in sys.argv:
                         await sb.evaluate_js("const i=document.querySelector('[name=authorization]');i.replaceWith(i.cloneNode())")
+                    if "--reroute" in sys.argv:
+                        assert (await sb.evaluate_js("document.querySelector('button').formAction='/different-job';true"))["result"]
                     answer = "I am authorized to work in the United States."
                     batch = "--batch" in sys.argv
                     message = answer
@@ -528,7 +535,7 @@ async def run():
                                     proc.kill()
                                     await proc.wait()
                             assert proc.returncode==0 and not posts
-                        changed="--change" in sys.argv or "--expire" in sys.argv
+                        changed=any(flag in sys.argv for flag in ("--change","--expire","--reroute"))
                         if "--expire" in sys.argv:
                             from contextlib import closing
                             with closing(storage.get_db_connection()) as db, db:
@@ -575,7 +582,12 @@ async def run():
                         "messages":[{"role":"user","content":message}]})
                     print("Reply", response.text[-480:])
                     assert "memory_pending" not in response.text and answer not in response.text
-                    if batch and "--reset" in sys.argv:
+                    if "--reroute" in sys.argv:
+                        assert (await sb.evaluate_js("document.querySelector('[name=authorization]').value"))["result"]==""
+                        assert not posts and sb.application_question is None and "original field" in response.text
+                        print("PASS refused answer after submit destination changed")
+                        return
+                    if batch and ("--reset" in sys.argv or "--late-route" in sys.argv):
                         assert "could not verify" in response.text and sb.application_question is None
                         observed = (await sb.observe())["elements"]
                         assert [e.get("value") for e in observed if e["tag"]=="input"][-1] == ""

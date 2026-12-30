@@ -16,6 +16,7 @@ _TTL = 3600
 # the snapshot synchronously after the asynchronous hash, just before click.
 _CHECK = r"""
 async function(index, expected, field) {
+  /* shared submission checks */
   const button = this;
   const selector = '[data-xod-idx="' + index + '"]';
   const dropdown = field && button.type === 'select-one';
@@ -51,8 +52,18 @@ async function(index, expected, field) {
     if (e.hasAttribute('aria-label')) names.push(clean(e.getAttribute('aria-label')));
     return names[0] && new Set(names).size===1 ? names[0] : null;
   };
-  const destination = form => JSON.stringify([location.href, form?.id, form?.action,
-    form?.method, form?.target, form?.enctype]);
+  // Include external submitters, the effective base target and hidden record
+  // identity. A dependent question may change without changing the destination.
+  const destination = form => {
+    const routes = [];
+    for (const el of document.querySelectorAll('button,input')) {
+      if (el.form !== form) continue;
+      if (el.type === 'hidden') routes.push(['hidden',el.id,el.name,el.value,el.disabled]);
+      if (el.type === 'submit' || el.type === 'image')
+        routes.push(['submit',el.id,submissionRoute(el)]);
+    }
+    return JSON.stringify([location.href, form?.id, submissionRoute(button), routes]);
+  };
   const snapshot = () => {
     if (!button.isConnected || !button.matches(selector) ||
         document.querySelectorAll(selector).length !== 1 ||
@@ -85,7 +96,7 @@ async function(index, expected, field) {
       button.tagName, button.id, button.name, button.type, button.value, button.innerText,
       button.getAttribute('aria-label'), button.getAttribute('role'), button.href,
       button.min, button.max, button.step, button.placeholder, button.autocomplete, button.formAction, button.formMethod, button.formTarget,
-      form?.id, form?.action, form?.method, form?.target, form?.enctype]);
+      destination(form)]);
   };
   const before = snapshot();
   if (!before || before.length > 500000 || !crypto.subtle) return null;
@@ -186,6 +197,8 @@ async function(index, expected, field) {
 
 
 async def _check(sb, index, expected=None, *, field=None):
+    from app.services.browser_sandbox import _JS_BROWSING_TARGET
+    check = _CHECK.replace("/* shared submission checks */", _JS_BROWSING_TARGET)
     async with sb._lock:
         ws_url = await sb._get_active_tab_ws_url()
         tab = sb.active_tab_id
@@ -207,7 +220,7 @@ async def _check(sb, index, expected=None, *, field=None):
                             url=frame["url"], index=index)
             if expected and any(expected[k] != v for k, v in identity.items()):
                 return None
-            result = await send("Runtime.callFunctionOn", objectId=obj, functionDeclaration=_CHECK,
+            result = await send("Runtime.callFunctionOn", objectId=obj, functionDeclaration=check,
                                 arguments=[{"value": index}, {"value": expected["hash"] if expected else None},
                                            {"value": field}],
                                 awaitPromise=True, returnByValue=True)

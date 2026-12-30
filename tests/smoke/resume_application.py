@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import httpx
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0,os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
 
 
 async def run():

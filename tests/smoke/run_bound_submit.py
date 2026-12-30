@@ -24,7 +24,8 @@ class Form(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         self.wfile.write(b"""<title>Test ticket</title><p>Signed in as Ann</p>
-        <form action="/store" method="post"><input name="topic" value="Sample">
+        <button hidden form="ticket" formaction="/archive">Archive</button>
+        <form id="ticket" action="/store" method="post"><input name="topic" value="Sample">
         <input type="hidden" name="order" value="001"><button data-xod-idx="2">Submit</button></form>""")
 
     def do_POST(self):
@@ -59,7 +60,9 @@ async def run():
             ("hidden", "document.querySelector('[name=order]').value='002'"),
             ("destination", "document.forms[0].action='/another'"),
             ("account", "document.querySelector('p').innerText='Signed in as Bob'"),
-            ("button", "const b=document.querySelector('button'); b.replaceWith(b.cloneNode(true))"),
+            ("external submitter", "document.querySelector('[form=ticket]').formAction='/other'"),
+            ("base target", "document.head.insertAdjacentHTML('beforeend','<base target=_blank>')"),
+            ("button", "const b=document.querySelector('form button'); b.replaceWith(b.cloneNode(true))"),
         ):
             pending = await stage()
             await sb.evaluate_js(script)
