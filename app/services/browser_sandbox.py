@@ -1135,6 +1135,40 @@ function viewportRect(frames, rect, cache) {
 
 # Retain the actual node in a closure owned by this short-lived CDP connection.
 # No page globals, copied DOM attributes, or coordinates alone establish identity.
+# Keep the original select binding in the action socket. React can replace
+# the entire node (including our temporary index) during its change handler.
+_JS_SELECT_BOUND = r"""
+const invalid = {found:false,blocked:true,error:'Expected one enabled matching option in a single-choice dropdown.'};
+if (el.tagName!=='SELECT' || el.multiple || el.matches(':disabled,[aria-disabled=true]') || !val.trim()) return invalid;
+const norm = v=>v.trim().replace(/\s+/g,' ').toLowerCase();
+const options=Array.from(el.options), wanted=norm(val);
+let hits=options.filter(o=>norm(o.text)===wanted || norm(o.value)===wanted);
+if (!hits.length) hits=options.filter(o=>norm(o.text).includes(wanted));
+if (hits.length!==1 || hits[0].matches(':disabled,[hidden],[aria-disabled=true]')) return invalid;
+const index=hits[0].index, root=el.getRootNode(), url=location.href;
+const identity=node=>[node.id,node.name,node.getAttribute('data-test'),node.getAttribute('data-testid'),
+    node.getAttribute('aria-label')];
+const key=JSON.stringify(identity(el)), form=el.form, destination=form?.action;
+const matches=()=>Array.from(root.querySelectorAll('select')).filter(node=>JSON.stringify(identity(node))===key);
+const canReplace=root===document && identity(el).some(Boolean) && matches().length===1;
+const signature=node=>JSON.stringify(Array.from(node.options,o=>[o.value,o.text,o.matches(':disabled'),o.hidden]));
+const before=signature(el), original=check;
+check=(mode,...args)=>{
+    if(mode!=='selected') return original(mode,...args);
+    if(url!==location.href || hit.frames.some(f=>!f.isConnected)) return false;
+    const candidates=canReplace ? matches() : [el];
+    const node=candidates[0];
+    return candidates.length===1 && node.isConnected && node.getRootNode()===root &&
+        (node===el || !el.isConnected) && JSON.stringify(identity(node))===key &&
+        node.form===form && form?.action===destination && !node.multiple &&
+        node.getClientRects().length>0 && getComputedStyle(node).visibility==='visible' &&
+        signature(node)===before && node.selectedIndex===index;
+};
+el.selectedIndex=index;
+el.dispatchEvent(new Event('change',{bubbles:true}));
+"""
+
+
 _INPUT_BINDING = _JS_FRAME_GEOMETRY + r"""
 let check, expectedValue;
 // A wrapped inline link's bounding box can include unrelated controls or
@@ -3933,15 +3967,7 @@ class BrowserSandboxService:
 
                     // Enter is sent once, as a real key press from Python (CDP).
                 }} else if (act === 'select') {{
-                    if (el.tagName === 'SELECT') {{
-                        const opts = Array.from(el.options || []);
-                        const opt = opts.find(o => (o.text || '').toLowerCase().includes(val.toLowerCase()) || o.value.toLowerCase() === val.toLowerCase());
-                        if (opt) el.value = opt.value;
-                        else el.value = val;
-                    }} else {{
-                        el.value = val;
-                    }}
-                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                    {_JS_SELECT_BOUND}
                 }}
 
                 return {{
@@ -4031,6 +4057,11 @@ class BrowserSandboxService:
                 if reserved_url is False:
                     return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                             "error": "I couldn't confirm the new tab opened as expected. I stopped before entering anything there."}
+                if act_str == "select":
+                    if not await self._check_input(ws, ref, "selected"):
+                        return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                                "error": "I changed the dropdown once but couldn't confirm the selected option."}
+                    val["selection_verified"] = True
                 if act_str == "type" and not press_enter and not await self._check_input(ws, ref, "retained"):
                     return self._entry_unconfirmed()
 
@@ -8974,11 +9005,9 @@ class BrowserSandboxService:
                     return True, f"field read back: {held}", "read-back"
                 return False, f"field holds {held!r}, typed {want[:60]!r}", "read-back"
             if action == "select":
-                want = str(plan.get("text", ""))
-                held = await self._field_state(index)
-                if held and want and want in held:
-                    return True, f"field read back: {held}", "read-back"
-                return False, f"field holds {held!r}, picked {want!r}", "read-back"
+                if (step_res.get("interacted") or {}).get("selection_verified") is True:
+                    return True, "Confirmed selected option on the bound control", "read-back"
+                return False, "Could not verify the selected option", "read-back"
             if action in ("check", "uncheck"):
                 held = await self._field_state(index)
                 want_state = "is now checked" if action == "check" else "is now not checked"

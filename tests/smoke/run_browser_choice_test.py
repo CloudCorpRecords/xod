@@ -1168,6 +1168,37 @@ async def live():
                     "Portland","97205","last",["city","postal","note"],1]
                 print("PASS unchanged form fills three fields and submits exactly once")
                 return
+            if "--select-rebuild" in sys.argv:
+                await sb.find_or_open_site_tab(url + "/work", False)
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                for name,mutation,want,expected,count in (
+                    ("exact beats partial","","East",True,1),
+                    ("stable replacement","el.replaceWith(copy)","east",True,1),
+                    ("ambiguous replacement","el.replaceWith(copy,copy.cloneNode(true))","east",False,1),
+                    ("different id","copy.id='new';el.replaceWith(copy)","east",False,1),
+                    ("different options","copy.options[0].text='Changed';el.replaceWith(copy)","east",False,1),
+                    ("reverted","el.selectedIndex=0","east",False,1),
+                    ("ambiguous fragment","","ast",False,0),
+                    ("missing","","West",False,0),
+                    ("disabled","","South",False,0),
+                ):
+                    await js("""document.body.innerHTML='<select id=region><option value=ne>Northeast</option>'+
+                        '<option value=e>East</option><option disabled>South</option></select>';
+                        window.changes=0;
+                        region.onchange=()=>{changes++;const el=region,copy=el.cloneNode(true);
+                            copy.selectedIndex=el.selectedIndex;copy.removeAttribute('data-xod-idx');"""
+                        +mutation+"};true")
+                    idx=(await sb.observe())["elements"][0]["index"]
+                    result=await sb.interact_by_index(index=idx, action="select",text=want)
+                    assert result["success"] is expected and await js("changes")==count,(name,result.get("error"))
+                    if expected:
+                        landed,_,kind=await sb._mission_step_landing("select",{"text":want},idx,result,sb.current_url,1)
+                        assert landed and kind=="read-back" and await js("region.value==='e'")
+                    else:
+                        assert result.get("retryable") is False
+                    print("PASS select",name)
+                return
             if "--edit-race" in sys.argv:
                 await sb.find_or_open_site_tab(url + "/work", False)
 
