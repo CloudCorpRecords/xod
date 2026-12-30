@@ -292,7 +292,7 @@ async def run():
                 if real:
                     from visible_profiles import pair
                     from account_pages import CROSS_SITE, SAVE_SWITCH, CRASH_SAVE, run_accounts
-                    from inbox_workflow import MAIL_CASES, RESUME_CASES, LATE_CASES, LATE_RESUME, late_takeover, run_mail
+                    from inbox_workflow import MAIL_CASES, RESUME_CASES, LATE_CASES, LATE_RESUME, COMBO_RESUME, late_takeover, run_mail
                     shop_cases={"public_named","public_named_sort","public_sort","public_cart","public_cart_follow"}
                     shop=bool(shop_cases.intersection(sys.argv[2:-1]))
                     if shop:
@@ -424,7 +424,7 @@ async def run():
                             if restart:
                                 row["workers"]=list(workers)
                                 target=row.get("initial_pid",expected.proc.pid)
-                                expected_ids=([target]*3 if case in RESUME_CASES | LATE_RESUME else
+                                expected_ids=([target]*3 if case in RESUME_CASES | LATE_RESUME | COMBO_RESUME else
                                               [target,None,target] if case in {"mail_continue","mail_ambiguous"} else
                                               [target,None] if case in {"mail_switched","mail_late"} else
                                               [profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else

@@ -172,6 +172,7 @@ def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
             continue
         if linked and (el.get("label") or el.get("text") or "").casefold() not in linked:
             continue
+        combo = linked and el.get("tag") == "input" and el.get("role") == "combobox"
         menu = linked and el.get("tag") == "select"
         if not (linked and el.get("tag") in ("textarea","select")) and (
                 el.get("tag") != "input" or el.get("type") not in (None, "", "text", "number")):
@@ -203,10 +204,10 @@ def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
             continue
         event = next((s for s in reversed(steps) if s.get("url") == url and s.get("action") in actions
                       and s.get("target") == el.get("index")), None)
-        landing = ("Confirmed selected option on the bound control" if menu else
+        landing = ("Confirmed selected option on the bound control" if menu or combo else
                    f'field read back: "{label}" now = "{value[:60]}"')
         if (not event or event.get("status") != "success" or event.get("verified") != "read-back"
-                or event.get("action") != ("select" if menu else "type") or event.get("landing") != landing):
+                or event.get("action") != ("select" if menu or combo else "type") or event.get("landing") != landing):
             return None
         fields[label] = value
     if prior and not prior.keys() <= {name.casefold() for name in fields}:

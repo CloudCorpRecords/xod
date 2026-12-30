@@ -7113,14 +7113,28 @@ class BrowserSandboxService:
         def linked_indices(guard):
             nonlocal linked_layout
             state = (guard or {}).get("state")
-            indices = browser_draft.linked_fields(state, linked_edit, linked_written, diagnostic=guard)
+            resume_menu = None
+            if return_record and return_record.get("linked_handoff") and linked_written == linked_prior:
+                resume_menu = next((key for key in linked_edit if key not in linked_written), None)
+            indices = browser_draft.linked_fields(state, linked_edit, linked_written, diagnostic=guard,
+                                                  resume_menu=resume_menu)
             if (not indices or not account_target or guard.get("tab") != account_target[1]
                     or state[0] != selected_link or self.active_tab_id != account_target[1]):
                 return None
             # Only values can change between authorized writes, including
             # during final review. A replacement form needs a fresh decision.
             targets = {indices[name] for name in linked_edit}
-            layout = [f[:5] + f[6:] if int(f[1]) in targets else f for f in state[2]]
+            layout = []
+            for field in state[2]:
+                if int(field[1]) not in targets:
+                    layout.append(field)
+                    continue
+                entry = field[:5] + field[6:]
+                if field[4] == "combobox":
+                    # A handoff can leave the same menu open. Only the next
+                    # unwritten field may be expanded, and it must close on selection.
+                    entry[-1] = [*entry[-1][:2], "false", entry[-1][3]]
+                layout.append(entry)
             if linked_layout is None:
                 linked_layout = layout
             return indices if layout == linked_layout else None
@@ -8025,6 +8039,10 @@ class BrowserSandboxService:
                 scan_options = {"draft_guard": observed_guard} if observed_guard is not None else {}
                 if linked_edit:
                     scan_options["linked_draft"] = True
+                    if return_record and return_record.get("linked_handoff") and linked_written == linked_prior:
+                        # A takeover can arrive while an expanded list is still fetching.
+                        # Let it populate before binding the draft text and control inventory.
+                        await browser_draft.wait_for_open_menu(self)
                 if cart_edit:
                     scan_options["cart_controls"] = True
                 obs_res = await self._page_read(self.observe, max_results=70, **scan_options)
@@ -8427,7 +8445,8 @@ class BrowserSandboxService:
                 if not next_label:
                     return await finish("needs_input", "I couldn't confirm the final draft. I left it open without submitting.")
                 field = next(f for f in observed_guard["state"][2] if int(f[1])==indices[next_label])
-                linked_action = "select" if field[4] in ("select-one","select-multiple") else "type"
+                linked_combo = field[4] == "combobox"
+                linked_action = "select" if linked_combo or field[4] in ("select-one","select-multiple") else "type"
                 if field[4]=="select-multiple":
                     observed_guard["multi_labels"] = linked_edit[next_label]
                 plan = dict(action=linked_action, index=indices[next_label],
@@ -9004,7 +9023,9 @@ class BrowserSandboxService:
             label = (element or {}).get("text", "") if element else ""
             if linked_edit:
                 if (action != linked_action or index != indices[next_label] or self.current_url != selected_link
-                        or not element or element.get("tag") not in (("select",) if action=="select" else ("input", "textarea"))
+                        or not element or element.get("tag") not in (("input",) if linked_combo else
+                            ("select",) if action=="select" else ("input", "textarea"))
+                        or linked_combo and element.get("role") != "combobox"
                         or element.get("type") not in ("", None, "text", "number", "textarea")
                         or (element.get("label") or label).strip().casefold() != next_label
                         or element.get("value") or plan.get("text") != browser_draft.display_value(linked_edit[next_label])
@@ -9333,7 +9354,7 @@ class BrowserSandboxService:
                 if mail_request and not mail_phase and action not in ("click", "press_key"):
                     form_started = True
             draft_guard = {} if batch or draft_turn or recovery.endpoint else None
-            if linked_edit and action=="select" and observed_guard and element and element.get("tag")=="select":
+            if linked_edit and action=="select" and observed_guard and element and (linked_combo or element.get("tag")=="select"):
                 draft_guard = observed_guard
                 if not draft_guard.get("state") or draft_guard["state"][:2] != [url_before, text_before]:
                     return await finish("needs_input", batch_stop)
@@ -9495,6 +9516,8 @@ class BrowserSandboxService:
                             press_enter=press_enter,
                             **({"draft_guard": draft_guard} if draft_guard is not None else {}),
                         )
+                elif action == "select" and linked_edit and linked_combo:
+                    step_res = await self._choose_custom_option(index, plan["text"], draft_guard=draft_guard)
                 elif action == "select":
                     step_res = await self.interact_by_index(index=index, action="select", text=str(plan.get("text", "")),
                         **({"draft_guard": draft_guard} if linked_edit else {}))
@@ -9564,6 +9587,14 @@ class BrowserSandboxService:
             except Exception as e:
                 step_res = {"success": False, "error": str(e) or type(e).__name__}
 
+            if linked_edit and action == "select" and linked_combo and not step_res.get("success"):
+                if (handoff := await popup_handoff()) is not None:
+                    return handoff
+                prior = ", ".join(name.capitalize() for name in linked_written)
+                detail = step_res.get("error") or "The requested option could not be verified."
+                if prior:
+                    detail += f" I previously checked {prior}."
+                step_res.update(retryable=False, error=f"{next_label.capitalize()}: {detail} I didn't submit the draft.")
             if step_res.get("handoff") and (handoff := await popup_handoff(detected=True)) is not None:
                 return handoff
 
@@ -10569,13 +10600,13 @@ class BrowserSandboxService:
             return {"success": False, "error": f"recovery retry failed: {type(e).__name__}: {e}"}
         return None
 
-    async def _choose_custom_option(self, index: Any, option_text: str) -> Dict[str, Any]:
+    async def _choose_custom_option(self, index: Any, option_text: str, *, draft_guard=None) -> Dict[str, Any]:
         """Keep the trigger, popup and click receipts on one CDP connection."""
         option_text = option_text.strip()
         if not option_text or not str(index).isdigit():
             return {"success": False, "error": "choose needs a control index and option text"}
         element = self._element_by_index(index)
-        if element and (element.get("tag") or "").lower() == "select":
+        if draft_guard is None and element and (element.get("tag") or "").lower() == "select":
             return await self.interact_by_index(index=index, action="select", text=option_text)
 
         def stop(reason, uncertain=False):
@@ -10585,7 +10616,14 @@ class BrowserSandboxService:
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
+            from app.services.browser_draft import DOM_STATE
+            if draft_guard is not None and (not draft_guard.get("linked") or not draft_guard.get("state")
+                    or not self.claimed_tab_id or self.claimed_tab_id != self.active_tab_id
+                    or draft_guard.get("tab") != self.active_tab_id):
+                return stop("Draft target changed.")
             script = ("(() => {" + _JS_ACTION_TARGETS +
+                      "const snapshot = " + DOM_STATE + ";" +
+                      "const draft = " + json.dumps(draft_guard) + ";" +
                       "const [idx, requested, token] = " +
                       json.dumps([str(index), option_text, self._scan_token()]) + ";" + r"""
                 const hit = __xodIndex(idx), el = hit?.el;
@@ -10598,6 +10636,38 @@ class BrowserSandboxService:
                 const enabled = n => !n.closest(':disabled,[aria-disabled=true],[inert]');
                 const intact = () => location.href === url && el.isConnected && enabled(el) &&
                     el.getRootNode() === root && __xodIndex(idx)?.el === el;
+                // Popup text and aria-expanded may change while loading. Keep the
+                // original form, controlled popup ID and every other value bound.
+                // CDP mouseMoved can set hasFocus() even on hidden tabs. Require
+                // no focus at entry, then latch any tab activation until completion.
+                let pointerStarted = false, takenOver = false;
+                const takeover = () => { takenOver = true; };
+                const accountText = () => JSON.stringify(__xodCollect('header,[role=banner]').map(({el}) =>
+                    [el.innerText, el.getAttribute('aria-label'),
+                     [...el.querySelectorAll('[aria-label],[title]')].map(e=>[e.getAttribute('aria-label'),e.title])]));
+                const originalAccount = draft && accountText();
+                const safeDraft = (stage) => {
+                    if (!draft) return true;
+                    if (draft.background_only && (takenOver || document.visibilityState !== 'hidden' ||
+                        (!pointerStarted && document.hasFocus())))
+                        return false;
+                    const current = snapshot(true);
+                    if (!current || current[0] !== draft.state[0] || accountText() !== originalAccount || !el.matches('input[role=combobox]'))
+                        return false;
+                    const field = current[2].find(f => f[1] === idx);
+                    if (!field || field[4] !== 'combobox' || field[15][3] ||
+                        field[5] !== (stage === 'verify' ? requested : '')) return false;
+                    const initial = draft.state[2].find(f => f[1] === idx)?.[15]?.[2];
+                    if (stage === 'verify') {
+                        if (field[15][2] !== 'false') return false;
+                        field[5] = '';
+                    }
+                    if (stage !== 'start') field[15][2] = initial;
+                    if ((stage === 'start' || (stage === 'verify' && initial === 'false')) &&
+                        current[1] !== draft.state[1]) return false;
+                    return JSON.stringify(current[2]) === JSON.stringify(draft.state[2]);
+                };
+                if (!safeDraft('start')) return {error:'Draft changed before opening the dropdown.'};
                 const menus = '[role=listbox],[role=menu]';
                 const popups = () => [...root.querySelectorAll(menus)].filter(visible);
                 const before = new Set(popups());
@@ -10622,6 +10692,10 @@ class BrowserSandboxService:
                 const displaysChoice = () => norm(el.value) === want || norm(el.innerText) === want ||
                     norm(el.getAttribute('aria-valuetext')) === want;
                 const prefilled = displaysChoice();
+                const draftOption = (box, node) => box.matches('[role=listbox]') && !box.contains(el) &&
+                    el.getAttribute('aria-expanded') === 'true' && node.matches('[role=option]') &&
+                    !node.closest('a[href],button[type=submit],button:not([type])') &&
+                    node.innerText.trim() === requested;
                 let target = el, box, bound, capture;
                 const point = n => {
                     const p = __xodViewportPoint({...hit,el:n},true);
@@ -10637,13 +10711,30 @@ class BrowserSandboxService:
                 receipt = () => capture();
                 check = (mode,x,y) => {
                     if (!intact()) return false;
+                    if (mode === 'verify' && draft) return safeDraft('verify');
+                    if (mode === 'beginPointer') {
+                        if (!pointerStarted && draft?.background_only) {
+                            if (!safeDraft('start')) return false;
+                            document.addEventListener('visibilitychange',takeover,{once:true});
+                            setTimeout(() => {
+                                takenOver = true;
+                                document.removeEventListener('visibilitychange',takeover);
+                            },15000);
+                            pointerStarted = true;
+                        }
+                        return true;
+                    }
+                    if (!safeDraft(mode === 'find' || target !== el ? 'opening' : 'start')) return false;
                     if (mode === 'find') {
                         box = popup();
                         if (!box || box.getAttribute('aria-busy') === 'true') return {};
+                        if (draft && (!box.matches('[role=listbox]') || box.contains(el) ||
+                            el.getAttribute('aria-expanded') !== 'true')) return {};
                         const found = matches(box);
                         if (found.length > 1) return {error:'Multiple matching dropdown options.'};
                         if (!found.length) return {};
                         target = found[0];
+                        if (draft && !draftOption(box,target)) return {error:'Unverified dropdown option.'};
                         if (!enabled(target)) return {error:'The requested option is disabled.'};
                         return point(target);
                     }
@@ -10655,7 +10746,8 @@ class BrowserSandboxService:
                     if (target === el) {
                         if (!sameControl(token,el,idx)) return false;
                     } else {
-                        if (popup() !== box || !enabled(target)) return false;
+                        if (popup() !== box || !enabled(target) || box.getAttribute('aria-busy') === 'true') return false;
+                        if (draft && !draftOption(box,target)) return false;
                         const found = matches(box);
                         if (found.length !== 1 || found[0] !== target) return false;
                     }
@@ -10672,8 +10764,10 @@ class BrowserSandboxService:
                     x, y = point["x"], point["y"]
                     if not await self._check_input(ws, ref, "click", x, y):
                         return False
-                    await self._send_cdp(ws, "Input.dispatchMouseEvent",
-                                         {"type": "mouseMoved", "x": x, "y": y})
+                    move = {"type": "mouseMoved", "x": x, "y": y}
+                    if draft_guard and not await self._check_input(ws, ref, "beginPointer"):
+                        return False
+                    await self._send_cdp(ws, "Input.dispatchMouseEvent", move)
                     return await self._press_bound_control(ws, ref, x, y)
 
                 try:
@@ -10698,6 +10792,8 @@ class BrowserSandboxService:
                         if await self._check_input(ws, ref, "verify"):
                             await asyncio.sleep(0.25)
                             if await self._check_input(ws, ref, "verify"):
+                                if draft_guard is not None:
+                                    return {"success": True, "action": "select", "interacted": {"selection_verified": True}}
                                 return {"success": True, "action": "choose", "verified": True}
                     return stop("The option received a click but its selection was not confirmed.", True)
                 except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):

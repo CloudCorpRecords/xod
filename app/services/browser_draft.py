@@ -128,22 +128,42 @@ DOM_STATE = r"""(linked=false) => {
     };
     if (inputs.length > 16 || inputs.some(e => e.type === 'password')) return null;
     return [location.href, __xodPageText(), inputs.map(e => [
-        e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name, e.type,
+        e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name,
+        linked && e.matches('input[role=combobox]') ? 'combobox' : e.type,
         menu(e) && e.multiple ? Array.from(e.selectedOptions,o=>o.value) : e.value, e.disabled, !!e.readOnly,
         e.getAttribute('aria-disabled'), e.getAttribute('aria-label'), e.getAttribute('aria-labelledby'),
         e.placeholder, e.title, Array.from(e.labels || [], l => label(e,l)),
         e.form && [e.form.id, e.form.name, e.form.action, e.form.method],
+        ...(linked && e.matches('input[role=combobox]') ? [[e.type, e.getAttribute('aria-controls'),
+            e.getAttribute('aria-expanded'), e.matches(':disabled')]] : []),
         ...(menu(e) ? [Array.from(e.options,o=>[o.label,o.value,
             o.matches(':disabled') || !!o.closest('[hidden],[aria-disabled=true]')])] : [])
     ])];
 }"""
 
 
+async def wait_for_open_menu(sb):
+    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS
+    probe = "(() => {" + _JS_DEEP_QUERY_HELPERS + r"""
+        if (!document.hidden) return false;
+        return __xodCollect('input[role=combobox][aria-expanded=true][aria-controls]').some(({el}) => {
+            const list = el.getRootNode().getElementById(el.getAttribute('aria-controls'));
+            return !list || list.getAttribute('aria-busy') === 'true' ||
+                !list.querySelector('[role=option]');
+        });
+    })()"""
+    deadline = asyncio.get_running_loop().time() + 3
+    while asyncio.get_running_loop().time() < deadline:
+        if (await sb.evaluate_js(probe)).get("result") is not True:
+            break
+        await asyncio.sleep(.1)
+
+
 def display_value(value):
     return ", ".join(value) if isinstance(value, tuple) else value
 
 
-def linked_fields(state, edits, written, *, diagnostic=None):
+def linked_fields(state, edits, written, *, diagnostic=None, resume_menu=None):
     """Bind every requested linked-draft field to the current DOM_STATE inventory."""
     if (not isinstance(state, list) or len(state) != 3 or not isinstance(state[2], list)
             or not isinstance(edits, dict) or not isinstance(written, dict)
@@ -152,11 +172,17 @@ def linked_fields(state, edits, written, *, diagnostic=None):
     result = {}
     for field in state[2]:
         if (not isinstance(field, list) or len(field) < 15
-                or len(field) != (16 if field[4] in ("select-one","select-multiple") else 15)
-                or field[4] not in ("text", "number", "textarea", "select-one", "select-multiple")
-                or field[6] is not False or field[7] is not False or field[8] not in (None, "false")
+                or len(field) != (16 if field[4] in ("select-one","select-multiple","combobox") else 15)
+                or field[4] not in ("text", "number", "textarea", "select-one", "select-multiple", "combobox")
+                or field[6] is not False or (field[7] is not False and field[4] != "combobox") or field[8] not in (None, "false")
                 or field[10] or not isinstance(field[13], list)):
             return None
+        if field[4] == "combobox":
+            meta = field[15]
+            if (not isinstance(meta, list) or len(meta) != 4 or meta[0] != "text"
+                    or not isinstance(meta[1], str) or not re.fullmatch(r"\S+", meta[1])
+                    or meta[2] not in ("false", "true") or meta[3] is not False):
+                return None
         # A hidden or unobserved input has no numbered index. Never invent one
         # from the page order, a placeholder, or a partial label match.
         raw = field[1]
@@ -175,6 +201,9 @@ def linked_fields(state, edits, written, *, diagnostic=None):
         if (not name or name in result or index in result.values()
                 or re.search(r"password|passcode|login|security|verification|otp|card|secret", name)):
             return None
+        if field[4] == "combobox" and meta[2] == "true":
+            if name != resume_menu or name not in edits or name in written:
+                return None
         result[name] = index
         if name not in edits:
             continue

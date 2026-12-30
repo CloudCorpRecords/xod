@@ -187,6 +187,17 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
                                     harvested=["Order ID: E459."], draft_total="88.10")
         self.assertEqual(result, {"Order ID":"E459", "Net total":"88.10"})
 
+    def test_combo_receipt_requires_verified_selection(self):
+        field=dict(tag="input", role="combobox", index=1, label="District", value="North End")
+        step=dict(self.steps[0],action="select",landing="Confirmed selected option on the bound control")
+        def receipt(control, action):
+            return draft_receipt("Choose North End for District in the draft.", [action], [control],
+                                 self.url, linked={"district":"North End"})
+        self.assertEqual(receipt(field,step), {"District":"North End"})
+        self.assertIsNone(receipt(dict(field,is_invalid=True),step))
+        self.assertIsNone(receipt(field,dict(step,action="type")))
+        self.assertIsNone(receipt(dict(field,value=""),step))
+
     def test_menu_receipt_requires_verified_selection_and_displayed_label(self):
         field=dict(tag="select", index=1, label="District", value="N", selected_label="North End")
         step=dict(self.steps[0],action="select",landing="Confirmed selected option on the bound control")

@@ -113,7 +113,9 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False):
                         !!o.closest('[hidden],[aria-disabled=true]')])
                     : el.isContentEditable ? el.innerHTML : el.value;
                 state.push([el.localName,el.type,el.id,el.name,el.form?.action,
-                            el.getAttribute('aria-label'),value,el.checked,el.indeterminate]);
+                            el.getAttribute('aria-label'),value,el.checked,el.indeterminate,
+                            ...(el.matches('input[role=combobox]') ? ['combobox',el.getAttribute('aria-controls'),
+                                el.readOnly,el.disabled,Array.from(el.labels || [],l=>l.innerText)] : [])]);
                 if (state.length > 512) throw Error();
             }
         }

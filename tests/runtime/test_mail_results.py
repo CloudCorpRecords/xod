@@ -72,6 +72,27 @@ class Mail(unittest.TestCase):
             edits = "Enter Cedar for Neighborhood, " + invalid + ". Enter East for Zone"
             self.assertIsNone(resolve(edits), edits)
 
+    def test_linked_combobox_requires_closed_unique_control_and_exact_value(self):
+        from app.services.browser_draft import linked_fields
+        edits={"district":"North End"}
+        field=[URL,"1","district","","combobox","",False,True,None,None,None,None,"",["District"],None,
+               ["text","regions","false",False]]
+        state=[URL,"",[field]]
+        self.assertEqual(linked_fields(state,edits,{}),{"district":1})
+        for key, value in ((0,"password"),(1,None),(1,"a b"),(2,"true"),(3,True)):
+            changed=field[15].copy()
+            changed[key]=value
+            self.assertIsNone(linked_fields([URL,"",[field[:15]+[changed]]],edits,{}))
+        field[15][2]="true"
+        self.assertIsNone(linked_fields(state,edits,{},resume_menu="route"))
+        self.assertEqual(linked_fields(state,edits,{},resume_menu="district"),{"district":1})
+        field[15][2]="false"
+        field[5]="North"
+        self.assertIsNone(linked_fields(state,edits,edits))
+        field[5]="North End"
+        self.assertIsNone(linked_fields(state,edits,{}))
+        self.assertEqual(linked_fields(state,edits,edits),{"district":1})
+
     def test_dropdown_uses_displayed_option_and_verifies_its_code(self):
         from app.services.browser_draft import linked_fields
         goal=GOAL+" Follow the survey link. Choose North End for District. Leave it as a draft."
