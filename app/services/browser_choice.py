@@ -98,6 +98,12 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False, record=False, h
         const state = [];
         function scan(root, depth) {
             if (depth > 12) throw Error();
+            if (record) {
+                for (const selection of selectedRecords(root)) {
+                    state.push(['selected',selection]);
+                    if (state.length>512) throw Error();
+                }
+            }
             for (const el of root.querySelectorAll('*')) {
                 if (el.shadowRoot) scan(el.shadowRoot, depth+1);
                 if (el.localName === 'iframe') {

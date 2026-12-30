@@ -1605,6 +1605,21 @@ _JS_BROWSING_TARGET = r"""
 const recordAttributes = ['data-record-id','data-record-key','data-entity-id','data-row-key','data-row-id'];
 const recordSelector = recordAttributes.map(a=>'['+a+']').join(',') +
     ',form[data-id],[role=form][data-id],[role=dialog][data-id]';
+// A master-detail editor can remain mounted while the selected record changes.
+// Options in dropdowns are field values, not record identities.
+const recordRows = 'tr,[role=row],[role=treeitem]';
+const selectedRecordSelector = ':is('+recordRows+')[aria-selected=true]';
+function selectedRecord(el, position) {
+    if (!el.matches(selectedRecordSelector) || el.closest('[hidden],[aria-hidden=true]') ||
+        !el.getClientRects().length || !el.checkVisibility({visibilityProperty:true,opacityProperty:true})) return null;
+    return [position,el.id,el.getAttribute('aria-rowindex'),el.getAttribute('aria-posinset'),
+        el.getAttribute('aria-label'),recordMarker(el),el.innerText.trim()];
+}
+function selectedRecords(root) {
+    if (!root.querySelector(selectedRecordSelector)) return [];
+    // Identical labels can belong to different records, including rows without IDs.
+    return Array.from(root.querySelectorAll(recordRows),selectedRecord).filter(Boolean);
+}
 function editorMarker(el) {
     return el.matches(recordSelector) && (el.matches('input,textarea,select,form,[contenteditable]') ||
         el.querySelector('input,textarea,select,[contenteditable]') || el.shadowRoot);
@@ -1835,7 +1850,7 @@ function bindKeyboardTarget() {
     const el = keyboardTarget();
     if (!el) return () => false;
     const submitter = keyboardSubmitter(el);
-    const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
+    const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL, selectedRecords(el.getRootNode()),
         submitter && [submissionRoute(submitter), submitter.matches(':disabled')],
         el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
         el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd, el.selectionDirection,
@@ -1864,7 +1879,7 @@ function bindEditRecord(field) {
     }
     const selector = 'h1,h2,h3,h4,h5,h6,[role=heading],legend,[aria-current=page],[role=tab][aria-selected=true]';
     const snapshot = () => JSON.stringify(roots.map(root => [
-        root.URL,
+        root.URL, selectedRecords(root),
         Array.from(root.querySelectorAll(recordSelector)).filter(editorMarker).map(recordMarker),
         Array.from(root.querySelectorAll(selector))
             .filter(h => !h.closest('[hidden],[aria-hidden=true]') && h.getClientRects().length &&
@@ -1901,7 +1916,11 @@ function rememberControl(controls, el, index) {
         Array.from(el.labels || [], label => label.innerText),
         el.matches('button,a,[role=button],[role=link],[role=menuitem]') ? el.innerText : null]);
     const original = signature();
-    controls.set(el, id => String(index) === String(id) && button?.form === form && original === signature());
+    const root = el.getRootNode();
+    const selections = controls.selections ??= new WeakMap();
+    if (!selections.has(root)) selections.set(root, JSON.stringify(selectedRecords(root)));
+    controls.set(el, id => String(index) === String(id) && button?.form === form && original === signature()
+        && el.getRootNode() === root && selections.get(root) === JSON.stringify(selectedRecords(root)));
 }
 function sameControl(token, el, index) {
     return token == null || document[scanKey]?.get(token)?.get(el)?.(index) === true;

@@ -2482,6 +2482,49 @@ async def live():
                         assert result.get("retryable") is False
                     print("PASS select",name)
                 return
+            if "--selected-editor" in sys.argv:
+                await sb.find_or_open_site_tab(url+"/work", False)
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                async def identity():
+                    return await bc.form_stamp(sb,sb.active_port(),sb.active_tab_id,sb.current_url,
+                                               bind_document=True,headings_only=True)
+                for event in ("focus","observe","duplicate","recycle","input","stable","other"):
+                    await js("""document.body.innerHTML='<div role="grid"><div role="row" aria-selected="true">Juniper</div>'
+                        + '<div role="row" aria-selected="false">Maple</div></div><h2>Edit note</h2>'
+                        + '<textarea id=q></textarea><div role=listbox><span role=option aria-selected=false>Blue</span></div>';
+                        window.writes=[];
+                        window.rowsNow=document.querySelectorAll('[role=row]');
+                        window.swap=()=>{
+                            rowsNow[0].ariaSelected='false';
+                            rowsNow[1].ariaSelected='true';
+                        };
+                        q.oninput=()=>writes.push(Array.from(rowsNow).findIndex(row=>row.ariaSelected==='true'));
+                        true""")
+                    if event in ("focus","input"):
+                        await js("q.addEventListener("+json.dumps(event)+",swap);true")
+                    if event=="duplicate":
+                        await js("rowsNow[1].innerText='Juniper';true")
+                    before=await identity()
+                    await sb.observe()
+                    idx=await js("q.getAttribute('data-xod-idx')")
+                    assert idx and before
+                    if event in ("observe","duplicate"):
+                        await js("swap();true")
+                    elif event=="recycle":
+                        await js("rowsNow[0].innerText='Ash';true")
+                    elif event=="other":
+                        await js("document.querySelector('[role=option]').ariaSelected='true';true")
+                    result=await sb.interact_by_index(index=idx,action="type",text="Draft")
+                    actual=await js("[q.value,writes]")
+                    stable=event in ("stable","other")
+                    expected=["Draft",[0]] if stable or event=="input" else ["",[]]
+                    assert actual==expected, (event,actual,result.get("success"))
+                    assert bool(result.get("success"))==stable and (stable or result.get("retryable") is False),event
+                    after=await identity()
+                    assert after and (before==after)==stable,event
+                    print("PASS selected editor",event)
+                return
             if "--edit-race" in sys.argv:
                 await sb.find_or_open_site_tab(url + "/work", False)
 
