@@ -1232,6 +1232,7 @@ async def live():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     redirect_requests = []
+    saved_forms = []
     class Handler(BaseHTTPRequestHandler):
         def handle_one_request(self):
             # Chrome may drop a speculative connection before sending any request.
@@ -1244,7 +1245,13 @@ async def live():
                 self.close_connection = True
 
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path == "/save-record":
+                from urllib.parse import parse_qs
+                saved_forms.append(parse_qs(body.decode(),keep_blank_values=True))
+                self.send_response(204)
+                self.end_headers()
+                return
             if self.path != "/submit-search":
                 return self.send_error(404)
             redirect_requests.append((self.command, self.path))
@@ -1877,6 +1884,64 @@ async def live():
                 assert await js("[city.value,postal.value,note.value,writes,submits]") == [
                     "Portland","97205","last",["city","postal","note"],1]
                 print("PASS unchanged form fills three fields and submits exactly once")
+                return
+            if "--save-post" in sys.argv:
+                await sb.find_or_open_site_tab(url+"/work",False)
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                for mode,event in (("index","pointerdown"),("selector","click"),("enter","click"),
+                                   ("selector","submit"),("index","observe"),("enter","keydown"),
+                                   ("index","disable"),("index","stable"),("selector","stable"),("enter","stable")):
+                    await js("""document.body.innerHTML='<form id="edit" method="post" action="/save-record">'
+                        + '<input name="note" value="Draft"><input name="elements" type=hidden value="1"></form>'
+                        + '<input id="record" type=hidden name="order" form="edit" value="A">'
+                        + '<button id="store" form="edit">Save</button>';
+                        window.switchOrder=()=>record.value='B';
+                        store.focus();true""")
+                    if event=="disable":
+                        await js("store.onpointerdown=()=>record.disabled=true;true")
+                    elif event not in ("observe","stable"):
+                        await js(("store.form" if event=="submit" else "store")+
+                                 ".addEventListener("+json.dumps(event)+",switchOrder);true")
+                    await sb.observe()
+                    if event=="observe":
+                        await js("switchOrder();true")
+                    start=len(saved_forms)
+                    if mode=="enter":
+                        result=await sb.press_key("Enter")
+                    elif mode=="index":
+                        result=await sb.interact_by_index(index=await js("store.getAttribute('data-xod-idx')"),action="click")
+                    else:
+                        result=await sb.click("#store")
+                    await asyncio.sleep(.3)
+                    posted=saved_forms[start:]
+                    expected=[{"order":["A"],"note":["Draft"],"elements":["1"]}] if event=="stable" else []
+                    assert posted==expected,(mode,event,posted,result.get("success"))
+                    assert bool(result.get("success"))==bool(expected),(mode,event,result.get("error"))
+                    print("PASS local POST",mode,event,len(posted))
+                assert len(saved_forms)==3,saved_forms
+                async def identity():
+                    return await bc.form_stamp(sb,sb.active_port(),sb.active_tab_id,sb.current_url,
+                                               bind_document=True,headings_only=True)
+                for event in ("focus","observe","stable"):
+                    await js("""store.focus();record.value='A';window.edits=[];
+                        window.editor=document.querySelector('[name=note]');
+                        editor.value='Draft';editor.oninput=()=>edits.push(record.value);
+                        editor.onfocus=null;true""")
+                    if event=="focus":
+                        await js("editor.onfocus=switchOrder;true")
+                    before=await identity()
+                    await sb.observe()
+                    if event=="observe":
+                        await js("switchOrder();true")
+                    result=await sb.interact_by_index(index=await js("editor.getAttribute('data-xod-idx')"),
+                                                      action="type",text="Updated")
+                    actual=await js("[editor.value,edits]")
+                    expected=["Updated",["A"]] if event=="stable" else ["Draft",[]]
+                    assert actual==expected,(event,actual,result.get("success"))
+                    after=await identity()
+                    assert before and after and (before==after)==(event=="stable"),event
+                    print("PASS hidden order edit",event)
                 return
             if "--save-selection" in sys.argv:
                 await sb.find_or_open_site_tab(url+"/work",False)

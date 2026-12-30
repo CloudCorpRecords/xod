@@ -1683,11 +1683,20 @@ function bindPageSelection() {
             root === before[i][0] && state === before[i][1]);
     };
 }
-// Validation and submit listeners run after the trusted click or key.
+// Hidden inputs can determine which record receives the write. Inspect the
+// native collection so external fields and controls named "elements" work.
+// Keep this comparison in the page. Do not expose tokens to the planner.
+function hiddenFormState(form) {
+    if (!form) return null;
+    const fields = Reflect.get(HTMLFormElement.prototype, 'elements', form);
+    return Array.from(fields).filter(el => el.localName === 'input' && el.type === 'hidden' &&
+        el.name && !el.matches(':disabled')).map(el => [el.name, el.value]);
+}
 function bindActionRecord(control) {
     const stable = bindPageSelection();
-    const scope = JSON.stringify(recordScope(control));
-    return () => JSON.stringify(recordScope(control)) === scope && stable();
+    const identity = () => JSON.stringify([recordScope(control),hiddenFormState(control.form)]);
+    const scope = identity();
+    return () => identity() === scope && stable();
 }
 function guardSubmission(control, active, reject, recordStable) {
     const form = control?.form;
@@ -1888,7 +1897,7 @@ function bindKeyboardTarget(selectionStable = bindPageSelection()) {
     if (!el) return () => false;
     const submitter = keyboardSubmitter(el);
     const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
-        submitter && [submissionRoute(submitter), submitter.matches(':disabled')],
+        submitter && [submissionRoute(submitter), hiddenFormState(submitter.form), submitter.matches(':disabled')],
         el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
         el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd, el.selectionDirection,
         el.matches('button,[role=button]') ? el.innerText : null]);
@@ -1925,10 +1934,9 @@ function bindEditRecord(field) {
                 h.checkVisibility({visibilityProperty:true,opacityProperty:true}))
             .map(h => (h.innerText || h.getAttribute('aria-label') || '').trim())
     ]));
-    const before = snapshot(), row = rowContext(field), scope = JSON.stringify(recordScope(field));
-    const selectionStable = bindPageSelection();
-    return () => rowContext(field) === row && JSON.stringify(recordScope(field)) === scope &&
-        snapshot() === before && selectionStable();
+    const before = snapshot(), row = rowContext(field);
+    const recordStable = bindActionRecord(field);
+    return () => rowContext(field) === row && snapshot() === before && recordStable();
 }
 function bindDraft(fields, collect) {
     // A hidden record ID or external submitter can reroute an otherwise identical draft.
@@ -1950,7 +1958,10 @@ function bindDraft(fields, collect) {
 }
 function rememberControl(controls, el, index) {
     const button = el.closest('button,input[type=submit],input[type=image]');
-    const form = button?.form;
+    const owner = button || el;
+    const form = owner.form;
+    const forms = controls.forms ??= new WeakMap();
+    if (form && !forms.has(form)) forms.set(form, JSON.stringify(hiddenFormState(form)));
     const signature = () => JSON.stringify([fieldState(el, index), el.href, el.formAction,
         submissionRoute(button),
         el.getAttribute('title'), el.getAttribute('placeholder'),
@@ -1958,7 +1969,8 @@ function rememberControl(controls, el, index) {
         el.matches('button,a,[role=button],[role=link],[role=menuitem]') ? el.innerText : null]);
     const original = signature();
     const root = el.getRootNode();
-    controls.set(el, id => String(index) === String(id) && button?.form === form && original === signature()
+    controls.set(el, id => String(index) === String(id) && owner.form === form && original === signature()
+        && (!form || forms.get(form) === JSON.stringify(hiddenFormState(form)))
         && el.getRootNode() === root && controls.selectionStable());
 }
 function sameControl(token, el, index) {

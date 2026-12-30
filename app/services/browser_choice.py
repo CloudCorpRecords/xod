@@ -126,6 +126,11 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False, record=False, h
                     state.push(['record',el.localName,recordMarker(el)]);
                     if (state.length>512) throw Error();
                 }
+                if (record && el.localName === 'form') {
+                    const hidden = hiddenFormState(el);
+                    if (hidden.length) state.push(['form',el.id,hidden]);
+                    if (state.length>512) throw Error();
+                }
                 if (headingsOnly) continue;
                 if (el.matches('button,input') && el.form && ['submit','image'].includes(el.type)) {
                     state.push(['submitter',el.id,submissionRoute(el)]);
