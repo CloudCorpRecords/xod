@@ -576,6 +576,7 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
         deadline = time.time() + budget
         stack = [(root, 0)]
         tab_nodes = []
+        pending_control = None
         seen = 0
         truncated = False
         while stack and seen < 4000 and time.time() < deadline:
@@ -633,9 +634,13 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                         if type(state) is int and state in (0, 1):
                             found[-1]["checked"] = bool(state)
                     if target_id and found[-1]["_runtime_id"] == target_id:
-                        if on_target:
-                            on_target(found[-1], el)
-                        break
+                        if on_target and "observed_title" in app:
+                            # Keep the COM reference alive until later siblings have been checked.
+                            pending_control = (found[-1], el)
+                        else:
+                            if on_target:
+                                on_target(found[-1], el)
+                            break
             if depth >= 30:
                 truncated = True
             if depth < 30 and len(found) < MAX_ELEMENTS:
@@ -654,7 +659,13 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                     child = nxt
                 for kid in reversed(kids):
                     stack.append((kid, depth + 1))
-        if text_probe is not None and not truncated and not stack and len(found) < MAX_ELEMENTS and len(texts) < 80:
+        complete = not truncated and not stack and len(found) < MAX_ELEMENTS
+        if pending_control:
+            row, node = pending_control
+            if not complete or not _unique_window_control(found, row):
+                raise DesktopError("Stopped: I couldn't confirm a unique control in this window. Nothing was pressed.")
+            on_target(row, node)
+        if text_probe is not None and complete and len(texts) < 80:
             text_probe["complete"] = True
         if tabs_hwnd and found and (stack or len(found) >= MAX_ELEMENTS):
             found[-1]["incomplete"] = True
@@ -2163,6 +2174,11 @@ def _ax_press_el(el: Any) -> bool:
         return False
 
 
+def _unique_window_control(rows, target):
+    return sum(r["role"] == target["role"] and r["label"].casefold() == target["label"].casefold()
+               and r.get("enabled") and not r.get("password") for r in rows) == 1
+
+
 def _win_invoke_button(app, element, expect=None, *, checked=None):
     """Invoke one observed UIA button on its original COM thread. Never retry with a mouse."""
     runtime = element.get("_runtime_id")
@@ -2234,12 +2250,16 @@ def _win_invoke_button(app, element, expect=None, *, checked=None):
     _win_elements(app, target_id=runtime, on_target=invoke)
     if toggle:
         if not accepted:
-            raise DesktopError("Windows couldn't confirm the checkbox request. Inspect it before retrying.")
+            return {"success": False, "outcome_verified": False, "retryable": False,
+                    "error": "Windows couldn't confirm the checkbox request. Inspect it before retrying."}
         consecutive = 0
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             _check_motion()
-            rows, _ = _win_elements(app, budget=.8, target_id=runtime)
+            probe = {}
+            rows, _ = _win_elements(app, budget=.8, text_probe=probe)
+            if not probe.get("complete") or not _unique_window_control(rows, element):
+                break
             current = next((r for r in rows if r.get("_runtime_id") == runtime), None)
             if (not current or not _window_still_matches(app) or
                     any(current.get(k) != element.get(k) for k in ("role","label","frame","enabled","password"))):

@@ -32,10 +32,19 @@ def fixture():
     controls.DefSubclassProc.argtypes = args
     controls.DefSubclassProc.restype = ctypes.c_ssize_t
 
+    def add_duplicate():
+        handle=api.CreateWindowExW(0,"BUTTON","Show labels",0x50000003,4,25,150,22,
+                                   windows[1][0],None,None,None)
+        assert handle
+        return handle
+
+    duplicate_on_click=False
     @callback
     def count(hwnd, msg, wp, lp, ident, index):
         if msg==0x111 and wp>>16==0 and lp==boxes[index]:
             toggles[index]+=1
+            if duplicate_on_click and index==1:
+                add_duplicate()
         if msg==0x111 and wp>>16==0 and lp==windows[index][1]:  # WM_COMMAND, BN_CLICKED
             hits[index]+=1
             api.SetWindowTextW(wt.HWND(windows[index][2]),"Reviewed" if hits[index]==1 else "Archived")
@@ -65,6 +74,15 @@ def fixture():
             continue
         if msg.message in (0x8003,0x8004):
             api.SetWindowTextW(wt.HWND(windows[1][0]), f"XOD test {os.getpid()} {int(msg.message==0x8004)}")
+            print("changed",flush=True)
+            continue
+        if msg.message == 0x800a:
+            duplicate=add_duplicate()
+            print("changed",flush=True)
+            continue
+        if msg.message == 0x800b:
+            assert api.DestroyWindow(wt.HWND(duplicate))
+            duplicate_on_click=True
             print("changed",flush=True)
             continue
         if msg.message == 0x8009:
@@ -300,6 +318,21 @@ def run(d):
                 replay=asyncio.run(chat(f'Press Review {child.pid} in {title_b} without taking focus and check it shows Archived'))
                 assert not replay["success"] and counts()==[2,2],replay
                 print("PASS chat verifies a new status and stops before replaying the same request")
+                def duplicate_box(*args,**kwargs):
+                    rename(0x800a)
+                    return invoke(*args,**kwargs)
+                query=f'Uncheck the "Show labels" checkbox in "{title_b}" without taking focus'
+                with patch.object(d,"_win_invoke_button",duplicate_box):
+                    race=asyncio.run(chat(query))
+                assert not race["success"] and box_state()==[[0,2],[0,1]],(race,box_state())
+                ambiguous=asyncio.run(chat(query))
+                assert not ambiguous["success"] and box_state()==[[0,2],[0,1]],ambiguous
+                print("PASS same-window duplicate checkbox blocked before and after discovery")
+                rename(0x800b)
+                changed=asyncio.run(chat(query))
+                assert not changed["success"] and not changed["outcome_verified"] and not changed["retryable"],changed
+                assert box_state()==[[0,3],[0,0]],box_state()
+                print("PASS duplicate appearing on click leaves outcome unverified without replay")
             assert api.GetForegroundWindow()==prior, "Foreground changed during test"
             print("PASS unaffected sibling and foreground preserved")
         finally:
