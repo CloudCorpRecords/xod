@@ -49,6 +49,39 @@ def run():
                 assert result is None, case
             print("PASS", case)
 
+        for case in (*signin.WRITE_WARNINGS, "unknown", "wrong turn", "wrong chat", "stale warning",
+                     "conflicting receipt", "intervening task", "new request"):
+            owner = storage.create_session(case)["id"]
+            activity.origin.set("chat:" + owner)
+            turn = storage.add_message(owner, "user", "Save private draft.")["id"]
+            data = dict(chat_owner="other" if case=="wrong chat" else owner, status="needs_input",
+                        write_turn="stale" if case=="wrong turn" else turn,
+                        write_issue=case if case in signin.WRITE_WARNINGS or case=="unknown" else "duplicate")
+            if case=="conflicting receipt":
+                data["confirmed_write"] = proof
+            event = dict(type="tool_result", name="browser_run_mission", data=data)
+            reply = storage.add_message(owner, "assistant", "Review the result.", tool_events=[event])
+            if case=="stale warning":
+                with closing(storage.get_db_connection()) as db, db:
+                    db.execute("UPDATE messages SET created_at=created_at-901 WHERE id=?", (reply["id"],))
+            if case=="intervening task":
+                storage.add_message(owner, "user", "What time is it?")
+                storage.add_message(owner, "assistant", "Noon.")
+            prompt = "continue with a new draft" if case=="new request" else "continue"
+            activity.chat_turn.set(storage.add_message(owner,"user",prompt)["id"])
+            item = signin.waiting_write()
+            if case in signin.WRITE_WARNINGS:
+                assert item and item["write_issue"]==case and item["confirmed_write"] is None
+                report = signin.write_report(None,item["expires"],case)
+                assert not report["steps"] and "private" not in str(report) and "did not repeat" in report["final_answer"]
+                storage.add_message(owner,"assistant",report["final_answer"],tool_events=[dict(event,data=report)])
+                activity.chat_turn.set(storage.add_message(owner,"user","keep going")["id"])
+                recovered = signin.waiting_write()
+                assert recovered["expires"]==item["expires"] and recovered["write_issue"]==case
+            else:
+                assert item is None,case
+            print("PASS warning",case)
+
         for case in ("unverified", "unverified stale", "different chat", "unverified edited",
                      "contradictory", "unverified sign-in", "unverified other task", "missing flag"):
             owner = storage.create_session(case)["id"]

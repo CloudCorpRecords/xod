@@ -185,12 +185,13 @@ async def run():
             if restart and endpoint=="chat":
                 popup_test = not real and case in ab.CONTINUATIONS
                 lookup_test = not real and case in ab.RESUME_RESULTS
-                assert real or popup_test or lookup_test
+                warning_test = not real and case in ("duplicate_draft","queued_rejection")
+                assert real or popup_test or lookup_test or warning_test
                 cmd=[sys.executable,"-B","-X","utf8",str(Path(__file__).with_name("restart_chat.py"))]
                 payload=dict(root=tmp.name,key=settings.fireworks_api_key,model=settings.llm_model,
-                             ports=[port] if popup_test or lookup_test else list(allowed),request=body,
+                             ports=[port] if popup_test or lookup_test or warning_test else list(allowed),request=body, warning_test=warning_test,
                              lookup_test=lookup_test, popup_test=popup_test, select_url=ab.p.origin+ab.p.path+"/review" if popup_test and not workers else None,
-                             profiles={str(port):chrome.proc.pid} if popup_test or lookup_test else
+                             profiles={str(port):chrome.proc.pid} if popup_test or lookup_test or warning_test else
                                       {str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
                              late=case if real and case in LATE_CASES and len(workers)==1 else None,
                              age_mail=case=="mail_late" and not workers,
@@ -256,6 +257,7 @@ async def run():
                     stats["edge"] = edge_activity(exercise)
                 else:
                     exercise()
+                stats.setdefault("activity", []).append({k: stats[k] for k in ("typing","page_changes","edge") if k in stats})
                 resp, = responses
             elif visible and endpoint=="chat":
                 import time
@@ -774,6 +776,12 @@ async def run():
                             restart_evidence.clear()
                             previous_mission=sb.latest_mission
                             row=await asyncio.to_thread(ab.run,case,model)
+                            if restart and case in ("duplicate_draft","queued_rejection"):
+                                row["workers"]=list(workers)
+                                row["turn_activity"]=list(turn_activity)
+                                row["passed"] = (row["passed"] and len(workers)==3 and len({pid for pid,_ in workers})==3
+                                                 and workers[0][1]==chrome.proc.pid and not any(pid for _,pid in workers[1:])
+                                                 and turn_activity[1:]==[[0,0],[0,0]])
                             if restart and case in ab.RESUME_RESULTS:
                                 row["workers"]=list(workers)
                                 row["turn_seconds"]=list(turn_durations)
@@ -811,6 +819,17 @@ async def run():
                         resources.release_holder("chat:"+row["session"])
                         if not visible and background_work(case):
                             from account_pages import uninterrupted
+                            # Preserve the actual task's audit and check every instant
+                            # read-only follow-up for focus, text loss and new tabs.
+                            if case in ("duplicate_draft","queued_rejection"):
+                                turns = row["activity"] = stats["activity"]
+                                row["passed"] = row["passed"] and len(turns)==3
+                                for turn in turns[1:]:
+                                    row["passed"] &= uninterrupted(turn["typing"], instant=True) and not any(turn["page_changes"].values())
+                                    if os.getenv("XOD_TEST_EDGE_ACTIVITY") == "1":
+                                        edge_turn = turn["edge"]
+                                        row["passed"] &= edge_turn["preserved"] and edge_turn["focused"] and not edge_turn["losses"] and not any(edge_turn["page_changes"].values())
+                                stats.update(turns[0])
                             row["typing"] = stats.get("typing")
                             row["page_changes"] = stats["page_changes"]
                             row["passed"] = bool(row["passed"] and row["typing"] and uninterrupted(row["typing"])

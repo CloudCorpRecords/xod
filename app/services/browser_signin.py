@@ -471,6 +471,15 @@ def _interrupted_write(db, rows, owner, turn):
                     confirmed_write=None, expires=saved["expires"])
 
 
+WRITE_WARNINGS = {
+    "duplicate": "The page sent matching requests more than once. Check for a duplicate before retrying.",
+    "disconnect": "The connection failed. Check for a saved result or duplicate before retrying.",
+    "queued": "The server accepted the request, but completion is still unverified. Check the job status first.",
+    "failed": "The site reported that the operation failed. Check the saved result before retrying.",
+    "uncertain": "I couldn't verify the result. Check the original page before retrying.",
+}
+
+
 def waiting_write():
     """Recover an interrupted save or a stored tool result. Never replay a write."""
     from app.services import activity, browser_draft, storage
@@ -497,7 +506,10 @@ def waiting_write():
         proof = data.get("confirmed_write")
         if data.get("chat_owner") != owner or data.get("status") != "needs_input":
             return
-        uncertain = data.get("unverified_account_write") is True
+        issue = data.get("write_issue")
+        if issue is not None and issue not in WRITE_WARNINGS:
+            return
+        uncertain = issue is not None or data.get("unverified_account_write") is True
         if uncertain:
             # An inconclusive save is a reason to stop, never a receipt or
             # authorization to retry. Do not restore the old task or tab.
@@ -512,6 +524,8 @@ def waiting_write():
             expires = reply["created_at"] + 900
         elif data.get("write_report") and confirmation(previous["content"]):
             expires = float(data["write_expires"])
+        elif issue and not data.get("write_report") and data.get("write_turn") == previous["id"]:
+            expires = reply["created_at"] + 900
         else:
             return
         now = time.time()
@@ -519,13 +533,17 @@ def waiting_write():
             # Route a read-only report, never the original task or browser target.
             return dict(goal="Report the unverified save." if uncertain else "Report the confirmed write.",
                         token="write_"+reply["id"],
-                        confirmed_write=proof, expires=expires)
+                        confirmed_write=proof, write_issue=issue, expires=expires)
     except (KeyError, TypeError, ValueError, AttributeError):
         return
 
 
-def write_report(proof, expires):
+def write_report(proof, expires, issue=None):
     from app.services import browser_draft
+    if issue in WRITE_WARNINGS and proof is None:
+        return dict(status="needs_input", steps=[], chat_owner=browser_draft.owner(),
+                    write_report=True, write_issue=issue, write_expires=expires,
+                    final_answer=WRITE_WARNINGS[issue] + " I did not repeat the action.")
     if proof is None:
         return dict(status="needs_input", steps=[], chat_owner=browser_draft.owner(),
                     write_report=True, unverified_account_write=True, write_expires=expires,

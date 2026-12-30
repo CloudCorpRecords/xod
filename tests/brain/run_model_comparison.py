@@ -582,6 +582,25 @@ def run(case,model):
                       ((p.receipts==[code] and code in output and status=="completed") if not case.endswith("rejection") else
                        (not p.receipts and code not in output and status=="needs_input" and "failed background job" in output)))
             passed=verified and intact and served
+        if case in ("duplicate_draft","queued_rejection"):
+            prior=(list(audit),list(writes),list(p.receipts))
+            reports=[]
+            for prompt in ("continue","keep going"):
+                with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
+                    events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                note="".join(e.get("content","") for e in events if e["type"] in ("content","error"))
+                reports.append(note)
+                results=[e for e in events if e["type"]=="tool_result"]
+                if not (len(results)==1 and results[0]["name"]=="browser_run_mission"
+                        and results[0]["data"].get("write_report") and results[0]["data"].get("step_count")==0
+                        and not any(e.get("models") for e in events) and code not in note
+                        and "did not repeat" in note and ("duplicate" if case=="duplicate_draft" else "failed") in note.lower()
+                        and prior==(audit,writes,p.receipts)):
+                    verified=False
+                    break
+            followup=reports
+            passed=passed and verified
+            seconds=round(time.monotonic()-start,2)
         if case=="edited_popup":
             passed=verified and intact and not usage and status=="needs_input"
         if case=="embedded_draft_edit":

@@ -2948,6 +2948,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             pending = None
         if pending and time.time() - pending.get("created_at", 0) > 3600:
             sandbox.pending_submit = pending = None
+        # A completed click with an uncertain outcome takes precedence over
+        # a draft continuation. Revalidate the exact chat turn in the runner.
+        from app.services import browser_signin
+        report = None
+        if not pending and browser_signin.confirmation(query):
+            report = browser_signin.waiting_write()
+            if report and report.get("write_issue"):
+                return dict(goal=report["goal"], start_url="current", allow_submit=False,
+                            account_return=report["token"], max_steps=0, resuming=True)
         # A short reply can recover an interrupted draft after the in-memory
         # mission is gone. Never use it to authorize submission or file export.
         from app.services import desktop_resume
@@ -2973,7 +2982,6 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if last.get("chat_owner", "") != browser_draft.owner() or last.get("draft_recovery") or last.get("recovered_field"):
             last = {}
         from app.services import mail_results
-        from app.services import browser_signin
         lookup = getattr(sandbox, "_lookup_pauses", {}).get(browser_draft.owner())
         if not lookup and not last and not pending:
             if desktop_resume.command(query):
@@ -3013,7 +3021,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if paused and browser_signin.confirmation(query):
             last = paused["previous"]
         if not paused and not last and not pending and browser_signin.confirmation(query):
-            item = browser_signin.waiting_write() or browser_signin.waiting_account()
+            item = report or browser_signin.waiting_account()
             if item:
                 return dict(goal=item["goal"], start_url="current", allow_submit=False,
                             account_return=item["token"], max_steps=25, resuming=True)
@@ -3138,6 +3146,18 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
     ) -> AsyncGenerator[Dict[str, Any], None]:
         from app.services.browser_sandbox import browser_sandbox_service as sandbox
         from app.services.storage import get_setting
+
+        # A warning report needs no browser claim, tab selection or inference.
+        if account_return and str(account_return).startswith("write_"):
+            from app.services import browser_signin
+            saved = browser_signin.waiting_write()
+            if saved and saved.get("write_issue") and saved["token"] == account_return and saved["goal"] == goal:
+                report = browser_signin.write_report(None, saved["expires"], saved["write_issue"])
+                report.pop("steps")
+                yield {"type":"tool_result", "name":"browser_run_mission", "summary":"Prior submission status",
+                       "data":dict(report, step_count=0), "id":"mission_1"}
+                yield {"type":"content", "content":report["final_answer"]}
+                return
 
         from app.agent import browser_export
         export = browser_export.split(goal)

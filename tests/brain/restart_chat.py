@@ -62,7 +62,7 @@ async def run():
         async def fixture(port):
             assert str(port) in data["profiles"]
             info=await identify(port)
-            assert info["kind"]==("xod_sandbox" if data.get("popup_test") or data.get("lookup_test") else "other_agent_chrome") and info["is_headless"] and info["pid"]==data["profiles"][str(port)]
+            assert info["kind"]==("xod_sandbox" if data.get("popup_test") or data.get("lookup_test") or data.get("warning_test") else "other_agent_chrome") and info["is_headless"] and info["pid"]==data["profiles"][str(port)]
             return dict(info,kind="user_chrome")
         sb.identify_chrome=fixture
     from app.services.llm import BrowserPlanExpired, llm_service

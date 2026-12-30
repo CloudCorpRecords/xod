@@ -7677,7 +7677,7 @@ class BrowserSandboxService:
                     if str(account_return).startswith("write_"):
                         report = browser_signin.waiting_write()
                         if report and report["token"] == account_return and report["goal"] == goal:
-                            return browser_signin.write_report(report["confirmed_write"], report["expires"])
+                            return browser_signin.write_report(report["confirmed_write"], report["expires"], report.get("write_issue"))
                         return dict(status="needs_input", steps=[], final_answer="I couldn't verify the earlier receipt. I did not repeat the action.")
                     diagnostic = {}
                     saved = await asyncio.wait_for(browser_signin.recover_account(
@@ -10883,6 +10883,10 @@ class BrowserSandboxService:
                         mission_record["steps"][-1].update(verification="unconfirmed", screenshot_uri=None,
                                                             title="", url=url_before)
                         return await finish("needs_input", message)
+                if not account_target and failure:
+                    issue = {requests_watch.REPEATED: "duplicate", requests_watch.QUEUED: "queued",
+                             "a failed network request": "disconnect", "a failed background job": "failed"}.get(failure)
+                    mission_record.update(write_issue=issue or "uncertain", write_turn=activity.chat_turn.get())
                 if failure:
                     message = (f"The page showed confirmation, but I saw {failure} during the action. "
                                "I couldn't verify the result and didn't retry. Check the site before trying again.")
@@ -10906,6 +10910,9 @@ class BrowserSandboxService:
                     if not again or again[0] != observed[0]:
                         observed = again if again and again[0] == "rejected" else None
                 if not observed or observed[0] == "rejected":
+                    if not account_target:
+                        mission_record.update(write_issue="failed" if observed else "uncertain",
+                                              write_turn=activity.chat_turn.get())
                     if observed:
                         message = "The site reported that the save failed. I did not retry."
                     else:
