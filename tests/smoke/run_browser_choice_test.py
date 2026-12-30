@@ -330,6 +330,36 @@ async def checks():
         assert not bc.named_tab("use the other tab", phrases=True)
         assert not bc.named_tab("use my first tab or the last tab", phrases=True)
         assert bc.named_candidates(bc.named_tab("Use the team dashboard tab",phrases=True),[board],[]) == [board]
+        scoped = "https://example.org"
+        assert bc.tab_reference("Use the dashboard tab at https://example.org in Chrome.") == (phrase,scoped)
+        assert bc.tab_reference("On example.org, use the dashboard tab.") == (phrase,"example.org")
+        assert bc.tab_reference("Use the dashboard tab on example.org:8443?account=test#weekly") == (
+            phrase,"example.org:8443?account=test#weekly")
+        assert bc.tab_reference("Use the dashboard tab to look up GitHub") == (phrase,None)
+        assert bc.tab_reference('Use the "GitHub Issues" tab') == ("title:GitHub Issues",None)
+        assert bc.tab_reference('Use the "GitHub" tab') == ("title:GitHub",None)
+        assert bc.tab_reference('Use the Google Drive tab') == ("drive",None)
+        print("PASS site qualifiers keep ports, queries and fragments and ignore unrelated search terms")
+        decoys = [dict(board,id=str(i),url=url) for i,url in enumerate((
+            "https://example.org.evil.test/reports", "http://example.org/reports",
+            "https://example.org:443/reports", "https://www.example.org/reports",
+            "https://alice@example.org/reports"))]
+        section = dict(board,id="notes",title="Notes",url=scoped+"/dashboard/notes")
+        landing = dict(board,url=scoped)
+        assert bc.named_candidates(phrase,[landing,section]+decoys,[],site=scoped) == [landing]
+        assert bc.named_candidates(phrase,[section]+decoys,[],site=scoped) == []
+        assert bc.named_candidates(phrase,[board,section],[],site=section["url"]) == []
+        assert bc.named_candidates(phrase,[board],[],site=board["url"]+"?other") == []
+        assert bc.named_candidates(phrase,[board],[],site=board["url"]+"#other") == []
+        assert bc.named_candidates(phrase,[board]+decoys,[],site=board["url"]) == [board]
+        with patch.dict(tabs,{1:decoys,2:[section,board]}):
+            assert await bc.choose_chrome(sb,phrase,named_site=scoped) == 2
+        home = dict(landing,title="Practice homepage",id="home")
+        exercise = dict(board,title="Training desk",url=scoped+"/practice/42")
+        practice = bc.named_tab("Use the already open practice tab",phrases=True)
+        assert bc.named_candidates(practice,[home,exercise],[],site=scoped) == [exercise]
+        assert bc.named_candidates("title:Practice homepage",[home,exercise],[],site=scoped) == [home]
+        print("PASS scoped tab lookup rejects title conflicts, lookalike sites and wrong paths across profiles")
         print("PASS unquoted title phrases, exact quotes, reader exclusions and competing matches")
         with patch.dict(tabs,{1:[board],2:[duplicate]}), patch.dict(os.environ,XOD_USER_CHROME_PORT="1"):
             try:
@@ -513,6 +543,36 @@ async def live():
                     await leave_menu()
                     assert await js("[sent,options.offsetWidth,document.visibilityState]") == [[True],0,"hidden"]
                     print("PASS CSS menu opens in background with one trusted click, receipt and cleanup")
+                    await js("""document.body.innerHTML='<style>.list{display:none}.group{width:200px}.group:hover>.list{display:block}'
+                        +'button{display:block;width:190px;padding:10px}</style><h1>Team dashboard</h1>'
+                        +'<div class=group><button aria-haspopup=menu>Reports</button><div class=list>'
+                        +'<div class=group><button aria-haspopup=menu>Summaries</button><div class=list>'
+                        +'<button id=weekly role=menuitem>Weekly summary</button><button role=menuitem>Monthly summary</button>'
+                        +'</div></div><button role=menuitem>Activity history</button></div></div>';
+                        window.eventsSeen=[];document.onclick=e=>eventsSeen.push([e.target.textContent,e.isTrusted]);true""")
+                    async def menu_index(text):
+                        observed=await sb.observe()
+                        return next(e["index"] for e in observed["elements"] if e["text"]==text)
+                    async def numbered(text):
+                        result=await sb.interact_by_index(index=await menu_index(text),action="click")
+                        assert result["success"], (text,result.get("error"))
+                    await numbered("Reports")
+                    await numbered("Summaries")
+                    await numbered("Weekly summary")
+                    assert await js("eventsSeen") == [[label,True] for label in ("Reports","Summaries","Weekly summary")]
+                    print("PASS nested background menu uses three trusted numbered clicks in order")
+                    idx=await menu_index("Weekly summary")
+                    await js("eventsSeen=[];weekly.onmousemove=()=>weekly.style.marginTop='60px';true")
+                    moved=await sb.interact_by_index(index=idx,action="click")
+                    assert not moved["success"] and moved["retryable"] is False and await js("eventsSeen") == []
+                    print("PASS nested menu reflow after pointer movement prevents stale click")
+                    await js("weekly.onmousemove=null;weekly.style.marginTop='';true")
+                    idx=await menu_index("Weekly summary")
+                    await js("weekly.parentNode.style.display='none';true")
+                    hidden=await sb.interact_by_index(index=idx,action="click")
+                    assert not hidden["success"] and hidden["retryable"] is False and await js("eventsSeen") == [], (
+                        hidden.get("success"),await js("eventsSeen"))
+                    print("PASS collapsed submenu cannot receive a synthetic click after observation")
                     assert (await sb.manage_tabs("switch",target_id=spare["tab_id"]))["success"]
                     assert await js("[document.visibilityState,document.activeElement.id,item.value]") == ["visible","item","unsaved"]
                     print("PASS background menu preserves other tab focus and text")
@@ -1409,6 +1469,32 @@ async def live():
                 assert result["verdict"]["reason"]=="missing_draft_receipt"
                 assert (await sb.evaluate_js("window.saves"))["result"] == 0
                 print("PASS premature finish cannot claim a draft receipt without a save")
+                admission = ("I could not complete this: the dashboard renders only Home. "
+                             "The receipt number could not be retrieved.")
+                async def admitted_failure(**kwargs):
+                    return {"content":json.dumps({"action":"finish", "answer":admission})}
+                with patch.object(llm_service, "chat_completion", admitted_failure):
+                    result = await sb.run_browser_mission("Get the weekly summary receipt number.",
+                                                          start_url="current", max_steps=3)
+                assert result["status"] == "incomplete", (result["status"], result["final_answer"])
+                assert result["final_answer"] == admission
+                assert result["steps"][-1]["status"] == "failed"
+                assert result["verdict"]["reason"] == "reported_incomplete"
+                assert not result["verdict"]["passed"]
+                print("PASS explicit inability to complete a request cannot be marked done")
+                from app.services.browser_sandbox import evaluate_mission_verdict
+                for answer, expected in (
+                    ("I couldn’t finish the request because sign-in is required.",False),
+                    ("**I was unable to complete the task.**",False),
+                    ("I could not find any matching invoices.",True),
+                    ("The page says the application is incomplete.",True),
+                    ("I couldn't complete this at first, but then the receipt appeared.",True),
+                    ("The report includes the phrase 'I could not complete this'.",True),
+                ):
+                    task = {"goal":"Check the page", "final_answer":answer,
+                            "steps":[{"action":"navigate","status":"success","verified":"state-read"}]}
+                    assert evaluate_mission_verdict(task, url)["passed"] is expected, answer
+                print("PASS successful navigation does not override failure and negative search findings remain valid")
                 decisions = []
                 async def choose(**kwargs):
                     decisions.append(len(decisions))

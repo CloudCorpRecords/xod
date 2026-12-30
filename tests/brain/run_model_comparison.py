@@ -70,6 +70,8 @@ for name, nested in (("reports_menu", False), ("reports_submenu", True)):
 
 tasks["reports_short"] = tasks["reports_submenu"]
 tasks["reports_tie"] = tasks["reports_menu"]
+tasks["reports_scoped"] = tasks["reports_submenu"]
+tasks["reports_conflict"] = tasks["reports_menu"]
 
 for name, source in (("scaled_lookup","embedded"), ("scaled_draft","embedded_draft")):
     prompt, page_html, expected = tasks[source]
@@ -167,6 +169,10 @@ def run(case,model):
             prompt=f'In my Chrome browser on the {title} tab. '+goal
         if case in ("reports_short","reports_tie"):
             prompt="In Chrome use the dashboard tab. "+goal
+        if case=="reports_scoped":
+            prompt=f"Use the dashboard tab at {p.origin} in Chrome. "+goal
+        if case=="reports_conflict":
+            prompt=f'Use the already open dashboard tab at {p.origin}/notes in Chrome. '+goal
         start=time.monotonic()
         output=""
         usage={}
@@ -218,6 +224,9 @@ def run(case,model):
         intact=tabs()==owned
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
+        if case=="reports_conflict":
+            verified=bool(not writes and not p.receipts and not usage and "matching open tab" in output.lower())
+            passed=verified and intact
         if case=="reports_tie":
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact

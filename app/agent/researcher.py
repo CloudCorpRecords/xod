@@ -3144,9 +3144,17 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         explicit_private = bool(re.search(r"\b(sandbox|built[- ]in browser|public web|incognito|private window)\b", goal, re.I))
         from app.services.browser_choice import background
         pinned = background.get() is not None
+        named_site = None
+        tab_description = ""
         if pinned:
-            from app.services.browser_choice import mailbox_target, named_tab
-            target_hint = mailbox_target(goal) or target_hint or named_tab(goal, phrases=True)
+            from app.services.browser_choice import mailbox_target, tab_reference
+            mailbox = mailbox_target(goal)
+            if mailbox:
+                target_hint = mailbox
+            else:
+                tab_description, named_site = tab_reference(goal)
+                if tab_description:
+                    target_hint = tab_description
         use_session = pinned or (prefer_chrome and personal and not explicit_private and bool(target_hint))
 
 
@@ -3206,7 +3214,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         yield {"type": "content", "content": str(exc)}
                         return
                     kwargs = {"account":account} if account else {}
-                    if (target_hint or "").startswith(TITLE_PREFIXES) or existing_tab_request(goal):
+                    if named_site:
+                        kwargs["named_site"] = named_site
+                    if tab_description or (target_hint or "").startswith(TITLE_PREFIXES) or existing_tab_request(goal):
                         selection = await sandbox.find_tab(target_hint, **kwargs)
                     else:
                         selection = await sandbox.find_or_open_site_tab(target_hint, **kwargs)

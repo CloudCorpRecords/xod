@@ -403,9 +403,68 @@ def title_tabs(title, tabs, excluded, *, words=False):
             and t["id"] not in excluded and matches(t)]
 
 
-def named_candidates(target, tabs, excluded):
+def named_candidates(target, tabs, excluded, *, site=None):
     kind, _, title = target.partition(":")
-    return title_tabs(title, tabs, excluded, words=kind=="title-words")
+    words = kind == "title-words"
+    if not site:
+        return title_tabs(title, tabs, excluded, words=words)
+    # Intersect before ranking. A page on another origin must never win on
+    # title alone. A requested deep link must match its query and fragment.
+    scope = lookup_target(site)
+    host = urlsplit(scope[0]).hostname
+    pages = [t for t in tabs if t.get("type") == "page" and t.get("id")
+             and t["id"] not in excluded and score(scope, t.get("url"))
+             and ("://" not in site or urlsplit(t["url"]).hostname == host)]
+    matches = title_tabs(title, pages, excluded, words=words)
+    if words and scope[1] and matches:
+        # Keep the existing preference for a work page over a generic
+        # landing page when both independently identify the same section.
+        def landing(t):
+            return (urlsplit(t["url"]).path in ("", "/") and
+                    re.search(r"\b(?:home ?page|landing page)\b", t.get("title") or "", re.I))
+        work = [t for t in matches if not landing(t)]
+        if work:
+            return work
+        sections = [t for t in pages if urlsplit(t["url"]).path.strip("/").split("/")[0].casefold()
+                    == title.casefold()]
+        if sections:
+            return sections
+    return matches
+
+
+def tab_reference(goal):
+    """Return an existing-tab lookup key and its optional site constraint."""
+    key = named_tab(goal, phrases=True)
+    if not key:
+        return "", None
+    # A site mentioned in the work to do (e.g. search for GitHub) is not
+    # necessarily the site containing the named tab.
+    parts = re.split(r"\btab\b", goal, maxsplit=1, flags=re.I)
+    if len(parts) != 2:
+        return key, None
+    before, after = parts
+    quoted = bool(re.search(r"""["”']\s*$""", before))
+    label = key.partition(":")[2]
+    qualifier = re.match(r"\s+(?:at|on|from|in)\s+([^\s<>]+)", after, re.I)
+    site = None
+    if qualifier:
+        token = qualifier.group(1).rstrip(").,;!?'\"")
+        site = goal_site(token)
+        if not site and "." in token and "@" not in token:
+            site = token
+    if not site:
+        # Also support "On example.org, use the dashboard tab".
+        prefix = before[:before.casefold().rfind(label.casefold())]
+        match = re.search(r"\b(?:at|on|from|in)\s+([^\s<>]+)[, ]+"
+                          r"(?:(?:use|select|check)\s+)?(?:my|the|that)\s+(?:already open |existing )?[\"“']?$",
+                          prefix, re.I)
+        if match:
+            site = goal_site(match[1].rstrip(","))
+    if not site and not quoted:
+        alias = re.sub(r"^(?:google|microsoft) ", "", label.casefold())
+        if alias in SITES:
+            return alias, None
+    return key, site or None
 
 
 def background_site(goal, surface):
@@ -440,7 +499,7 @@ def goal_site(goal):
     if link:
         return link.group().rstrip(").,;!?'\"]")
     goal = re.sub(r"[\w.+-]+@[\w.-]+", " ", goal)
-    domain = re.search(r"\b(?:[\w-]+\.)+(?:com|io|ai|co|org|net|dev|app|so)\b(?:/[^\s<>]*)?", goal, re.I)
+    domain = re.search(r"\b(?:[\w-]+\.)+(?:com|io|ai|co|org|net|dev|app|so)\b(?!\.[\w-])(?::\d+)?(?:[/?#][^\s<>]*)?", goal, re.I)
     if domain:
         return domain.group().rstrip(").,;!?'\"]")
     m = re.search(r"\b(google (?:drive|calendar|docs|sheets|slides|meet)|microsoft teams|onedrive|trello|gitlab|dropbox|figma|asana|codesignal|gmail|facebook|instagram|linkedin|twitter|threads|reddit|youtube|github|outlook|notion|slack|tiktok)\b", goal, re.I)
@@ -479,7 +538,7 @@ def ports(sandbox_port):
     return [p for p in dict.fromkeys(candidates) if p != sandbox_port]
 
 
-async def choose_chrome(sb, target, *, prefer_page=False, account=None, instances=None):
+async def choose_chrome(sb, target, *, prefer_page=False, account=None, instances=None, named_site=None):
     """Compare all pages (identity previews truncate both URLs and tab lists)."""
     attached = None
     instance = None
@@ -500,7 +559,7 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
             verified = True
             tabs = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1.5))
             if isinstance(target,str) and target.startswith(TITLE_PREFIXES):
-                hits = named_candidates(target, tabs, sb.reader_tabs)
+                hits = named_candidates(target, tabs, sb.reader_tabs, site=named_site)
                 rank = int(bool(hits))
             elif target is None:
                 hits = inbox_tabs(tabs, sb.reader_tabs)

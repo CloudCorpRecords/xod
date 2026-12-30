@@ -1439,6 +1439,25 @@ def _visible_selector_js(selector: str) -> str:
             && (!el.checkVisibility || el.checkVisibility({{opacityProperty:true,visibilityProperty:true}}))))"""
 
 
+def _reported_incomplete(answer: str) -> bool:
+    """A model's finish action can itself report that the task failed.
+
+    Only match a first-person completion statement or explicit task status.
+    Negative search results and quoted page text can be valid answers.
+    """
+    lead = str(answer or "").replace("’", "'").strip().lstrip("#* _").casefold()
+    if not re.match(
+        r"(?:(?:unfortunately|sorry),?\s+)?(?:"
+        r"(?:i|we)\s+(?:could not|couldn't|cannot|can't|did not|didn't|failed to|"
+        r"(?:am|are|was|were)\s+unable to)\s+(?:fully\s+)?(?:complete|finish)"
+        r"|(?:the |this )?(?:task|request|mission)\s+(?:is |was |remains )?"
+        r"(?:incomplete|not (?:completed|finished)|could not be (?:completed|finished)))\b",
+        lead,
+    ):
+        return False
+    return not re.search(r"\b(?:at first|initially|on (?:my |the )?first (?:try|attempt))\b", lead[:120])
+
+
 def evaluate_mission_verdict(
     mission_record: Dict[str, Any],
     current_url: str = "",
@@ -1476,6 +1495,9 @@ def evaluate_mission_verdict(
 
     if _missing_draft_receipt(mission_record.get("goal") or "", steps):
         return {**base, "passed": False, "reason": "missing_draft_receipt", "detail": _MISSING_RECEIPT}
+    if _reported_incomplete(mission_record.get("final_answer")):
+        return {**base, "passed": False, "reason": "reported_incomplete",
+                "detail": "The model reported that it could not complete the task."}
     if action_steps and not succeeded:
         return {
             **base,
@@ -1852,17 +1874,17 @@ class BrowserSandboxService:
             "steer": entry,
         }
 
-    async def find_tab(self, site_or_url, adopt_first=True, open_if_missing=False, *, account=None):
+    async def find_tab(self, site_or_url, adopt_first=True, open_if_missing=False, *, account=None, named_site=None):
         """Bind to a matching tab without foreground activation or implicit creation."""
         token = background_chrome.set(background_chrome.get() or "")
         try:
             return await self.find_or_open_site_tab(site_or_url, adopt_first,
-                lookup=True, open_if_missing=open_if_missing, account=account)
+                lookup=True, open_if_missing=open_if_missing, account=account, named_site=named_site)
         finally:
             background_chrome.reset(token)
 
     async def find_or_open_site_tab(self, site_or_url: str, adopt_first: bool = True, *,
-                                    lookup=False, open_if_missing=True, account=None) -> Dict[str, Any]:
+                                    lookup=False, open_if_missing=True, account=None, named_site=None) -> Dict[str, Any]:
         """Select a site without navigating an unrelated tab or guessing a profile."""
         from app.services.browser_choice import (best_tabs, choose_chrome, destination, lookup_target,
                                                  account_tabs, account_matches, ACCOUNT_STOP, TITLE_PREFIXES, named_candidates)
@@ -1875,14 +1897,19 @@ class BrowserSandboxService:
             if mailbox and not adopt_first:
                 return {"success": False, "error": "Select the requested mailbox first."}
             by_title = background and adopt_first and not open_if_missing and site_or_url.startswith(TITLE_PREFIXES)
+            if named_site:
+                if not by_title:
+                    return {"success": False, "opened": False, "error": "A site and title require an existing Chrome tab."}
+                lookup_target(named_site)  # validate before inspecting profiles
             target = (site_or_url if by_title else None if mailbox else
                       (lookup_target if lookup else destination)(site_or_url))
-            if background and not mailbox and target[1]:
+            if background and not mailbox and not by_title and target[1]:
                 lookup = True
             adopted = False
             if adopt_first and (background or self.browser_mode != "user_chrome"):
                 instances = {}
-                port = await choose_chrome(self, target, prefer_page=lookup, account=account, instances=instances)
+                port = await choose_chrome(self, target, prefer_page=lookup, account=account, instances=instances,
+                                           named_site=named_site)
                 if port is None and account:
                     return {"success":False,"error":ACCOUNT_STOP,"opened":False}
                 if port is None:
@@ -1890,7 +1917,7 @@ class BrowserSandboxService:
                             "next_tool": "desktop_task", "reason": "Use the requested desktop browser and verify the account."}
                 if by_title:
                     candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
-                    matches = named_candidates(site_or_url, candidates, self.reader_tabs)
+                    matches = named_candidates(site_or_url, candidates, self.reader_tabs, site=named_site)
                     matches = await account_tabs(self, port, matches, account, mode="user_chrome")
                     if len(matches) != 1:
                         detail = ("I found multiple matching tabs. Give a more specific title or the page URL."
@@ -1919,7 +1946,7 @@ class BrowserSandboxService:
             if not listed.get("success"):
                 return {"success": False, "error": listed.get("error") or "Could not list tabs."}
             if by_title:
-                hits = named_candidates(site_or_url, listed.get("tabs", []), self.reader_tabs)
+                hits = named_candidates(site_or_url, listed.get("tabs", []), self.reader_tabs, site=named_site)
             else:
                 _, hits = best_tabs(target, listed.get("tabs", []), self.reader_tabs, prefer_page=lookup)
             if account:
@@ -3688,24 +3715,12 @@ class BrowserSandboxService:
                     }};
                 }}
 
-                // Exactly one click per action: a real mouse click (done from Python via CDP)
-                // when the element is visible and on top, otherwise a single JS click here.
-                // Clicking twice double-submits forms and toggles checkboxes back off.
+                // A submenu may have collapsed or been covered after observation.
+                // Never substitute a synthetic click on an unreachable target.
                 let needsMouseClick = false;
                 if (act === 'click' || act === 'check' || act === 'uncheck') {{
-                    const wantClick = act === 'click' || (!!el.checked !== (act === 'check'));
-                    if (wantClick) {{
-                        const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2;
-                        const top = (rect.width > 0 && rect.height > 0) ? document.elementFromPoint(cx, cy) : null;
-                        const reachable = top && (top === el || el.contains(top) || top.contains(el) || (el.labels && Array.from(el.labels).some(l => l.contains(top))));
-                        if (direct || embedded || reachable) {{
-                            needsMouseClick = true;
-                        }} else {{
-                            el.focus();
-                            if (observedFieldChanged()) return stale;
-                            el.click();
-                        }}
-                    }}
+                    needsMouseClick = act === 'click' || (!!el.checked !== (act === 'check'));
+                    if (needsMouseClick && (!rect.width || !rect.height)) return stale;
                 }} else if (act === 'type') {{
                     {focus}
                     if (observedFieldChanged()) return stale;
@@ -3784,11 +3799,9 @@ class BrowserSandboxService:
                 y = val.get("y", 0)
 
                 # Dispatch true CDP mouse events at coordinates
-                if act_str == "hover" and (x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y)):
-                    return self._target_changed()
-                if val.get("needs_mouse_click") and (x <= 0 or y <= 0):
-                    return self._target_changed()
-                if x > 0 and y > 0 and (val.get("needs_mouse_click") or act_str == "hover"):
+                if val.get("needs_mouse_click") or act_str == "hover":
+                    if x <= 0 or y <= 0 or not await self._check_input(ws, ref, "click", x, y):
+                        return self._target_changed()
                     try:
                         await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y})
                         if act_str in ("click", "check", "uncheck") and val.get("needs_mouse_click"):
@@ -6259,6 +6272,7 @@ class BrowserSandboxService:
                                   f"named {_named_fin} as the surface to work in. The built-in browser is a "
                                   f"different surface with its own profile and sign-ins, so this is not "
                                   f"evidence about {_named_fin} and I won't report it as the task done.")
+            mission_record["final_answer"] = answer
             if status == "completed":
                 verdict = evaluate_mission_verdict(mission_record, self.current_url, self.current_title)
                 mission_record["verdict"] = verdict
@@ -6266,6 +6280,8 @@ class BrowserSandboxService:
                     status = "failed"
                     if verdict.get("reason") == "missing_draft_receipt":
                         status, answer = "needs_input", verdict["detail"]
+                    elif verdict.get("reason") == "reported_incomplete":
+                        status = "incomplete"
                     elif verdict.get("reason") == "missing_destination":
                         answer = verdict["detail"]
                     else:
@@ -7390,9 +7406,14 @@ class BrowserSandboxService:
                     dataset_recorder.label(step_example, 0, "missing draft receipt")
                     record("finish", False, _MISSING_RECEIPT)
                     return await finish("needs_input", _MISSING_RECEIPT)
+                answer = plan.get("answer") or reasoning or "Done."
+                if _reported_incomplete(answer):
+                    dataset_recorder.label(step_example, 0, "reported incomplete")
+                    record("finish", False, "The model reported that the task was unfinished.")
+                    return await finish("incomplete", answer)
                 dataset_recorder.label(step_example, 1, "finished the goal")
                 record("finish", True, reasoning or "Goal reached.")
-                return await finish("completed", plan.get("answer") or reasoning or "Done.")
+                return await finish("completed", answer)
 
             if action == "ask_user":
                 question = plan.get("question") or plan.get("answer") or "I need more information to continue."

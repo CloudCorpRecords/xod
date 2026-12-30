@@ -1,0 +1,151 @@
+"""Opt-in Windows smoke test: two isolated Chrome profiles, no model calls.
+
+Run from the repository root with the desktop Python:
+    python -B tests/smoke/run_scoped_tab_profiles.py --live
+Set XOD_BENCH_BACKEND to load an installed backend instead of the checkout.
+Discovery and identification are confined to the two test processes.
+"""
+import asyncio
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from contextlib import ExitStack, contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "tests/brain"), os.environ.get("XOD_BENCH_BACKEND", str(ROOT))]
+
+
+@contextmanager
+def origin():
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            title = "Team dashboard" if self.path == "/reports" else "Notes"
+            data = f'<title>{title}</title><input autofocus value="unsaved">'.encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join(timeout=2)
+
+
+def open_page(profile, url, *, new=False):
+    first = profile.tabs()[0]["id"]
+    if new:
+        target = profile.call("Target.createTarget", target=first, url=url)["targetId"]
+    else:
+        assert "errorText" not in profile.call("Page.navigate", target=first, url=url)
+        target = first
+    title = "Team dashboard" if url.endswith("/reports") else "Notes"
+    for _ in range(100):
+        if any(t["id"] == target and t["url"] == url and t["title"] == title for t in profile.tabs()):
+            return target
+        time.sleep(.1)
+    raise AssertionError(f"Local fixture did not load {url}")
+
+
+async def run():
+    import visible_profiles
+    from app.services import browser_choice as bc, storage
+    from app.services.browser_sandbox import BrowserSandboxService
+    storage.init_db()
+    sb = BrowserSandboxService()
+    dirs = []
+
+    def launch(args, **kwargs):
+        dirs.append(Path(next(a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir="))))
+        args = [arg for arg in args if arg != "--guest"]
+        return subprocess.Popen([args[0], "--headless=new", *args[1:]], **kwargs)
+
+    # Scope the launch option to the existing disposable profile fixture.
+    launcher = SimpleNamespace(Popen=launch, DEVNULL=subprocess.DEVNULL)
+    with ExitStack() as stack:
+        site, other = stack.enter_context(origin()), stack.enter_context(origin())
+        stack.enter_context(patch.object(visible_profiles, "subprocess", launcher))
+        profiles = stack.enter_context(visible_profiles.pair(sb._get_chrome_path(), sb.sandbox_port))
+        blue, red = profiles["blue"], profiles["red"]
+        owned = {p.port: p.proc.pid for p in profiles.values()}
+        identify = sb.identify_chrome
+
+        async def fixture_identity(port):
+            # Production ignores headless profiles. Adapt only their classification,
+            # retaining native PID, executable, profile, tab list and browser ID.
+            assert port in owned
+            info = await identify(port)
+            assert info["pid"] == owned[port] and info["is_headless"] and info["browser_instance"]
+            assert info["kind"] == "other_agent_chrome"
+            return dict(info, kind="user_chrome")
+
+        stack.enter_context(patch.object(sb, "identify_chrome", fixture_identity))
+        stack.enter_context(patch.object(bc, "ports", return_value=list(owned)))
+        stack.enter_context(patch.dict(os.environ, XOD_USER_CHROME_PORT=str(blue.port)))
+
+        def snapshot():
+            return {(p.port, t["id"]): (t["url"], t["title"]) for p in profiles.values() for t in p.tabs()}
+
+        open_page(blue, other + "/reports")
+        notes = open_page(red, site + "/notes")
+        target = "title-words:dashboard"
+        before = snapshot()
+        conflict = await sb.find_tab(target, named_site=site)
+        assert not conflict["success"] and snapshot() == before and sb.browser_mode != "user_chrome", conflict
+        print("PASS title on one profile and site on another do not combine into a match")
+
+        board = open_page(red, site + "/reports", new=True)
+        before = snapshot()
+        assert await bc.choose_chrome(sb, target, named_site=site) == red.port
+        found = await sb.find_tab(target, named_site=site)
+        assert found["success"] and found["reused_existing_tab"] and found["tab_id"] == board, found
+        assert sb.active_port() == red.port and sb.attached_identity["pid"] == red.proc.pid
+        assert snapshot() == before
+        print("PASS matching site and title select the right tab despite a competing preferred profile")
+
+        conflict = await sb.find_tab(target, named_site=site + "/notes")
+        assert not conflict["success"] and snapshot() == before and sb.active_tab_id == board, conflict
+        assert red.call("Runtime.evaluate", target=notes, expression="document.querySelector('input').value",
+                        returnByValue=True)["result"]["value"] == "unsaved"
+        print("PASS conflicting exact URL does not change selection, tabs or the notes field")
+
+        open_page(blue, site + "/reports", new=True)
+        before = snapshot()
+        tie = await sb.find_tab(target, named_site=site)
+        assert not tie["success"] and "multiple chrome profiles" in tie["error"].lower(), tie
+        assert snapshot() == before and sb.active_tab_id == board and sb.active_port() == red.port
+        sb.detach_user_chrome()
+        print("PASS identical matches in two profiles stop before switching")
+    assert all(p.proc.poll() is not None for p in profiles.values())
+    assert len(dirs) == 2 and all(not path.exists() for path in dirs), dirs
+    print("PASS both test browsers exited and their disposable profiles were removed")
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["--live"] or sys.platform != "win32":
+        raise SystemExit("Run on Windows with --live to start two temporary headless Chrome processes.")
+    with tempfile.TemporaryDirectory(prefix="xod-scoped-tabs-") as data:
+        os.environ.update(XOD_DATA_DIR=data, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
+                          PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+        from app import paths
+        paths.DEV_ENV_PATH = Path(data) / "absent.env"
+        try:
+            asyncio.run(run())
+        finally:
+            from app.services import storage
+            storage._close_settings_reader()
