@@ -380,7 +380,7 @@ async def scenario_ordered_result():
     goal = "Open the third report on the second page and keep it open."
     done = plan("finish", answer="The report is open.")
     for restore in (False, True, "reconsider"):
-        actions = [plan("click", index=0), plan("click", index=2),
+        actions = [plan("click", index=71 if restore else 0), plan("click", index=2),
                    plan("navigate", url=wrong), done]
         if restore == "reconsider":
             actions[2] = plan("navigate", url=listing)

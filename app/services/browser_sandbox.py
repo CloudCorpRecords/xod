@@ -1360,11 +1360,15 @@ def _arrival_hint(steps, url):
             "When asked to leave it open, finish here once you have the requested facts.\n")
 
 
-def _source_page(text):
+def _source_page(text, marker=None):
     pages = set(re.findall(r"(?im)^[ \t]*(?:[-*] )?page\s+([1-9]\d{0,4})\s+(?:of|/)\s+([1-9]\d{0,4})[ \t]*$", text))
+    if marker is not None and (type(marker) is not int or not 1 <= marker <= 99999):
+        return None
+    if not pages:
+        return marker
     if len(pages) == 1:
         page, total = next(iter(pages))
-        if int(page) <= int(total):
+        if int(page) <= int(total) and marker in (None, int(page)):
             return int(page)
     return None
 
@@ -4734,22 +4738,38 @@ class BrowserSandboxService:
                 // Count rendered siblings, including those below the fold. Multiple
                 // links in one item share a position. Skip virtualized lists.
                 const groups = new WeakMap();
-                function listPosition(link) {{
-                    const row = link.closest('li,tr,[role=listitem],[role=row]');
+                const rowSelector = 'li,tr,[role=listitem],[role=row]';
+                const cardSelector = 'article,[role=article]';
+                const rowOf = link => link.closest(rowSelector) || link.closest(cardSelector);
+                function currentPageNumber() {{
+                    const pages = new Set();
+                    for (const node of document.querySelectorAll('[aria-current="page"]')) {{
+                        if (!isVisible(node)) continue;
+                        const text = clean(node.innerText || node.getAttribute('aria-label'));
+                        const match = /^(?:page )?([1-9][0-9]{{0,4}})$/i.exec(text);
+                        if (match) pages.add(Number(match[1]));
+                    }}
+                    return pages.size > 1 ? -1 : pages.values().next().value;
+                }}
+                const pageNumber = currentPageNumber();
+                function listPosition(link, cache = groups) {{
+                    const row = rowOf(link);
                     const parent = row?.parentElement;
                     if (!parent || parent.children.length > 500 ||
                         parent.closest('nav,[role=navigation],[aria-rowcount],[aria-setsize]')) return;
-                    if (!groups.has(parent)) {{
+                    if (!cache.has(parent)) {{
                         const items = Array.from(parent.children).filter(item =>
-                            item.matches('li,tr,[role=listitem],[role=row]') && isVisible(item));
+                            item.matches(row.matches(rowSelector) ? rowSelector : cardSelector) &&
+                            !item.closest('thead,tfoot') && !item.querySelector(':scope > [role=columnheader]') &&
+                            isVisible(item));
                         const positions = new WeakMap();
                         if (items.length > 1 && !items.some(item =>
                             item.matches('[aria-posinset],[aria-setsize],[aria-rowindex]'))) {{
                             items.forEach((item,i) => positions.set(item, [i+1,items.length]));
                         }}
-                        groups.set(parent,positions);
+                        cache.set(parent,positions);
                     }}
-                    return groups.get(parent).get(row);
+                    return cache.get(parent).get(row);
                 }}
                 const geometry = new WeakMap();
                 for (const {{el, win, frames, root}} of rawElements) {{
@@ -4820,6 +4840,20 @@ class BrowserSandboxService:
                     if (!pinned) el.setAttribute('data-xod-idx', String(scanId));
                     rememberField(el, scanId);
                     rememberControl(controls, el, scanId);
+                    const position = localLink ? listPosition(el) : undefined;
+                    if (position) {{
+                        // A list may reorder in place without replacing the link or
+                        // changing its name. Recount when validating the selected link.
+                        const valid = controls.get(el);
+                        const row = rowOf(el);
+                        const parent = row.parentElement;
+                        controls.set(el, id => {{
+                            if (!valid(id) || row.parentElement !== parent || rowOf(el) !== row ||
+                                currentPageNumber() !== pageNumber) return false;
+                            const now = listPosition(el, new WeakMap());
+                            return now && now[0] === position[0] && now[1] === position[1];
+                        }});
+                    }}
 
                     const menuTrigger = ['menu','true'].includes((el.getAttribute('aria-haspopup') || '').toLowerCase());
                     const menu = menuTrigger && (el.ownerDocument.getElementById(el.getAttribute('aria-controls') || '')
@@ -4848,7 +4882,8 @@ class BrowserSandboxService:
                             !!el.closest('nav,[role=navigation]') && !el.hasAttribute('aria-haspopup') &&
                             /^(next page|next results|older results)$/i.test(controlName(el) || text),
                         local_link: !!localLink,
-                        list_position: localLink ? listPosition(el) : undefined,
+                        list_position: position,
+                        list_page: position ? pageNumber : undefined,
                         next_page: !!localLink && (el.relList.contains('next') || !!el.closest('nav,[role=navigation]')) &&
                             /^(next( page)?|older( results)?|[›»→])$/i.test(labelled || el.getAttribute('aria-label') || text),
                         is_checked: el.checked || el.getAttribute('aria-checked') === 'true',
@@ -10214,6 +10249,18 @@ class BrowserSandboxService:
             if wanted_position:
                 user_prompt += ("\nOnly numbered controls are clickable. When a link is mentioned in page text "
                                 "but missing from the control list, scroll to reveal it. Never click index 0.\n")
+            if wanted_position and not selected_page and not self._mission_steers and not mission_record["steers"]:
+                rank, page_number = wanted_position
+                marker = next((e["list_page"] for e in elements if e.get("list_page") is not None), None)
+                if _source_page(page_md, marker) == page_number:
+                    candidates = [str(e["index"]) for e in elements if e.get("list_position")
+                                  and e["list_position"][0] == rank and e.get("local_link")]
+                    if candidates:
+                        user_prompt += (f"Links at row {rank} in rendered lists on page {page_number}: "
+                                        + ", ".join(candidates) + ". Check which list matches the request.\n")
+                elif arrival:
+                    user_prompt += (f"This link did not establish row {rank} on page {page_number}. "
+                                    "Find the requested list and follow its matching row before finishing.\n")
             if selected_page and not self._mission_steers and not mission_record["steers"]:
                 if selected_page == (self.active_tab_id, self.current_url):
                     user_prompt += ("\nThe observed row number and page number matched the request. "
@@ -10844,7 +10891,16 @@ class BrowserSandboxService:
             if action == "finish" and edit_conflicts.get(edit_page):
                 return await stop_changed_form()
             if action == "finish":
-                check_selection = selected_page and not self._mission_steers and not mission_record["steers"]
+                check_selection = wanted_position and not self._mission_steers and not mission_record["steers"]
+                if check_selection and not selected_page:
+                    rank, page_number = wanted_position
+                    queued.clear()
+                    record("finish", False, f"I haven't verified item {rank} on page {page_number}. "
+                           "Return to the list and open the requested row before reporting its contents.")
+                    if mission_record.get("missing_item_retry"):
+                        return await finish("incomplete", f"I couldn't verify item {rank} on page {page_number}.")
+                    mission_record["missing_item_retry"] = True
+                    continue
                 if check_selection and selected_page == (self.active_tab_id, self.current_url):
                     tabs = await self.manage_tabs("list")
                     if not tabs.get("success") or not any(
@@ -10947,10 +11003,14 @@ class BrowserSandboxService:
                     return await finish("needs_input", "The requested control is not focused. I stopped before pressing the key.")
                 index = focused["index"] if focused else None
             element = self._element_by_index(index)
-            if (action == "click" and not element and str(index) in ("0", "None", "-1")
-                    and bad_clicks < 2 and not just_approved_before and not self.pending_submit):
-                bad_clicks += 1
+            if action == "click" and not element:
+                # Never send an invented index into the DOM. A newly rendered
+                # page could otherwise have a different control at that number.
                 queued.clear()
+                if bad_clicks >= 2 or just_approved_before or self.pending_submit:
+                    record(action, False, "The requested control wasn't in the observation.")
+                    return await finish("needs_input", "I couldn't identify the control. Nothing was clicked this step.")
+                bad_clicks += 1
                 record(action, False, "No such control. Nothing was clicked. Scroll to reveal more controls "
                        "or use a listed number from the new observation.")
                 continue
@@ -12064,7 +12124,7 @@ class BrowserSandboxService:
                 position = _list_arrival(element, url_before, self.current_url)
                 if position:
                     mission_record["steps"][-1]["list_position"] = position
-                    source_page = _source_page(page_md)
+                    source_page = _source_page(page_md, element.get("list_page"))
                     mission_record["steps"][-1]["source_page"] = source_page
                     if (wanted_position == (position[0], source_page) and not mission_record["steers"]
                             and not self._mission_steers and not selected_page):

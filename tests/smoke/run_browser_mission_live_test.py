@@ -52,6 +52,27 @@ RESULTS_PAGE = """<!doctype html><html><head><title>Results</title></head><body>
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         body = RESULTS_PAGE if self.path.startswith("/results") else HOME_PAGE
+        if self.path == "/list":
+            body = (
+                "<!doctype html><title>Reports</title><p>Page 2 of 4</p><ol>"
+                + "".join(
+                    f'<li><a href="/{name}">{name}</a></li>'
+                    for name in ("Alpha", "Beta", "Gamma")
+                )
+                + "</ol>"
+            )
+        elif self.path == "/cards":
+            body = (
+                '<!doctype html><title>Reports</title><nav><span aria-current="page">2</span></nav>'
+                "<section><article hidden>Draft</article>"
+                + "".join(
+                    f'<article><a href="/{name}">{name}</a></article>'
+                    for name in ("Alpha", "Beta", "Gamma")
+                )
+                + "</section>"
+            )
+        elif self.path in ("/Alpha", "/Beta", "/Gamma"):
+            body = f"<!doctype html><title>Report</title><h1>{self.path[1:]}</h1>"
         data = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -73,6 +94,79 @@ def check(name, cond, detail=""):
 def find_index(text, pattern):
     m = re.search(pattern, text)
     return int(m.group(1)) if m else None
+
+
+async def ordered_cases(sb, llm, base):
+    """A confident finish is insufficient when the model chose a different row."""
+    goal = "Open the third report on page 2 and leave it open."
+    for case in ("wrong", "recover", "reordered", "cards", "changed_page"):
+        listing = base + ("/cards" if case in ("cards", "changed_page") else "/list")
+        actions = ["Beta", "finish", "finish"]
+        if case == "recover":
+            actions = ["Beta", "finish", "return", "Gamma", "finish"]
+        elif case in ("reordered", "cards", "changed_page"):
+            actions = ["Gamma", "finish", "finish"]
+
+        async def choose(messages=None, **kwargs):
+            action = actions.pop(0) if actions else "finish"
+            if action == "return":
+                plan = {"action": "navigate", "url": listing}
+            elif action == "finish":
+                plan = {"action": "finish", "answer": "The third report is open."}
+            else:
+                text = str(messages[-1]["content"])
+                idx = find_index(text, rf'\[(\d+)\] a "{action}"')
+                plan = {"action": "click", "index": idx}
+                if case == "changed_page":
+                    await sb.evaluate_js(
+                        "document.querySelector('[aria-current]').textContent='3'; true"
+                    )
+                if case == "reordered":
+                    await sb.evaluate_js(
+                        "const list=document.querySelector('ol'); list.prepend(list.lastElementChild); true"
+                    )
+            return {"content": json.dumps(plan), "_provider": "fake", "_example_id": ""}
+
+        llm.llm_service.chat_completion = choose
+        record = await asyncio.wait_for(
+            sb.run_browser_mission(goal, start_url=listing, max_steps=7), 90
+        )
+        url = (await sb.evaluate_js("location.href"))["result"]
+        detail = (
+            record["status"],
+            url,
+            [(s["action"], s.get("list_position")) for s in record["steps"]],
+        )
+        if case == "cards":
+            check(
+                "Count visible cards on an ARIA-numbered page",
+                record["status"] == "completed" and url == base + "/Gamma",
+                detail,
+            )
+        elif case == "changed_page":
+            check(
+                "Reject changed pagination before dispatch",
+                record["status"] != "completed" and url == listing,
+                detail,
+            )
+        elif case == "recover":
+            check(
+                "Recover from wrong initial item",
+                record["status"] == "completed" and url == base + "/Gamma",
+                detail,
+            )
+        elif case == "wrong":
+            check(
+                "Reject false finish on wrong item",
+                record["status"] != "completed" and url == base + "/Beta",
+                detail,
+            )
+        else:
+            check(
+                "Reject a moved row before dispatch",
+                record["status"] != "completed" and url == listing,
+                detail,
+            )
 
 
 async def main():
@@ -123,6 +217,7 @@ async def main():
                 "Search for hello world, tick Agree, then open See results and report the heading.",
                 start_url=f"{base}/home"),
             timeout=240)
+        await ordered_cases(sb, llm_mod, base)
     finally:
         try:
             await asyncio.to_thread(sb.close)
