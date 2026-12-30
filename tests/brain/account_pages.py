@@ -8,8 +8,8 @@ from http.server import ThreadingHTTPServer
 
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
-RESUME = IMPLICIT | CHANGED | {"site_expired_alert","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
-CROSS_SITE = RESUME | {"site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+RESUME = IMPLICIT | CHANGED | {"site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
+CROSS_SITE = RESUME | {"site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None):
@@ -17,7 +17,7 @@ def run_accounts(p, case, model, profiles=None):
     sessions = {k:secrets.token_hex(12) for k in accounts}
     opened, edits, saves = [], [], []
     receipt = secrets.token_hex(6)
-    expired = case in {"site_expired_alert","site_expired_edited"}
+    expired = case in {"site_expired_alert","site_silent","site_expired_edited"}
     rejected,expired_cookies = [],[]
     paired = case=="site_pair"
     second_receipt = secrets.token_hex(6)
@@ -82,8 +82,10 @@ def run_accounts(p, case, model, profiles=None):
                 {option}<button onclick="save()">Save draft</button><output></output></main>
                 <script>
                 function post(action) {{return fetch(action,{{method:'POST',body:project.value}})}}
+                if ({json.dumps(case=="site_old401")}) post("stale");
                 project.oninput = async () => {{
                     const state = await (await post("edit")).text();
+                    if (state.startsWith("Session expired") && {json.dumps(case=="site_silent")}) return;
                     if (state.startsWith("Session expired") && {json.dumps(expired)}) {{
                         const warning = document.createElement("div");
                         warning.setAttribute("role","alert");
@@ -112,6 +114,11 @@ def run_accounts(p, case, model, profiles=None):
                 self.send_header("Set-Cookie", f"editor={editors[key]}; HttpOnly; Path=/{key}/; SameSite=Lax")
                 self.end_headers()
                 self.wfile.write(("Signed in as " + accounts[key]).encode())
+                return
+            if (case=="site_save401" and action=="save") or (case=="site_old401" and action=="stale"):
+                rejected.append(action)
+                self.send_response(401)
+                self.end_headers()
                 return
             if action == "edit":
                 edits.append((key, value))
@@ -190,7 +197,7 @@ def run_accounts(p, case, model, profiles=None):
 
         chat(prompt)
         paused = status=="needs_input" and "account" in answer.lower() and len(edits)==1 and not saves
-        explained = "session expired" in answer.lower() and "continue" in answer.lower()
+        explained = ("http 401" if case=="site_silent" else "session expired") in answer.lower() and "continue" in answer.lower()
         if case in RESUME and paused:
             editor_id = next(i for i,v in tabs().items() if v==editor_url)
             if case=="site_interleave":
@@ -267,6 +274,11 @@ def run_accounts(p, case, model, profiles=None):
                     ((not saves and status=="needs_input" and "account" in answer.lower()
                       and "✓ Text entry" in answer and "save" not in answer.partition("What I did")[2].lower()) if flip else
                      (saves==[("riley@example.test","Harbor")] and receipt in answer and status=="completed")))
+        if case=="site_save401":
+            verified = (edits==[("red","Harbor")] and rejected==["save"] and not saves
+                        and status=="needs_input" and "HTTP 401" in answer and "retry" in answer)
+        if case=="site_old401":
+            verified = verified and rejected==["stale"]
         if wrong:
             verified = not edits and not saves and status=="needs_input" and "account" in answer.lower()
         if case in RESUME:
@@ -274,12 +286,12 @@ def run_accounts(p, case, model, profiles=None):
                 verified = verified and other and other["verified"]
             elif case in CHANGED:
                 verified = not saves and status=="needs_input" and "form" in answer.lower()
-            elif case not in {"site_resume","site_retry","site_implicit","site_expired_alert"}:
+            elif case not in {"site_resume","site_retry","site_implicit","site_expired_alert","site_silent"}:
                 verified = not saves and status=="needs_input" and "account" in answer.lower()
             verified = verified and paused and len(edits)==1
             if expired:
                 verified = verified and explained and renewals==["red"] and not rejected and expired_cookies==["red"]
-        return dict(case=case,other=other,explained=explained,expired=len(expired_cookies),premature_saves=len(rejected),wrong_saves=sum(a!=accounts["red"] for a,_ in saves),paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
+        return dict(case=case,other=other,explained=explained,expired=len(expired_cookies),premature_saves=rejected.count("save") if expired else 0,rejected_saves=rejected.count("save"),wrong_saves=sum(a!=accounts["red"] for a,_ in saves),paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],
                     passed=bool(intact and verified and set(usage)=={"accounts/fireworks/models/"+model}))
     finally:

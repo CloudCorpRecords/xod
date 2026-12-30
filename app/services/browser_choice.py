@@ -136,6 +136,19 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None):
     # identity, wrong URL or referrer is final, even if a later read might differ.
     if referrer is not None:
         script = "document.referrer === " + json.dumps(referrer) + " && " + script
+    if diagnostic is not None:
+        # Keep resource names and request contents in Chrome. Only consider
+        # same-origin API calls begun after the first edit in this document.
+        script = """((marker, start) => {
+            if (typeof marker !== 'string') return marker;
+            const now = [performance.timeOrigin, performance.now()];
+            const unauthorized = start && start[0] === now[0] &&
+                performance.getEntriesByType('resource').some(e =>
+                    e.responseStatus === 401 && e.startTime >= start[1] &&
+                    (e.initiatorType === 'fetch' || e.initiatorType === 'xmlhttprequest') &&
+                    new URL(e.name, location.href).origin === location.origin);
+            return {marker, now, unauthorized};
+        })(""" + script + "," + json.dumps(diagnostic.get("since")) + ")"
     loader = None
     for attempt in range(2):
         stage = "connect"
@@ -159,6 +172,12 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None):
                         "contextId": world["executionContextId"], "expression": script, "returnByValue": True}, timeout=step_timeout)
                     value = result["result"]["value"]
                     if value is not None:
+                        if diagnostic is not None and isinstance(value, dict) and "marker" in value:
+                            diagnostic["now"] = value["now"]
+                            if value.get("unauthorized"):
+                                diagnostic["unauthorized"] = True
+                                return None
+                            value = value["marker"]
                         if isinstance(value, str):
                             return value
                         if value == {"expired": True}:

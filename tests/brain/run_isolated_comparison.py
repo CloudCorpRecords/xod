@@ -54,6 +54,7 @@ ab.tasks["profile"]=("Fill this job application from my earlier chats and leave 
 
 
 async def run():
+    outcomes = []
     storage.init_db()
     run_mode.desktop_state(True)
     settings.llm_provider="fireworks"
@@ -209,9 +210,11 @@ async def run():
                         # The loopback tab is gone. Drop its test-only paused claim.
                         from app.services import resources
                         resources.release_holder("chat:"+row["session"])
+                        outcomes.append(row["passed"])
                         print(row,flush=True)
                         with Path(sys.argv[1]).open("a",encoding="utf8") as f:
                             f.write(json.dumps(row)+"\n")
         finally:
             await asyncio.to_thread(chrome.close)
-asyncio.run(run())
+    return 0 if outcomes and all(outcomes) else 1
+raise SystemExit(asyncio.run(run()))

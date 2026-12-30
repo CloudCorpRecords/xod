@@ -6235,6 +6235,7 @@ class BrowserSandboxService:
         from app.services import browser_choice
         account_write_attempted = False
         account_diagnostic = {}
+        edit_window = None
 
         from app.services import browser_download
         download_ext = browser_download.requested(goal)
@@ -6315,7 +6316,10 @@ class BrowserSandboxService:
             if pausing_account:
                 mission_record["account_return"] = True
                 if answer == browser_choice.ACCOUNT_STOP and not account_write_attempted:
-                    if account_diagnostic.get("expired"):
+                    if account_diagnostic.get("unauthorized"):
+                        answer = ("This site returned HTTP 401 during editing. Check that you're signed in to the same "
+                                  "account, then return to this page in the same tab and say Continue within 15 minutes.")
+                    elif account_diagnostic.get("expired"):
                         answer = ("This page says your session expired. Sign back in to the same account, "
                                   "then return to this page in the same tab and say Continue within 15 minutes.")
                     else:
@@ -6488,15 +6492,23 @@ class BrowserSandboxService:
             port, tab, _, _ = account_target
             return return_form == await browser_choice.form_stamp(self, port, tab, self.current_url)
 
-        async def same_account():
+        async def same_account(*, editing=False):
+            nonlocal edit_window
             port, tab_id, origin, address = account_target
             parsed = urllib.parse.urlsplit(self.current_url)
             if (port != self.active_port() or self.claimed_tab_id != tab_id or self.active_tab_id != tab_id
                     or (parsed.scheme, parsed.netloc) != origin):
                 return False
             account_diagnostic.clear()
-            return await account_matches(self, port, {"id": tab_id, "url": self.current_url}, address,
-                                         diagnostic=account_diagnostic)
+            if edit_window and edit_window[0] == account_target:
+                account_diagnostic["since"] = edit_window[1]
+            matches = await account_matches(self, port, {"id": tab_id, "url": self.current_url}, address,
+                                            diagnostic=account_diagnostic)
+            if matches and editing and account_diagnostic.get("now"):
+                now = account_diagnostic["now"]
+                if account_diagnostic.get("since", [None])[0] != now[0]:
+                    edit_window = (account_target, now)
+            return matches
 
         async def cross_site_binding(page, link, previous_url):
             port, _, origin, address = account_target
@@ -7745,7 +7757,7 @@ class BrowserSandboxService:
                                     "Check the account and try again.")
             if editing and observed_target:
                 account_target = observed_target
-            if account_target and not await same_account():
+            if account_target and not await same_account(editing=editing):
                 return await finish("needs_input", ACCOUNT_STOP)
             # The user may have edited while the planner was deciding.
             # Once we act, our own edits can change the original stamp.
@@ -8068,7 +8080,10 @@ class BrowserSandboxService:
                 if self.claim_owner == write_owner and remaining > 0:
                     observed = await self._new_receipt(receipt_key[0], write_before, remaining, plain_save=plain_save)
                 if not observed or observed[0] == "rejected":
-                    if observed:
+                    if account_target and not await same_account() and account_diagnostic.get("unauthorized"):
+                        message = ("The site returned HTTP 401 during the save. I couldn't verify the result and "
+                                   "didn't retry. Check your sign-in and the saved draft before trying again.")
+                    elif observed:
                         message = "The site reported that the save failed. I did not retry."
                     else:
                         what = "the save" if plain_save else "a new receipt"

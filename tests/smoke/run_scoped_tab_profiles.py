@@ -24,6 +24,8 @@ sys.path[:0] = [str(ROOT / "tests/brain"), os.environ.get("XOD_BENCH_BACKEND", s
 def origin():
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
+            if self.path in ("/401", "/403"):
+                return self.send_error(int(self.path[1:]))
             title = "Team dashboard" if self.path == "/reports" else "Notes"
             data = f'<title>{title}</title><input autofocus value="unsaved">'.encode()
             self.send_response(200)
@@ -133,6 +135,31 @@ async def run():
         update("document.querySelector('dialog').close()")
         assert await bc.account_matches(sb,red.port,observed,"riley@example.test")
         print("PASS hidden, quoted and future expiry notices allow the verified account after renewal")
+
+        async def account(diag):
+            return await bc.account_matches(sb,red.port,observed,"riley@example.test",diagnostic=diag)
+
+        def xhr(status):
+            result = red.call("Runtime.evaluate", target=board, awaitPromise=True, returnByValue=True,
+                expression="""new Promise(resolve => {
+                    const req = new XMLHttpRequest();
+                    req.onloadend = () => resolve(req.status);
+                    req.open('GET', '/%d');
+                    req.send();
+                })""" % status)
+            assert result["result"]["value"] == status
+
+        xhr(401)
+        baseline = {}
+        assert await account(baseline)
+        xhr(403)
+        window = {"since":baseline["now"]}
+        assert await account(window)
+        print("PASS earlier unauthorized requests and fresh permission errors do not imply expired sign-in")
+        xhr(401)
+        assert not await account(window) and window.get("unauthorized")
+        assert await account({"since":window["now"]})
+        print("PASS new XHR 401 interrupts the current edit without poisoning the next task")
 
         def rename_notes(label):
             red.call("Runtime.evaluate", target=notes, expression="document.title="+repr(label))
