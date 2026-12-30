@@ -90,8 +90,10 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False):
     import websockets
     if not tab or not url or port != sb.active_port():
         return None
+    from app.services.browser_sandbox import _JS_BROWSING_TARGET
     script = r"""
     (async expected => {
+        """ + _JS_BROWSING_TARGET + r"""
         if (location.href !== expected || document.readyState === 'loading') return null;
         const state = [];
         function scan(root, depth) {
@@ -102,8 +104,13 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False):
                     if (el.contentDocument) scan(el.contentDocument, depth+1);
                     continue;
                 }
+                if (el.matches('button,input') && el.form && ['submit','image'].includes(el.type)) {
+                    state.push(['submitter',el.id,submissionRoute(el)]);
+                    if (state.length > 512) throw Error();
+                    continue;
+                }
                 if (!el.matches('input,textarea,select,[contenteditable]')) continue;
-                if (el.matches('input[type=hidden],input[type=submit],input[type=button],input[type=reset]')) continue;
+                if (el.matches('input[type=submit],input[type=button],input[type=reset]')) continue;
                 if (el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]')) {
                     if (el.value) throw Error();
                     continue;

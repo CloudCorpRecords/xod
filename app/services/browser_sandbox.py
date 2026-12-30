@@ -1388,17 +1388,21 @@ function startScan(token) {
 }
 // Keep sibling values inside the observation, never in the model response.
 function bindDraft(fields, collect) {
-    const selector = 'input:not([type=hidden],[type=button],[type=submit],[type=reset],[type=image]),textarea,select,[contenteditable=true],[role=checkbox],[role=switch],[role=radio]';
+    // A hidden record ID or external submitter can reroute an otherwise identical draft.
+    const selector = 'input:not([type=button],[type=reset]),button,textarea,select,[contenteditable=true],[role=checkbox],[role=switch],[role=radio]';
+    const relevant = el => !el.matches('button,input[type=submit],input[type=image]') ||
+        (el.form && ['submit','image'].includes(el.type));
+    const state = el => JSON.stringify([fieldState(el, null), submissionRoute(el)]);
     const states = new WeakMap();
     let count = 0;
     for (const {el} of fields) {
-        if (!el.matches(selector)) continue;
-        states.set(el, fieldState(el, null));
+        if (!el.matches(selector) || !relevant(el)) continue;
+        states.set(el, state(el));
         count++;
     }
     return () => {
-        const live = collect(selector);
-        return live.length === count && live.every(({el}) => states.get(el) === fieldState(el, null));
+        const live = collect(selector).filter(({el}) => relevant(el));
+        return live.length === count && live.every(({el}) => states.get(el) === state(el));
     };
 }
 function rememberControl(controls, el, index) {
@@ -9607,12 +9611,11 @@ class BrowserSandboxService:
                 "" if plan else
                 f"Thinking it through{': ' + escalate_reason if escalate_reason else ''}…" if think else
                 f"Looking at {_page_name(self.current_title, self.current_url)}" + (" (with a screenshot)…" if send_shot else "…"))
+            # Page scripts or a reload may replace the draft during any model call.
+            plan_stamp = retry_stamp
             try:
                 if plan:
                     raise _Chained()
-                # An expired request did not dispatch, but page scripts or a reload
-                # may have replaced the draft while the model was thinking.
-                plan_stamp = retry_stamp
                 if form_present and not (plan_stamp or original_document or saved_receipts or verified_saves):
                     plan_stamp = await chain_stamp(self.current_url)
                 fast_tokens = MISSION_FAST_STEP_TOKENS
@@ -9734,7 +9737,7 @@ class BrowserSandboxService:
                     mission_record["now"] = ""
                     continue
             mission_record["now"] = ""
-            dispatch_stamp = retry_stamp
+            dispatch_stamp = plan_stamp
             if dispatch_stamp is not None and dispatch_stamp != await chain_stamp(self.current_url):
                 return await stop_changed_form()
             retry_stamp = None

@@ -114,6 +114,8 @@ async def run(root):
                    ("repeat-distinct-success","POST"),("repeat-xhr","POST"),("reused-drop","PUT")]
         if "--timeouts" in sys.argv:
             cases=[("timeout-"+name,"POST") for name in ("first","retry","reload","success","twice","after")]
+        if "--changes" in sys.argv:
+            cases=[("change-"+name,"POST") for name in ("field","reload","record","destination","frame","timeout-record","timeout-destination","success")]
         for mode,method in cases:
             await sb.navigate(base+"/start?"+mode)
             setup="""document.body.innerHTML='<h1>Project</h1><input value="Harbor"><button id="store">Save draft</button><output id="note"></output>';
@@ -160,6 +162,13 @@ async def run(root):
                         }).catch(()=>{});
                     }
                 };true"""
+            if mode.startswith("change-"):
+                setup+=""";
+                    document.body.insertAdjacentHTML('beforeend','<form id="draft"><input type="hidden" name="record" value="one"></form><iframe></iframe>');
+                    store.setAttribute('form','draft');
+                    draft.onsubmit=e=>e.preventDefault();
+                    document.querySelector('iframe').contentDocument.body.innerHTML='<input value="Original">';
+                    true"""
             assert (await sb.evaluate_js(setup.replace("MODE",mode).replace("METHOD",method)))["result"]
             if mode=="overlap-success":
                 await sb.evaluate_js("fetch('/prior-error',{method:'POST'});true")
@@ -169,15 +178,28 @@ async def run(root):
             async def choose(**kwargs):
                 from app.services.llm import BrowserPlanExpired
                 calls.append(kwargs["max_tokens"])
-                if mode.startswith("timeout-"):
-                    if mode=="timeout-reload" and len(calls)==1:
+                if mode.startswith("change-") and len(calls)==1:
+                    changes={
+                        "change-field":"document.querySelector('input').value='Edited'",
+                        "change-record":"draft.elements.record.value='two'",
+                        "change-destination":"store.formAction='/another-project'",
+                        "change-frame":"document.querySelector('iframe').contentDocument.querySelector('input').value='Edited'",
+                        "change-success":"document.title='New notification'",
+                    }
+                    change=mode.replace("change-timeout-","change-")
+                    if change in changes:
+                        assert (await sb.evaluate_js(changes[change]+";true"))["result"]
+                    if mode.startswith("change-timeout-"):
+                        raise BrowserPlanExpired()
+                if mode.startswith("timeout-") or mode=="change-reload":
+                    if mode in ("timeout-reload","change-reload") and len(calls)==1:
                         await sb.evaluate_js("setTimeout(()=>location.reload(),0);true")
                         await asyncio.sleep(.6)
                         assert (await sb.evaluate_js(setup.replace("MODE",mode).replace("METHOD",method)))["result"]
                     if ((mode=="timeout-first" and len(calls)==1)
                             or (mode=="timeout-retry" and len(calls)==2)):
                         assert (await sb.evaluate_js("document.querySelector('input').value='Edited'"))["result"]=="Edited"
-                    if (len(calls)==1 and mode!="timeout-after") or mode=="timeout-twice" or (
+                    if (len(calls)==1 and mode not in ("timeout-after","change-reload")) or mode=="timeout-twice" or (
                             mode=="timeout-after" and len(calls)==2):
                         raise BrowserPlanExpired()
                 if next(plans,None):
@@ -214,6 +236,9 @@ async def run(root):
                 ok=ok and result["status"]=="completed" and evidence and mode in replied
             else:
                 ok=ok and result["status"]=="needs_input" and not evidence
+            if mode.startswith("change-") and mode!="change-success":
+                ok=(not requests.count(mode) and not clicks and not evidence and result.get("form_changed")
+                    and len(calls)==1 and result["status"]=="incomplete")
             if mode.startswith("timeout-"):
                 print("Planner",mode,calls,flush=True)
                 if mode in ("timeout-first","timeout-retry","timeout-reload"):

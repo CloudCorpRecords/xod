@@ -178,7 +178,7 @@ async def run():
                 return False
             return case == "reports_called" or (
                 os.getenv("XOD_TEST_BACKGROUND_WORK") == "1" and
-                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection","duplicate_draft","draft_history","draft_interrupted","plain_save",
+                (case.startswith("attach_") or case in {"profile","draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection","duplicate_draft","draft_history","draft_interrupted","plain_save",
                                                                 "embedded_draft","scaled_lookup","scaled_draft"}))
 
         def call(endpoint,body=None):
@@ -836,6 +836,20 @@ async def run():
                         resources.release_holder("chat:"+row["session"])
                         if not visible and background_work(case):
                             from account_pages import uninterrupted
+                            if case=="profile":
+                                # Both the initial fill and the answer to the missing-fields
+                                # question must leave the other editors undisturbed.
+                                turns = row["activity"] = stats["activity"]
+                                row["passed"] = bool(row["passed"] and len(turns)==2)
+                                for turn in turns:
+                                    typing=turn["typing"]
+                                    row["passed"] &= (uninterrupted(typing) and typing.get("switches",1)>=1
+                                                      and not any(turn["page_changes"].values()))
+                                    if os.getenv("XOD_TEST_EDGE_ACTIVITY")=="1":
+                                        edge=turn["edge"]
+                                        row["passed"] &= (edge["preserved"] and edge["focused"] and not edge["losses"]
+                                                          and edge["typed"]>=2 and edge["moves"]>=2
+                                                          and not any(edge["page_changes"].values()))
                             # Preserve the actual task's audit and check every instant
                             # read-only follow-up for focus, text loss and new tabs.
                             if case in ab.WRITE_FOLLOWUPS:
