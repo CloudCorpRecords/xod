@@ -2884,6 +2884,11 @@ async def live():
                     assert "retry" not in result["final_answer"].lower()
                     assert "nothing was submitted" not in result["final_answer"].lower()
                     print("PASS one verified write after",type(error).__name__,expected,goal)
+            if "--replay-only" in sys.argv or "--lookup-only" in sys.argv:
+                from app.services.llm import llm_service
+                if "--lookup-only" in sys.argv:
+                    await sb.find_or_open_site_tab(url + "/edit", False)
+                decisions=[]
                 await sb.evaluate_js("""(() => {
                     document.body.innerHTML = '<label>Order<input value="PINE-47"></label><button>Look up</button><output></output>';
                     window.lookups=0;
@@ -2901,10 +2906,10 @@ async def live():
                                {"action":"finish","answer":"Receipt L-771"}]
                     return {"content":json.dumps(actions[min(3,decisions[-1])])}
                 with patch.object(llm_service,"chat_completion",lookup):
-                    result = await sb.run_browser_mission("Look up PINE-47 and give me its receipt.",start_url="current",max_steps=6)
+                    result = await sb.run_browser_mission("Look up PINE-47 and give me its receipt in plain text.",start_url="current",max_steps=6)
                 observed = [(s["action"],s.get("lookup_receipt"),s["status"]) for s in result["steps"]]
                 assert (await sb.evaluate_js("window.lookups"))["result"]==1, observed
-                assert result["status"]=="completed" and "L-771" in result["final_answer"]
+                assert result["status"]=="completed" and "L-771" in result["final_answer"],(observed,result["final_answer"])
                 assert any(s["status"]=="skipped" and "L-771" in s["reasoning"] for s in result["steps"]), observed
                 print("PASS repeat lookup after waiting keeps one fresh receipt")
                 decisions.clear()
@@ -2929,10 +2934,28 @@ async def live():
                     return {"content":json.dumps({"action":"click","index":button["index"]} if len(decisions)==1
                                                  else {"action":"finish","answer":"Receipt L-7740"})}
                 with patch.object(llm_service,"chat_completion",wrong_receipt):
-                    result=await sb.run_browser_mission("Look up MAPLE-12 and report the receipt.",start_url="current",max_steps=4)
+                    result=await sb.run_browser_mission("Look up MAPLE-12 and report the receipt in plain text.",start_url="current",max_steps=4)
                 assert result["status"]=="incomplete" and "L-774" in result["final_answer"] and "L-7740" not in result["final_answer"]
                 assert (await sb.evaluate_js("window.lookups"))["result"]==4
                 print("PASS incorrect receipt cannot claim success or trigger a repeat")
+                decisions.clear()
+                with patch.object(llm_service,"chat_completion",wrong_receipt):
+                    result=await sb.run_browser_mission("Look up MAPLE-12 and report the receipt.",start_url="current",max_steps=4)
+                assert result["status"]=="completed" and result["final_answer"]=="Receipt for MAPLE-12: L-775",result["final_answer"]
+                assert len(decisions)==1 and (await sb.evaluate_js("window.lookups"))["result"]==5
+                print("PASS finish a single verified lookup without another planner call")
+                from app.services.browser_choice import InlineLookup
+                assert (await sb.claim_tab(sb.active_tab_id))["success"]
+                try:
+                    reader=InlineLookup(sb,"MAPLE-12")
+                    assert (await reader.read())[2]
+                    await sb.evaluate_js("document.body.append(document.createElement('input'));true")
+                    assert not (await reader.read())[2]
+                    await sb.evaluate_js("document.body.lastChild.remove();document.querySelector('output').setAttribute('for','other');true")
+                    assert not (await reader.read())[2]
+                    print("PASS bare output rejects multiple fields and mismatched field association")
+                finally:
+                    sb.release_tab_claim()
                 return
             first = await sb.find_or_open_site_tab(url + "/keep", False)
             home = await sb.find_or_open_site_tab(url + "/",False)

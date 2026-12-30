@@ -9035,10 +9035,19 @@ class BrowserSandboxService:
             write_owner = self.claim_owner
             panel = None
             lookup_query = None
+            direct_form = None
             if watch_lookup and write_before:
                 reader = browser_choice.FramedLookup if has_frames else browser_choice.InlineLookup
                 lookup_query = reader.query_from(elements, goal)
                 panel = await reader.prepare(self, elements, goal)
+                if (not panel and lookup_stamp and not account_target and not mail_request
+                        and not draft_turn and export_fields is None and not self._mission_steers
+                        and _only_lookup_receipt(mission_record["goal"], lookup_query, url_before)):
+                    stamp = await browser_choice.form_stamp(
+                        self, self.active_port(), origin_tab, url_before, bind_document=True)
+                    if not stamp or stamp[1] != lookup_stamp:
+                        return await finish("needs_input", "The lookup form changed before I could verify it.")
+                    direct_form = stamp
             if (watch_write or watch_lookup) and (not write_before or not expected_tab or self.claimed_tab_id != expected_tab
                                 or self.active_tab_id != expected_tab or origin_tab != receipt_key[0]):
                 return await finish("needs_input", "I could not verify the original page before the click.")
@@ -9638,6 +9647,18 @@ class BrowserSandboxService:
                             else:
                                 lookup_after = await self._lookup_status_text(after_text)
                                 found_code = _lookup_receipt(goal, label, write_before, lookup_after, query=lookup_query)
+                                if direct_form:
+                                    remaining = min(6, wall_sec - (time.time() - start_time)) if wall_sec else 6
+                                    found_code = await self._stable_lookup(
+                                        origin_tab, url_before, write_owner, direct_form, goal, label,
+                                        lookup_query, write_before, lookup_after, remaining)
+                                    if found_code and not self._mission_steers and not mission_record["steers"]:
+                                        mission_record["steps"][-1]["lookup_receipt"] = found_code
+                                        queued.clear()
+                                        mission_record["direct_lookup"] = True
+                                        record("finish", True, "Verified a stable receipt on the unchanged lookup form.")
+                                        return await finish("completed", f"Receipt for {lookup_query}: {found_code}")
+                                    found_code = None
                         if (watch_lookup and not panel and not found_code
                                 and not account_target and not mail_request and not draft_turn
                                 and _only_lookup_receipt(mission_record["goal"], lookup_query, url_before)):
@@ -9933,6 +9954,62 @@ class BrowserSandboxService:
             return str((await self.evaluate_js(js)).get("result") or "")
         except Exception:
             return ""
+
+    async def _stable_lookup(self, tab, url, owner, stamp, goal, label, query, before, current, seconds):
+        """Observe one click. Never repeat it or accept a changed result or document."""
+        from app.services import browser_choice
+        port = self.active_port()
+
+        def bound():
+            return (self.active_tab_id == tab == self.claimed_tab_id and self.current_url == url
+                    and self.claim_owner == owner and self.active_port() == port and not self._mission_steers)
+
+        previous = None
+        stable_since = None
+        try:
+            async with asyncio.timeout(seconds):
+                while current and bound():
+                    code = _lookup_receipt(goal, label, before, current, query=query)
+                    if previous and code != previous:
+                        return None
+                    if code:
+                        # Require a standalone success or a result naming the exact
+                        # query. A receipt mentioned in arbitrary prose is insufficient.
+                        pattern = (r"(?:(?:success[.!:]?|(?:(?:order|shipment|package) )?"
+                                   + re.escape(query) + r"[:,-]?)\s+)?"
+                                   r"(?:receipt|confirmation|reference)(?: (?:number|code|id))?"
+                                   r"[\s:#-]+" + re.escape(code) + r"[.!]?")
+                        line = next((line.strip() for line in current.splitlines()
+                                     if re.fullmatch(pattern, line.strip(), re.I)), None)
+                        if not line or code.casefold() == query.casefold():
+                            return None
+                        # Background tabs may batch short timers at one-second
+                        # intervals. Observe through a full interval before finishing.
+                        if stable_since is None:
+                            stable_since = time.monotonic()
+                        elif time.monotonic() - stable_since >= 1.1:
+                            if not re.search(r"(?<![\w-])"+re.escape(query)+r"(?![\w-])", line, re.I):
+                                # Without a query in the result, another field or a
+                                # separate results region could own the response.
+                                state = await self.evaluate_js("""(() => {
+                                    const fields = document.querySelectorAll(
+                                        'input:not([type=hidden],[type=button],[type=submit]),textarea,select');
+                                    return fields.length===1 && fields[0].value.trim() === """ + json.dumps(query) + """
+                                        && !document.querySelector('output,[role=status],[aria-live]');
+                                })()""")
+                                if state.get("result") is not True:
+                                    return None
+                            check = await browser_choice.form_stamp(self, port, tab, url, bind_document=True)
+                            return code if check == stamp and bound() else None
+                        previous = code
+                    elif _receipt_ids(current) - _receipt_ids(before):
+                        return None
+                    await asyncio.sleep(.25 if previous else .2)
+                    if not bound():
+                        return None
+                    current = await self._lookup_status_text(await self._page_text_snapshot())
+        except TimeoutError:
+            return None
 
     async def _lookup_status_text(self, body):
         # The planner snapshot stops at 20k. Compare the complete rendered text

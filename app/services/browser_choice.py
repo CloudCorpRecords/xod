@@ -1555,6 +1555,7 @@ class FramedLookup(_ClaimedPage):
             return None
         excluded = {code.casefold() for code in [self.query, *self.baseline[1]]}
         candidate = None
+        first_seen = None
         delay = .15
         try:
             async with asyncio.timeout(timeout) as deadline:
@@ -1572,13 +1573,17 @@ class FramedLookup(_ClaimedPage):
                             return None
                         codes = now[1]
                         if now[2] and len(codes) == 1 and codes[0].casefold() not in excluded:
-                            if candidate == codes[0]:
+                            if candidate is None:
+                                candidate = codes[0]
+                                first_seen = asyncio.get_running_loop().time()
+                            elif candidate != codes[0]:
+                                return None
+                            elif asyncio.get_running_loop().time() - first_seen >= 1.1:
                                 return candidate
-                            candidate = codes[0]
-                        else:
-                            candidate = None
-                        # Confirm a candidate promptly, back off while the page is idle.
-                        pause = .15 if candidate else delay
+                        elif candidate is not None:
+                            return None
+                        # Background Chrome can batch a short update into the next second.
+                        pause = .25 if candidate else delay
                         delay = min(1.0, delay * 2)
                         event = self.browser._steer_event
                         if event is None:
@@ -1643,7 +1648,13 @@ class InlineLookup(FramedLookup):
                 const codes=[...text.matchAll(/\b(?:receipt|confirmation|reference)(?:\s+(?:number|code|id|no\.?))?\s*(?:is\b\s*)?[:#-]?\s*([a-z0-9][a-z0-9_-]{2,63})\b/ig)]
                     .map(m=>m[1]).filter(c=>/\d/.test(c));
                 const tokens=(text.match(/[a-z0-9_-]+/ig)||[]).filter(v=>/\d/.test(v));
-                const matched=tokens.includes(query) && tokens.every(v=>v===query || codes.includes(v)) &&
+                // A single native output can be the form's entire answer.
+                // Allow a bare receipt only when it cannot belong to a second field.
+                const bare=el.localName==='output' && el.form===field.form &&
+                    (el.htmlFor.length===0 || (el.htmlFor.length===1 && el.htmlFor.contains(field.id))) &&
+                    document.querySelectorAll('input:not([type=hidden]),textarea,select').length===1 &&
+                    /^(?:success[.!:]?\s+)?receipt[\s:#-]+[a-z0-9][a-z0-9_-]{2,63}[.!]?$/i.test(text);
+                const matched=(bare || tokens.includes(query)) && tokens.every(v=>v===query || codes.includes(v)) &&
                     !/\b(?:failed|invalid|expired|rejected|previous|old|example|pending|cancelled|canceled|not|error)\b/i.test(text);
                 return {codes,matched};
             }""")

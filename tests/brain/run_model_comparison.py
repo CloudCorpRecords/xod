@@ -151,7 +151,27 @@ def run(case,model):
         from account_pages import run_accounts
         return run_accounts(p, case, model)
     passage_case = case in ("passage_bottom","passage_long","passage_frame","passage_shadow")
-    goal,html,want=tasks["lookup" if passage_case else case]
+    plain_lookup = case in ("receipt_delayed","receipt_changed","receipt_conflict","receipt_replaced","receipt_unrelated")
+    goal,html,want=tasks["lookup" if passage_case or plain_lookup else case]
+    if plain_lookup:
+        change={
+            "receipt_delayed":"",
+            "receipt_unrelated":"",
+            "receipt_changed":"q.value='OAK-28';",
+            "receipt_conflict":"statusLine.innerText+='\\nReceipt OTHER-123';",
+            "receipt_replaced":"await new Promise(resolve=>setTimeout(resolve,150));statusLine.innerText='Success. Receipt OTHER-123';",
+        }[case]
+        html=html.replace("save(q.value)","track(q.value)") + """
+            <script>async function track(v){
+                statusLine.innerText='Checking…';
+                const result=await(await fetch(location.pathname,{method:'POST',body:v})).text();
+                await new Promise(resolve=>setTimeout(resolve,2400));
+                statusLine.innerText=result;
+                """+change+"""
+                await fetch(location.pathname+'?audit',{method:'POST',body:JSON.stringify([q.value,statusLine.innerText])});
+            }</script>"""
+        if case=="receipt_unrelated":
+            html+='<label>Other request<input value="OAK-28"></label>'
     if passage_case:
         detail = f"Weekend collection requires token {secrets.token_hex(6)} at the north entrance."
         content = f"<p>{detail}</p>"
@@ -271,7 +291,7 @@ def run(case,model):
             if plain and self.path==p.path+"?rendered" and self.headers.get("Origin")==p.origin:
                 rendered.set()
                 return self.reply("ok")
-            if (case=="profile" or case.startswith("attach_")) and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
+            if (plain_lookup or case=="profile" or case.startswith("attach_")) and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
                 audit.append(json.loads(self.rfile.read(min(512,int(self.headers["Content-Length"])))))
                 return self.reply("ok")
             if case=="practice":
@@ -298,7 +318,7 @@ def run(case,model):
     p.receipts=[]
     server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
     p.origin="http://127.0.0.1:"+str(server.server_port)
-    if passage_case or case in INLINE_RESULTS:
+    if passage_case or plain_lookup or case in INLINE_RESULTS:
         code="4"+code
     if case in FRAME_DELAYS:
         if case in RESUME_RESULTS:
@@ -479,6 +499,19 @@ def run(case,model):
         intact=tabs()==(owned | notes)
         served=set(usage)=={"accounts/fireworks/models/"+model}
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
+        if plain_lookup:
+            successful=case=="receipt_delayed"
+            expected="Success. Receipt "+code
+            if case=="receipt_conflict":
+                expected+="\nReceipt OTHER-123"
+            if case=="receipt_replaced":
+                expected="Success. Receipt OTHER-123"
+            verified=(audit==[["OAK-28" if case=="receipt_changed" else want, expected]]
+                      and writes==[want] and p.receipts==[code] and "OTHER-123" not in output
+                      and (code in output)==successful
+                      and status==("completed" if successful else "needs_input")
+                      and (not successful or f"Receipt for {want}: {code}" in output))
+            passed=verified and intact and served
         if passage_case and passed:
             original=next(t for t,u in owned.items() if u==p.origin+"/")
             assert p.call("browser/tabs",dict(action="switch",target_id=original))["success"]
