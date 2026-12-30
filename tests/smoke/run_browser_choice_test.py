@@ -61,6 +61,14 @@ async def delayed_link():
     assert not price_sort(goal+" Do not sort.","Sort products","Price (low to high)")
     assert not price_sort(goal,"Sort products","Price (low to high) and pay")
     assert not price_sort("Don't put the two cheapest products in my cart.","Sort products","Price (low to high)")
+    from decimal import Decimal
+    from app.services.browser_catalog import item_total_requested, item_summary
+    request="Put the two cheapest products in my cart. Open the cart and tell me what's in it and the total. Don't check out."
+    assert item_total_requested(request)
+    assert not item_total_requested(request.replace("two","three"))
+    assert not item_total_requested(request.replace("the total","the total including taxes"))
+    summary=item_summary([(Decimal("7.99"),"$","First","1"),(Decimal("9.99"),"$","Second","2")])
+    assert "$17.98" in summary and "$17.99" not in summary
     print("PASS adopted navigation timeout does not replay and product ordering stays scoped")
     print("PASS delayed navigation accepts only the exact URL on the claimed tab")
 

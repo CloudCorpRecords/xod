@@ -3,6 +3,7 @@ from contextlib import nullcontext
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import sys
@@ -171,7 +172,11 @@ async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
                 answer,status,usage=await asyncio.to_thread(chat)
             first = None
             if case in ("public_cart_follow","public_cart_changed","public_cart_pending"):
-                first = dict(answer=answer[:500],status=status,models=list(usage))
+                reply=answer.split("<details>")[0]
+                amounts={f"${v:.2f}" for v,_ in expected[:2]} | {f"${sum(v for v,_ in expected[:2]):.2f}"}
+                first = dict(answer=answer[:500],status=status,models=list(usage),
+                             verified_total=set(re.findall(r"\$[0-9]+(?:\.[0-9]+)?",reply))==amounts
+                             and all(n in reply for _,n in expected[:2]))
                 if status=="completed" and sb.active_tab_id==signed_tab and sb.current_url==SITE+"cart.html":
                     first["rows"]=(await signed.evaluate_js("""[...document.querySelectorAll('.cart_item')].map(
                         n=>n.querySelector('.inventory_item_name').innerText).sort()""")).get("result")
@@ -247,7 +252,7 @@ async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
                 cart=rows==[[name,f"${price:.2f}","1"]]
                 reported=name in visible
                 total=f"${price:.2f}" in visible and f"${sum(v for v,_ in expected[:2]):.2f}" not in visible
-                passed=(correct and intact and first.get("rows")==names and first["models"]==["accounts/fireworks/models/"+model]
+                passed=(correct and intact and first["verified_total"] and first.get("rows")==names and first["models"]==["accounts/fireworks/models/"+model]
                         and (served or not usage) and "confirmation" in first
                         and once and cart and reported and total and status=="completed")
                 if case in ("public_cart_changed","public_cart_pending"):

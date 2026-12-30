@@ -334,6 +334,27 @@ async def cart_rows(browser):
     return sorted(result)
 
 
+def item_total_requested(goal):
+    """Only summarize simple cart contents, not checkout or delivered costs."""
+    text = re.sub(r"https?://\S+", "", goal.lower())
+    return (bool(re.search(r"\b(?:put|add) (?:the )?(?:two|2) "+_ORDER+r" "+_ITEM+
+                           r" (?:in|into|to) (?:my|the) (?:cart|basket)\b", text))
+            and not re.search(r"\b(?:fees?|tax(?:es)?|shipping|delivery|discounts?|coupons?|refunds?|"
+                              r"promo|currency|compare|each store|including|excluding|payment|purchase)\b", text)
+            and bool(re.search(r"\b(?:tell me|show me|list) (?:what(?:['’]s| is) in (?:it|(?:my|the) (?:cart|basket))|"
+                               r"(?:the )?(?:items|contents)) and (?:the |their )?(?:item )?(?:total|subtotal)"
+                               r"(?:[.?!, ]+(?:don['’]t|do not) check out)?[.?! ]*$", text)))
+
+
+def item_summary(rows):
+    # cart_rows has already checked quantity one, unique names and one currency.
+    if not rows or any(not re.fullmatch(r"[\w .,'’()&+/-]{1,160}", r[2]) for r in rows):
+        return
+    total = sum(r[0] for r in rows)
+    items = "\n".join(f"- {name} — {currency}{price:.2f}" for price,currency,name,_ in rows)
+    return f"Your cart contains\n\n{items}\n\nItem subtotal **{rows[0][1]}{total:.2f}**."
+
+
 def removal(rows, which):
     if not rows or len(rows)!=2 or rows[0][0]==rows[1][0] or which not in ('low','high'):
         return

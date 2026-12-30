@@ -8859,6 +8859,17 @@ class BrowserSandboxService:
                     dataset_recorder.label(step_example, 0, "reported incomplete")
                     record("finish", False, "The model reported that the task was unfinished.")
                     return await finish("incomplete", answer)
+                if (cart_view and not cart_edit and not mission_record["steers"] and not self._mission_steers
+                        and browser_catalog.item_total_requested(goal)):
+                    items = await browser_catalog.cart_rows(self)
+                    if not items or len(items) != 2 or cart_view != await browser_catalog.cart_state(self):
+                        mission_record["notes"] = []
+                        return await finish("incomplete", "I couldn't verify the cart items and prices. Please review the cart.")
+                    summary = browser_catalog.item_summary(items)
+                    if summary:
+                        answer = summary
+                        reasoning = "Verified the cart rows and calculated the item subtotal."
+                        mission_record["notes"] = []
                 dataset_recorder.label(step_example, 1, "finished the goal")
                 record("finish", True, reasoning or "Goal reached.")
                 return await finish("completed", answer)
