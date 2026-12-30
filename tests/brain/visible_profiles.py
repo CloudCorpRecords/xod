@@ -50,10 +50,10 @@ class Profile:
 
 
 @contextmanager
-def profile(exe, port, *, downloads=None):
+def profile(exe, port, *, downloads=None, headless=False):
     with tempfile.TemporaryDirectory(prefix="XodBrowserTest-",dir=os.environ["LOCALAPPDATA"],
                                      ignore_cleanup_errors=True) as root:
-        flags = ["--guest"]
+        flags = ["--headless=new"] if headless else ["--guest"]
         if downloads is not None:
             # Guest mode ignores persistent download preferences. This regular
             # profile is still disposable and has no external network access.
@@ -97,7 +97,7 @@ def profile(exe, port, *, downloads=None):
 
 
 @contextmanager
-def pair(exe, excluded):
+def pair(exe, excluded, *, headless=False):
     profiles={}
     with ExitStack() as stack:
         for port in range(9299,9226,-1):
@@ -117,7 +117,7 @@ def pair(exe, excluded):
             stack.enter_context(lease)
             print("Reserved guest port",port,flush=True)
             key="blue" if not profiles else "red"
-            profiles[key]=stack.enter_context(profile(exe,port))
+            profiles[key]=stack.enter_context(profile(exe,port,headless=headless))
             if len(profiles)==2:
                 break
         assert len(profiles)==2

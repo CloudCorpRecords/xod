@@ -7,7 +7,6 @@ Discovery and identification are confined to the two test processes.
 """
 import asyncio
 import os
-import subprocess
 import sys
 import tempfile
 import threading
@@ -15,7 +14,6 @@ import time
 from contextlib import ExitStack, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,19 +66,11 @@ async def run():
     from app.services.browser_sandbox import BrowserSandboxService
     storage.init_db()
     sb = BrowserSandboxService()
-    dirs = []
-
-    def launch(args, **kwargs):
-        dirs.append(Path(next(a.split("=", 1)[1] for a in args if a.startswith("--user-data-dir="))))
-        args = [arg for arg in args if arg != "--guest"]
-        return subprocess.Popen([args[0], "--headless=new", *args[1:]], **kwargs)
-
-    # Scope the launch option to the existing disposable profile fixture.
-    launcher = SimpleNamespace(Popen=launch, DEVNULL=subprocess.DEVNULL)
     with ExitStack() as stack:
         site, other = stack.enter_context(origin()), stack.enter_context(origin())
-        stack.enter_context(patch.object(visible_profiles, "subprocess", launcher))
-        profiles = stack.enter_context(visible_profiles.pair(sb._get_chrome_path(), sb.sandbox_port))
+        profiles = stack.enter_context(visible_profiles.pair(sb._get_chrome_path(), sb.sandbox_port, headless=True))
+        dirs = [Path(next(a.split("=",1)[1] for a in profile.proc.args if a.startswith("--user-data-dir=")))
+                for profile in profiles.values()]
         blue, red = profiles["blue"], profiles["red"]
         owned = {p.port: p.proc.pid for p in profiles.values()}
         identify = sb.identify_chrome
@@ -123,6 +113,26 @@ async def run():
         assert red.call("Runtime.evaluate", target=notes, expression="document.querySelector('input').value",
                         returnByValue=True)["result"]["value"] == "unsaved"
         print("PASS conflicting exact URL does not change selection, tabs or the notes field")
+
+        def update(script):
+            red.call("Runtime.evaluate",target=board,expression=script,returnByValue=True)
+        observed = {"url":site+"/reports","id":board}
+        update("""document.body.insertAdjacentHTML("afterbegin",
+            '<header>Signed in as riley@example.test</header>' +
+            '<div role=alert hidden>Session expired. Sign in to continue.</div>' +
+            '<article><div role=alert>Session expired.</div></article>')""")
+        assert await bc.account_matches(sb,red.port,observed,"riley@example.test")
+        update("document.querySelector('[role=alert]').hidden=false")
+        assert not await bc.account_matches(sb,red.port,observed,"riley@example.test"), "expired account accepted"
+        print("PASS visible expiration warning overrides a stale signed-in header")
+        update("""document.querySelector('[role=alert]').textContent='Your session will expire in 10 minutes.'""")
+        assert await bc.account_matches(sb,red.port,observed,"riley@example.test")
+        update("""document.querySelector('[role=alert]').remove()
+            document.body.insertAdjacentHTML('beforeend','<dialog open>Your session has expired. Please sign in again.</dialog>')""")
+        assert not await bc.account_matches(sb,red.port,observed,"riley@example.test")
+        update("document.querySelector('dialog').close()")
+        assert await bc.account_matches(sb,red.port,observed,"riley@example.test")
+        print("PASS hidden, quoted and future expiry notices allow the verified account after renewal")
 
         def rename_notes(label):
             red.call("Runtime.evaluate", target=notes, expression="document.title="+repr(label))

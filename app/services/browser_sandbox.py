@@ -6234,6 +6234,7 @@ class BrowserSandboxService:
 
         from app.services import browser_choice
         account_write_attempted = False
+        account_diagnostic = {}
 
         from app.services import browser_download
         download_ext = browser_download.requested(goal)
@@ -6314,7 +6315,11 @@ class BrowserSandboxService:
             if pausing_account:
                 mission_record["account_return"] = True
                 if answer == browser_choice.ACCOUNT_STOP and not account_write_attempted:
-                    answer += " Return to this page in the same tab and say Continue within 15 minutes."
+                    if account_diagnostic.get("expired"):
+                        answer = ("This page says your session expired. Sign back in to the same account, "
+                                  "then return to this page in the same tab and say Continue within 15 minutes.")
+                    else:
+                        answer += " Return to this page in the same tab and say Continue within 15 minutes."
                 chat = mission_record["chat_owner"]
                 prior = {k: mission_record[k] for k in ("mission_id", "goal", "chat_owner", "account_return")}
                 prior.update(log=history[-10:], notes=list(mission_record["notes"]), plan=list(mission_record["plan"]))
@@ -6489,7 +6494,9 @@ class BrowserSandboxService:
             if (port != self.active_port() or self.claimed_tab_id != tab_id or self.active_tab_id != tab_id
                     or (parsed.scheme, parsed.netloc) != origin):
                 return False
-            return await account_matches(self, port, {"id": tab_id, "url": self.current_url}, address)
+            account_diagnostic.clear()
+            return await account_matches(self, port, {"id": tab_id, "url": self.current_url}, address,
+                                         diagnostic=account_diagnostic)
 
         async def cross_site_binding(page, link, previous_url):
             port, _, origin, address = account_target

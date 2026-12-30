@@ -8,7 +8,9 @@ editor startup and teardown from elapsed times. Requires English Edge and pywin3
 
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
 with accounts or account_change to use two visible guest processes with native
-identification. Discovery is restricted to the two test ports. No personal tabs are used.
+identification. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
+profiles and a test-only classification override, incompatible with restart and
+visible focus tests. Discovery is restricted to the two test ports. No personal tabs are used.
 With that pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
 """
@@ -120,7 +122,17 @@ async def run():
                     from visible_profiles import pair
                     from account_pages import CROSS_SITE, run_accounts
                     assert set(sys.argv[2:-1]) <= CROSS_SITE | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
-                    profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port))
+                    headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
+                    assert not headless_pair or not (restart or visible)
+                    profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair))
+                    if headless_pair:
+                        owned = {p.port:p.proc.pid for p in profiles.values()}
+                        async def identify_pair(port):
+                            assert port in owned
+                            info = await identity(port)
+                            assert info["kind"]=="other_agent_chrome" and info["is_headless"] and info["pid"]==owned[port]
+                            return dict(info,kind="user_chrome")
+                        stack.enter_context(patch.object(sb,"identify_chrome",identify_pair))
                     os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
                     allowed = {profile.port for profile in profiles.values()}
                     discover = bc.ports
@@ -133,7 +145,7 @@ async def run():
                         print("Detected",key,info["kind"],"profile",info["signed_in_profile"],
                               "verified",info.get("account_verified"),flush=True)
                         assert info["kind"]=="user_chrome" and info["pid"]==profile.proc.pid
-                        assert info["profile_mode"]=="guest" and not info["signed_in_profile"] and not info["account_verified"]
+                        assert headless_pair or (info["profile_mode"]=="guest" and not info["signed_in_profile"] and not info["account_verified"])
                 else:
                     await chrome.ensure_browser_running()
                     stack.enter_context(patch.object(bc,"ports",return_value=[port]))

@@ -82,15 +82,15 @@ async def form_stamp(sb, port, tab, url):
         return None
 
 
-async def account_matches(sb, port, tab, expected, *, referrer=None):
+async def account_matches(sb, port, tab, expected, *, referrer=None, diagnostic=None):
     """Match a visible marker. None indicates an unreliable read, never a mismatch."""
     if not expected or referrer=="":
         return False
-    address = await visible_account(sb, port, tab, referrer=referrer)
+    address = await visible_account(sb, port, tab, referrer=referrer, diagnostic=diagnostic)
     return None if not address else address == expected.casefold()
 
 
-async def visible_account(sb, port, tab, *, referrer=None):
+async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None):
     """Return the marker, empty string when absent, or None for conflicting or unreadable evidence."""
     import websockets
     from websockets.exceptions import WebSocketException
@@ -102,6 +102,16 @@ async def visible_account(sb, port, tab, *, referrer=None):
     ((address) => {
         if (location.href !== address) return false;
         if (document.readyState === 'loading') return null;
+        // An expired session can leave the old account header on the page.
+        // Only consider rendered authentication notices, never general page text.
+        const expired = /\b(?:your\s+)?(?:login\s+|browser\s+|sign[- ]in\s+)?session\s+(?:(?:has|is)\s+)?(?:expired|timed out|no longer valid)\b|\b(?:you (?:have been|were|are)|you['’]ve been)\s+(?:signed|logged)\s+out\b|\b(?:sign|log) (?:back )?in again to continue\b/i;
+        for (const notice of document.querySelectorAll(
+            'dialog[open],[role=dialog],[role=alertdialog],[role=alert],[role=status],[aria-live=assertive],header,nav,[role=banner]')) {
+            if (notice.closest('article,blockquote,pre,code,[contenteditable=true],[aria-hidden=true]') ||
+                !notice.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
+            const text = (notice.innerText || '').trim().replace(/\s+/g,' ');
+            if (text.length <= 1000 && expired.test(text)) return {expired:true};
+        }
         const ids = new Set();
         for (const el of document.querySelectorAll(
             'header,nav,[role=banner],header [aria-label],nav [aria-label],[role=banner] [aria-label]')) {
@@ -151,6 +161,10 @@ async def visible_account(sb, port, tab, *, referrer=None):
                     if value is not None:
                         if isinstance(value, str):
                             return value
+                        if value == {"expired": True}:
+                            if diagnostic is not None:
+                                diagnostic["expired"] = True
+                            return None
                         log.warning("Account check conflicting marker or address")
                         return None
                     log.info("Account check waiting for document")
