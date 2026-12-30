@@ -6,12 +6,66 @@ import os
 from pathlib import Path
 import sys
 import socket
+import subprocess
+import websockets
 import tempfile
 from unittest.mock import patch
 import httpx
 from demo_login import fill_demo
 from app.services import browser_sandbox as bs,storage,llm
 from app.services.browser_run import run_browser_steps
+
+
+async def restart_chrome(sb, folder, url):
+    """Close only the disposable sandbox, then ask Chrome to restore its own session."""
+    process=sb.proc
+    args=process.args
+    assert process.poll() is None and "--headless=new" in args and "--user-data-dir="+folder in args
+    assert "--xod-sandbox-instance=1" in args and folder==sb.sandbox_data_dir
+    info=await sb.identify_chrome(sb.active_port())
+    assert info["pid"]==process.pid and info["kind"]=="xod_sandbox"
+    address=f"http://127.0.0.1:{sb.active_port()}/json"
+    version=json.loads(await sb._devtools(address+"/version"))
+    async with websockets.connect(version["webSocketDebuggerUrl"]) as ws:
+        await ws.send(json.dumps(dict(id=1,method="Browser.close")))
+    await asyncio.to_thread(process.wait,timeout=10)
+    sb.proc=subprocess.Popen([*args,"--restore-last-session"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    assert process.pid!=sb.proc.pid
+    for _ in range(100):
+        assert sb.proc.poll() is None
+        if await asyncio.to_thread(sb._probe_devtools,.5)=="ready":
+            tabs=json.loads(await sb._devtools(address))
+            restored=[t for t in tabs if t["type"]=="page" and t["url"]==url]
+            if len(restored)==1:
+                tab=restored[0]["id"]
+                assert (await sb.manage_tabs("switch",target_id=tab))["success"]
+                selector="#login" if url.endswith("/login") else "a[href$='/logout']"
+                if (await sb.evaluate_js("document.readyState==='complete' && !!document.querySelector("+json.dumps(selector)+")")).get("result"):
+                    print("PASS Chrome process replaced",process.pid,sb.proc.pid,flush=True)
+                    return tab
+        await asyncio.sleep(.15)
+    raise AssertionError("Chrome did not restore the practice tab")
+
+
+async def verify_logout(sb,tab,site):
+    # A browser restart could discard the session and give a false positive.
+    # Keep one connection to the original target for logout and the recheck.
+    assert sb.proc.poll() is None and sb.active_tab_id==tab
+    async with websockets.connect(f"ws://127.0.0.1:{sb.active_port()}/devtools/page/{tab}") as ws:
+        for path in ("/logout","/secure"):
+            result=await sb._send_cdp(ws,"Page.navigate",{"url":site+path},timeout=35)
+            assert result.get("loaderId") and not result.get("errorText")
+            for _ in range(150):
+                frame=(await sb._send_cdp(ws,"Page.getFrameTree"))["frameTree"]["frame"]
+                if frame.get("loaderId")==result["loaderId"] and frame.get("url")==site+"/login":
+                    ready=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
+                        "document.readyState==='complete' && !!document.querySelector('form#login')"})
+                    if ready["result"].get("value") is True:
+                        break
+                await asyncio.sleep(.1)
+            else:
+                raise AssertionError(f"Demo logout failed on {path}")
+    print("PASS logout and protected-page redirect verified on one connection",flush=True)
 
 
 async def exercise(app):
@@ -59,15 +113,34 @@ async def exercise(app):
                     assert "original tab" in await send("Continue")
                     print("PASS premature continuation stayed at login",flush=True)
                 assert not attempts
+                if "--restart-chrome" in sys.argv or "--after-login" in sys.argv:
+                    key=(await sb.evaluate_js("navigation.currentEntry.key"))["result"]
+                if "--restart-chrome" in sys.argv:
+                    old=tab
+                    tab=await restart_chrome(sb,folder,site+"/login")
+                    assert tab!=old
+                    assert key and key==(await sb.evaluate_js("navigation.currentEntry.key"))["result"]
                 await fill_demo(sb)
                 step=await run_browser_steps(sb,[dict(action="click",target="button[type=submit]",once=True,
                     expect={"url_contains":"/secure"})],owner="practice",max_recoveries=0)
                 assert step["status"]=="completed" and sb.current_url==site+"/secure"
+                if "--after-login" in sys.argv:
+                    old=tab
+                    tab=await restart_chrome(sb,folder,site+"/secure")
+                    assert tab!=old
+                if "--restart-chrome" in sys.argv or "--after-login" in sys.argv:
+                    assert key in (await sb.evaluate_js("navigation.entries().map(e=>e.key)"))["result"]
+                    print("PASS original navigation entry retained by Chrome",flush=True)
                 changed = "--change" in sys.argv
                 if restart and changed:
                     await sb.navigate(site+"/secure?different=1")
                 assert (await sb.manage_tabs("new",url="about:blank"))["success"]
                 assert tab!=sb.active_tab_id
+                if "--same-url" in sys.argv:
+                    await sb.navigate(site+"/secure")
+                    assert sb.current_url==site+"/secure" and sb.active_tab_id!=tab
+                    assert key not in (await sb.evaluate_js("navigation.entries().map(e=>e.key)"))["result"]
+                    print("PASS unrelated tab has the exact requested URL with a different history",flush=True)
                 started=asyncio.get_running_loop().time()
                 if restart:
                     payload = dict(sid=sid,root=os.environ["XOD_DATA_DIR"],tab=tab,folder=folder,
@@ -81,9 +154,7 @@ async def exercise(app):
                             proc.kill()
                             await proc.wait()
                         await sb.manage_tabs("switch",target_id=tab)
-                        await sb.navigate(site+"/logout")
-                        await sb.navigate(site+"/secure")
-                        assert sb.current_url==site+"/login"
+                        await verify_logout(sb,tab,site)
                         print("PASS signed out after restart trial")
                     assert proc.returncode==0
                     if not changed:
@@ -99,9 +170,7 @@ async def exercise(app):
                 print("PASS resumed exact tab after sign-in with unrelated active tab",planned,flush=True)
                 with closing(storage.get_db_connection()) as db:
                     assert not db.execute("SELECT 1 FROM chat_signin_wait WHERE session_id=?", (sid,)).fetchone()
-                await sb.navigate(site+"/logout")
-                await sb.navigate(site+"/secure")
-                assert sb.current_url==site+"/login"
+                await verify_logout(sb,tab,site)
                 print("PASS logged out and lost protected access",flush=True)
         finally:
             await asyncio.to_thread(sb.close)

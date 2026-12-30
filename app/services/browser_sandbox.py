@@ -7010,6 +7010,7 @@ class BrowserSandboxService:
             browser_draft.forget()
         from app.services import browser_signin
         returning = resume_here and prev.get("signin_return") and not draft_turn
+        restored_read = False
         if returning:
             pinned = None if allow_submit or export_fields is not None else await browser_signin.restore(
                 self,mission_record,prev)
@@ -7263,7 +7264,7 @@ class BrowserSandboxService:
                 prompt += " Return to this form in the same tab and say Continue within 15 minutes."
             elif (not mail_request and not allow_submit and not draft_turn and export_fields is None
                   and mission_claimed and all(s["action"]=="navigate" for s in mission_record["steps"])
-                  and browser_signin.remember(self,mission_record,target_nav_url or
+                  and await browser_signin.remember_page(self,mission_record,target_nav_url or
                                               (self._signin_return["target"] if returning else None))):
                 prompt += " Return to the requested page in the same tab and say Continue within 15 minutes."
             record("ask_user", True, prompt, status="waiting")
@@ -7642,6 +7643,7 @@ class BrowserSandboxService:
                 if not same_signed_in_form(surface_text, expected):
                     return await finish("needs_input", draft_stop)
             if returning:
+                restored_read = bool(self._signin_return.get("restored"))
                 returning = False
                 self._signin_return = None
             page_key = (self.current_url, len(page_md))
@@ -7745,6 +7747,8 @@ class BrowserSandboxService:
                     record("finish",True,"Verified the requested page labels twice on the same tab.")
                     return await finish("completed",label_answer)
 
+            if restored_read:
+                return await finish("needs_input","I could not verify the requested text on the restored tab.")
             if catalog_scan is not None:
                 return await finish("needs_input","The comparison was interrupted before all pages were verified.")
 
@@ -9992,6 +9996,16 @@ class BrowserSandboxService:
         if not limit or not self.proc or self.proc.poll() is not None or not self.last_used:
             return None
         if self.pending_submit or self._lock.locked():
+            return None
+        # Keep the browser available for the whole promised sign-in window,
+        # even if the normal idle limit is shorter.
+        now = time.monotonic()
+        signin = getattr(self, "_signin_return", None)
+        mail = getattr(self, "_mail_signin", None)
+        if (signin and signin["mode"] == "sandbox" and signin["port"] == self.sandbox_port
+                and now < signin["expires"]):
+            return None
+        if mail and mail["mode"] == "sandbox" and 0 <= now - mail["time"] < 900:
             return None
         if time.time() - self.last_used < limit * 60:
             return None

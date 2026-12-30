@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import json
 import logging
+import os
 import secrets
 import re
 import time
@@ -24,7 +25,85 @@ def confirmation(text):
         r"(?:please )?(?:continue|resume|keep going|carry on)[.!]?",text.strip(),re.I))
 
 
-def remember(browser, record, target):
+async def _entries(browser, tab, url, initial):
+    """Read browser-managed navigation keys without trusting page JavaScript."""
+    import websockets
+    if not re.fullmatch(r"[a-fA-F0-9]{32}",tab):
+        return []
+    port=browser.active_port()
+    async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}",
+                                  open_timeout=1,close_timeout=.2) as ws:
+        async def call(method, **params):
+            await ws.send(json.dumps(dict(id=1,method=method,params=params)))
+            while True:
+                packet=json.loads(await ws.recv())
+                if packet.get("id")==1:
+                    return packet["result"]
+        frame=(await call("Page.getFrameTree"))["frameTree"]["frame"]
+        if frame.get("url")!=url or not frame.get("loaderId"):
+            return []
+        world=await call("Page.createIsolatedWorld",frameId=frame["id"],worldName="xod-signin-history")
+        expr = "[navigation.currentEntry.key]" if initial else (
+            "navigation.entries().filter(e=>e.index<navigation.currentEntry.index).map(e=>e.key)")
+        data=await call("Runtime.evaluate",contextId=world["executionContextId"],returnByValue=True,
+                        expression="location.href==="+json.dumps(url)+" ? "+expr+" : []")
+        keys=data["result"].get("value")
+        if not isinstance(keys,list):
+            return []
+        return [k for k in keys if isinstance(k,str) and re.fullmatch(r"[0-9a-f-]{36}",k)]
+
+
+async def _profile(browser):
+    info=await browser.identify_chrome(browser.active_port())
+    path=info.get("user_data_dir")
+    if not path or info.get("kind")!="xod_sandbox" or not info.get("pid"):
+        return None
+    if not os.path.samefile(path,browser.sandbox_data_dir):
+        return None
+    return os.path.normcase(os.path.realpath(path))
+
+
+def _entry_stamp(profile, key):
+    return hashlib.sha256(json.dumps([profile,key]).encode()).hexdigest()
+
+
+async def remember_page(browser, record, target):
+    from app.services import browser_labels
+    stamp=None
+    if (browser.browser_mode=="sandbox" and target and browser_labels.requested_url(record["goal"])==target
+            and urlsplit(target).scheme=="https" and urlsplit(browser.current_url).netloc==urlsplit(target).netloc):
+        try:
+            async with asyncio.timeout(3):
+                tab=browser.claimed_tab_id
+                profile=await _profile(browser)
+                keys=await _entries(browser,tab,browser.current_url,True) if profile and tab else []
+                if len(keys)==1 and tab==browser.claimed_tab_id:
+                    stamp=_entry_stamp(profile,keys[0])
+        except Exception:
+            logging.getLogger(__name__).debug("No persistent navigation entry for sign-in")
+    return remember(browser,record,target,stamp=stamp)
+
+
+async def _restored_tab(browser, tabs, target, stamp):
+    if browser.browser_mode!="sandbox" or not stamp or not target:
+        return
+    async with asyncio.timeout(3):
+        profile=await _profile(browser)
+        if not profile:
+            return
+        matches=[]
+        for candidate in tabs:
+            if candidate.get("type")!="page" or candidate.get("url")!=target:
+                continue
+            tab=candidate["id"]
+            keys=await _entries(browser,tab,target,False)
+            if any(_entry_stamp(profile,key)==stamp for key in keys):
+                matches.append(tab)
+        if len(matches)==1:
+            return matches[0]
+
+
+def remember(browser, record, target, *, stamp=None):
     if not (target and record.get("chat_owner") and browser.claimed_tab_id
             and browser.claimed_tab_id == browser.active_tab_id):
         return False
@@ -33,7 +112,7 @@ def remember(browser, record, target):
         return False
     browser._signin_return = dict(tab=browser.claimed_tab_id,mode=browser.browser_mode,
         port=browser.active_port(),target=target,goal=record["goal"],owner=record["chat_owner"],
-        expires=time.monotonic()+900)
+        expires=time.monotonic()+900,stamp=stamp)
     record["signin_return"] = True
     if browser.browser_mode == "sandbox":
         try:
@@ -54,6 +133,8 @@ def _save(saved):
         return
     token = secrets.token_hex(16)
     proof = _proof(token,saved["tab"],saved["port"],saved["target"],saved["goal"])
+    if saved.get("stamp"):
+        proof += ":" + saved["stamp"]
     now = time.time()
     with closing(storage.get_db_connection()) as db, db:
         db.execute("""CREATE TABLE IF NOT EXISTS chat_signin_wait (
@@ -148,13 +229,20 @@ async def reconnect(browser, token, goal):
     tabs = (await browser.manage_tabs("list")).get("tabs",[])
     target = next((t.get("url") for t in tabs if t.get("id")==item["tab"]),None)
     port = browser.active_port()
-    if not target or _proof(token,item["tab"],port,target,goal)!=item["proof"]:
+    proof, _, stamp = item["proof"].partition(":")
+    tab=item["tab"]
+    if not target and stamp and not any(t.get("id")==tab for t in tabs):
+        from app.services import browser_labels
+        target=browser_labels.requested_url(goal)
+        tab=await _restored_tab(browser,tabs,target,stamp)
+    if not tab or not target or _proof(token,item["tab"],port,target,goal)!=proof:
         return False
     owner = item["session_id"]
     now = time.time()
     if browser.browser_mode!="sandbox" or waiting()!=item:
         return False
-    browser._signin_return = dict(tab=item["tab"],mode="sandbox",port=port,target=target,goal=goal,token=token,
+    browser._signin_return = dict(tab=tab,mode="sandbox",port=port,target=target,goal=goal,token=token,
+                                   stamp=stamp,restored=tab!=item["tab"],
                                    owner=owner,expires=time.monotonic()+item["expires"]-now)
     browser.latest_mission = dict(chat_owner=owner,goal=goal,signin_return=True,status="needs_input")
     return True
@@ -170,14 +258,25 @@ async def restore(browser, record, previous):
         return None
     try:
         tabs = (await browser.manage_tabs("list")).get("tabs",[])
+        if not any(t.get("id")==saved["tab"] for t in tabs) and saved.get("stamp"):
+            tab=await _restored_tab(browser,tabs,saved["target"],saved["stamp"])
+            if not tab:
+                return None
+            saved.update(tab=tab,restored=True)
         if not any(t.get("id")==saved["tab"] and t.get("url")==saved["target"] for t in tabs):
             return None
         browser._mission_claim_id = record["mission_id"]
         pinned = await browser.claim_tab(saved["tab"],owner="mission:"+record["mission_id"])
         if (pinned.get("success") and browser.active_tab_id==browser.claimed_tab_id==saved["tab"]
                 and browser.current_url==saved["target"] and browser.active_port()==saved["port"]
-                and browser.browser_mode==saved["mode"] and _consume(saved)):
-            return pinned
+                and browser.browser_mode==saved["mode"]):
+            if saved.get("restored"):
+                fresh=(await browser.manage_tabs("list")).get("tabs",[])
+                if await _restored_tab(browser,fresh,saved["target"],saved["stamp"])!=saved["tab"]:
+                    return None
+            if (saved["expires"]>time.monotonic() and browser.current_url==saved["target"]
+                    and browser.active_tab_id==browser.claimed_tab_id==saved["tab"] and _consume(saved)):
+                return pinned
     except Exception:
         return None
     return None

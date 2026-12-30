@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(ROOT)))
 os.environ.setdefault("XOD_SPEECH", "off")
 os.environ["XOD_DATA_DIR"] = tempfile.mkdtemp(prefix="xod-browser-idle-")
 
@@ -110,6 +110,19 @@ async def main():
     svc.pending_submit = {"mission": "m1"}
     check("pending submit: never closed", await svc.check_idle() is None and svc.proc is not None)
     svc.pending_submit = None
+
+    svc = fresh("10")
+    svc.last_used = time.time() - 11 * 60
+    svc._signin_return = dict(mode="sandbox",port=svc.sandbox_port,expires=time.monotonic()+240)
+    check("sign-in handoff stays open past idle limit", await svc.check_idle() is None and svc.proc is not None)
+    svc._signin_return["expires"]=time.monotonic()-1
+    check("expired sign-in no longer blocks close", await svc.check_idle() is not None and svc.proc is None)
+    svc = fresh("10")
+    svc.last_used = time.time() - 11 * 60
+    svc._mail_signin = dict(mode="sandbox",time=time.monotonic()-660)
+    check("mail handoff stays open past idle limit", await svc.check_idle() is None and svc.proc is not None)
+    svc._mail_signin["time"]=time.monotonic()-901
+    check("expired mail handoff allows close", await svc.check_idle() is not None and svc.proc is None)
 
     # An operation in flight holds the lock.
     svc = fresh("10")

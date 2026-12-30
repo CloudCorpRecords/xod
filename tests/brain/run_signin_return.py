@@ -77,6 +77,20 @@ async def run():
     for text in ["continue and submit", "don't continue", "resume with a different account"]:
         assert not S.confirmation(text)
     target="https://portal.example/account"
+    assert not browser_labels.requested_url(f"Go to {target} and tell me the title and submit")
+    restored=SimpleNamespace(browser_mode="sandbox")
+    tabs=[dict(type="page",id=k,url=target) for k in ("original","decoy")]
+    stamp=S._entry_stamp("profile","key")
+    with patch.object(S,"_profile",AsyncMock(return_value="profile")) as profile, patch.object(
+            S,"_entries",AsyncMock(side_effect=[["key"],["other"],["key"],["key"]])) as entries:
+        assert await S._restored_tab(restored,tabs,target,stamp)=="original"
+        assert not await S._restored_tab(restored,tabs,target,stamp)
+        profile.return_value="other profile"
+        entries.side_effect=[["key"],["other"]]
+        assert not await S._restored_tab(restored,tabs,target,stamp)
+        restored.browser_mode="user_chrome"
+        assert not await S._restored_tab(restored,tabs,target,stamp)
+    print("PASS unique navigation entry required, cloned entry and different profile rejected")
     prior=dict(goal="Read my balance",chat_owner="one",mission_id="old")
     current=dict(prior,mission_id="new")
     sb=SimpleNamespace(active_tab_id="original",claimed_tab_id="original",browser_mode="sandbox",

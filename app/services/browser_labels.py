@@ -19,6 +19,11 @@ _SNAPSHOT = r"""(() => {
 })()"""
 
 
+def requested_url(goal):
+    match = _REQUEST.fullmatch(" ".join(goal.split()))
+    return match[1] if match else None
+
+
 async def read(browser, goal):
     match = _REQUEST.fullmatch(" ".join(goal.split()))
     if not match or match[1]!=browser.current_url:
