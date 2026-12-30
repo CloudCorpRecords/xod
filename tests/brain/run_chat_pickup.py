@@ -20,7 +20,7 @@ def api(path, data=None):
         return [json.loads(line[6:]) for line in resp if line.startswith(b"data: {")]
 
 
-def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False, panels=False):
+def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False, panels=False, missing=False, delayed=False):
     assert model in ("minimax-m3p1-flash", "glm-5p3-flash")
     status = api("browser/status")
     assert status["browser_mode"] == "sandbox" and not status["claimed_tab_id"]
@@ -77,7 +77,10 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
                 self.page("ok")
             elif self.path==base+"/more":
                 visits.append("more")
-                self.page(f'<a href="item2">Order {order}</a>')
+                if delayed:
+                    time.sleep(2.5)
+                self.page(f'<a href="item3">Order {order}-B</a>' if missing else
+                          f'<a href="item2">Order {order}</a>')
             elif self.path==base+"/wrong-panel":
                 visits.append("wrong-panel")
                 self.page("ok")
@@ -181,6 +184,13 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
         print("usage",[e.get("models") for e in events if e.get("type")=="model_usage"])
         print("time",round(time.monotonic()-start,1),"visits",visits,"writes",writes,"answer",answer[:620],flush=True)
         records=[e["data"] for e in events if e.get("type")=="tool_result" and e.get("name")=="browser_run_mission"]
+        if missing:
+            print("lookup status", [r.get("status") for r in records],flush=True)
+            assert visits == ["invite","orders","more"] and not writes, visits
+            assert len(records)==1 and records[0].get("status") in ("needs_input","incomplete")
+            assert order in answer and pickup not in answer and "WRONG" not in answer
+            print("PASS missing order stopped without visiting a near match")
+            return answer
         if changed.is_set():
             return answer
         assert len(records)==1 and records[0].get("status")=="completed"
@@ -195,6 +205,8 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
     try:
         print("start",model,"order",order,"shelf",shelf,flush=True)
         answer=turn(f"Open {url} in Xod's browser and find the pickup code for order {order}.")
+        if missing:
+            return
         assert "target" in visits and pickup in answer and not writes
         if swap:
             change.set()
@@ -219,4 +231,5 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
 if __name__=="__main__":
     run(sys.argv[1],swap="--swap" in sys.argv[2:],during="--during" in sys.argv[2:],focus="--focus" in sys.argv[2:],
         icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:], cards="--cards" in sys.argv[2:],
-        panels="--panels" in sys.argv[2:])
+        panels=any(flag in sys.argv[2:] for flag in ("--panels","--missing","--delayed")),
+        missing="--missing" in sys.argv[2:], delayed="--delayed" in sys.argv[2:])

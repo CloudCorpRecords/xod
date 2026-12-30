@@ -783,6 +783,19 @@ def _describe_effect(url_before: str, url_after: str, text_before: str, text_aft
     return "; ".join(parts)
 
 
+def _unverified_record_link(lookup, target, current, goal, elements):
+    """An exact lookup can follow a user URL or an observed link, never an inferred record path."""
+    from app.services.browser_labels import other_record
+    try:
+        url = urllib.parse.urljoin(current, target)
+        links = [e for e in elements if e.get("href") and urllib.parse.urljoin(current, e["href"]) == url]
+    except (TypeError, ValueError):
+        return True
+    if links:
+        return any(other_record(lookup, e) for e in links)
+    return url not in (token.rstrip(",") for token in goal.split())
+
+
 def _guessed_followup(target, current, goal, elements, page):
     """Avoid leaving a verified save for an invented path on the same site."""
     if not isinstance(target, str) or not target:
@@ -1286,8 +1299,8 @@ def _menu_hover(goal, elements, tried):
 
 def _lookup_scroll(goal, panels, elements, page_text):
     """Read further in a uniquely named list before opening a different ID."""
-    request = re.sub(r"https?://\S+", " ", goal, flags=re.I).casefold()
-    if not re.search(r"\b(find|read|get|show|look up|tell me|locate|check)\b", request):
+    request = re.sub(r"https?://\S+", " ", goal, flags=re.I)
+    if not re.search(r"\b(find|read|get|show|look up|tell me|locate|check)\b", request, re.I):
         return None
     candidates = []
     for panel in panels:
@@ -1295,8 +1308,8 @@ def _lookup_scroll(goal, panels, elements, page_text):
         if not re.fullmatch(r"[\w -]{3,48}", name):
             continue
         noun = re.escape(name.removesuffix("s"))
-        refs = re.findall(rf"(?<!\w){noun}s?\s+#?([\w-]{{3,48}})(?![\w-])", request)
-        if len(refs) != 1 or not any(c.isdigit() for c in refs[0]):
+        refs = re.findall(rf"(?<!\w){noun}s?\s+#?([\w-]{{3,48}})(?![\w-])", request, re.I)
+        if len(refs) != 1 or not (any(c.isdigit() for c in refs[0]) or refs[0].isupper()):
             continue
         identifier = rf"(?<![\w-]){re.escape(refs[0])}(?![\w-])"
         if re.search(identifier, page_text, re.I) or any(
@@ -9014,6 +9027,9 @@ class BrowserSandboxService:
         queued: List[Dict[str, Any]] = []      # chained actions still to do on this page
         queued_url = ""
         tried_menus = set()
+        from app.services import browser_labels
+        lookup_target = browser_labels.record_lookup(goal)
+        lookup_boundary = None
         queued_form = None
         chain_inputs = {}
         # Keep verified text local to this mission. The planner only sees
@@ -9854,6 +9870,21 @@ class BrowserSandboxService:
                     and not last_failed and len(tried_menus) < 3):
                 if panels and sum(s.get("action") == "scroll" for s in mission_record["steps"]) < 6:
                     plan = _lookup_scroll(goal, panels, elements, page_md)
+                if not plan and lookup_target and panels and elements:
+                    noun, key = lookup_target
+                    lists = [p for p in panels if p.get("name", "").strip().casefold()
+                             in (noun.casefold(), noun.casefold() + "s")]
+                    if (len(lists) == 1 and not lists[0].get("below") and lists[0].get("above")
+                            and all(browser_labels.other_record(lookup_target, e) for e in elements)):
+                        # Re-observe after lazy loading. Never infer that the record
+                        # doesn't exist outside the visible results.
+                        boundary = (self.active_tab_id, self.current_url, lists[0]["panel"], key)
+                        if lookup_boundary == boundary:
+                            mission_record["notes"] = []
+                            return await finish("incomplete", f"I reached the end of the displayed list and "
+                                                f"couldn't verify {noun} {key} among the results shown.")
+                        lookup_boundary = boundary
+                        plan = dict(action="wait", reasoning="Check for delayed results at the end of the list.")
                 plan = plan or _menu_hover(goal, elements, tried_menus) or plan
             if ((compact_local or draft_turn or repair_plan or mail_form) and not plan and not job_menu
                     and (not think or retry_menu or repair_plan) and not send_shot and not page_traps and not walled
@@ -10368,6 +10399,16 @@ class BrowserSandboxService:
                     return await finish("needs_input", "The requested control is not focused. I stopped before pressing the key.")
                 index = focused["index"] if focused else None
             element = self._element_by_index(index)
+            if lookup_target and not mission_record["steers"]:
+                destination = plan.get("url") or plan.get("target")
+                mismatch = action == "click" and browser_labels.other_record(lookup_target, element)
+                if action in ("navigate", "open_tab") and isinstance(destination, str) and destination:
+                    mismatch = _unverified_record_link(lookup_target, destination, self.current_url, goal, elements)
+                if mismatch:
+                    noun, key = lookup_target
+                    mission_record["notes"] = []
+                    return await finish("incomplete", f"I couldn't verify a link for {noun} {key}. "
+                                        "I stopped before opening the proposed record.")
             label = (element or {}).get("text", "") if element else ""
             if linked_edit:
                 if (action != linked_action or index != indices[next_label] or self.current_url != selected_link

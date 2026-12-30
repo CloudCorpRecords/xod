@@ -43,6 +43,31 @@ _RECORD_VIEW = r"""(() => {
 })()"""
 
 
+def record_lookup(goal):
+    """Only single-record read requests, never comparisons or updates."""
+    match = _RECORD.fullmatch(" ".join(goal.split()))
+    if not match:
+        return None
+    noun, key = match[3], match[4]
+    if not (any(c.isdigit() for c in key) or key.isupper()):
+        return None
+    return noun, key
+
+
+def other_record(lookup, element):
+    """Require a complete, explicit identifier. Keep search and paging available."""
+    if not lookup or not element:
+        return False
+    noun, key = lookup
+    labels = [str(element.get(k) or "").strip() for k in ("row_context", "label", "text")]
+    for label in labels:
+        candidate = re.fullmatch(re.escape(noun) + r"\s+#?([\w-]{3,48})", label, re.I)
+        if candidate and candidate[1].casefold() != key.casefold() and (
+                any(c.isdigit() for c in candidate[1]) or candidate[1].isupper()):
+            return True
+    return False
+
+
 async def record_value(browser, goal):
     """An exact record heading and one unambiguous labelled scalar on the same origin."""
     from urllib.parse import urlsplit

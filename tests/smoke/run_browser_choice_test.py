@@ -357,9 +357,23 @@ async def previous_chrome_tab():
         assert (await bc.select_previous(sb,entry))["success"]
         sb.manage_tabs.assert_awaited_once_with("switch",target_id="origin")
     print("PASS sandbox tab continuity rejects changed profile, port, tab, browser and document without Chrome discovery")
-    from app.services.browser_labels import record_value
+    from app.services.browser_labels import record_value, record_lookup, other_record
+    from app.services.browser_sandbox import _unverified_record_link, _lookup_scroll
     sb.claimed_tab_id=sb.active_tab_id
     query="Visit https://example.org/projects and find the desk number for project A-337."
+    lookup = record_lookup(query)
+    assert lookup == ("project","A-337") and not record_lookup(query+" Then export it.")
+    assert other_record(lookup, {"row_context":"Project A-337-B"})
+    assert not other_record(lookup, {"text":"Project A-337"})
+    assert not other_record(lookup, {"text":"Next page"})
+    current = "https://example.org/projects"
+    links = [{"text":"Project A-337-B","href":"?id=3"},{"text":"Next","href":"?page=2"}]
+    assert _unverified_record_link(lookup, "?id=3", current, query, links)
+    assert _unverified_record_link(lookup, "?id=2", current, query, links)
+    assert not _unverified_record_link(lookup, "?page=2", current, query, links)
+    assert not _unverified_record_link(lookup, current, current, query, links)
+    assert _lookup_scroll(query.replace("A-337","ALPHA"), [dict(name="Projects",below=True,panel=1)], [], "")
+    print("PASS exact lookup separates near matches, guessed records, paging and supplied links")
     snapshot=dict(url=address,heads=["Workspace", "Project A-337"],fields=["Desk number: G16"])
     sb.evaluate_js=AsyncMock(return_value=dict(result=snapshot))
     assert "G16" in await record_value(sb,query)

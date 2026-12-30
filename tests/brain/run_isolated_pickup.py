@@ -44,8 +44,11 @@ async def run():
         pickup.api = call
         try:
             cards = "--cards" in sys.argv
-            panels = "--panels" in sys.argv
-            await asyncio.to_thread(pickup.run,sys.argv[1],rows=not (cards or panels),cards=cards,panels=panels)
+            missing = "--missing" in sys.argv
+            delayed = "--delayed" in sys.argv
+            panels = "--panels" in sys.argv or missing or delayed
+            await asyncio.to_thread(pickup.run,sys.argv[1],rows=not (cards or panels),cards=cards,
+                                    panels=panels,missing=missing,delayed=delayed)
         finally:
             await asyncio.to_thread(browser.close)
 
