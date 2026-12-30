@@ -46,6 +46,22 @@ async def delayed_link():
         await sb._wait_for_link_navigation(9222, "a", {"a"}, original, link)
         assert sb.current_url == expected and sb._devtools.await_count == 2
         assert all(c.args == ("http://127.0.0.1:9222/json",1) for c in sb._devtools.await_args_list)
+    sb._navigate_internal = AsyncMock(side_effect=TimeoutError())
+    sb.restart_browser = AsyncMock()
+    result = await sb.navigate(link)
+    assert result["outcome"]=="UNKNOWN" and not result["success"] and not result["retryable"]
+    sb._navigate_internal.assert_awaited_once()
+    sb.restart_browser.assert_not_called()
+    from app.services.browser_catalog import price_sort
+    goal="In Chrome use my open https://www.example.org/inventory.html tab. Put the two cheapest products in my cart. Don't check out."
+    assert price_sort(goal,"Sort products","Price (low to high)")
+    assert price_sort("Show me the most expensive items","Sort items","Price: high to low")
+    assert not price_sort(goal,"Sort products","Price (high to low)")
+    assert not price_sort(goal,"Preferred delivery","Price (low to high)")
+    assert not price_sort(goal+" Do not sort.","Sort products","Price (low to high)")
+    assert not price_sort(goal,"Sort products","Price (low to high) and pay")
+    assert not price_sort("Don't put the two cheapest products in my cart.","Sort products","Price (low to high)")
+    print("PASS adopted navigation timeout does not replay and product ordering stays scoped")
     print("PASS delayed navigation accepts only the exact URL on the claimed tab")
 
 
@@ -1051,6 +1067,29 @@ async def live():
               patch("app.services.browser_sandbox.browser_sandbox_service", sb)):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--cart-controls" in sys.argv:
+                from app.services import browser_catalog
+                await sb.find_or_open_site_tab(url + "/cart",False)
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                await js("""document.body.innerHTML=`
+                  <a data-testid="cart-link" style="display:block;width:60px;height:25px">2</a>
+                  <div class="cart-item"><span class="product-name">Dear</span>
+                  <span class="product-price">$10.00</span><span class="quantity">1</span><button>Remove</button></div>
+                  <div style="height:3000px"></div>
+                  <div class="cart-item"><span class="product-name">Cheap</span>
+                  <span class="product-price">$3.00</span><span class="quantity">1</span><button>Remove</button></div>`;true""")
+                assert any(e["label"]=="Shopping cart" for e in (await sb.observe())["elements"])
+                await js("window.scrollTo(0,document.body.scrollHeight);true")
+                position=await js("window.scrollY")
+                assert position>50
+                assert any(e["label"]=="Shopping cart" for e in (await sb.observe())["elements"])
+                assert not browser_catalog.removal(await browser_catalog.cart_rows(sb),"high")
+                await sb.observe(cart_controls=True)
+                selected=browser_catalog.removal(await browser_catalog.cart_rows(sb),"high")
+                assert selected and selected[1][2]=="Cheap" and position==await js("window.scrollY")
+                print("PASS icon cart and offscreen removal indexed without scrolling")
+                return
             if "--menus" in sys.argv:
                 from app.services.browser_run import run_browser_steps
                 async def js(expr):

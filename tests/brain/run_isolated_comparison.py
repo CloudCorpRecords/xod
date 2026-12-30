@@ -10,7 +10,10 @@ editor startup and teardown from elapsed times. Requires English Edge and pywin3
 
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
 with docs_pair, accounts, account_change or mail_multi to use two visible guest processes
-with native identification. For inbox tests use either visible focus or a headless pair.
+with native identification. With both Windows focus and profile pair enabled, public_sort,
+public_cart and public_cart_follow use the public practice shop in disposable guest profiles.
+The follow-up test confirms removal of a demo cart item. Checkout is blocked.
+For inbox tests use either visible focus or a headless pair.
 XOD_TEST_RESTART=1 includes fresh worker startup in each measured chat turn.
 mail_takeover and mail_resume cases select the survey tab and require a headless pair. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
 profiles and a test-only classification override, incompatible with
@@ -287,13 +290,17 @@ async def run():
                     from visible_profiles import pair
                     from account_pages import CROSS_SITE, SAVE_SWITCH, CRASH_SAVE, run_accounts
                     from inbox_workflow import MAIL_CASES, RESUME_CASES, run_mail
+                    shop_cases={"public_sort","public_cart","public_cart_follow"}
+                    shop=bool(shop_cases.intersection(sys.argv[2:-1]))
+                    if shop:
+                        assert visible and not restart and set(sys.argv[2:-1])<=shop_cases
                     docs = "docs_pair" in sys.argv[2:-1]
                     assert not docs or sys.argv[2:-1] == ["docs_pair"]
-                    assert set(sys.argv[2:-1]) <= {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
+                    assert set(sys.argv[2:-1]) <= shop_cases | {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
                     headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
                     assert not (RESUME_CASES | {"mail_takeover"}).intersection(sys.argv[2:-1]) or headless_pair
                     assert not headless_pair or not visible
-                    profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair,docs=docs))
+                    profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair,docs=docs,shop=shop))
                     if headless_pair:
                         owned = {p.port:p.proc.pid for p in profiles.values()}
                         async def identify_pair(port):
@@ -363,7 +370,11 @@ async def run():
                     for model in ab.models:
                         print(case,model,flush=True)
                         stats={"turns":[],"observations":[]}
-                        if profiles:
+                        if profiles and shop:
+                            from public_shop import run_shop
+                            row=await run_shop(ab.p,sb,case,model,tmp.name,profiles=profiles,
+                                               focus=editor(stats,profiles["red"].proc.pid))
+                        elif profiles:
                             if sb.active_port()==profiles["red"].port:
                                 profiles["red"],profiles["blue"]=profiles["blue"],profiles["red"]
                             os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)

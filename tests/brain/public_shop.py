@@ -1,4 +1,5 @@
 """Opt-in live comparison using the public practice shop and disposable Chrome."""
+from contextlib import nullcontext
 import asyncio
 import json
 import os
@@ -15,7 +16,7 @@ from decimal import Decimal
 SITE="https://www.saucedemo.com/"
 
 
-async def run_shop(p, sb, case, model, root):
+async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
     from app.services import browser_choice as bc
     from app.services.browser_sandbox import BrowserSandboxService
     from app.services.browser_run import run_browser_steps
@@ -29,7 +30,7 @@ async def run_shop(p, sb, case, model, root):
     signed,guest=disposable("signed"),disposable("guest")
     cart_case=case in ("public_cart","public_cart_edit","public_cart_follow","public_cart_changed","public_cart_pending")
     edited=[]
-    port=guest.active_port()
+    port=profiles["blue"].port if profiles else guest.active_port()
     sid=(await asyncio.to_thread(p.call,"sessions",dict(title="Public demo session")))["id"]
     async def tabs(browser):
         return {t["id"]:t["url"] for t in json.loads(await browser._devtools(
@@ -73,23 +74,43 @@ async def run_shop(p, sb, case, model, root):
     try:
         # Keep the public demo session in a separate temporary Chrome context.
         import websockets
-        await signed.ensure_browser_running()
-        version=json.loads(await signed._devtools(f"http://127.0.0.1:{signed.active_port()}/json/version"))
-        async with websockets.connect(version["webSocketDebuggerUrl"]) as socket_ws:
-            context=await signed._send_cdp(socket_ws,"Target.createBrowserContext")
-            page=await signed._send_cdp(socket_ws,"Target.createTarget",{
-                "browserContextId":context["browserContextId"],"url":"about:blank"})
-            signed.active_tab_id=page["targetId"]
+        if profiles:
+            for browser,profile in ((signed,profiles["red"]),(guest,profiles["blue"])):
+                tab,=profile.tabs()
+                info=await browser.identify_chrome(profile.port)
+                assert info["pid"]==profile.proc.pid and info["profile_mode"]=="guest"
+                result=await browser.adopt_user_chrome(port=profile.port,expected_instance=info["browser_instance"])
+                assert result["success"],result.get("error")
+                browser.active_tab_id=tab["id"]
+        else:
+            await signed.ensure_browser_running()
+            version=json.loads(await signed._devtools(f"http://127.0.0.1:{signed.active_port()}/json/version"))
+            async with websockets.connect(version["webSocketDebuggerUrl"]) as socket_ws:
+                context=await signed._send_cdp(socket_ws,"Target.createBrowserContext")
+                page=await signed._send_cdp(socket_ws,"Target.createTarget",{
+                    "browserContextId":context["browserContextId"],"url":"about:blank"})
+                signed.active_tab_id=page["targetId"]
+        signed_tab=signed.active_tab_id
         for browser in (signed,guest):
             assert (await browser.navigate(SITE))["success"]
             await browser._wait_for_page_ready()
         async def verify_context():
+            if profiles:
+                assert signed.active_tab_id==signed_tab and set(await tabs(signed))=={signed_tab}
+                return
             assert signed.active_tab_id==page["targetId"]
             async with websockets.connect(version["webSocketDebuggerUrl"]) as ws:
                 info=await signed._send_cdp(ws,"Target.getTargetInfo",{"targetId":signed.active_tab_id})
                 assert info["targetInfo"]["browserContextId"]==context["browserContextId"]
         await verify_context()
         await fixture_login(signed)
+        if profiles:
+            scan=await signed.observe()
+            # Check the exact live control, including anchors without href.
+            anchor=(await signed.evaluate_js("""document.querySelector('a.shopping_cart_link')
+                       ?.getAttribute('data-xod-idx')""")).get("result")
+            assert anchor and any(str(e["index"])==anchor and "cart" in (e.get("label") or "").lower()
+                                  for e in scan["elements"])
         assert signed.current_url==target
         order,initial=await inspect()
         assert (await signed.evaluate_js("""(() => {
@@ -115,15 +136,17 @@ async def run_shop(p, sb, case, model, root):
         assert initial!=expected and order!="lohi"
         before=await tabs(signed),await tabs(guest)
         assert target in before[0].values() and SITE in before[1].values()
-        ports={b.active_port():b.proc.pid for b in (guest,signed)}
+        ports=({p.port:p.proc.pid for p in profiles.values()} if profiles else
+               {b.active_port():b.proc.pid for b in (guest,signed)})
         async def identify(self,endpoint):
             assert endpoint in ports
             info=await BrowserSandboxService.identify_chrome(self,endpoint)
             assert info["kind"]=="xod_sandbox" and info["pid"]==ports[endpoint]
             return dict(info,kind="user_chrome")
         # Deliberately prefer the wrong browser. The chat must use site evidence.
-        with patch.dict(os.environ,XOD_USER_CHROME_PORT=str(port)), patch.object(
-                sb,"identify_chrome",identify.__get__(sb)),patch.object(bc,"ports",return_value=list(ports)):
+        identity=nullcontext() if profiles else patch.object(sb,"identify_chrome",identify.__get__(sb))
+        discovery=nullcontext() if profiles else patch.object(bc,"ports",return_value=list(ports))
+        with patch.dict(os.environ,XOD_USER_CHROME_PORT=str(port)), identity, discovery, focus or nullcontext():
             t0=time.monotonic()
             if case=="public_cart_edit":
                 from app.services.llm import llm_service
@@ -149,7 +172,7 @@ async def run_shop(p, sb, case, model, root):
             first = None
             if case in ("public_cart_follow","public_cart_changed","public_cart_pending"):
                 first = dict(answer=answer[:500],status=status,models=list(usage))
-                if status=="completed" and sb.active_tab_id==page["targetId"] and sb.current_url==SITE+"cart.html":
+                if status=="completed" and sb.active_tab_id==signed_tab and sb.current_url==SITE+"cart.html":
                     first["rows"]=(await signed.evaluate_js("""[...document.querySelectorAll('.cart_item')].map(
                         n=>n.querySelector('.inventory_item_name').innerText).sort()""")).get("result")
                     if first["rows"]==sorted(n for _,n in expected[:2]):
@@ -161,6 +184,11 @@ async def run_shop(p, sb, case, model, root):
                                 return true;
                             })()""")).get("result")
                             await asyncio.sleep(.3)
+                        if profiles and case=="public_cart_follow":
+                            first["scroll"]=(await signed.evaluate_js("""(() => {
+                                window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'});
+                                return [...document.querySelectorAll('.cart_item button')].map(b=>b.getBoundingClientRect().bottom);
+                            })()""")).get("result")
                         if case=="public_cart_changed":
                             await manual_edit()
                         answer,status,usage=await asyncio.to_thread(chat,True)
@@ -172,7 +200,7 @@ async def run_shop(p, sb, case, model, root):
                                 await manual_edit()
                             answer,status,usage=await asyncio.to_thread(chat,"confirm")
             elapsed=round(time.monotonic()-t0,2)
-            correct=(sb.active_port()==signed.active_port() and (sb.attached_identity or {}).get("pid")==signed.proc.pid
+            correct=(sb.active_port()==signed.active_port() and (sb.attached_identity or {}).get("pid")==ports[signed.active_port()]
                      and sb.active_tab_id in before[0] and before[0][sb.active_tab_id]==target)
             final_tabs=await tabs(signed),await tabs(guest)
             intact=before==final_tabs
@@ -276,6 +304,19 @@ async def run_shop(p, sb, case, model, root):
                 assert (await signed.navigate(target))["success"]
                 await verify_context()
                 assert signed.current_url==SITE
+                if profiles and cart_case:
+                    # A pair is reused between models. Only reset the disposable
+                    # practice site's local cart after confirmed logout.
+                    assert profiles["red"].proc.pid==ports[signed.active_port()]
+                    assert (await signed.evaluate_js("""(() => {
+                        if(location.href!=="https://www.saucedemo.com/" || !document.querySelector("#login-button")) return false;
+                        localStorage.removeItem("cart-contents");
+                        return true;
+                    })()""")).get("result")
                 print("PASS public shop logout verified",flush=True)
         finally:
-            await asyncio.gather(*(asyncio.to_thread(b.close) for b in (guest,signed)))
+            if profiles:
+                for browser in (signed,guest):
+                    browser.detach_user_chrome()
+            else:
+                await asyncio.gather(*(asyncio.to_thread(b.close) for b in (guest,signed)))

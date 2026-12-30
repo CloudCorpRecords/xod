@@ -3379,6 +3379,11 @@ class BrowserSandboxService:
         try:
             return await self._navigate_internal(url, inspect_only=inspect_only)
         except (websockets.exceptions.ConnectionClosed, TimeoutError, ConnectionRefusedError, RuntimeError) as nav_err:
+            if self.browser_mode == "user_chrome":
+                # A CDP timeout can arrive after navigation has already committed.
+                # Never replay it in the user's tab or replace their browser.
+                return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                        "error": "I couldn't confirm whether Chrome loaded the page. I left the tab open without retrying."}
             if self.browser_mode == "sandbox":
                 from app.services import browser_signin
                 if await browser_signin.reserved_tabs(self):
@@ -3902,6 +3907,9 @@ class BrowserSandboxService:
                     selectors = ['a[href]', '[role="link"]'];
                 }}
 
+                // SPA cart icons can use a delegated handler and show only a count.
+                const cartIcon = 'a.shopping_cart_link,a.shopping-cart-link,a[data-test="shopping-cart-link"],a[data-testid="cart-link"],a[data-testid="shopping-cart-link"]';
+                if (filter === 'all' || filter === 'links') selectors.push(cartIcon);
                 if (filter === 'all' || filter === 'buttons') selectors.push('div[onclick]', 'span[onclick]');
                 const rawElements = __xodCollect(selectors.join(','));
                 const isVisible = el => el.isConnected &&
@@ -3926,7 +3934,13 @@ class BrowserSandboxService:
                     const rect = viewportRect(frames, local, geometry);
                     if (!rect) continue;
                     const {{top, bottom}} = rect;
-                    if (rect.width <= 3 || rect.height <= 3 || bottom < -50 || top > window.innerHeight + 800) continue;
+                    if (rect.width <= 3 || rect.height <= 3) continue;
+                    // A verified cart follow-up can refer to a row above the viewport.
+                    // Index its controls without scrolling until a click is confirmed.
+                    // SPA navigation can inherit a scroll offset from sign-in.
+                    if ((bottom < -50 || top > window.innerHeight + 800) && !el.matches(cartIcon) &&
+                        !({json.dumps(bool(kwargs.get("cart_controls")))} && el.tagName === "BUTTON" &&
+                          el.closest('.cart_item,.cart-item,.basket-item,[data-cart-item],[data-testid="cart-item"],[data-test="cart-item"]'))) continue;
                     const tag = el.tagName.toLowerCase();
                     const role = el.getAttribute('role') || tag;
                     let text = clean(el.innerText || el.textContent || '');
@@ -3955,6 +3969,8 @@ class BrowserSandboxService:
                         ''
                     );
 
+                    if (!label && el.matches(cartIcon) && /^[0-9]*$/.test(text) &&
+                        (!el.hasAttribute('href') || el.origin === win.location.origin)) label = "Shopping cart";
                     let inputType = el.getAttribute('type') || (tag === 'textarea' ? 'textarea' : null);
                     let value = tag === 'input' || tag === 'textarea' || tag === 'select' ? clean(el.value || '') : null;
                     // Never expose password contents to the LLM or the UI.
@@ -7937,8 +7953,10 @@ class BrowserSandboxService:
             else:
                 if not allow_submit and re.search(r"\bdraft\b", goal, re.I):
                     observed_guard = {}
-                obs_res = await self._page_read(self.observe, max_results=70, **(
-                    {"draft_guard": observed_guard} if observed_guard is not None else {}))
+                scan_options = {"draft_guard": observed_guard} if observed_guard is not None else {}
+                if cart_edit:
+                    scan_options["cart_controls"] = True
+                obs_res = await self._page_read(self.observe, max_results=70, **scan_options)
                 elements = obs_res.get("elements") or []
                 has_frames = bool(obs_res.get("has_frames"))
             element_text_map = _compact_element_map(elements)
@@ -9069,7 +9087,10 @@ class BrowserSandboxService:
                         mission_record.setdefault("application_sources", {})[key] = sources[key]
                 computed = (not job_menu and action == "type" and
                             _practice_expression(goal, question or label or "", value, self.current_title or ""))
-                if not verified_total and not computed and not _value_is_grounded(value, question, grounding, goal, harvested="\n".join(harvested_parts)):
+                from app.services.browser_catalog import price_sort
+                ranked = (not job_menu and action in ("select", "choose") and element.get("tag")=="select"
+                          and price_sort(goal, question, value))
+                if not verified_total and not computed and not ranked and not _value_is_grounded(value, question, grounding, goal, harvested="\n".join(harvested_parts)):
                     dataset_recorder.label(step_example, -1, f"invented a value for '{question[:60]}'")
                     ask = (f"The form on **{_page_name(self.current_title, self.current_url)}** asks: "
                            f"**\"{question or label or 'a field'}\"**. I don't know your answer, so I didn't fill it in. "

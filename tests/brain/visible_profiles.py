@@ -143,7 +143,7 @@ def prepare_note(profile, notes, board):
 
 
 @contextmanager
-def profile(exe, port, *, downloads=None, headless=False, docs=False):
+def profile(exe, port, *, downloads=None, headless=False, docs=False, shop=False):
     with tempfile.TemporaryDirectory(prefix="XodBrowserTest-",dir=os.environ["LOCALAPPDATA"],
                                      ignore_cleanup_errors=True) as root:
         flags = ["--headless=new"] if headless else ["--guest"]
@@ -158,7 +158,8 @@ def profile(exe, port, *, downloads=None, headless=False, docs=False):
         proc=subprocess.Popen([exe,"--user-data-dir="+root,*flags,"--disable-sync","--no-first-run",
             "--disable-background-networking","--no-default-browser-check","--disable-background-mode",
             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost"
-            + (", EXCLUDE docs.python.org" if docs else ""),
+            + (", EXCLUDE docs.python.org" if docs else "")
+            + (", EXCLUDE www.saucedemo.com" if shop else ""),
             "--remote-debugging-address=127.0.0.1",f"--remote-debugging-port={port}",
             "--window-size=630,470","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         browser=None
@@ -194,7 +195,7 @@ def profile(exe, port, *, downloads=None, headless=False, docs=False):
 
 
 @contextmanager
-def pair(exe, excluded, *, headless=False, docs=False):
+def pair(exe, excluded, *, headless=False, docs=False, shop=False):
     profiles={}
     with ExitStack() as stack:
         for port in range(9299,9226,-1):
@@ -214,7 +215,7 @@ def pair(exe, excluded, *, headless=False, docs=False):
             stack.enter_context(lease)
             print("Reserved guest port",port,flush=True)
             key="blue" if not profiles else "red"
-            profiles[key]=stack.enter_context(profile(exe,port,headless=headless,docs=docs))
+            profiles[key]=stack.enter_context(profile(exe,port,headless=headless,docs=docs,shop=shop))
             if len(profiles)==2:
                 break
         assert len(profiles)==2

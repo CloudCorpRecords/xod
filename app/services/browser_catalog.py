@@ -7,6 +7,26 @@ from urllib.parse import urlsplit
 _COUNT = r"(?:one|two|three|four|five|six|seven|eight|nine|ten|[1-9]|10)"
 _ORDER = r"(?:cheapest|least expensive|lowest[- ]priced|most expensive|priciest|highest[- ]priced)"
 _ITEM = r"(?:items?|products?|listings?)"
+
+def price_sort(goal, question, value):
+    """Match a product ranking request to a native price-order label."""
+    if not re.fullmatch(r"(?:sort (?:products|items|listings)|product sort)(?: by)?[: ]*",
+                        (question or "").strip(), re.I):
+        return False
+    text = " ".join(goal.lower().split())
+    text = re.sub(r"https?://\S+", "", text)
+    if re.search(r"\b(?:sort|order by|without sorting|except|unless|instead of|avoid|skip)\b", text):
+        return False
+    orders = re.findall(r"\b" + _ORDER + r"\b", text)
+    if len(orders) != 1 or not re.search(
+            r"(?:^|[.!?]\s+|\bthen )(?:please )?(?:put|add|find|show|list|compare) (?:me )?(?:the )?"
+            + r"(?:" + _COUNT + r" )?" + _ORDER + r" " + _ITEM + r"\b", text.strip()):
+        return False
+    direction = "high to low" if orders[0].startswith(("most","priciest","highest")) else "low to high"
+    label = " ".join(re.sub(r"[:()\-]", " ", value.lower()).split())
+    return label == "price " + direction
+
+
 _REQUEST = re.compile(
     r"(?:please )?(?:go to|open|visit|navigate to) (?P<url>https://\S+?)"
     r"(?: and |, (?:then )?|\. )"
