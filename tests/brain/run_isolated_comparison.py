@@ -450,7 +450,7 @@ async def run():
                             row.update(injected_timeout=bool(injected),manual_events=changes,final=final,reason=verdict.get("reason"))
                             row["passed"]=row["passed"] and verdict.get("reason")=="form_changed" and not verdict.get("passed")
                             row["passed"]=row["passed"] and changes==[1] and final==[["South","","manual note"]]
-                        elif case in ("public_sort","public_cart","public_cart_edit"):
+                        elif case in ("public_sort","public_cart","public_cart_edit","public_cart_follow","public_cart_changed","public_cart_pending"):
                             from public_shop import run_shop
                             row=await run_shop(ab.p,sb,case,model,tmp.name)
                         elif case=="public_session":

@@ -234,7 +234,7 @@ _CART_STATE = r"""(() => {
 
 
 async def cart_state(browser):
-    """Bind a plan to its cart view. Keep only an in-memory digest of the rows."""
+    """Bind a plan to its cart view. Only the digest is needed for a follow-up."""
     import hashlib
     import json
     tab = browser.claimed_tab_id
@@ -252,3 +252,71 @@ async def cart_state(browser):
         return tab, owner, hashlib.sha256(json.dumps(data).encode()).digest()
     except Exception:
         return
+
+
+# Only bind a relative request to a recent, verified shopping cart. Do not
+# infer an item from navigation history, a product listing, or model prose.
+_CART_EDIT = re.compile(
+    r"(?:(?:please|actually|now|instead|can you|could you)[, ]+){0,3}"
+    r"(?P<verb>remove|drop|take out|(?:just |only )?keep) (?:only |just )?(?:the )?"
+    r"(?P<which>cheaper|cheapest|less expensive|least expensive|pricier|priciest|more expensive|most expensive)"
+    r" (?:one|item|product)(?: (?:from|in) (?:my|the) (?:cart|basket|bag))?"
+    r"(?:[,.?! ]+(?:and )?(?:(?:tell me |show me )?(?:what(?:['’]s| is) (?:left|still in (?:my|the) cart)"
+    r"(?: and how much (?:is it|does it cost))?|(?:what(?:['’]s| is) |give me )?(?:the |my )?(?:new )?total"
+    r"|how much (?:is it|is that|now))))?[.?!]*", re.I)
+
+
+def cart_edit(text):
+    match = _CART_EDIT.fullmatch(text.strip())
+    if match:
+        cheaper = match['which'].lower().startswith(('cheap','less','least'))
+        return 'high' if cheaper == match['verb'].lower().endswith('keep') else 'low'
+
+
+_ROWS = r"""(() => {
+    const visible = e => e.checkVisibility({opacityProperty:true,visibilityProperty:true}) &&
+        !e.closest('[hidden],[inert],[aria-hidden=true]') && e.getClientRects().length;
+    const all = (root, sel) => [...root.querySelectorAll(sel)].filter(visible);
+    const rows = all(document,'.cart_item,.cart-item,.basket-item,[data-cart-item],[data-testid="cart-item"],[data-test="cart-item"]');
+    return rows.map(row => {
+        const one = sel => {
+            const matches=all(row,sel);
+            return matches.length===1 ? (matches[0].value || matches[0].innerText).trim() : null;
+        };
+        const remove = /^remove(?: from (?:cart|basket|bag))?$/i;
+        const buttons=all(row,'button').filter(b => !b.disabled && !b.matches(':disabled,[aria-disabled=true]') &&
+            (!b.hasAttribute('aria-label') || remove.test(b.getAttribute('aria-label').trim())) &&
+            !(b.form && b.type==='submit') && remove.test(b.innerText.trim()));
+        const button=buttons.length===1 && buttons[0];
+        return [one('.inventory_item_name,.product-name,.item-name,[data-test="item-name"],[itemprop=name]'),
+                one('.inventory_item_price,.product-price,.item-price,[data-test="item-price"],[itemprop=price]'),
+                one('.cart_quantity,.quantity,[data-test="item-quantity"],input[type=number],select[name*=qty i]'),
+                button ? button.getAttribute('data-xod-idx') : null];
+    });
+})()"""
+
+
+async def cart_rows(browser):
+    rows = (await browser.evaluate_js(_ROWS)).get("result")
+    if not isinstance(rows, list) or len(rows) not in (1, 2):
+        return
+    result = []
+    for row in rows:
+        if not isinstance(row,list) or len(row)!=4:
+            return
+        name, price, qty, index = row
+        match = _PRICE.fullmatch(price or '')
+        if not name or len(name)>160 or qty!='1' or not match:
+            return
+        result.append((Decimal(match[2].replace(',','')),match[1],name,index))
+    if len({r[1] for r in result})!=1 or len({r[2] for r in result})!=len(rows):
+        return
+    return sorted(result)
+
+
+def removal(rows, which):
+    if not rows or len(rows)!=2 or rows[0][0]==rows[1][0] or which not in ('low','high'):
+        return
+    remove, keep = rows if which=='low' else reversed(rows)
+    if re.fullmatch(r'[0-9]{1,8}',str(remove[3])) and remove[3]!=keep[3]:
+        return int(remove[3]), keep[:3]

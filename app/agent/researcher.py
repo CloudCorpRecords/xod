@@ -3705,7 +3705,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         status = result.get("status", "failed")
         heading = {
             "completed": "### ✅ Done",
-            "needs_confirmation": "### ✋ Ready to send, waiting for your OK",
+            "needs_confirmation": ("### ✋ Confirm cart change" if result.get("cart_confirmation")
+                                   else "### ✋ Ready to send, waiting for your OK"),
             "needs_input": "### 💬 I need something from you",
             "blocked": "### 🧱 Stopped at a verification check",
             "incomplete": "### ⏳ Not finished yet",

@@ -6910,6 +6910,11 @@ class BrowserSandboxService:
             # What it already did on this page (typed the message, filled the form), so it doesn't redo it.
             history.extend(f"(before the pause) {h}" for h in (prev.get("log") or [])[-10:])
         mission_record["chat_owner"] = browser_draft.owner()
+        cart_request = prior_tab or (approval if allow_submit else None) or {}
+        cart_edit = cart_request.get("cart_edit")
+        cart_digest = cart_request.get("cart_digest")
+        cart_expected = None
+        cart_view = False
         lookup_parent = prior_tab["turn"] if prior_tab and prior_tab.get("repeat_lookup") else None
         mission_record["draft_recovery"] = bool(draft_turn)
         mission_record["log"] = history
@@ -7090,6 +7095,10 @@ class BrowserSandboxService:
                                      and saved_field[:2]==(tab,url) and len(saved_receipts)+len(verified_saves)==1 else None),
                         account=account_target[3] if account_target and isinstance(account_target[3],str) else None,
                         stamp=browser_choice.tab_stamp(self.attached_identity["browser_instance"],dict(id=tab,url=url)))
+                    if cart_view:
+                        from app.services import browser_catalog
+                        if cart_view == await browser_catalog.cart_state(self):
+                            mission_record["chrome_followup"]["cart_digest"] = cart_view[2].hex()
                     if browser_choice._LOOKUP.search(goal):
                         from app.agent import lookup_export
                         mission_record["chrome_followup"].update(lookup_url=lookup_export.source(url),
@@ -8078,7 +8087,28 @@ class BrowserSandboxService:
                 e.get("tag") in ("input","textarea","select") or e.get("role") in ("textbox","combobox")
                 or e.get("contenteditable") for e in elements))
             from app.services import browser_approval
-            if allow_submit and approval:
+            if cart_edit:
+                from app.services import browser_catalog
+                if (not cart_view or self._mission_steers or mission_record["steers"] or not mission_claimed
+                        or self.pending_submit or walled or page_traps):
+                    return await finish("needs_input", "I couldn't verify the original cart. Check it before continuing.")
+                rows = await browser_catalog.cart_rows(self)
+                if cart_expected is not None:
+                    if not rows or len(rows)!=1 or rows[0][:3]!=cart_expected:
+                        return await finish("incomplete", "I couldn't verify the remaining item. I didn't repeat the removal.")
+                    price,currency,name = cart_expected
+                    plan = dict(action="finish",answer=f"{name} is left in your cart. Item total {currency}{price:,.2f}.",
+                                reasoning="Verified the remaining item, quantity and price.")
+                else:
+                    if not (prior_tab or (allow_submit and approval)) or cart_view[2].hex()!=cart_digest:
+                        return await finish("needs_input", "The cart changed since my last reply. I didn't remove anything.")
+                    choice = browser_catalog.removal(rows, cart_edit)
+                    if not choice:
+                        return await finish("needs_input", "I couldn't verify two single items with different prices and a Remove button. I left the cart alone.")
+                    removed = rows[1 if cart_edit=="high" else 0]
+                    plan = dict(action="click",index=choice[0],
+                                reasoning=f"Remove {removed[2]} ({removed[1]}{removed[0]:,.2f}) from the cart.")
+            elif allow_submit and approval:
                 # The person chose this exact action. Do not ask a model to
                 # choose a new target or modify the form before submitting.
                 plan = {"action": "click", "index": approval["index"], "reasoning": "Checking the approved button"}
@@ -8872,6 +8902,10 @@ class BrowserSandboxService:
                 }
                 dataset_recorder.label(step_example, 1, "reached a step that needs approval")
                 record("paused_before_submit", True, f"Ready to press \"{label}\". Waiting for your OK.", index, status="waiting")
+                if cart_edit:
+                    self.pending_submit.update(cart_edit=cart_edit, cart_digest=cart_digest)
+                    mission_record["cart_confirmation"] = True
+                    return await finish("needs_confirmation", reasoning + ' Reply **"go ahead"** to confirm.')
                 summary = plan.get("answer") or reasoning
                 return await finish(
                     "needs_confirmation",
@@ -9081,6 +9115,12 @@ class BrowserSandboxService:
             try:
                 if account_target and watch_write:
                     account_write_attempted = True
+                if cart_edit:
+                    current = await browser_catalog.cart_rows(self)
+                    if (action!="click" or cart_expected is not None or self._mission_steers or mission_record["steers"]
+                            or current!=rows or index!=choice[0] or cart_view!=await browser_catalog.cart_state(self)):
+                        return await finish("needs_input", "I stopped because I couldn't verify the cart before removal.")
+                    cart_expected = choice[1]
                 if action == "click" and approved_now and approval:
                     if not await browser_approval.consume(self, approval, browser_draft.owner()):
                         return await finish("needs_input", browser_approval.STOP)

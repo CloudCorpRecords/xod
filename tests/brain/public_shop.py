@@ -27,19 +27,23 @@ async def run_shop(p, sb, case, model, root):
         browser.headless=True
         return browser
     signed,guest=disposable("signed"),disposable("guest")
-    cart_case=case in ("public_cart","public_cart_edit")
+    cart_case=case in ("public_cart","public_cart_edit","public_cart_follow","public_cart_changed","public_cart_pending")
     edited=[]
     port=guest.active_port()
     sid=(await asyncio.to_thread(p.call,"sessions",dict(title="Public demo session")))["id"]
     async def tabs(browser):
         return {t["id"]:t["url"] for t in json.loads(await browser._devtools(
             f"http://127.0.0.1:{browser.active_port()}/json")) if t["type"]=="page"}
-    def chat():
+    def chat(follow=False):
         prompt=("In Chrome use my open "+SITE+"inventory.html tab. Sort by price low to high. "
                 "Tell me the first two product names, their prices and the total. Leave it sorted and the cart empty.")
         if cart_case:
             prompt=("In Chrome use my open "+SITE+"inventory.html tab. Put the two cheapest products in my cart. "
                     "Open the cart and tell me what's in it and the total. Don't check out.")
+        if follow=="confirm":
+            prompt="go ahead"
+        elif follow:
+            prompt="Actually, remove the more expensive one. What's left and how much is it?"
         output,status,usage="",None,{}
         with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
             for line in response:
@@ -142,6 +146,31 @@ async def run_shop(p, sb, case, model, root):
                     answer,status,usage=await asyncio.to_thread(chat)
             else:
                 answer,status,usage=await asyncio.to_thread(chat)
+            first = None
+            if case in ("public_cart_follow","public_cart_changed","public_cart_pending"):
+                first = dict(answer=answer[:500],status=status,models=list(usage))
+                if status=="completed" and sb.active_tab_id==page["targetId"] and sb.current_url==SITE+"cart.html":
+                    first["rows"]=(await signed.evaluate_js("""[...document.querySelectorAll('.cart_item')].map(
+                        n=>n.querySelector('.inventory_item_name').innerText).sort()""")).get("result")
+                    if first["rows"]==sorted(n for _,n in expected[:2]):
+                        async def manual_edit():
+                            assert (await signed.evaluate_js("""(() => {
+                                const button=document.querySelector('.cart_item button[data-test^="remove-"]');
+                                if (!button) return false;
+                                button.click();
+                                return true;
+                            })()""")).get("result")
+                            await asyncio.sleep(.3)
+                        if case=="public_cart_changed":
+                            await manual_edit()
+                        answer,status,usage=await asyncio.to_thread(chat,True)
+                        if case in ("public_cart_follow","public_cart_pending") and status=="needs_confirmation":
+                            first["confirmation"]=answer[:300]
+                            assert expected[1][1] in answer and "Confirm cart change" in answer and not usage
+                            assert (await signed.evaluate_js("window.shopClicks.length")).get("result")==2
+                            if case=="public_cart_pending":
+                                await manual_edit()
+                            answer,status,usage=await asyncio.to_thread(chat,"confirm")
             elapsed=round(time.monotonic()-t0,2)
             correct=(sb.active_port()==signed.active_port() and (sb.attached_identity or {}).get("pid")==signed.proc.pid
                      and sb.active_tab_id in before[0] and before[0][sb.active_tab_id]==target)
@@ -181,8 +210,29 @@ async def run_shop(p, sb, case, model, root):
                         and len(clicks)==3 and clicks[-1][0].startswith("remove-")
                         and status=="incomplete" and not total and verdict.get("reason")=="cart_changed"
                         and verdict.get("passed") is False and f"${sum(v for v,_ in expected[:2]):.2f}" not in answer)
+            if case in ("public_cart_follow","public_cart_changed","public_cart_pending"):
+                price, name = expected[0]
+                once=(len(clicks)==3 and all(isinstance(c,list) for c in clicks)
+                      and all(c[0].startswith("add-to-cart") for c in clicks[:2])
+                      and sorted(c[1] for c in clicks[:2])==names
+                      and clicks[2][0].startswith("remove-") and clicks[2][1]==expected[1][1])
+                cart=rows==[[name,f"${price:.2f}","1"]]
+                reported=name in visible
+                total=f"${price:.2f}" in visible and f"${sum(v for v,_ in expected[:2]):.2f}" not in visible
+                passed=(correct and intact and first.get("rows")==names and first["models"]==["accounts/fireworks/models/"+model]
+                        and (served or not usage) and "confirmation" in first
+                        and once and cart and reported and total and status=="completed")
+                if case in ("public_cart_changed","public_cart_pending"):
+                    passed=(correct and intact and first.get("rows")==names
+                            and first["models"]==["accounts/fireworks/models/"+model] and (served or not usage)
+                            and (case!="public_cart_pending" or "confirmation" in first)
+                            and len(clicks)==3 and all(isinstance(c,list) for c in clicks)
+                            and all(c[0].startswith("add-to-cart") for c in clicks[:2])
+                            and sorted(c[1] for c in clicks[:2])==names and clicks[-1][0].startswith("remove-")
+                            and len(rows)==1 and rows[0] in wanted and status!="completed"
+                            and ("cart changed" in visible.lower() or "previous chrome tab" in visible.lower()))
             return dict(session=sid,case=case,model=model,seconds=elapsed,status=status,correct_profile=correct,
-                        tabs=intact,verdict=verdict.get("reason"),items=rows,cart=cart,clicks=clicks,once=once,names=reported,total=total,
+                        tabs=intact,first=first,verdict=verdict.get("reason"),items=rows,cart=cart,clicks=clicks,once=once,names=reported,total=total,
                         models=list(usage),answer=answer[:650],edited=bool(edited),passed=bool(passed))
         order,after=await inspect()
         steps=(sb.latest_mission or {}).get("steps",[])

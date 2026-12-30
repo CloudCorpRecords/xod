@@ -144,15 +144,26 @@ async def previous_chrome_tab():
     goal = "In that same tab, search for the new report"
     address = "https://example.org/search"
     pick = dict(port=9224,account=None,document="d"*64,stamp=bc.tab_stamp("chrome-A",dict(id="origin",url=address)))
-    def request(age=0,goal=goal,field=None,source="Read the site in Chrome"):
+    def request(age=0,goal=goal,field=None,source="Read the site in Chrome",cart=None):
         owner=storage.create_session("Previous Chrome page")["id"]
         old=storage.add_message(owner,"user",source)["id"]
         data=dict(status="completed",browser_mode="user_chrome",goal=source,latest_screenshot_uri="x"*150000,
-                  chrome_followup=dict(pick,turn=old,at=time.time()-age,draft_field=field))
+                  chrome_followup=dict(pick,turn=old,at=time.time()-age,draft_field=field,cart_digest=cart))
         storage.add_message(owner,"assistant","Done",tool_events=[
             dict(type="tool_result",name="browser_run_mission",data=data)])
         current=storage.add_message(owner,"user",goal)["id"]
         return owner,current,goal
+    for prompt,which in (("Actually, remove the more expensive one. What's left and how much is it?", "high"),
+                         ("Just keep the cheaper item", "high"), ("Drop the cheapest one", "low"),
+                         ("Please keep the pricier product in my cart.", "low")):
+        result=bc.tab_reply(*request(goal=prompt,cart="a"*64))
+        assert result["prior_tab"]["cart_edit"]==which and result["content"]==prompt
+        assert bc.tab_reply(*request(901,prompt,cart="a"*64))["notice"]==bc.SAME_TAB_STOP
+        assert bc.tab_reply(*request(goal=prompt)) is None
+    for prompt in ("Don't remove the cheaper one", "Remove the cheaper one and check out",
+                   "How do I remove the cheaper one?", "Remove the cheaper one from my list"):
+        assert not bc.tab_reply(*request(goal=prompt,cart="a"*64))
+    print("PASS relative cart requests require a recent cart, clear comparison and no unrelated actions")
     source = "In Chrome, search for Austin and tell me the opening hours."
     follow = "What about San Diego?"
     args = request(source=source, goal=follow)
@@ -1940,6 +1951,22 @@ async def live():
                 page=await sb.find_or_open_site_tab(url+"/cart",False)
                 assert (await sb.claim_tab(page["tab_id"]))["success"]
                 try:
+                    from app.services.browser_catalog import cart_rows, removal
+                    def product(name,price,index):
+                        return (f'<div class="cart-item"><span class="product-name">{name}</span>'
+                                f'<span class="item-price">{price}</span><span class="quantity">1</span>'
+                                f'<button data-xod-idx="{index}">Remove</button></div>')
+                    pair=product("Jacket","$20",5)+product("Socks","$5",8)
+                    await sb.evaluate_js("document.body.innerHTML="+json.dumps(pair))
+                    items=await cart_rows(sb)
+                    assert removal(items,"high")[0]==5 and removal(items,"low")[0]==8
+                    for change in (pair.replace("$5","$20"),pair.replace("$5","£5"),
+                                   pair.replace(">1<",">2<"),pair.replace("Remove","Checkout"),
+                                   pair.replace("Socks","Jacket"),pair+product("Hat","$7",10),
+                                   pair.replace("<button ", '<button aria-label="Pay" ')):
+                        await sb.evaluate_js("document.body.innerHTML="+json.dumps(change))
+                        assert not removal(await cart_rows(sb),"high")
+                    print("PASS cart price ordering, ties, currencies, quantities, controls, duplicates and extra rows")
                     markup="""<div class="cart-item"><a href="/item">Lunch</a>
                         <input id="qty" type="number" value="1"><span id="cost">$10</span></div>
                         <div class="total">$10</div>"""

@@ -809,7 +809,7 @@ def _repeat_lookup(previous, term):
     return f'In that same tab, search for "{term}"{lookup["tail"]}.'
 
 
-def same_tab_reply(sid, turn, text, edit=None, *, term=None):
+def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None):
     """Resolve a reference only against the immediately preceding Chrome turn."""
     import time
     from contextlib import closing
@@ -828,7 +828,7 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None):
                             END
                             FROM messages WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 3""",
                           (sid,)).fetchall()
-    if (edit or term) and len(rows)<3:
+    if (edit or term or cart) and len(rows)<3:
         return None
     if (len(rows)!=3 or [r[1] for r in rows]!=["user","assistant","user"]
             or rows[0][0]!=turn or rows[0][2].strip()!=text.strip()):
@@ -842,6 +842,10 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None):
             goal = _repeat_lookup(results[0].get("goal"), term)
             if not goal:
                 return None
+        if cart:
+            if not any((r.get("prior") or {}).get("cart_digest") for r in results):
+                return None
+            goal = "In that same tab, update my cart. " + text
         if edit and not any(r.get("prior") for r in results):
             return None
         if len(results)!=1 or results[0].get("name")!="browser_run_mission":
@@ -869,7 +873,7 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None):
                 goal += " and tell me the new receipt number"
             goal += "."
         return dict(goal=goal,content=text,surface="your Chrome profile",
-                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid,"repeat_lookup":bool(term)})
+                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid,"repeat_lookup":bool(term),"cart_edit":cart})
     except (ValueError,TypeError,KeyError,AttributeError):
         return stop
 
@@ -934,6 +938,10 @@ def tab_reply(sid, turn, text):
         return same_tab_reply(sid,turn,text)
     if len(text)>500:
         return
+    from app.services.browser_catalog import cart_edit
+    cart = cart_edit(text)
+    if cart:
+        return same_tab_reply(sid,turn,text,cart=cart)
     lookup = _NEXT_LOOKUP.fullmatch(text.strip())
     if lookup:
         return same_tab_reply(sid, turn, text, term=lookup["term"])
