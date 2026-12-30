@@ -8104,9 +8104,13 @@ class BrowserSandboxService:
                     and not allow_submit and not export_fields and not self.pending_submit
                     and not any(_is_password_field(e) for e in elements) and not queued):
                 from app.services import browser_catalog, browser_labels
-                if browser_catalog.requested(goal):
+                current_list = None
+                if (resume_here and self.browser_mode=="user_chrome" and background_chrome.get() is not None
+                        and not mission_record["steps"] and browser_choice.tab_reference(goal)[0]):
+                    current_list = browser_catalog.tab_comparison(goal)
+                if current_list or browser_catalog.requested(goal):
                     if catalog_scan is None:
-                        catalog_scan = browser_catalog.Scan(self,goal)
+                        catalog_scan = browser_catalog.Scan(self,goal,current=current_list)
                     answer,next_url = await catalog_scan.step(self)
                     if next_url and not self._mission_steers and catalog_scan.pinned(self):
                         blocked = _sp.check_browser_allowed(next_url,self.browser_mode)
@@ -8124,6 +8128,11 @@ class BrowserSandboxService:
                         continue
                     if not answer or self._mission_steers:
                         return await finish("needs_input","I couldn't verify every requested page and price. I stopped without reporting a partial ranking.")
+                    if current_list and browser_choice.wants_signed_in_tab(goal):
+                        tab=dict(id=catalog_scan.tab,url=catalog_scan.url)
+                        if (not await account_matches(self,self.active_port(),tab,browser_choice.SIGNED_IN_TAB)
+                                or not catalog_scan.pinned(self) or self._mission_steers):
+                            return await finish("needs_input", ACCOUNT_STOP)
                     mission_record["verified_read"] = "catalog"
                     record("finish",True,"Compared listed prices twice on the requested tab.")
                     return await finish("completed",answer)

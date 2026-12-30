@@ -141,6 +141,25 @@ def _match(goal):
     return _REQUEST.fullmatch(text)
 
 
+# A named, already selected Chrome tab needs no URL or navigation. Only a
+# standalone comparison is eligible, never an edit or a second task.
+_TAB_COMPARE = re.compile(
+    r"(?:in (?:my )?(?:google )?chrome[, ]+)?(?:please )?(?:use|check|look at) (?:the|my|that) "
+    r"(?:already open |existing )?[\w -]{2,80} tab"
+    r"(?: (?:where |that )?i(?:['’]m| am) (?:already )?(?:signed|logged) in(?:to)?)?"
+    r"(?: (?:in|on) (?:my )?(?:google )?chrome)?[.,!? ]+"
+    r"(?:what are|which are|what is|what['’]s|show me|list|find) (?:the )?"
+    r"(?:(?P<count>"+_COUNT+r") )?(?P<order>"+_ORDER+r") "+_ITEM+
+    r"(?: and (?:how much (?:are they|do they cost)(?: together)?|(?:their |the )?(?:combined )?total))?"
+    r"[.?!]*(?: (?:just look,? )?(?:don['’]t change anything|read only)[.?!]*)?", re.I)
+
+
+def tab_comparison(goal):
+    match = _TAB_COMPARE.fullmatch(" ".join(goal.split()))
+    if match:
+        return dict(count=match["count"], order=match["order"], pages=None, sort=None, n=None)
+
+
 def requested(goal):
     return bool(_match(goal))
 
@@ -187,9 +206,9 @@ def _next(url, links):
 
 class Scan:
     """One page per step so policy, sign-in and steering checks still run."""
-    def __init__(self, browser, goal):
-        match = _match(goal)
-        self.url = match["url"]
+    def __init__(self, browser, goal, *, current=None):
+        match = current or _match(goal)
+        self.url = browser.current_url if current else match["url"]
         self.tab = browser.claimed_tab_id
         self.count = _number(match["n"] or match["count"])
         self.pages = _number(match["pages"])

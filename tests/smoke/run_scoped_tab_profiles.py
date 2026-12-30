@@ -139,6 +139,22 @@ async def run():
         assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB) is False
         update("""document.querySelector("nav").remove(); document.querySelector("button").remove();
             document.querySelector("article").remove()""")
+        update("""document.body.insertAdjacentHTML("afterbegin",
+            '<header id="apphead"><div><button>Open menu</button>'+
+            '<div aria-hidden="true" hidden><button>Close menu</button>'+
+            '<nav><a id="logout-link" href="#">Log out</a></nav></div></div></header>')""")
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB)
+        assert not await bc.account_matches(sb,red.port,observed,"me@example.test")
+        update("""document.querySelector('#apphead nav').hidden=true""")
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB) is None
+        update("""document.querySelector('#apphead nav').hidden=false;
+            document.querySelector('#apphead nav').insertAdjacentHTML("beforeend","<a href='#'>Sign in</a>")""")
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB) is None
+        update("""document.querySelector('#apphead nav a:last-child').remove();
+            document.querySelector('#apphead button').disabled=true""")
+        assert await bc.account_matches(sb,red.port,observed,bc.SIGNED_IN_TAB) is None
+        update("""document.querySelector('#apphead').remove()""")
+        print("PASS closed menu session hint requires a live opener and rejects conflicting controls")
         print("PASS contradictory, hidden and quoted session controls cannot verify a signed-in tab")
         update("""document.body.insertAdjacentHTML("afterbegin",
             '<header>Signed in as riley@example.test</header>' +

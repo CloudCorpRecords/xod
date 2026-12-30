@@ -52,7 +52,12 @@ async def delayed_link():
     assert result["outcome"]=="UNKNOWN" and not result["success"] and not result["retryable"]
     sb._navigate_internal.assert_awaited_once()
     sb.restart_browser.assert_not_called()
-    from app.services.browser_catalog import price_sort
+    from app.services.browser_catalog import price_sort, tab_comparison
+    query = ("Use the Swag Labs tab where I'm signed in on Chrome. "
+             "What are the two cheapest products and how much are they together?")
+    assert tab_comparison(query + " Just look, don't change anything.")["count"] == "two"
+    for extra in (" Add both to my cart.", " Sort them.", " Check another tab.", " Checkout."):
+        assert not tab_comparison(query + extra)
     goal="In Chrome use my open https://www.example.org/inventory.html tab. Put the two cheapest products in my cart. Don't check out."
     assert price_sort(goal,"Sort products","Price (low to high)")
     assert price_sort("Show me the most expensive items","Sort items","Price: high to low")
@@ -805,6 +810,11 @@ async def checks():
     assert _guess_start_url("read docs.example.com/x?q=A") == "https://docs.example.com/x?q=A"
     assert browser_ops.named_surface("Use my default browser to open GitHub") == "your default browser"
     assert browser_ops.named_surface("Open Edge and check my inbox") == "Microsoft Edge"
+    q="Use the Swag Labs tab where I'm signed in on Chrome. Which product is cheapest?"
+    assert browser_ops.named_surface(q)=="Google Chrome" and bc.wants_signed_in_tab(q)
+    assert bc.tab_reference(q)==("title-words:Swag Labs",None)
+    assert not browser_ops.named_surface("How do I open a tab on Chrome?")
+    assert not browser_ops.named_surface("Search for tab managers on Chrome Web Store")
     print("PASS destination validation, aliases, exact paths and lookalikes")
     sb = BrowserSandboxService()
     tabs = {1: [page("https://github.com/unrelated")], 2: [page("about:blank")]*15 + [page(target[0])],

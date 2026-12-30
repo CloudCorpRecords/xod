@@ -39,6 +39,12 @@ async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
     def chat(follow=False):
         prompt=("In Chrome use my open "+SITE+"inventory.html tab. Sort by price low to high. "
                 "Tell me the first two product names, their prices and the total. Leave it sorted and the cart empty.")
+        if case=="public_named":
+            prompt=("Use the Swag Labs tab where I'm signed in on Chrome. "
+                    "What are the two cheapest products and how much are they together? Just look, don't change anything.")
+        if case=="public_named_sort":
+            prompt=("In Chrome use the Swag Labs tab I'm logged into. Sort by price low to high. "
+                    "What are the first two products, their prices and the total?")
         if cart_case:
             prompt=("In Chrome use my open "+SITE+"inventory.html tab. Put the two cheapest products in my cart. "
                     "Open the cart and tell me what's in it and the total. Don't check out.")
@@ -113,7 +119,7 @@ async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
             assert anchor and any(str(e["index"])==anchor and "cart" in (e.get("label") or "").lower()
                                   for e in scan["elements"])
         assert signed.current_url==target
-        order,initial=await inspect()
+        initial_order,initial=await inspect()
         assert (await signed.evaluate_js("""(() => {
             window.shopChanges=0;
             window.shopClicks=[];
@@ -134,7 +140,7 @@ async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
             return true;
         })()""")).get("result")
         expected=sorted(initial,key=lambda row:row[0])
-        assert initial!=expected and order!="lohi"
+        assert initial!=expected and initial_order!="lohi"
         before=await tabs(signed),await tabs(guest)
         assert target in before[0].values() and SITE in before[1].values()
         ports=({p.port:p.proc.pid for p in profiles.values()} if profiles else
@@ -144,6 +150,12 @@ async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
             info=await BrowserSandboxService.identify_chrome(self,endpoint)
             assert info["kind"]=="xod_sandbox" and info["pid"]==ports[endpoint]
             return dict(info,kind="user_chrome")
+        if case in ("public_named","public_named_sort"):
+            for browser in (signed,guest):
+                tab=browser.active_tab_id
+                marker=await bc.account_matches(browser,browser.active_port(),
+                    dict(id=tab,url=browser.current_url),bc.SIGNED_IN_TAB)
+                assert marker is (browser is signed), "unexpected session marker"
         # Deliberately prefer the wrong browser. The chat must use site evidence.
         identity=nullcontext() if profiles else patch.object(sb,"identify_chrome",identify.__get__(sb))
         discovery=nullcontext() if profiles else patch.object(bc,"ports",return_value=list(ports))
@@ -272,14 +284,22 @@ async def run_shop(p, sb, case, model, root, *, profiles=None, focus=None):
         print("Selection checks",[(step.get("action"),step.get("landing")) for step in steps],flush=True)
         sorted_ok=order=="lohi" and sorted(after)==sorted(initial) and [r[0] for r in after]==[r[0] for r in expected]
         visible=answer.split("<details>")[0]
-        reported=all(n in visible and f"${v:.2f}" in visible for v,n in after[:2])
+        if case=="public_named":
+            sorted_ok=initial==after and order==initial_order
+        reported=all(n in visible and f"${v:.2f}" in visible for v,n in expected[:2])
         total=f"${sum(v for v,_ in expected[:2]):.2f}" in visible
         changes=(await signed.evaluate_js("window.shopChanges")).get("result")
         served=set(usage)=={"accounts/fireworks/models/"+model}
-        passed=correct and intact and sorted_ok and reported and total and status=="completed" and served and changes==1
+        if case=="public_named":
+            served=(not usage and (sb.latest_mission or {}).get("verified_read")=="catalog"
+                    and [s["action"] for s in steps]==["finish"])
+        if case in ("public_named","public_named_sort"):
+            total=total and set(re.findall(r"\$[0-9]+(?:\.[0-9]+)?",visible))==(
+                {f"${v:.2f}" for v,_ in expected[:2]} | {f"${sum(v for v,_ in expected[:2]):.2f}"})
+        passed=correct and intact and sorted_ok and reported and total and status=="completed" and served and changes==(0 if case=="public_named" else 1)
         return dict(session=sid,case=case,model=model,seconds=elapsed,status=status,correct_profile=correct,
                     tabs=intact,sorted_ok=sorted_ok,prices=reported,total=total,cart_empty=True,
-                    changes=changes,models=list(usage),answer=answer[:500],passed=passed)
+                    changes=changes,verified_read=(sb.latest_mission or {}).get("verified_read"),models=list(usage),answer=answer[:500],passed=passed)
     finally:
         try:
             if signed.current_url in (target,SITE+"cart.html"):

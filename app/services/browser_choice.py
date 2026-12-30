@@ -282,6 +282,35 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
             const shown = e => !within(e,'article,blockquote,pre,code,[contenteditable=true],[aria-hidden=true],[inert]') &&
                 e.checkVisibility({visibilityProperty:true,opacityProperty:true}) &&
                 e.getBoundingClientRect().width > 0 && e.getBoundingClientRect().height > 0;
+            // A collapsed header menu can contain the only logout control.
+            // Require a rendered opener and matching close control, never a
+            // detached template. This is a session hint, not an identity.
+            const closedMenu = el => {
+                if (!sessionOnly || !el.closest('nav,[role=menu]') ||
+                    within(el,'article,blockquote,pre,code,[contenteditable=true],[inert],template') ||
+                    el.matches(':disabled,[aria-disabled=true]')) return false;
+                const panel = el.closest('[aria-hidden=true]');
+                const hidden=el.closest('[hidden]');
+                if (hidden && hidden!==panel) return false;
+                const header = panel?.closest('header,[role=banner]');
+                if (!header || !shown(header) || !panel.contains(el.closest('nav,[role=menu]'))) return false;
+                const scope = panel.parentElement;
+                if (!scope || scope===header || scope.closest('[aria-hidden=true],[hidden]')) return false;
+                const close = [...panel.querySelectorAll('button')].filter(b =>
+                    !b.disabled && /^close (?:account |navigation |main )?menu$/i.test(
+                        (b.getAttribute('aria-label') || b.textContent || '').trim()));
+                if (close.length!==1) return false;
+                const triggers = [...scope.querySelectorAll('button,[role=button]')].filter(b => {
+                    if (panel.contains(b) || b.matches(':disabled,[aria-disabled=true],[aria-expanded=true]') ||
+                        b.closest('[hidden],[inert],[aria-hidden=true]')) return false;
+                    const controls=b.getAttribute('aria-controls');
+                    if (controls && controls!==panel.id) return false;
+                    const name = (b.getAttribute('aria-label') || b.innerText || '').trim();
+                    if (!/^(?:open |show |toggle )?(?:account |navigation |main )?menu$/i.test(name)) return false;
+                    return shown(b);
+                });
+                return triggers.length===1;
+            };
             let active = ids.size === 1;
             let login = sessionOnly && [...query('form input[type=password]')].some(shown);
             for (const el of query('a[href],button,[role=button],input[type=submit]')) {
@@ -289,7 +318,12 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
                     (el.type==='submit' && el.value) || '').trim();
                 const signin = /^(?:sign|log)[ -]?in(?: again)?$/i.test(label);
                 const signout = !el.disabled && /^(?:sign|log)[ -]?out$/i.test(label);
-                if (!(signin || signout) || !shown(el)) continue;
+                if (!(signin || signout)) continue;
+                if (!shown(el)) {
+                    const marker = [el.id,el.getAttribute('data-test'),el.getAttribute('data-testid')]
+                        .some(v=>/^(?:log|sign)[-_]?out(?:[-_]|$)/i.test(v || ''));
+                    if ((!signin && !marker) || !closedMenu(el)) continue;
+                }
                 if (signout) active = true;
                 if (signin) login = true;
             }

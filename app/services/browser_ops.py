@@ -635,6 +635,9 @@ def named_surface(query: str) -> Optional[str]:
         return f"your {m.group(1).title()} profile"
     if _NAMED_CHROME_PROFILE_RE.search(q):
         return "Google Chrome (default profile)" if "default" in q.lower() else "your Chrome profile"
+    if (not _NAMED_APP_RE.search(q) and re.search(r"\btab\b", q, re.I) and re.search(
+            r"\bon (?:google )?chrome\b(?=$|[.,!?;]|\s+(?:and|to|please)\b)", q, re.I)):
+        return "Google Chrome"
     if _NAMED_CHROME_RE.search(q):
         return "Google Chrome"
     m = _NAMED_APP_RE.search(q)

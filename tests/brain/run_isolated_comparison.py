@@ -10,7 +10,7 @@ editor startup and teardown from elapsed times. Requires English Edge and pywin3
 
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
 with docs_pair, accounts, account_change or mail_multi to use two visible guest processes
-with native identification. With both Windows focus and profile pair enabled, public_sort,
+with native identification. With both Windows focus and profile pair enabled, public_named (verified read without inference), public_named_sort, public_sort,
 public_cart and public_cart_follow use the public practice shop in disposable guest profiles.
 The follow-up test confirms removal of a demo cart item. Checkout is blocked.
 For inbox tests use either visible focus or a headless pair.
@@ -290,7 +290,7 @@ async def run():
                     from visible_profiles import pair
                     from account_pages import CROSS_SITE, SAVE_SWITCH, CRASH_SAVE, run_accounts
                     from inbox_workflow import MAIL_CASES, RESUME_CASES, run_mail
-                    shop_cases={"public_sort","public_cart","public_cart_follow"}
+                    shop_cases={"public_named","public_named_sort","public_sort","public_cart","public_cart_follow"}
                     shop=bool(shop_cases.intersection(sys.argv[2:-1]))
                     if shop:
                         assert visible and not restart and set(sys.argv[2:-1])<=shop_cases
