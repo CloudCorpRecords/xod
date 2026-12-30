@@ -18,6 +18,9 @@ Use XOD_TEST_SWITCH_PROFILE=chat to let a separate chat discover and read that p
 Use overlap to send Continue while the inventory chat holds the browser.
 Use idle to ask a direct question before resuming. Use parallel to read the inventory while the tracking form is still being worked on.
 Use reports_called with XOD_TEST_EDGE_ACTIVITY=1 to type in both temporary headless Edge and Chrome during a menu task.
+Set XOD_TEST_BACKGROUND_WORK=1 for draft, slowdraft, lookup, embedded, embedded_draft, scaled_lookup, scaled_draft and attachment cases.
+Add XOD_TEST_SWITCH_TABS=1 to alternate between two unrelated Chrome editors during each task.
+Use XOD_TEST_EDGE_ACTIVITY=1 alongside it for simultaneous activity in both browsers.
 Set XOD_TEST_MULTI_READ=1 to request three different fields from that tab.
 With the accounts pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
@@ -157,6 +160,12 @@ async def run():
         restart = os.environ.get("XOD_TEST_RESTART")=="1"
         workers = []
         restart_evidence = []
+        def observe_typing(case):
+            return not visible and (case == "reports_called" or (
+                os.getenv("XOD_TEST_BACKGROUND_WORK") == "1" and
+                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft",
+                                                                "embedded_draft","scaled_lookup","scaled_draft"})))
+
         def call(endpoint,body=None):
             if restart and endpoint=="chat":
                 popup_test = not real and case in ab.CONTINUATIONS
@@ -189,16 +198,24 @@ async def run():
             def request():
                 req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
                 return asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
-            if case == "reports_called" and endpoint == "chat" and not visible:
+            if endpoint == "chat" and observe_typing(case):
                 from visible_profiles import Profile
                 from account_pages import foreground_activity
                 profile = Profile(chrome.proc, port)
                 pages = profile.tabs()
-                notes, = [t["id"] for t in pages if t["url"] == ab.p.origin + "/notes"]
+                scratch_path = "/notes" if case == "reports_called" else "/"
+                notes, = [t["id"] for t in pages if t["url"] == ab.p.origin + scratch_path]
                 board, = [t["id"] for t in pages if t["url"] == ab.p.origin + ab.p.path]
                 responses = []
                 def exercise():
-                    stats["typing"] = foreground_activity(profile, notes, board, lambda: responses.append(request()))
+                    if os.getenv("XOD_TEST_SWITCH_TABS") == "1":
+                        from account_pages import switching_activity
+                        stats["typing"] = switching_activity(profile, notes, board, lambda: responses.append(request()))
+                        stats["page_changes"] = stats["typing"]["page_changes"]
+                        return
+                    with profile.watch_pages() as changes:
+                        stats["typing"] = foreground_activity(profile, notes, board, lambda: responses.append(request()))
+                    stats["page_changes"] = changes
                 if os.getenv("XOD_TEST_EDGE_ACTIVITY") == "1":
                     from account_pages import edge_activity
                     stats["edge"] = edge_activity(exercise)
@@ -687,13 +704,17 @@ async def run():
                         # The loopback tab is gone. Drop its test-only paused claim.
                         from app.services import resources
                         resources.release_holder("chat:"+row["session"])
-                        if case == "reports_called" and not visible:
+                        if observe_typing(case):
                             from account_pages import uninterrupted
                             row["typing"] = stats.get("typing")
-                            row["passed"] = bool(row["passed"] and row["typing"] and uninterrupted(row["typing"]))
+                            row["page_changes"] = stats["page_changes"]
+                            row["passed"] = bool(row["passed"] and row["typing"] and uninterrupted(row["typing"])
+                                                 and not any(row["page_changes"].values())
+                                                 and row["typing"].get("switches", 1) >= 1)
                             if os.getenv("XOD_TEST_EDGE_ACTIVITY") == "1":
                                 edge = row["edge"] = stats.get("edge")
                                 row["passed"] = bool(row["passed"] and edge and edge["preserved"] and edge["focused"]
+                                                     and not any(edge["page_changes"].values())
                                                      and edge["typed"] >= 2 and edge["moves"] >= 2 and not edge["losses"])
                         outcomes.append(row["passed"])
                         print(row,flush=True)

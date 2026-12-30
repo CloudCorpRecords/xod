@@ -58,13 +58,77 @@ def edge_activity(run):
         with ThreadPoolExecutor(max_workers=1) as pool:
             task = pool.submit(writer)
             try:
-                run()
+                with edge.watch_pages() as changes:
+                    run()
             finally:
                 stop.set()
             count = task.result()
         moves, losses, value, focused = js("[moves, losses, notes.value, document.hasFocus() && document.activeElement===notes]")
-        return dict(typed=count, moves=moves, losses=losses, focused=focused,
+        return dict(typed=count, moves=moves, losses=losses, focused=focused, page_changes=changes,
                     preserved=value=="".join(str(i%10) for i in range(count)))
+
+
+def switching_activity(profile, parent, editor, run):
+    """Rotate between two scratchpads while the third, claimed tab stays hidden."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def js(tab, expression):
+        return profile.call("Runtime.evaluate", target=tab, expression=expression,
+                            returnByValue=True)["result"]["value"]
+
+    extra = profile.call("Target.createTarget", target=parent, url="about:blank", background=True)["targetId"]
+    try:
+        pads = [parent, extra]
+        expected = ["", ""]
+        for tab in pads:
+            profile.call("Page.bringToFront", target=tab)
+            assert js(tab, """(() => {
+                const box = document.createElement('textarea');
+                window.pad = box;
+                document.body.append(box);
+                box.focus();
+                window.blurs = 0;
+                window.addEventListener('blur', () => blurs++);
+                return document.hasFocus() && document.activeElement === pad;
+            })()""")
+        assert js(editor, """(() => {
+            window.shown = 0;
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) shown++ });
+            return document.hidden;
+        })()""")
+        baseline = sum(js(tab, "blurs") for tab in pads)
+        stop = threading.Event()
+
+        def write():
+            count = switches = 0
+            current = 1
+            while not stop.wait(.3):
+                if count and count % 3 == 0:
+                    current ^= 1
+                    profile.call("Page.bringToFront", target=pads[current])
+                    switches += 1
+                tab = pads[current]
+                assert js(tab, "document.hasFocus() && document.activeElement===pad")
+                char = "ab"[current]
+                profile.call("Input.insertText", target=tab, text=char)
+                expected[current] += char
+                count += 1
+            return count, switches, current
+
+        with profile.watch_pages() as changes, ThreadPoolExecutor(max_workers=1) as pool:
+            writer = pool.submit(write)
+            try:
+                run()
+            finally:
+                stop.set()
+            count, switches, current = writer.result()
+        losses = sum(js(tab, "blurs") for tab in pads) - baseline - switches
+        return dict(typed=count, switches=switches, losses=losses, gains=js(editor,"shown"),
+                    focused=js(pads[current],"document.hasFocus() && document.activeElement===pad"),
+                    preserved=all(js(tab,"pad.value")==value for tab,value in zip(pads,expected)),
+                    hidden=js(editor,"document.hidden"), page_changes=changes)
+    finally:
+        profile.call("Target.closeTarget", target=parent, targetId=extra)
 
 
 def foreground_activity(profile, parent, editor, run):

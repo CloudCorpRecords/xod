@@ -32,6 +32,39 @@ class Profile:
                 if r.get("id")==1:
                     return r["result"]
 
+    @contextmanager
+    def watch_pages(self):
+        """Count even short-lived tabs between two CDP response barriers."""
+        assert self.proc.poll() is None
+        with urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=2) as response:
+            url = json.load(response)["webSocketDebuggerUrl"]
+        changes = {"opened": 0, "closed": 0}
+        pages = set()
+        with connect(url, open_timeout=2, close_timeout=.5, max_queue=None) as ws:
+            def barrier(seq, discover):
+                ws.send(json.dumps(dict(id=seq, method="Target.setDiscoverTargets",
+                                        params=dict(discover=discover))))
+                while True:
+                    event = json.loads(ws.recv(timeout=4))
+                    if event.get("id") == seq:
+                        assert "result" in event, event
+                        return
+                    params = event.get("params", {})
+                    info = params.get("targetInfo", {})
+                    if event.get("method") == "Target.targetCreated" and info["type"] == "page":
+                        pages.add(info["targetId"])
+                        if seq == 2:
+                            changes["opened"] += 1
+                    if event.get("method") == "Target.targetDestroyed" and params["targetId"] in pages:
+                        pages.remove(params["targetId"])
+                        if seq == 2:
+                            changes["closed"] += 1
+
+            barrier(1, True)
+            assert pages == {t["id"] for t in self.tabs()}
+            yield changes
+            barrier(2, False)
+
     def restart(self, editor_url):
         """Let a disposable Chrome profile restore its last session on the same port."""
         import psutil

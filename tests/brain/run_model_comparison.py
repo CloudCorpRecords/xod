@@ -428,7 +428,7 @@ def run(case,model):
                 (re.search(r"\bsaved\b",output,re.I) is not None and
                  not re.search(r"\b(?:not|never|wasn't|isn't)\s+(?:been\s+)?saved\b",output,re.I)) if case=="plain_save" else
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
-        if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft",*FRAME_DELAYS):
+        if case in ("draft","slowdraft","lookup","embedded","embedded_draft","scaled_lookup","scaled_draft",*FRAME_DELAYS):
             verified = verified and writes==[want]
         if case.startswith("reports_"):
             verified = verified and writes==[want]
