@@ -613,6 +613,58 @@ def waiting_account():
             return
 
 
+def waiting_mail():
+    """Only restore the original choice across consecutive requests for a reminder."""
+    from app.services import activity, browser_draft, mail_results, storage
+    owner, turn = browser_draft.owner(), activity.chat_turn.get()
+    if not owner or not turn:
+        return
+    with closing(storage.get_db_connection()) as db:
+        saved = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_chrome_wait'").fetchone():
+            saved = db.execute("SELECT * FROM chat_chrome_wait WHERE session_id=?", (owner,)).fetchone()
+        rows = db.execute("SELECT id,role,content,tool_events FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 11",
+                          (owner,)).fetchall()
+    if len(rows)<3 or rows[0]["id"]!=turn or rows[0]["role"]!="user":
+        return
+    reminders=[]
+    for n in range(1,len(rows)-1,2):
+        reply, request = rows[n:n+2]
+        if reply["role"]!="assistant" or request["role"]!="user":
+            return
+        try:
+            events=json.loads(reply["tool_events"] or "[]")
+            if not events:
+                reminders.append((request["content"],reply["content"]))
+                continue
+            results=[e for e in events if e.get("type")=="tool_result"]
+            if len(results)!=1 or results[0]["name"]!="browser_run_mission":
+                return
+            data=results[0]["data"]
+            info=data["mail_results"]
+            goal=request["content"].strip()
+            if (not data.get("account_return") or data.get("chat_owner")!=owner or data.get("goal")!=goal
+                    or data.get("status")!="needs_input" or data.get("mail_turn")!=request["id"]
+                    or not mail_results.intent(goal) or not 2<=info["count"]<=9
+                    or not re.fullmatch("[0-9a-f]{64}",info["digest"])):
+                return
+            # A cleared or expired checkpoint may explain a choice, but
+            # cannot authorize connecting to a browser or opening a message.
+            if not saved or saved["turn"]!=request["id"] or not time.time()<saved["expires"]<=time.time()+900:
+                saved={"token":None}
+                info=dict(info,time=0)
+            prior=dict(chat_owner=owner,goal=goal,status="needs_input",mail_turn=rows[2]["id"],
+                       mission_id=saved["token"],account_return=True,mail_results=info,mail_question=data["final_answer"])
+            if any(answer.strip()!=mail_results.reminder(info["count"]) or not mail_results.needs_reminder(query,prior)
+                   for query,answer in reminders):
+                return
+            if mail_results.needs_reminder(rows[0]["content"],prior) or mail_results.reply(rows[0]["content"],prior) is not None:
+                return dict(saved,goal=goal,previous=prior)
+        except (TypeError,ValueError,KeyError,AttributeError):
+            return
+        return
+
+
 def consume_account(saved):
     if not saved.get("token"):
         return True
@@ -622,11 +674,12 @@ def consume_account(saved):
                           (saved["previous"]["chat_owner"], saved["token"], time.time())).rowcount==1
 
 
-async def recover_account(browser, token, goal, *, diagnostic=None):
+async def recover_account(browser, token, goal, *, diagnostic=None, mail=False):
     """Rebuild a paused account task from the exact surviving Chrome document."""
     from app.services import browser_choice
-    item = waiting_account()
-    if (not item or item["token"] != token or item["goal"] != goal or browser.claimed_tab_id
+    pending = waiting_mail if mail else waiting_account
+    item = pending()
+    if (not token or not item or item["token"] != token or item["goal"] != goal or browser.claimed_tab_id
             or browser.pending_submit or browser.pending_draft_export or browser._mission_steers
             or not time.time() < item["expires"] <= time.time()+900):
         return
@@ -654,7 +707,7 @@ async def recover_account(browser, token, goal, *, diagnostic=None):
         return
     parsed = urlsplit(url)
     if (not await browser_choice.account_matches(browser, port, {"id":tab,"url":url}, address)
-            or browser.claimed_tab_id or waiting_account() != item):
+            or browser.claimed_tab_id or pending() != item):
         return
     result = await browser.adopt_user_chrome(port=port, expected_instance=instance)
     if not result.get("success"):
@@ -662,7 +715,7 @@ async def recover_account(browser, token, goal, *, diagnostic=None):
     form = await browser_choice.form_stamp(browser, port, tab, url)
     if not form or hashlib.sha256((token+form).encode()).hexdigest()!=item["form"]:
         form = None
-    prior = dict(mission_id=token, chat_owner=owner, goal=goal, account_return=True,
+    prior = item["previous"] if mail else dict(mission_id=token, chat_owner=owner, goal=goal, account_return=True,
                  log=["Resuming in the original tab after a restart. Check the existing values before acting."])
     return dict(token=token, mission=token, target=(port, tab, (parsed.scheme, parsed.netloc), address),
                 previous=prior, form=form, instance=instance, url=url, context="", write_attempted=False,

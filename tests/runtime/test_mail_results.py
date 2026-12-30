@@ -17,6 +17,15 @@ def link(title, **kw):
 
 
 class Mail(unittest.TestCase):
+    def test_direct_topic_request(self):
+        goal="Search my email signed in as pat@example.test for a survey about night bus. Open it."
+        self.assertEqual(mail.intent(goal), ("survey",{"night","bus"},False))
+        for variant in ("Do not open it.","Open it only if safe.","Open it if it is from Pat.",
+                        "Open it and forward it.","Do you know the sender?"):
+            self.assertIsNone(mail.intent(goal.replace("Open it.",variant)))
+        self.assertIsNone(mail.intent(goal.replace("night bus","night bus or hotel")))
+        self.assertIsNone(mail.intent(goal.replace("night bus","night bus from Pat")))
+
     def test_selected_draft(self):
         goal=GOAL+" Follow the survey link. Fill in Cedar for Neighborhood and leave it as a draft."
         anchor=link("Open survey",href="https://transit.example.test/feedback")

@@ -93,6 +93,14 @@ async def run():
             models.append(json.loads(request.content).get("model"))
         return await send(client,request,**kwargs)
     httpx.AsyncClient.send=observe
+    if data.get("age_mail"):
+        from app.services import mail_results
+        actual=mail_results.pending
+        def aged(*args,**kwargs):
+            info=actual(*args,**kwargs)
+            info["time"]-=601
+            return info
+        mail_results.pending=aged
     if data.get("crash_save"):
         # Only this disposable subprocess exits. The fixture server and
         # browser profiles stay alive to count the actual saves.

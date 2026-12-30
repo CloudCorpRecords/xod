@@ -185,6 +185,7 @@ async def run():
                              lookup_test=lookup_test, popup_test=popup_test, select_url=ab.p.origin+ab.p.path+"/review" if popup_test and not workers else None,
                              profiles={str(port):chrome.proc.pid} if popup_test or lookup_test else
                                       {str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
+                             age_mail=case=="mail_late" and not workers,
                              crash_save=case if real and case in CRASH_SAVE and not workers else None,
                              interrupt=case=="site_report_timeout" and not workers)
                 proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=not payload["crash_save"])
@@ -370,7 +371,7 @@ async def run():
                                             return run_pair(ab.p, model, profiles)
                                     return run_pair(ab.p, model, profiles)
                                 if case in MAIL_CASES:
-                                    assert headless_pair and not restart
+                                    assert headless_pair
                                     return run_mail(ab.p,case,model,profiles)
                                 if not visible:
                                     return run_accounts(ab.p,case,model,profiles)
@@ -394,12 +395,18 @@ async def run():
                             if restart:
                                 row["workers"]=list(workers)
                                 target=row.get("initial_pid",expected.proc.pid)
-                                expected_ids=([profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
+                                expected_ids=([target,None,target] if case in {"mail_continue","mail_ambiguous"} else
+                                              [target,None] if case in {"mail_switched","mail_late"} else
+                                              [profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
                                               [target,None,target] if case=="site_retry" else
                                               [target,None,None] if case in {"site_restore","site_replaced","site_report_timeout"} else
                                               [target,None] if case in {"site_moved","site_still_wrong","site_implicit_wrong"} else
                                               [target,None,None] if case in SAVE_SWITCH | CRASH_SAVE else
                                               [target,None] if case=="site_save401" else [target,target])
+                                if case in MAIL_CASES:
+                                    row["cdp_and_model_calls"]=list(turn_activity)
+                                    if case in ("mail_continue","mail_ambiguous","mail_late"):
+                                        row["passed"]=row["passed"] and turn_activity[1]==[0,0]
                                 if case in SAVE_SWITCH | CRASH_SAVE | {"site_save401","site_report_timeout"}:
                                     row["cdp_and_model_calls"]=list(turn_activity)
                                     row["passed"]=bool(row["passed"] and all(turn_activity[0])

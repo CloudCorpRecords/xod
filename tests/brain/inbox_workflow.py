@@ -12,7 +12,7 @@ COMMENT = "The night bus helps me get home after work, and a later trip would ma
 COMMENT_CASES = {"mail_comment", "mail_truncated", "mail_notes_changed"}
 MULTI_CASES=COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=MULTI_CASES | {"mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
-MAIL_CASES=LINK_CASES | {"mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
+MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
 
 def run_mail(p,case,model,profiles):
@@ -155,7 +155,8 @@ def workflow(p,case,model,profiles,origin="",survey=None):
                   "Enter North End for District. Leave it as a draft. Don't submit.")
             if case in COMMENT_CASES:
                 task=task.replace("North End for District", f'"{COMMENT}" for Comments')
-    question=chat("In my Chrome browser, search my email signed in as riley@example.test for a survey about night bus. I forgot the sender. "+task)
+    hint="" if case in ("mail_topic","mail_multi") else "I forgot the sender. "
+    question=chat("In my Chrome browser, search my email signed in as riley@example.test for a survey about night bus. "+hint+task)
     before=js(target,"audit")
     verified=("Which message" in question and "West" in question and "East" in question
               and before==dict(queries=["survey"],opened=[]))
@@ -165,16 +166,17 @@ def workflow(p,case,model,profiles,origin="",survey=None):
             js(target,"results.prepend(results.lastElementChild);true")
         if case=="mail_switched":
             js(target,"document.querySelector('header').innerHTML='Signed in as sam@example.test';true")
-        if case=="mail_continue":
-            reminder=chat("continue")
+        if case in ("mail_continue","mail_ambiguous"):
+            reminder=chat("okay, continue" if case=="mail_continue" else "the one about night bus")
             verified=verified and "Which message" in reminder and js(target,"audit")==before
-        answer=chat("Open result 2" if case=="mail_number" else "the second one")
+        answer=chat({"mail_number":"Open result 2","mail_topic":"the west one",
+                     "mail_ambiguous":"the west one"}.get(case,"the second one"))
     after=js(target,"audit")
     intact=(len(target.tabs())==len(sibling.tabs())==1 and target.tabs()[0]["id"]==tab
             and sibling.tabs()[0]["id"]==other and js(sibling,"document.querySelector('input').value")=="")
     success=(after==dict(queries=["survey"],opened=[1]) and codes[1] in answer and codes[0] not in answer
              and set(usage)=={"accounts/fireworks/models/"+model})
-    if case=="mail_changed":
+    if case in ("mail_changed","mail_late"):
         success=after==before and "repeat" in answer.lower() and not any(code in answer for code in codes)
     if case=="mail_switched":
         success=(after==before and "account" in answer.lower() and "repeat the search" in answer.lower()

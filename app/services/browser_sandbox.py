@@ -6674,6 +6674,18 @@ class BrowserSandboxService:
                 self.current_title = ""
                 self.latest_screenshot_uri = None
             saved = self._account_pauses.get(owner)
+            if (not saved and mail_choice and not mail_choice.get("popup") and not account_return
+                    and not allow_submit and not draft_turn and start_url=="current" and not approval and not export_fields):
+                item = browser_signin.waiting_mail()
+                if item:
+                    try:
+                        saved = await asyncio.wait_for(browser_signin.recover_account(
+                            self, item["token"], goal, mail=True), 12)
+                    except Exception:
+                        logger.warning("Could not restore the original mailbox")
+                    if not saved:
+                        return dict(status="needs_input",steps=[],final_answer=(
+                            "I couldn't verify the original account or inbox. Please repeat the search. I didn't open a message."))
             if saved and saved["previous"].get("mail_results") and mail_choice and not account_return:
                 # This is a result choice on a verified account, not a new
                 # search. Restore through the same account and form checks.
@@ -7173,6 +7185,7 @@ class BrowserSandboxService:
                 prior = {k: mission_record[k] for k in ("mission_id", "goal", "chat_owner", "account_return")}
                 if mission_record.get("mail_results"):
                     prior.update(mail_results=mission_record["mail_results"],mail_turn=activity.chat_turn.get(),
+                                 mail_question=answer,
                                  status=status)
                 prior.update(log=history[-10:], notes=list(mission_record["notes"]), plan=list(mission_record["plan"]))
                 self._account_pauses[chat] = dict(mission=mission_record["mission_id"], target=account_target,
@@ -7182,7 +7195,7 @@ class BrowserSandboxService:
                     confirmed_write=mission_record.get("confirmed_write"),
                     write_attempted=account_write_attempted, until=time.monotonic()+900)
 
-                if (sign_in_pause and not mission_record.get("steers")
+                if ((sign_in_pause or mission_record.get("mail_results")) and not mission_record.get("steers")
                         and not draft_turn and not allow_submit and export_fields is None and not self.pending_submit):
                     try:
                         from app.services import browser_signin
@@ -8266,9 +8279,15 @@ class BrowserSandboxService:
                 else:
                     number = 1
                     if mail_choice:
-                        number = mail_choice["number"]
-                        if (digest != mail_choice["digest"] or not 1 <= number <= len(found)
-                                or not 0 <= time.time() - mail_choice["time"] <= 600):
+                        if (digest != mail_choice["digest"] or not 0 <= time.time() - mail_choice["time"] <= 600):
+                            return await finish("needs_input", changed)
+                        if mail_choice.get("topic"):
+                            number = mail_results.topic_number(found, mail_choice["topic"])
+                            if number:
+                                mail_choice = dict(mail_choice, number=number)
+                        else:
+                            number = mail_choice["number"]
+                        if not number or not 1 <= number <= len(found):
                             return await finish("needs_input", changed)
                     elif len(found) != 1:
                         question = mail_results.question(found)

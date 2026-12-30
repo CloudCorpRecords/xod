@@ -83,8 +83,18 @@ def intent(goal):
         prefix = goal[:sender.start()].rstrip()
         suffix = goal[sender.end():]
         goal = prefix + suffix
-    elif not uncertain or "@" in goal:
+    elif "@" in goal:
         return None
+    elif not uncertain:
+        # A named topic plus an explicit open request is enough. Never
+        # discard an unrecognized sender or a condition to make it fit.
+        direct = re.fullmatch(
+            rf"(?:in (?:my )?(?:chrome|browser)(?: browser)?,?\s+)?(?:please )?"
+            rf"(?:search|check) {_BOX}\s+for (?:a |an |the )?{_KIND.pattern} about "
+            r"([\w-]+(?: [\w-]+){0,7})(?:[.,] | and | then )(?:then )?open it\b.*",
+            goal,re.I)
+        if (not direct or re.search(r"\b(?:from|or|except|unless|only|if|not|never|don['’]t open)\b",goal,re.I)):
+            return None
     match = _KIND.search(goal)
     if not match:
         return None
@@ -102,6 +112,8 @@ def intent(goal):
     if hint:
         phrase = re.split(r"\s+(?:then|and (?:open|follow|fill|click)|but|please)\b", hint[1], flags=re.I)[0]
         terms = set(re.findall(r"\w+", phrase.casefold())) - _SKIP - {kind}
+    if not sender and not uncertain and not terms:
+        return None
     request = kind, terms, bool(re.search(r"\btoday\b", goal, re.I))
     if sender:
         return (*request, sender[1].casefold())
@@ -269,6 +281,44 @@ def question(found):
             + "\n".join(f"{i}. {title}" for i, title in enumerate(titles, 1)))
 
 
+_TOPIC_REPLY = re.compile(
+    r"(?:please )?(?:(?:open|use|pick|choose|read) )?the "
+    r"(?:(?:one|message|email) (?:about|mentioning) ([\w-]+(?: [\w-]+){0,5})"
+    r"|([\w-]+(?: [\w-]+){0,5}) (?:one|message|email))(?: please)?[.!]?", re.I)
+
+
+def choice_prompt(query):
+    from app.services import desktop_resume
+    text=query.strip()
+    return bool(desktop_resume.command(text) or _ORDINAL.fullmatch(text) or _TOPIC_REPLY.fullmatch(text) or _SENDER_REPLY.fullmatch(text)
+                or re.fullmatch(r"(?:number |#)?[1-9][.!]?",text,re.I)
+                or re.match(r"(?:please )?(?:open|use|pick) (?:mail )?result #?\d",text,re.I))
+
+
+def topic_number(found, topic):
+    matches=[i for i,(_,label,_) in enumerate(found,1)
+             if re.search(r"(?<!\w)"+re.escape(topic)+r"(?!\w)",label,re.I)]
+    return matches[0] if len(matches)==1 else None
+
+
+def reminder(count):
+    return f"Which message should I open? Pick a number from 1 to {count} in the previous list."
+
+
+def needs_reminder(query, prior):
+    from app.services import browser_signin, desktop_resume
+    if browser_signin.confirmation(query) or desktop_resume.command(query):
+        return True
+    topic = _TOPIC_REPLY.fullmatch(query.strip())
+    if not topic or _ORDINAL.fullmatch(query.strip()):
+        return False
+    # This is only a preflight. Never click based on text in a chat reply.
+    # Recompute the unique match against the live, verified result list.
+    titles = re.findall(r"^[1-9]\. (.+)$",prior.get("mail_question",""),re.M)
+    found = [(i, title.partition(" — ")[0], None) for i,title in enumerate(titles)]
+    return len(found)!=prior["mail_results"]["count"] or not topic_number(found,topic[1] or topic[2])
+
+
 def reply(query, last):
     remaining = re.fullmatch(r"(?:please )?(?:continue with|use) the remaining tab(?: and save (?:it )?as ([\w.-]+\.(?:csv|json)))?[.!]?", query.strip(), re.I)
     if remaining:
@@ -281,6 +331,16 @@ def reply(query, last):
         ordinal = _ORDINAL.fullmatch(query.strip())
         if ordinal:
             query = f"Open result {_ORDINALS.index(ordinal[1].lower()) + 1}"
+        topic = _TOPIC_REPLY.fullmatch(query.strip())
+        if topic:
+            clue = topic[1] or topic[2]
+            info = last["mail_results"]
+            if (last.get("status")!="needs_input" or not last.get("chat_owner")
+                    or not 0 <= time.time()-info["time"] <= 600 or _EXCLUDE.search(clue)
+                    or re.search(r"\b(?:not|except|instead|other|either|both|all|or|and)\b",clue,re.I)):
+                return {}
+            return dict(digest=info["digest"], topic=clue, mission=last["mission_id"],
+                        destination=None, time=info["time"])
         sender = _SENDER_REPLY.fullmatch(query.strip())
         if sender:
             keys = last["mail_results"].get("sender_keys") or []
