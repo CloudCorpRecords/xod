@@ -1489,6 +1489,22 @@ async def live():
                 result=await sb.interact_by_index(index=idx,action="click")
                 assert result["success"] and (await sb.evaluate_js("clicked"))["result"]==1,result.get("error")
                 print("PASS link shifting on mouse movement receives exactly one click")
+                for replace in (False, True):
+                    await sb.evaluate_js("""document.body.innerHTML='<a id="late" href="/test">Next</a>';
+                        window.clicked=0; window.stray=0;
+                        document.addEventListener('mousedown',e=>{if(e.target!==late) stray++},{once:true});true""")
+                    idx=next(e["index"] for e in (await sb.observe())["elements"] if e["tag"]=="a")
+                    async def late_move(ws,method,params=None,**kwargs):
+                        result=await send(ws,method,params,**kwargs)
+                        if method=="Runtime.callFunctionOn" and "this.received=this.receipt" in params["functionDeclaration"]:
+                            await send(ws,"Runtime.evaluate",{"expression":
+                                "late.replaceWith(late.cloneNode(true))" if replace else "late.style.marginLeft='300px'"})
+                        return result
+                    with patch.object(sb,"_send_cdp",late_move):
+                        result=await sb.interact_by_index(index=idx,action="click")
+                    counts=(await sb.evaluate_js("[clicked,stray]"))["result"]
+                    assert result["success"]== (not replace) and counts==[int(not replace),0],(replace,counts,result.get("error"))
+                print("PASS movement after receipt setup cannot send a press to a stale point or substitute link")
                 return
             if "--frame-result" in sys.argv:
                 tab=await sb.find_or_open_site_tab(url+"/lookup",False)

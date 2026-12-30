@@ -64,6 +64,15 @@ async def test(d, child, handles):
     native = d._win_api()
     class Queues:
         active, selected = window, first
+        foreground, iconic, visible, enabled = window, False, True, True
+        def GetForegroundWindow(self):
+            return self.foreground
+        def IsIconic(self, hwnd):
+            return self.iconic
+        def IsWindowVisible(self, hwnd):
+            return self.visible
+        def IsWindowEnabled(self, hwnd):
+            return self.enabled
         def GetGUIThreadInfo(self, thread, result):
             info = result._obj
             info.hwndActive = window if thread else self.active
@@ -74,6 +83,15 @@ async def test(d, child, handles):
     queues = Queues()
     with patch.object(d, "_win_api", return_value=dict(native,user32=queues)):
         assert d._win_focus_handle(app)==first
+        for attribute, value in (("iconic",True),("visible",False),("enabled",False),("foreground",other)):
+            with patch.object(queues, attribute, value):
+                try:
+                    d._win_focus_handle(app)
+                except d.DesktopError:
+                    pass
+                else:
+                    raise AssertionError(f"Accepted stale queue with {attribute}={value}")
+        print("PASS minimized, hidden, disabled and displaced input windows rejected")
         for queues.active, queues.selected in ((other,other_edit),(window,other_edit)):
             try:
                 d._win_focus_handle(app)

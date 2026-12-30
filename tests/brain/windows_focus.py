@@ -41,6 +41,10 @@ class GuiThreadInfo(ctypes.Structure):
 
 def keyboard_in_editor(hwnd):
     """Check the foreground input queue, including child windows of the editor."""
+    # A minimized Edge window can keep both foreground and queue handles
+    # even after its document has blurred.
+    if win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd):
+        return False
     info = GuiThreadInfo()
     info.cbSize = ctypes.sizeof(info)
     if not ctypes.windll.user32.GetGUIThreadInfo(0,ctypes.byref(info)):
@@ -153,8 +157,22 @@ def editor(stats, chrome_pid):
                             break
                     else:
                         stable = None
-                    if attempt==10:
+                    if attempt==10 and stable is None:
                         print("Waiting for test editor",proc.pid,flush=True)
+                        # Restore only our own temporary editor during setup.
+                        # Never reactivate it after the focus monitor starts.
+                        def restore(window, _):
+                            if (win32process.GetWindowThreadProcessId(window)[1] == proc.pid
+                                    and win32gui.GetWindowText(window) == "XOD focus test - [Guest]"):
+                                win32gui.ShowWindow(window, 6)  # SW_MINIMIZE
+                                win32gui.ShowWindow(window, 9)  # SW_RESTORE
+                        win32gui.EnumWindows(restore,None)
+                        send("Page.bringToFront")
+                        read("window.focus();draft.focus();true")
+                    if attempt in (18,48) and stable is None:
+                        owned=bool(hwnd and win32process.GetWindowThreadProcessId(hwnd)[1]==proc.pid)
+                        print("Editor setup",owned,read("[document.hasFocus(), document.visibilityState, document.activeElement===draft]"),
+                              win32gui.GetWindowText(hwnd) if owned else "",flush=True)
                     time.sleep(.25)
                 else:
                     raise RuntimeError("Edge test window did not receive foreground at launch")
@@ -231,6 +249,9 @@ if __name__ == "__main__":
             win32gui.ShowWindow(test_window,6)
             try:
                 time.sleep(.5)
+                outcome["minimized"]=bool(win32gui.IsIconic(test_window))
+                print("Minimize control",outcome["minimized"],"foreground",win32gui.GetForegroundWindow()==test_window,flush=True)
+                assert outcome["minimized"], "Windows did not minimize the test editor"
                 try:
                     desktop._win_focus_handle(target)
                 except desktop.DesktopError:

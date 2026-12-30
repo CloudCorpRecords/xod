@@ -9,7 +9,7 @@ chats. Use windows_focus.turns for individual request timings and chat_seconds t
 editor startup and teardown from elapsed times. Requires English Edge and pywin32.
 
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
-with accounts or account_change to use two visible guest processes with native
+with docs_pair, accounts or account_change to use two visible guest processes with native
 identification. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
 profiles and a test-only classification override, incompatible with
 visible focus tests. Discovery is restricted to the two test ports. No personal tabs are used.
@@ -231,8 +231,11 @@ async def run():
                             workers.clear()
                             def account_case():
                                 if docs:
-                                    assert headless_pair and not restart
+                                    assert not restart
                                     from public_search import run_pair
+                                    if visible:
+                                        with editor(stats,profiles["red"].proc.pid):
+                                            return run_pair(ab.p, model, profiles)
                                     return run_pair(ab.p, model, profiles)
                                 if case in MAIL_CASES:
                                     assert headless_pair and not restart

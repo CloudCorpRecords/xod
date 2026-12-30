@@ -622,7 +622,10 @@ def _win_focus_handle(app: Dict[str, Any]) -> int:
     # queries the foreground input queue, even if the previous owner is alive.
     if (not tid or pid.value != app.get("pid")
             or not api.GetGUIThreadInfo(0, ctypes.byref(info))
-            or info.hwndActive != hwnd):
+            or info.hwndActive != hwnd or api.GetForegroundWindow() != hwnd
+            # Windows can still report a minimized foreground window and
+            # its last focused child. Neither is proof of an input surface.
+            or api.IsIconic(hwnd) or not api.IsWindowVisible(hwnd) or not api.IsWindowEnabled(hwnd)):
         raise DesktopError("Stopped: Windows could not confirm the input window.")
     focus = int(info.hwndFocus or 0)
     if focus and api.GetAncestor(focus, 2) != hwnd:  # GA_ROOT

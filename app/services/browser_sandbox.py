@@ -3938,6 +3938,18 @@ class BrowserSandboxService:
                 "functionDeclaration": "function(){this.received=this.receipt();return typeof this.received==='function'}"})
             if armed.get("exceptionDetails") or armed.get("result", {}).get("value") is not True:
                 return False
+            # Installing the receipt crosses a CDP round trip. A late
+            # layout shift here can put a different control under the cursor.
+            # Only re-aim the original verified link, before any press.
+            if await self._check_input(ws, ref, "click", x, y) != hit:
+                point = None if arm else await self._check_input(ws, ref, "linkPoint")
+                if not isinstance(point, dict) or (point["x"], point["y"]) == (x, y):
+                    return False
+                x, y = point["x"], point["y"]
+                await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved","x":x,"y":y})
+                if await self._check_input(ws, ref, "click", x, y) != hit:
+                    return False
+                params.update(x=x, y=y)
             for event in ("mousePressed", "mouseReleased"):
                 await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type": event, **params})
             try:
