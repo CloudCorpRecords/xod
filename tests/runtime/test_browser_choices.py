@@ -189,7 +189,8 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
 
     def test_stale_or_unrequested_fields_block_completion(self):
         self.assertIsNone(draft_receipt(self.goal, self.steps, self.fields[1:], self.url))
-        for change in ({"value": "E488"}, {"value": ""}, {"label": "Account"}, {"type": "password"}):
+        for change in ({"value": "E488"}, {"value": ""}, {"label": "Account"}, {"type": "password"},
+                       {"is_invalid": True}):
             fields = [dict(self.fields[0], **change), self.fields[1]]
             self.assertIsNone(draft_receipt(self.goal, self.steps, fields, self.url))
         for other in (" and save a copy", " and take a screenshot", " and download the confirmation"):

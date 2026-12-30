@@ -185,6 +185,26 @@ def linked_draft(goal, request, elements, index):
     return links[0]["href"], edits
 
 
+def draft_link_plan(goal, request, elements):
+    """Only plan an explicitly requested, unique survey link on a verified thread."""
+    if not request or request[0] not in ("survey", "questionnaire"):
+        return None
+    for el in elements:
+        index = el.get("index")
+        if (el.get("tag") != "a" or el.get("is_disabled") or el.get("is_in_viewport") is not True
+                or type(index) is not int or index < 1 or not el.get("href")):
+            continue
+        if not linked_draft(goal, request, elements, index):
+            continue
+        try:
+            url = urlsplit(el["href"])
+            if (url.scheme == "https" or (url.scheme == "http" and url.hostname in ("localhost", "127.0.0.1"))) and (
+                    url.hostname and url.username is None and url.password is None):
+                return dict(action="click", index=index)
+        except ValueError:
+            return None
+
+
 def search(elements, request):
     boxes = [el for el in elements if el.get("type") in ("text", "search", None, "")
              and (el.get("type") == "search" or el.get("role") == "searchbox"

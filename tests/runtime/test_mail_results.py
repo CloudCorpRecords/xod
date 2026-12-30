@@ -32,6 +32,14 @@ class Mail(unittest.TestCase):
         def resolve(text, elements=None):
             return mail.linked_draft(text,mail.intent(text),elements or [anchor],1)
         self.assertEqual(resolve(goal),(anchor["href"],{"neighborhood":"Cedar"}))
+        visible = dict(anchor, is_in_viewport=True)
+        def plan(*items):
+            return mail.draft_link_plan(goal, mail.intent(goal), list(items))
+        self.assertEqual(plan(visible), dict(action="click", index=1))
+        self.assertIsNone(plan(visible, dict(visible,index=2)))
+        for change in (dict(is_disabled=True), dict(is_in_viewport=False), dict(href="javascript:void(0)"),
+                       dict(href="https://user@survey.test/"), dict(text="Submit survey")):
+            self.assertIsNone(plan(dict(visible, **change)))
         self.assertIsNone(resolve(goal,[anchor,dict(anchor,index=2)]))
         self.assertIsNone(resolve(goal,[dict(anchor,index=2)]))
         self.assertIsNone(resolve(goal,[dict(anchor,text="Submit survey")]))

@@ -174,6 +174,8 @@ def draft_receipt(goal, steps, elements, url, *, linked=None):
         if not (linked and el.get("tag") == "textarea") and (
                 el.get("tag") != "input" or el.get("type") not in (None, "", "text", "number")):
             return None
+        if el.get("is_invalid"):
+            return None
         label, value = el.get("label") or el.get("text"), el.get("value")
         if (not label or label in fields or not re.fullmatch(r"[\w -]{2,50}", label)
                 or not re.search(r"\b" + re.escape(label) + r"\b", goal, re.I)

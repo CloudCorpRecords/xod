@@ -12,7 +12,8 @@ COMMENT = "The night bus helps me get home after work, and a later trip would ma
 COMMENT_CASES = {"mail_comment", "mail_truncated", "mail_notes_changed"}
 RESUME_CASES={"mail_resume","mail_resume_changed","mail_resume_reload"}
 SAME_TAB={"mail_same","mail_delayed","mail_same_wrong","mail_same_redirect"}
-MULTI_CASES=RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
+INVALID_CASES={"mail_invalid","mail_aria_invalid"}
+MULTI_CASES=INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=SAME_TAB | MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
@@ -47,6 +48,10 @@ def run_mail(p,case,model,profiles,*,foreground=None):
             extra=extra.replace("fieldEdits.push", "if(e.target.id==='area') notes.value='Edited'; fieldEdits.push")
         if case=="mail_truncated":
             extra=extra.replace("fieldEdits.push", "if(e.target.id==='district') e.target.value=e.target.value.slice(0,60); fieldEdits.push")
+    if case in INVALID_CASES:
+        reject = ("area.setCustomValidity('Outside service area')" if case=="mail_invalid"
+                  else "area.setAttribute('aria-invalid','true')")
+        extra=extra.replace("fieldEdits.push", "if(e.target.id==='district') "+reject+"; fieldEdits.push")
     if case in RESUME_CASES | {"mail_takeover"}:
         extra+="<script>fetch('/takeover')</script>"
     class Survey(BaseHTTPRequestHandler):
@@ -163,6 +168,7 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
     usage={}
     steps=[]
     statuses=[]
+    direct=[]
     def chat(text):
         answer=""
         with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=text)])) as response:
@@ -175,6 +181,8 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                         usage.update(event["models"])
                     if event["type"]=="tool_result" and event.get("name")=="browser_run_mission":
                         statuses.append(event["data"].get("status"))
+                        if event["data"].get("verified_link_plan"):
+                            direct.append(True)
                         steps.extend((s.get("action"),s.get("status"),s.get("verified")) for s in event["data"].get("steps",[]))
         return answer
     start=time.monotonic()
@@ -268,6 +276,9 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                 survey["fields"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
                     expression="""({values:['area','route','district'].map(id=>document.getElementById(id).value),
                                     edits:window.fieldEdits,submits:window.submitAttempts})""")["result"].get("value")
+                if case in INVALID_CASES:
+                    survey["invalid"]=target.call("Runtime.evaluate",target=children[0]["id"],
+                        expression="!area.validity.valid || area.getAttribute('aria-invalid')==='true'")["result"]["value"]
                 if case in COMMENT_CASES:
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
@@ -275,7 +286,7 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         expect=case in ("mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
-            edits=["Cedar","12","North End"] if expect else ["Cedar"]
+            edits=["Cedar","12","North End"] if expect or case in INVALID_CASES else ["Cedar"]
         if case in ("mail_resume_changed","mail_resume_reload"):
             edits=[]
         if case in ("mail_comment","mail_truncated"):
@@ -284,7 +295,9 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         success=(after["queries"]==["survey"] and after["opened"]==[1] and survey["submits"]==0
                  and survey["visits"]==(["/west","/other"] if case in ("mail_redirect","mail_same_redirect") else visits)
                  and sorted(survey["edits"])==sorted(edits) and survey.get("value")==("Cedar" if edits else "")
-                 and set(usage)=={"accounts/fireworks/models/"+model} and ("Done" in answer)==expect)
+                 and (set(usage)=={"accounts/fireworks/models/"+model} or (not usage and direct==[True]))
+                 and ("Done" in answer)==expect)
+        survey["direct"]=len(direct)
         if expect:
             labels=("Neighborhood","Route","Comments" if case in COMMENT_CASES else "District")
             receipt=", ".join(f"{k} = {v}" for k,v in zip(labels,edits))
@@ -301,6 +314,9 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             if case in ("mail_resume_reload","mail_resume_changed"):
                 values=["","Personal" if case=="mail_resume_changed" else "",""]
                 success=success and "form still matches" in answer
+            elif case in INVALID_CASES:
+                success=(success and survey.get("invalid") is True and direct==[True] and not usage
+                         and "Neighborhood" in answer and "invalid" in answer.lower())
             elif not expect and case!="mail_truncated":
                 values=["Cedar","Personal" if case=="mail_manual" else "",""]
             expected_fields=dict(values=values,

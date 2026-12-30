@@ -4006,6 +4006,10 @@ class BrowserSandboxService:
                         text: text || label || '(unlabeled)',
                         label: label,
                         value: value,
+                        // Reading validity has no side effects. checkValidity() fires invalid events.
+                        is_invalid: (tag === 'input' || tag === 'textarea') && (
+                            (el.willValidate && !el.validity.valid) ||
+                            !['', 'false'].includes((el.getAttribute('aria-invalid') || '').trim().toLowerCase())),
                         href: href,
                         is_checked: el.checked || el.getAttribute('aria-checked') === 'true',
                         is_disabled: el.disabled || el.getAttribute('aria-disabled') === 'true',
@@ -7098,13 +7102,27 @@ class BrowserSandboxService:
                 linked_layout = layout
             return indices if layout == linked_layout else None
 
+        invalid_draft = None
+
+        def linked_validation(current, indices):
+            nonlocal invalid_draft
+            # A later edit can cause the page to reject an earlier value.
+            # Ignore blank required fields that we have not filled yet.
+            for name in linked_written:
+                if any(el.get("index") == indices[name] and el.get("is_invalid") for el in current):
+                    invalid_draft = (f"The page marked {name.capitalize()} as invalid. "
+                                     "I left the draft open without submitting it.")
+                    return False
+            return True
+
         async def linked_receipt():
             if (linked_written != linked_edit or self.current_url != selected_link or not account_target
                     or self.claimed_tab_id != self.active_tab_id or not await same_account()):
                 return None
             guard = {}
             current = (await self.observe(max_results=70, draft_guard=guard)).get("elements") or []
-            if not linked_indices(guard):
+            indices = linked_indices(guard)
+            if not indices or not linked_validation(current, indices):
                 return None
             fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, selected_link, linked=linked_edit)
             if (fields and len(fields) == len(linked_edit)
@@ -7119,6 +7137,8 @@ class BrowserSandboxService:
                 else:
                     entries = ", ".join(f"{label} = {value}" for label, value in fields.items())
                     answer = f"I verified {entries}. I left the draft open without submitting it."
+            if invalid_draft:
+                status, answer = "needs_input", invalid_draft
             if status == "completed" and previous_receipts:
                 answer, mission_record["notes"] = _receipt_report(
                     goal, answer, mission_record["notes"], previous_receipts, saved_receipts.values())
@@ -8328,6 +8348,17 @@ class BrowserSandboxService:
             proposal = None
             observed_page = self.active_tab_id, self.current_url
             mail_step = mail_phase
+            direct_link = None
+            if (mail_choice and not mail_phase and not linked_edit and not plan and not form_started
+                    and not page_traps and not walled and not self.pending_submit and not allow_submit
+                    and not self._mission_steers and not mission_record["steers"] and verified_mail_checks()
+                    and mission_record["steps"] and mission_record["steps"][-1].get("verified_mail_open")
+                    and account_target and isinstance(account_target[3], str)
+                    and self.claimed_tab_id == self.active_tab_id == account_target[1]
+                    and browser_choice.inbox_tabs([dict(type="page",id=self.active_tab_id,url=self.current_url)],())):
+                direct_link = mail_results.draft_link_plan(account_instruction, mail_request, elements)
+                if direct_link:
+                    plan = direct_link
             if linked_edit:
                 # Bind each literal to the current DOM. Never let a queued action
                 # reopen the email link or overwrite an edit made between steps.
@@ -8338,6 +8369,8 @@ class BrowserSandboxService:
                     partial = ("I previously read back " + ", ".join(f"{k} = {v}" for k, v in linked_written.items())
                                + ". ") if linked_written else ""
                     return await finish("needs_input", partial + "I couldn't verify all the draft fields. I stopped without submitting.")
+                if not linked_validation(elements, indices):
+                    return await finish("needs_input", invalid_draft)
                 next_label = next((k for k in linked_edit if k not in linked_written), None)
                 if not next_label:
                     return await finish("needs_input", "I couldn't confirm the final draft. I left it open without submitting.")
@@ -8781,6 +8814,15 @@ class BrowserSandboxService:
                 if (fresh_menu != document_menu or observed_page != (self.active_tab_id, self.current_url)
                         or self._mission_steers or self.pending_submit or plan not in document_menu[1]):
                     return await finish("needs_input", "The documentation changed during the read. Please check the page.")
+            elif direct_link:
+                current = (await self.observe(max_results=70)).get("elements") or []
+                if (observed_page != (self.active_tab_id, self.current_url) or self._mission_steers
+                        or self.pending_submit or plan != direct_link
+                        or not browser_choices.still_current(elements, current, direct_link["index"])
+                        or mail_results.draft_link_plan(account_instruction, mail_request, current) != direct_link
+                        or not await same_account()):
+                    return await finish("needs_input", "The survey link or account changed. I stopped before opening it.")
+                mission_record["verified_link_plan"] = True
             elif choices or mail_step:
                 # A small CPU model can spend seconds deciding. Check the
                 # actual tab and element again before using its old index.
