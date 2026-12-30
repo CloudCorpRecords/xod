@@ -4483,8 +4483,9 @@ async def _desktop(name: str, a: Dict[str, Any]) -> Dict[str, Any]:
             res = await desktop.look_window(a.get("window_title"), a.get("window_app"))
         elif name == "desktop_look" and a.get("windows_only"):
             desktop._ready()
-            res = {"success": True, "windows": [{"app": w["app"], "title": w["title"]}
-                   for w in await asyncio.to_thread(desktop._win_windows_raw if desktop.WIN else desktop.windows)]}
+            inventory = (await asyncio.to_thread(desktop._win_windows_raw, full_titles=True) if desktop.WIN
+                         else await asyncio.to_thread(desktop.windows))
+            res = {"success": True, "windows": [{"app": w["app"], "title": w["title"]} for w in inventory]}
         elif name == "desktop_look":
             res = await desktop.look()
             from app.services import vision

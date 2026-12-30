@@ -341,12 +341,13 @@ def background_press(goal):
     goal = goal.strip()
     prefix = re.match(r"^(?:in the background|without switching windows|without taking focus),? +", goal, re.I)
     if prefix:
-        goal = goal[prefix.end():] + " in the background"
-    match = re.fullmatch(
-        r'(?:(?:can|could|would) you )?(?:please )?(?:click|press|tap) (?:on )?'
-        r'(?P<label>"[^"]+"|“[^”]+”|.+?) (?:in|on) (?P<title>.+?) (?:in the background|without switching windows|without taking focus)'
-        r'(?:,? (?:and |then )?(?:verify|check|make sure|confirm) (?:that )?(?:it says |it shows )?(?P<expect>.+?))?[.?!]?',
-        goal.strip(), re.I)
+        goal = goal[prefix.end():]
+    command = (r'(?:(?:can|could|would) you )?(?:please )?(?:click|press|tap) (?:on )?'
+               r'(?P<label>(?:the )?(?:"[^"]+"|“[^”]+”)(?: button)?|.+?) (?:in|on) (?P<title>.+?)')
+    mode = "" if prefix else r" (?:in the background|without switching windows|without taking focus)"
+    verify = (r'(?:,? (?:and |then )?(?:verify|check|make sure|confirm) (?:that )?'
+              r'(?:it says |it shows )?(?P<expect>.+?))?[.?!]?')
+    match = re.fullmatch(command + mode + verify, goal, re.I)
     if not match:
         return None
     def clean(s):
@@ -354,16 +355,26 @@ def background_press(goal):
             return s[1:-1]
         return s
     fields = {key: clean(value) for key,value in match.groupdict().items()}
+    if fields["title"] == match["title"]:
+        fields["natural"] = True
+    if fields["label"] == match["label"]:
+        role = re.fullmatch(r"(?:the )?(.+?) button", fields["label"], re.I)
+        if role:
+            fields["button_name"] = clean(role[1])
     return fields if fields["title"] and fields["label"] else None
 
 
-async def _press_in_window(label, title, expect):
-    view = await desktop.look_window(title)
+async def _press_in_window(label, title, expect, natural=False, button_name=None):
+    view = await desktop.look_window(title, natural=natural)
     if not view.get("success"):
         return view
-    matches = [c for c in view["controls"] if c["label"].casefold() == label.casefold()]
+    labels = {label.casefold()}
+    if button_name:
+        labels.add(button_name.casefold())
+    matches = [c for c in view["controls"] if c["label"].casefold() in labels]
     if not view["complete"] or len(matches) != 1:
         raise DesktopError("I couldn't identify one enabled button with that name in the window. Nothing was pressed.")
+    title, label = view["window_title"], matches[0]["label"]
     receipt = await desktop.click(element=matches[0]["element"], background=True, expect=expect)
     if receipt.get("success"):
         receipt.update(count=1, summary=f'Pressed “{label}” in “{title}”. ' + (

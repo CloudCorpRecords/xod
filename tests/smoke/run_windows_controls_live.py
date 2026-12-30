@@ -12,6 +12,9 @@ import tempfile
 import time
 
 
+SUFFIX = " - Payroll " + "Q4 report " * 29 + "final"
+
+
 def fixture():
     api = ctypes.WinDLL("user32", use_last_error=True)
     api.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int,
@@ -46,6 +49,15 @@ def fixture():
     print(json.dumps(windows),flush=True)
     msg = wt.MSG()
     while api.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message in (0x8005,0x8006,0x8007):
+            name = f"Queue {os.getpid()}"
+            if msg.message == 0x8005:
+                api.SetWindowTextW(wt.HWND(windows[1][0]), name + SUFFIX)
+            else:
+                title = name + " - Backup" if msg.message == 0x8006 else f"XOD test {os.getpid()} 0"
+                api.SetWindowTextW(wt.HWND(windows[0][0]), title)
+            print("changed",flush=True)
+            continue
         if msg.message in (0x8003,0x8004):
             api.SetWindowTextW(wt.HWND(windows[1][0]), f"XOD test {os.getpid()} {int(msg.message==0x8004)}")
             print("changed",flush=True)
@@ -210,7 +222,35 @@ def run(d):
                 assert result.get("method")=="uia_invoke" and not result["outcome_verified"],result
                 assert "unverified" in result["summary"] and counts()==[2,1]
                 print("PASS ordinary chat finds a changed button and distinguishes acceptance from verification")
-                verified=asyncio.run(chat(f'Please click Review {child.pid} in {title_b} in the background and verify it says Archived.'))
+                def rename(code):
+                    assert api.PostThreadMessageW(thread,code,0,0)
+                    assert child.stdout.readline().strip()=="changed"
+                rename(0x8005)
+                short = f"Queue {child.pid}"
+                title_b = short + SUFFIX
+                inventory=asyncio.run(tools._desktop("desktop_look",dict(windows_only=True)))
+                assert len(title_b)>256 and title_b in {w["title"] for w in inventory["windows"]}
+                assert inspect(title_b)["success"] and not inspect(title_b[:120])["success"]
+                print("PASS long titles survive discovery and inspection without accepting a clipped title")
+                query = f"In the background, click the Review {child.pid} button in {short} and verify it says Archived."
+                for name in ("Queue",f'"{short}"'):
+                    miss=asyncio.run(chat(query.replace(short,name)))
+                    assert not miss["success"] and counts()==[2,1],miss
+                print("PASS arbitrary substrings and shortened literal titles never match")
+                invoke = d._win_invoke_button
+                def collide(*args):
+                    rename(0x8006)
+                    return invoke(*args)
+                with patch.object(d,"_win_invoke_button",collide):
+                    race=asyncio.run(chat(query))
+                    assert not race["success"] and counts()==[2,1],race
+                ambiguous=asyncio.run(chat(query))
+                assert not ambiguous["success"] and counts()==[2,1],ambiguous
+                rename(0x8007)
+                print("PASS ambiguity blocked both at discovery and after reading the button")
+                verified=asyncio.run(chat(query))
+                assert title_b in verified.get("summary",""),verified
+                print("PASS background chat resolved a document and button without the full title")
                 assert verified["success"] and verified["outcome_verified"] and counts()==[2,2],verified
                 assert "Archived" in verified["summary"]
                 replay=asyncio.run(chat(f'Press Review {child.pid} in {title_b} without taking focus and check it shows Archived'))

@@ -153,6 +153,16 @@ async def main() -> None:
     packs.set_enabled("desktop-control", True)
     check("on: _screen_on follows SUPPORTED", tools._screen_on())
 
+    note = {"app":"Notepad", "title":"Budget 2025 – Notepad", "_bundle":"notepad.exe"}
+    web = {"app":"Google Chrome", "title":"Notepad - Google Chrome", "_bundle":"chrome.exe"}
+    check("named app ignores a document named after it",
+          desktop._window_candidates([web,note],"Notepad",natural=True)==[note]
+          and not desktop._window_candidates([web],"Notepad",natural=True))
+    check("natural window lookup requires a full segment or app",
+          desktop._window_candidates([note],"budget 2025",natural=True)==[note]
+          and not desktop._window_candidates([note],"Budget",natural=True)
+          and not desktop._window_candidates([note],"Budget 2025"))
+
     fake = FakeWindows(desktop)
     desktop._screenshot = fake.screenshot
     real_win_elements = desktop._win_elements

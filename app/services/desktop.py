@@ -293,7 +293,7 @@ def _win_app_of_pid(pid: int) -> Optional[Dict[str, Any]]:
             "bundle": exe, "pid": int(pid), "path": path}
 
 
-def _win_windows_raw() -> List[Dict[str, Any]]:
+def _win_windows_raw(*, full_titles=False) -> List[Dict[str, Any]]:
     w = _win_api()
     user32 = w["user32"]
     RECT = w["RECT"]
@@ -316,8 +316,8 @@ def _win_windows_raw() -> List[Dict[str, Any]]:
         n = user32.GetWindowTextLengthW(hwnd)
         if n <= 0:
             return True
-        buf = ctypes.create_unicode_buffer(n + 1)
-        user32.GetWindowTextW(hwnd, buf, n + 1)
+        buf = ctypes.create_unicode_buffer(min(n, 4096) + 1)
+        user32.GetWindowTextW(hwnd, buf, len(buf))
         rect = RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return True
@@ -326,12 +326,13 @@ def _win_windows_raw() -> List[Dict[str, Any]]:
         pid = _wt.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         app = _win_app_of_pid(int(pid.value)) or {"name": "", "bundle": ""}
-        out.append({"app": app["name"], "title": buf.value[:120], "x": int(rect.left), "y": int(rect.top),
+        out.append({"app": app["name"], "title": buf.value if full_titles else buf.value[:120], "x": int(rect.left), "y": int(rect.top),
                     "w": int(rect.right - rect.left), "h": int(rect.bottom - rect.top),
                     "_hwnd": int(hwnd), "_pid": int(pid.value), "_bundle": app.get("bundle", "")})
         return True
 
-    user32.EnumWindows(cb, 0)
+    if not user32.EnumWindows(cb, 0) and full_titles:
+        raise DesktopError("Windows could not finish listing windows. Refresh before acting.")
     return out
 
 
@@ -1565,17 +1566,34 @@ def _window_owner():
     return origin.get()
 
 
-def _lookup_window(title, app_name):
-    matches = [w for w in _win_windows_raw()
-               if w["title"].casefold() == title.casefold() and
-               (not app_name or app_name.casefold() in (w["app"].casefold(), w["_bundle"].casefold()))]
+def _window_candidates(windows, title, app_name=None, natural=False):
+    # A complete document name before an app suffix is meaningful. Substrings
+    # (e.g. "Budget" inside "Budget 2025") are not enough to identify a target.
+    key = title.casefold()
+    named_app = natural and key in {name.casefold() for name in _WIN_APP_NAMES.values()}
+    matches = []
+    for window in windows:
+        app = window["app"].casefold()
+        if named_app and app != key:
+            continue  # A document can be titled after an unrelated app.
+        if app_name and app_name.casefold() not in (app, window["_bundle"].casefold()):
+            continue
+        full = window["title"].casefold()
+        if full == key or (natural and key in (app, re.split(r"\s+[-–—|]\s+", full, 1)[0])):
+            matches.append(window)
+    return matches
+
+
+def _lookup_window(title, app_name, natural=False):
+    matches = _window_candidates(_win_windows_raw(full_titles=True), title, app_name, natural)
     if len(matches) != 1:
         raise DesktopError("Expected one window with that title. Check the window list and specify the app.")
     item = matches[0]
     app = _win_app_of_pid(item["_pid"])
     if not app or not app.get("bundle") or app["bundle"] != item["_bundle"]:
         raise DesktopError("Stopped: the window's application changed.")
-    return dict(app, hwnd=item["_hwnd"], observed_title=item["title"])
+    return dict(app, hwnd=item["_hwnd"], observed_title=item["title"],
+                window_query=(title, app_name, natural))
 
 
 def _window_still_matches(app):
@@ -1583,11 +1601,14 @@ def _window_still_matches(app):
     hwnd = _win_hwnd_for_app(app)
     if not hwnd or not api.IsWindowVisible(hwnd) or api.IsIconic(hwnd) or not api.IsWindowEnabled(hwnd):
         return False
-    title = ctypes.create_unicode_buffer(256)
+    length = api.GetWindowTextLengthW(hwnd)
+    if not 0 < length <= 4096:
+        return False
+    title = ctypes.create_unicode_buffer(length + 2)
     return bool(api.GetWindowTextW(hwnd, title, len(title)) and title.value == app["observed_title"])
 
 
-async def look_window(title, app_name=None):
+async def look_window(title, app_name=None, *, natural=False):
     """Inspect one Windows UIA tree without focusing it or capturing the user's desktop."""
     _ready()
     if not WIN or not isinstance(title, str) or not title.strip() or (app_name is not None and not isinstance(app_name, str)):
@@ -1595,7 +1616,7 @@ async def look_window(title, app_name=None):
     owner = _window_owner()
     with _window_lock:
         _window_views.pop(owner, None)
-    app = await asyncio.to_thread(_lookup_window, title, app_name)
+    app = await asyncio.to_thread(_lookup_window, title, app_name, natural)
     held = _gate(app)
     if held:
         return held
@@ -2172,6 +2193,10 @@ def _win_invoke_button(app, element, expect=None):
                 [10000, ctypes.byref(iid), ctypes.byref(pattern)])
             if hr or not pattern:
                 return
+            if app.get("window_query"):
+                fresh = _lookup_window(*app["window_query"])
+                if any(fresh[k] != app[k] for k in ("pid", "hwnd", "observed_title", "bundle")):
+                    raise DesktopError("Stopped: the requested window changed before the press.")
             if (_win_uia_prop(node, 30000) != runtime or _win_uia_prop(node, 30002) != app["pid"]
                     or _win_uia_prop(node, 30003) != 50000 or _win_uia_prop(node, 30010) is not True
                     or _win_uia_prop(node, 30019) is not False or _win_uia_prop(node, 30022) is not False
