@@ -4797,10 +4797,7 @@ class BrowserSandboxService:
                 self.current_title = title_res.get("result", {}).get("value") or self.current_title
                 self.current_url = url_res.get("result", {}).get("value") or self.current_url
 
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                await self._input_preview(ws)
 
                 validation_errors = list(delta.get("new_validation_errors") or [])
                 # A click only proves dispatch. Only the caller can verify a site-specific receipt.
@@ -5343,56 +5340,99 @@ class BrowserSandboxService:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
 
-            scroll_script = f"""
-            (() => {{
-                const dir = {json.dumps(direction.lower())};
-                const amt = {int(amount)};
-                const sel = {json.dumps(to_selector)};
+            direction = str(direction).lower()
+            if not to_selector and (direction not in ("up", "down", "top", "bottom")
+                                    or (direction in ("up", "down") and int(amount) <= 0)):
+                return {"success": False, "error": "Choose up, down, top or bottom with a positive distance."}
 
-                if (sel) {{
-                    const el = document.querySelector(sel);
-                    if (el) {{
-                        el.scrollIntoView({{ behavior: 'instant', block: 'center' }});
-                        return {{ scrolled: true, mode: 'selector', target: sel }};
-                    }}
-                }}
+            scroll_script = ("(() => {" + _JS_DEEP_QUERY_HELPERS + "const [dir,amt,sel]=" +
+                             json.dumps([direction, int(amount), to_selector]) + r""";
+                const url = location.href;
+                const visible = ({el,win}) => __xodIsVisible(el,win) &&
+                    !el.closest('[hidden],[inert]') && el.checkVisibility({opacityProperty:true});
+                const unchanged = hit => location.href === url && hit.el.isConnected &&
+                    hit.frames.every(f => f.isConnected) &&
+                    hit.el.ownerDocument === (hit.frames.at(-1)?.contentDocument || document);
+                if (sel) {
+                    const resolve = () => __xodCollect(sel).filter(visible);
+                    let hits;
+                    try { hits = resolve(); } catch { return {error:'Invalid scroll selector.'}; }
+                    if (hits.length !== 1)
+                        return {error:'Expected one visible scroll target. Observe the page again.'};
+                    const hit = hits[0];
+                    for (const node of [...hit.frames,hit.el])
+                        node.scrollIntoView({behavior:'instant',block:'center',inline:'nearest'});
+                    check = () => {
+                        const current = resolve();
+                        if (!unchanged(hit) || current.length !== 1 || current[0].el !== hit.el) return false;
+                        // Check the visible portion, including clips from scroll panels,
+                        // ancestor frames and any covering dialog or fixed header.
+                        const r = hit.el.getBoundingClientRect();
+                        const left=Math.max(0,r.left), right=Math.min(hit.win.innerWidth,r.right);
+                        const top=Math.max(0,r.top), bottom=Math.min(hit.win.innerHeight,r.bottom);
+                        if (right<=left || bottom<=top) return false;
+                        let x=(left+right)/2, y=(top+bottom)/2;
+                        const node=hit.root.elementFromPoint(x,y);
+                        if (!node || !hit.el.contains(node)) return false;
+                        for (const frame of hit.frames.slice().reverse()) {
+                            const matrix=frameMatrix(frame);
+                            if (!matrix) return false;
+                            ({x,y}=matrix.transformPoint({x,y}));
+                            if (frame.getRootNode().elementFromPoint(x,y)!==frame) return false;
+                        }
+                        return {scrolled:true, mode:'selector', target:sel, visible:true};
+                    };
+                    return {started:true};
+                }
 
-                if (dir === 'top') {{
-                    window.scrollTo({{ top: 0, behavior: 'instant' }});
-                }} else if (dir === 'bottom') {{
-                    window.scrollTo({{ top: document.body.scrollHeight, behavior: 'instant' }});
-                }} else if (dir === 'up') {{
-                    window.scrollBy({{ top: -amt, behavior: 'instant' }});
-                }} else {{
-                    window.scrollBy({{ top: amt, behavior: 'instant' }});
-                }}
-
-                return {{
-                    scrolled: true,
-                    mode: dir,
-                    scrollY: Math.round(window.scrollY),
-                    scrollHeight: Math.round(document.body.scrollHeight),
-                    innerHeight: window.innerHeight
-                }};
-            }})()
-            """
+                const page=document.scrollingElement;
+                if (!page) return {error:'Page has no scroll surface.'};
+                let hit={el:page,frames:[],win:window,root:document};
+                // A web app may pin the outer page and scroll an internal pane.
+                // Never switch panes just because a scrollable document reached its end.
+                if (page.scrollHeight <= innerHeight + 1 ||
+                    ['hidden','clip'].includes(getComputedStyle(page).overflowY)) {
+                    const panels = __xodCollect('main,section,article,aside,div,ul,ol,[role=region],[role=listbox],[role=grid]')
+                        .filter(h => {
+                            const e=h.el;
+                            if (e.clientHeight<80 || e.scrollHeight<=e.clientHeight+1 ||
+                                !['auto','scroll','overlay'].includes(h.win.getComputedStyle(e).overflowY) ||
+                                !visible(h)) return false;
+                            const r=e.getBoundingClientRect();
+                            return r.top<h.win.innerHeight && r.bottom>0 && r.left<h.win.innerWidth && r.right>0;
+                        });
+                    if (panels.length>1) return {error:'Multiple scrollable panels. Specify the target.'};
+                    if (panels.length) hit=panels[0];
+                }
+                const el=hit.el;
+                const height=()=>el===page ? innerHeight : el.clientHeight;
+                const limit=()=>Math.max(0,el.scrollHeight-height());
+                const before=el.scrollTop;
+                const dest=dir==='top'?0:dir==='bottom'?limit():before+(dir==='up'?-amt:amt);
+                el.scrollTo({top:dest,behavior:'instant'});
+                check = () => {
+                    if (!unchanged(hit) || (el===page ? document.scrollingElement!==el : !visible(hit))) return false;
+                    const y=el.scrollTop;
+                    const boundary=dir==='up'||dir==='top' ? y<=1 : y>=limit()-1;
+                    const reached=dir==='top'||dir==='bottom' ? boundary : dir==='up'? y<before : y>before;
+                    return {mode:dir, surface:el===page?'document':'panel', scrolled:y!==before,
+                        reached, boundary, scrollY:y, scrollHeight:el.scrollHeight, innerHeight:height()};
+                };
+                return {started:true};
+            })()""")
 
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
-                await self._send_cdp(ws, "Runtime.enable")
-                await self._send_cdp(ws, "Page.enable")
-
-                res = await self._send_cdp(ws, "Runtime.evaluate", {
-                    "expression": scroll_script,
-                    "returnByValue": True
-                })
-                val = res.get("result", {}).get("value") or {}
-
+                start, ref = await self._bound_input(ws, scroll_script)
+                if not ref or not start.get("started"):
+                    return {"success": False, "error": start.get("error") or "Could not bind the scroll target."}
                 await asyncio.sleep(0.5)
-
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                val = await self._check_input(ws, ref, "scroll")
+                if not isinstance(val, dict) or not (val.get("visible") or val.get("reached")):
+                    info = val if isinstance(val, dict) else {}
+                    return {"success": False, "scroll": info, "error": (
+                        "Already at the scroll boundary." if info.get("boundary") else
+                        "The scroll target changed, is covered, or did not retain its position. Observe again.")}
+                await self._input_preview(ws)
 
                 action_record = {
                     "action": "scroll",
@@ -5635,10 +5675,7 @@ class BrowserSandboxService:
                 self.current_title = title_res.get("result", {}).get("value") or self.current_title
                 self.current_url = url_res.get("result", {}).get("value") or self.current_url
 
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                await self._input_preview(ws)
 
                 return {
                     "success": True,
@@ -10511,6 +10548,12 @@ class BrowserSandboxService:
         try:
             if action in ("upload", "upload_resume") and step_res.get("attachment_verified"):
                 return True, "Verified file name and size twice on the same input.", "read-back"
+            if action == "scroll" and isinstance(step_res.get("scroll"), dict):
+                info = step_res["scroll"]
+                if info.get("visible") and info.get("mode") == "selector":
+                    return True, "The requested scroll target is visible.", "read-back"
+                if info.get("reached") and info.get("mode") == str(plan.get("direction", "down")).lower():
+                    return True, f"Verified {info['surface']} scroll position at {info['scrollY']} px.", "read-back"
             if action == "navigate":
                 want = plan.get("url") or plan.get("target") or ""
                 got = self.current_url or ""

@@ -238,6 +238,91 @@ def editor(stats, chrome_pid):
                 proc.wait(timeout=6)
 
 
+@contextmanager
+def chrome_editor(stats, profile):
+    """Type in an unsaved note while XOD uses a different tab of this Guest window."""
+    from app.services import desktop
+    source, = profile.tabs()
+    inbox = source["id"]
+
+    def evaluate(tab, js, **opts):
+        return profile.call("Runtime.evaluate", target=tab, expression=js,
+                            returnByValue=True, **opts)["result"].get("value")
+
+    evaluate(inbox, "void window.open('about:blank','_blank')", userGesture=True)
+    for _ in range(60):
+        notes = [t["id"] for t in profile.tabs() if t["id"] != inbox and t["url"] == "about:blank"]
+        if len(notes) == 1:
+            break
+        time.sleep(.05)
+    note, = notes
+    try:
+        def window_id(tab):
+            return profile.call("Browser.getWindowForTarget", target=tab)["windowId"]
+        assert window_id(note) == window_id(inbox)
+        profile.call("Page.bringToFront", target=note)
+        evaluate(note, """document.title='XOD typing test';
+            document.body.innerHTML='<h2>Temporary typing test</h2><textarea id="draft" rows="8" cols="45"></textarea>';
+            draft.value='Unsaved note: ';draft.focus();draft.setSelectionRange(14,14);true""")
+        for _ in range(80):
+            hwnd = win32gui.GetForegroundWindow()
+            if (hwnd and win32process.GetWindowThreadProcessId(hwnd)[1] == profile.proc.pid
+                    and evaluate(note,"document.hasFocus() && !document.hidden && document.activeElement===draft")):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError("Guest note did not receive keyboard focus")
+        app = dict(pid=profile.proc.pid, hwnd=hwnd)
+        control = desktop._win_focus_handle(app)
+        assert control and evaluate(inbox, "document.hidden")
+        assert evaluate(note, """window.losses=0;window.hides=0;
+            window.onblur=()=>losses++; draft.onblur=()=>losses++;
+            document.onvisibilitychange=()=>hides++; document.hasFocus() && !document.hidden""")
+        stats.update(surface="Chrome sibling tab",keyboard_away=0,focus_misses=0,samples=0,
+                     departures=0,away=0,events=[],returns=[],details=[])
+        done, ready = threading.Event(), threading.Event()
+        observer = threading.Thread(target=watch,args=(hwnd,control,ready,done,stats,profile.proc.pid))
+        typed, errors = [], []
+        def type_notes():
+            try:
+                while not done.wait(.16):
+                    char = str(len(typed)%10)
+                    profile.call("Input.insertText", target=note, text=char)
+                    typed.append(char)
+            except Exception as exc:
+                errors.append(exc)
+        writer = threading.Thread(target=type_notes)
+        observer.start()
+        try:
+            assert ready.wait(3)
+            writer.start()
+            start=time.monotonic()
+            yield hwnd
+            stats["chat_seconds"]=round(time.monotonic()-start,2)
+        finally:
+            done.set()
+            observer.join()
+            if writer.ident:
+                writer.join()
+        if errors:
+            raise errors[0]
+        focused, blur, hides, text = evaluate(note, """[
+            document.hasFocus() && !document.hidden && document.activeElement===draft,
+            losses,hides,draft.value]""")
+        stats.update(chars=len(typed),exact=text=="Unsaved note: "+"".join(typed),focused=focused,
+                     blur=blur,visibility_changes=hides,same_control=keyboard_in_editor(hwnd,control) is True)
+        stats["keyboard_intact"]=bool(stats.get("monitor_completed") and stats["samples"] and len(typed)>=3
+            and stats["exact"] and focused and stats["same_control"] and not (
+                blur or hides or stats["away"] or stats["keyboard_away"] or stats["focus_misses"]))
+        stats["ok"]=stats["keyboard_intact"] and not stats["departures"]
+    finally:
+        profile.call("Target.closeTarget", target=inbox, targetId=note)
+        for _ in range(80):
+            if not any(t["id"]==note for t in profile.tabs()):
+                break
+            time.sleep(.05)
+
+
 if __name__ == "__main__":
     # Positive control. Only minimize the disposable editor owned by this test.
     import sys

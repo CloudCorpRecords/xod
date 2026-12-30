@@ -1,6 +1,7 @@
 """Paid Fireworks comparison with isolated data and headless Chrome by default.
 
 On Windows set XOD_TEST_WINDOWS_FOCUS=1 for visible Chrome and an Edge guest editor.
+For inbox tests add XOD_TEST_CHROME_EDITOR=1 to type in a sibling Chrome tab instead.
 Run with a new output path and case script_popup. If prompted by the terminal,
 activate the XOD focus test guest window before each chat. The observer requires
 two seconds of stable foreground focus. With XOD_TEST_PROFILE_PAIR=1 the Edge
@@ -397,7 +398,11 @@ async def run():
                                     return run_pair(ab.p, model, profiles)
                                 if case in MAIL_CASES:
                                     assert headless_pair or visible
-                                    focus=editor(stats,profiles["red"].proc.pid) if visible else None
+                                    if visible and os.getenv("XOD_TEST_CHROME_EDITOR")=="1":
+                                        from windows_focus import chrome_editor
+                                        focus=chrome_editor(stats,profiles["red"])
+                                    else:
+                                        focus=editor(stats,profiles["red"].proc.pid) if visible else None
                                     if case in LATE_CASES and not restart:
                                         selected=[]
                                         with patch.object(sb,"interact_by_index",late_takeover(sb,case,selected,allowed)):
