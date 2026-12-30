@@ -169,8 +169,12 @@ async def run(root):
             wrong=await sb._popup_candidates(before,secondary,url)
             assert wrong==[], "A link in a different storage context matched the mission"
             current=await opened(browserContextId=isolated)
-            matches=await sb._popup_candidates(before,secondary,url)
+            with patch.object(sb,"_send_cdp",wraps=send) as calls:
+                matches=await sb._popup_candidates(before,secondary,url)
+                assert sum(c.args[1]=="Target.getTargets" for c in calls.await_args_list)==1
             assert [t["id"] for t in matches]==[current]
+            assert await sb._popup_candidates(before,primary,url) is None
+            print("PASS one target scan resolves the popup and a foreign opener is rejected")
             assert sb.active_tab_id==sb.claimed_tab_id==secondary
             print("PASS popup matching ignores identical URLs in another profile")
             async def no_context(ws,method,params=None,**kwargs):
@@ -182,6 +186,10 @@ async def run(root):
                 return response
             with patch.object(sb,"_send_cdp",no_context):
                 assert await sb._popup_candidates(before,secondary,url) is None
+                listing=await sb.manage_tabs("list")
+                assert not listing["success"] and not listing.get("tabs")
+                assert not (await sb.claim_tab(current,owner="fixture"))["success"]
+                assert sb.active_tab_id==sb.claimed_tab_id==secondary
             print("PASS missing source context stops popup selection")
             duplicate=await opened(browserContextId=isolated)
             matches=await sb._popup_candidates(before,secondary,url)
@@ -196,6 +204,31 @@ async def run(root):
             assert (await sb.manage_tabs("switch",target_id=current))["success"]
             assert sb.active_tab_id==sb.claimed_tab_id==current
             print("PASS background switch and close respect the claimed profile")
+            inventory=await sb.manage_tabs("list")
+            assert inventory["success"],inventory
+            scoped={t["id"] for t in inventory["tabs"]}
+            exposed=unrelated in scoped or primary in scoped
+            moved=await sb.claim_tab(unrelated,owner="fixture")
+            print("Foreign tab listed",exposed,"same-owner foreign claim allowed",moved["success"])
+            assert not exposed and not moved["success"]
+            assert {current,secondary,duplicate}<=scoped
+            assert sb.active_tab_id==sb.claimed_tab_id==current
+            print("PASS claimed background inventory and same-owner claim stay in one profile")
+            index=next(i for i,t in enumerate(inventory["tabs"]) if t["id"]==duplicate)
+            selected=await sb.manage_tabs("switch",target_index=index)
+            assert selected["success"] and sb.active_tab_id==sb.claimed_tab_id==duplicate,selected
+            assert (await sb.claim_tab(secondary,owner="fixture"))["success"]
+            print("PASS tab index matches the scoped list and same-profile reclaim works")
+            async def changed_owner(ws,method,params=None,**kwargs):
+                response=await send(ws,method,params,**kwargs)
+                if method=="Target.getTargets":
+                    sb.claim_owner="other"
+                return response
+            with patch.object(sb,"_send_cdp",changed_owner):
+                stale=await sb.manage_tabs("list")
+                assert not stale["success"] and not stale.get("tabs")
+            assert sb.active_tab_id==sb.claimed_tab_id==secondary and sb.claim_owner=="other"
+            print("PASS claim change during inventory discards stale results")
     finally:
         server.close()
         # A speculative connection can wait indefinitely for the next request.

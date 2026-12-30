@@ -6809,7 +6809,9 @@ class BrowserSandboxService:
         tab is closed behind the run's back, the next primitive raises instead of silently
         adopting the first page tab. Explicit manage_tabs actions may move the claim and say so."""
         await self.ensure_browser_running()
-        tabs = json.loads(await self._devtools(f"http://127.0.0.1:{self.active_port()}/json", 2.0))
+        tabs = await self._tab_inventory()
+        if tabs is None:
+            return {"success": False, "retryable": False, "error": "The tab or browser profile changed during the claim."}
         pages = [t for t in tabs if t.get("type") == "page" and t.get("id") not in self.reader_tabs]
         if self.claimed_tab_id and self.claim_owner != owner:
             return {"success": False, "error": "Another task is using this browser."}
@@ -6955,11 +6957,16 @@ class BrowserSandboxService:
     async def _popup_candidates(self, before, origin, link, *, native_route=False, created=None):
         """Use Chrome target metadata when /json omits the opener. Never activate a candidate."""
         from app.services.browser_choice import popup_matches
-        listed = await self.manage_tabs("list")
-        if not listed.get("success"):
-            return None
-        if not any(t["type"] == "page" and t["id"] not in before for t in listed["tabs"]):
-            return []
+        scope = self._dialog_scope()
+        pinned = self.claimed_tab_id if background_chrome.get() is not None else None
+        # A claimed inventory already needs Target.getTargets. Use the same
+        # snapshot for profile, opener and URL instead of opening two connections.
+        if not pinned:
+            listed = await self.manage_tabs("list")
+            if not listed.get("success") or scope != self._dialog_scope():
+                return None
+            if not any(t["type"] == "page" and t["id"] not in before for t in listed["tabs"]):
+                return []
         port = self.active_port()
         try:
             async with asyncio.timeout(5):
@@ -6971,13 +6978,16 @@ class BrowserSandboxService:
                         pages = [dict(t, id=t["targetId"]) for t in response["targetInfos"]
                                  if t["type"] == "page" and t["targetId"] not in self.reader_tabs]
                         context = next((p.get("browserContextId") for p in pages if p["id"] == origin), None)
-                        if self.active_port() != port or not context or origin not in before:
+                        if scope != self._dialog_scope() or not context or origin not in before:
                             return None
                         # The same link can open in another signed-in profile during a click.
                         # Restrict both opener and URL correlation to the original storage context.
                         pages = [p for p in pages if p.get("browserContextId") == context]
+                        if pinned and (self.active_tab_id != pinned or not any(p["id"] == pinned for p in pages)):
+                            return None
                         if native_route:
-                            return await self._native_popup_candidates(port, pages, before, origin, link, created)
+                            matches = await self._native_popup_candidates(port, pages, before, origin, link, created)
+                            return matches if scope == self._dialog_scope() else None
                         matches = popup_matches(pages, before, origin, link)
                         if pending and not any(t["id"] == pending for t in matches):
                             return None
@@ -7082,8 +7092,8 @@ class BrowserSandboxService:
                         "error": "Navigation was interrupted. Inspect the new tab before retrying."}
             return stop
 
-    async def _same_tab_context(self, source, target):
-        """Check Chrome's storage boundary without opening or focusing either tab."""
+    async def _profile_page_ids(self, source):
+        """Resolve page IDs in the source storage context without activating any tabs."""
         port = self.active_port()
         try:
             async with asyncio.timeout(4):
@@ -7092,10 +7102,25 @@ class BrowserSandboxService:
                     response = await self._send_cdp(ws, "Target.getTargets", timeout=2)
                     contexts = {t["targetId"]: t.get("browserContextId") for t in response["targetInfos"]
                                 if t["type"] == "page"}
-                    return bool(contexts.get(source) and contexts[source] == contexts.get(target)
-                                and port == self.active_port())
+                    context = contexts.get(source)
+                    if not context or port != self.active_port():
+                        return None
+                    return {tab for tab, value in contexts.items() if value == context and tab not in self.reader_tabs}
         except (RuntimeError, OSError, ValueError, KeyError, TypeError, websockets.exceptions.WebSocketException):
-            return False
+            return None
+
+    async def _tab_inventory(self):
+        """Keep Chrome's ordering consistent for listing and index-based selection."""
+        scope = self._dialog_scope()
+        source = self.claimed_tab_id if background_chrome.get() is not None else None
+        tabs = json.loads(await self._devtools(f"http://127.0.0.1:{self.active_port()}/json", 2.0))
+        if source:
+            allowed = await self._profile_page_ids(source)
+            if (not allowed or self.active_tab_id != source or not any(t.get("id") == source for t in tabs)):
+                return None
+            tabs = [dict(t, openerId=t.get("openerId") if t.get("openerId") in allowed else None)
+                    for t in tabs if t.get("type") == "page" and t.get("id") in allowed]
+        return tabs if scope == self._dialog_scope() else None
 
     async def manage_tabs(
         self,
@@ -7116,7 +7141,9 @@ class BrowserSandboxService:
             if not target_id and action in ("switch", "close", "claim") and (
                 target_index is not None or target_url_contains or target_title_contains
             ):
-                tabs_all = json.loads(await self._devtools(endpoint, 2.0))
+                tabs_all = await self._tab_inventory()
+                if tabs_all is None:
+                    return {"success": False, "retryable": False, "error": "The tab or browser profile changed during selection."}
                 pages = [t for t in tabs_all if t.get("type") == "page" and t.get("id") not in self.reader_tabs]
                 if target_index is not None:
                     pages = pages[int(target_index):int(target_index)+1] if int(target_index) >= 0 else []
@@ -7132,12 +7159,14 @@ class BrowserSandboxService:
                     and self.claimed_tab_id and target_id != self.claimed_tab_id):
                 scope = self._dialog_scope()
                 if (target_id in self.reader_tabs or self.active_tab_id != self.claimed_tab_id
-                        or not await self._same_tab_context(self.claimed_tab_id, target_id)
+                        or target_id not in (await self._profile_page_ids(self.claimed_tab_id) or set())
                         or scope != self._dialog_scope()):
                     return {"success": False, "retryable": False,
                             "error": "I couldn't confirm this tab belongs to the current browser profile and task."}
             if action == "list":
-                tabs = json.loads(await self._devtools(endpoint, 2.0))
+                tabs = await self._tab_inventory()
+                if tabs is None:
+                    return {"success": False, "retryable": False, "error": "Could not verify the current profile's tabs."}
                 formatted = [
                     {
                         "id": t.get("id"),
