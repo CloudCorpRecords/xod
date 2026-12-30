@@ -376,7 +376,8 @@ def tab_followup():
     print("PASS stale, unrelated, ambiguous and cross-chat replies cannot resume tab selection")
 
 
-async def popup_restart():
+async def popup_restart(command="continue"):
+    from app.agent.researcher import AgenticResearcher
     from app.services import activity, browser_signin as signin, storage
     from contextlib import closing
     from unittest.mock import AsyncMock
@@ -395,7 +396,10 @@ async def popup_restart():
             assert all(v not in str(dict(row)) for v in (goal,url,"instance-A","loader","fingerprint"))
         storage.add_message(owner,"assistant","Paused",tool_events=[
             dict(type="tool_result",name="browser_run_mission",data=data)])
-        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        activity.chat_turn.set(storage.add_message(owner,"user",command)["id"])
+        resumed = AgenticResearcher()._mission_request(command, {})
+        assert resumed and resumed["popup_return"] == "mission" and resumed["goal"] == goal
+        assert resumed["allow_submit"] is False
         assert signin.waiting_popup()["goal"]==goal
         other = activity.origin.set("chat:other")
         assert not signin.waiting_popup()
@@ -430,7 +434,8 @@ async def popup_restart():
         activity.chat_turn.reset(turn)
 
 
-async def lookup_restart():
+async def lookup_restart(command="continue"):
+    from app.agent.researcher import AgenticResearcher
     from app.services import activity, browser_signin as signin, storage
     from contextlib import closing
     from unittest.mock import AsyncMock
@@ -452,7 +457,10 @@ async def lookup_restart():
                     lookup_handoff=True, tab_id="target")
         storage.add_message(owner,"assistant","Paused",tool_events=[
             dict(type="tool_result",name="browser_run_mission",data=data)])
-        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        activity.chat_turn.set(storage.add_message(owner,"user",command)["id"])
+        resumed = AgenticResearcher()._mission_request(command, {})
+        assert resumed and resumed["lookup_return"] == "track" and resumed["goal"] == goal
+        assert resumed["allow_submit"] is False
         assert signin.waiting_lookup()["goal"]==goal and not signin.waiting_popup()
         other = activity.origin.set("chat:other")
         assert not signin.waiting_lookup()
@@ -530,6 +538,7 @@ async def checks():
     await delayed_link()
     await account_restart()
     await popup_restart()
+    await popup_restart("okay, continue")
     from app.services import browser_draft
     def replacement(goal,value="Cedar",index=1):
         guard=dict(state=["https://example.org","Project",[
@@ -548,6 +557,7 @@ async def checks():
     await previous_chrome_tab()
     await delayed_move()
     await lookup_restart()
+    await lookup_restart("alright, resume")
     tab_followup()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock

@@ -787,7 +787,7 @@ def remember_lookup(owner, saved):
         row = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
                          (owner,)).fetchone()
         if (not row or row["id"] != turn or row["role"] != "user" or expires <= time.time() or
-                (row["content"].strip() != goal and not desktop_resume.CONTINUE.fullmatch(row["content"].strip()))):
+                (row["content"].strip() != goal and not desktop_resume.command(row["content"]))):
             return None
         db.execute("""CREATE TABLE IF NOT EXISTS chat_lookup_wait (
             session_id TEXT PRIMARY KEY, turn TEXT, token TEXT, tab TEXT, port INTEGER,
@@ -845,7 +845,7 @@ def _waiting_tab(*, lookup):
         return
     request, reply, previous = rows
     if (request["id"]!=turn or request["role"]!="user" or reply["role"]!="assistant"
-            or not desktop_resume.CONTINUE.fullmatch(request["content"].strip())
+            or not desktop_resume.command(request["content"])
             or previous["id"]!=item["turn"] or previous["role"]!="user"):
         return
     try:
@@ -857,7 +857,7 @@ def _waiting_tab(*, lookup):
             and pause.get("status")=="needs_input" and pause.get("chat_owner")==owner
             and pause.get("tab_id")==item["tab"] and pause.get("goal")
             and (pause["goal"]==previous["content"].strip()
-                 or (lookup and desktop_resume.CONTINUE.fullmatch(previous["content"].strip())))):
+                 or (lookup and desktop_resume.command(previous["content"])))):
         return dict(item, goal=pause["goal"], mission_id=pause["mission_id"])
 
 

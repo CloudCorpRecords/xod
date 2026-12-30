@@ -10570,43 +10570,138 @@ class BrowserSandboxService:
         return None
 
     async def _choose_custom_option(self, index: Any, option_text: str) -> Dict[str, Any]:
-        """Opens a custom (non-<select>) dropdown, then clicks the option whose text matches."""
-        if not option_text:
-            return {"success": False, "error": "choose needs the option text"}
+        """Keep the trigger, popup and click receipts on one CDP connection."""
+        option_text = option_text.strip()
+        if not option_text or not str(index).isdigit():
+            return {"success": False, "error": "choose needs a control index and option text"}
         element = self._element_by_index(index)
         if element and (element.get("tag") or "").lower() == "select":
             return await self.interact_by_index(index=index, action="select", text=option_text)
-        opened = await self.interact_by_index(index=index, action="click")
-        if not opened.get("success"):
-            return opened
-        await asyncio.sleep(0.6)
-        find_js = f"""
-        (() => {{
-            const want = {json.dumps(option_text.strip().lower())};
-            const nodes = Array.from(document.querySelectorAll(
-                '[role="option"], [role="menuitem"], [role="menuitemradio"], li, [data-value], [data-option], button, a, span, div'));
-            const visible = el => {{ const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
-                return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'; }};
-            let best = null, bestScore = 0;
-            for (const el of nodes) {{
-                if (!visible(el)) continue;
-                const t = (el.innerText || el.textContent || '').trim().toLowerCase();
-                if (!t || t.length > 80) continue;
-                // Prefer the innermost element with exactly the option text.
-                const score = t === want ? 3 : t.startsWith(want) ? 2 : t.includes(want) ? 1 : 0;
-                if (score > bestScore || (score === bestScore && best && best.contains(el))) {{ best = el; bestScore = score; }}
-            }}
-            if (!best) return {{ found: false }};
-            best.scrollIntoView({{ block: 'center' }});
-            const r = best.getBoundingClientRect();
-            return {{ found: true, x: r.left + r.width / 2, y: r.top + r.height / 2, text: (best.innerText || '').trim().slice(0, 60) }};
-        }})()
-        """
-        res = await self.evaluate_js(find_js)
-        hit = res.get("result") or {}
-        if not hit.get("found"):
-            return {"success": False, "error": f"opened the dropdown but found no option matching '{option_text}'"}
-        return await self.click_coordinates(hit["x"], hit["y"])
+
+        def stop(reason, uncertain=False):
+            return {"success": False, "retryable": False, "error": reason,
+                    **({"outcome": "UNKNOWN"} if uncertain else {})}
+
+        async with self._lock:
+            await self.ensure_browser_running()
+            ws_url = await self._get_active_tab_ws_url()
+            script = ("(() => {" + _JS_ACTION_TARGETS +
+                      "const [idx, requested, token] = " +
+                      json.dumps([str(index), option_text, self._scan_token()]) + ";" + r"""
+                const hit = __xodIndex(idx), el = hit?.el;
+                if (!el || !sameControl(token, el, idx) ||
+                    !el.matches('[role=combobox],[aria-haspopup=listbox],[aria-haspopup=menu],[aria-haspopup=true],button[aria-expanded][aria-controls]'))
+                    return {error:'Observe the dropdown trigger again.'};
+                const root = el.getRootNode(), url = location.href;
+                const visible = n => !n.closest('[hidden],[inert],[aria-hidden=true]') &&
+                    __xodIsVisible(n,n.ownerDocument.defaultView) && n.checkVisibility({opacityProperty:true});
+                const enabled = n => !n.closest(':disabled,[aria-disabled=true],[inert]');
+                const intact = () => location.href === url && el.isConnected && enabled(el) &&
+                    el.getRootNode() === root && __xodIndex(idx)?.el === el;
+                const menus = '[role=listbox],[role=menu]';
+                const popups = () => [...root.querySelectorAll(menus)].filter(visible);
+                const before = new Set(popups());
+                const ids = () => (el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '').trim();
+                const priorIds = ids();
+                const popup = () => {
+                    const targets = ids() || priorIds;
+                    const boxes = targets ? targets.split(/\s+/).flatMap(id =>
+                        [...root.querySelectorAll('#'+CSS.escape(id))]).filter(visible) :
+                        popups().filter(n => !before.has(n));
+                    return boxes.length === 1 ? boxes[0] : null;
+                };
+                const norm = v => (v || '').trim().replace(/\s+/g,' ').toLowerCase();
+                const want = norm(requested);
+                const label = n => norm(n.getAttribute('aria-label') || n.innerText || n.textContent);
+                const options = '[role=option],[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox]';
+                const matches = box => {
+                    const items = [...box.querySelectorAll(options)];
+                    return (items.length ? items : [...box.querySelectorAll('li,[data-value],[data-option],button')])
+                        .filter(n => visible(n) && label(n) === want);
+                };
+                const displaysChoice = () => norm(el.value) === want || norm(el.innerText) === want ||
+                    norm(el.getAttribute('aria-valuetext')) === want;
+                const prefilled = displaysChoice();
+                let target = el, box, bound, capture;
+                const point = n => {
+                    const p = __xodViewportPoint({...hit,el:n},true);
+                    if (!p) return {error:'Dropdown control is outside the viewport.'};
+                    bindTarget(n,hit.frames);
+                    bound = check;
+                    capture = receipt;
+                    return p;
+                };
+                const open = el.getAttribute('aria-expanded') === 'true';
+                const start = point(el);
+                // _bound_input retains these two wrappers while point() changes the binding.
+                receipt = () => capture();
+                check = (mode,x,y) => {
+                    if (!intact()) return false;
+                    if (mode === 'find') {
+                        box = popup();
+                        if (!box || box.getAttribute('aria-busy') === 'true') return {};
+                        const found = matches(box);
+                        if (found.length > 1) return {error:'Multiple matching dropdown options.'};
+                        if (!found.length) return {};
+                        target = found[0];
+                        if (!enabled(target)) return {error:'The requested option is disabled.'};
+                        return point(target);
+                    }
+                    if (mode === 'verify') {
+                        if (!prefilled && displaysChoice()) return true;
+                        return box.isConnected && box.contains(target) && label(target) === want &&
+                            target.matches('[aria-selected=true],[aria-checked=true]');
+                    }
+                    if (target === el) {
+                        if (!sameControl(token,el,idx)) return false;
+                    } else {
+                        if (popup() !== box || !enabled(target)) return false;
+                        const found = matches(box);
+                        if (found.length !== 1 || found[0] !== target) return false;
+                    }
+                    return bound(mode,x,y);
+                };
+                return {...start,open};
+            })()""")
+            async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
+                start, ref = await self._bound_input(ws, script)
+                if not ref or start.get("error"):
+                    return stop(start.get("error") or "Dropdown trigger unavailable.")
+
+                async def click(point):
+                    x, y = point["x"], point["y"]
+                    if not await self._check_input(ws, ref, "click", x, y):
+                        return False
+                    await self._send_cdp(ws, "Input.dispatchMouseEvent",
+                                         {"type": "mouseMoved", "x": x, "y": y})
+                    return await self._press_bound_control(ws, ref, x, y)
+
+                try:
+                    if not start["open"] and not await click(start):
+                        return self._target_changed()
+                    deadline = asyncio.get_running_loop().time() + 3
+                    while True:
+                        point = await self._check_input(ws, ref, "find")
+                        if not isinstance(point, dict):
+                            return self._target_changed()
+                        if point.get("error"):
+                            return stop(point["error"])
+                        if "x" in point:
+                            break
+                        if asyncio.get_running_loop().time() >= deadline:
+                            return stop("No exact match in the dropdown. Observe the options again.")
+                        await asyncio.sleep(0.08)
+                    if not await click(point):
+                        return self._target_changed()
+                    for delay in (0.15, 0.25, 0.45, 0.6):
+                        await asyncio.sleep(delay)
+                        if await self._check_input(ws, ref, "verify"):
+                            await asyncio.sleep(0.25)
+                            if await self._check_input(ws, ref, "verify"):
+                                return {"success": True, "action": "choose", "verified": True}
+                    return stop("The option received a click but its selection was not confirmed.", True)
+                except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                    return stop("Dropdown click uncertain. Inspect the field before retrying.", True)
 
     async def _learn_site_tips(self, goal: str, history: List[str], sites: List[str], status: str) -> None:
         """After a mission, keep 0-2 short lessons per site that would make the next visit faster."""

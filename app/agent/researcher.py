@@ -2976,12 +2976,10 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services import browser_signin
         lookup = getattr(sandbox, "_lookup_pauses", {}).get(browser_draft.owner())
         if not lookup and not last and not pending:
-            from app.services.desktop_resume import CONTINUE
-            if CONTINUE.fullmatch(query):
+            if desktop_resume.command(query):
                 lookup = browser_signin.waiting_lookup()
         if (lookup or last.get("lookup_handoff")) and not pending:
-            from app.services.desktop_resume import CONTINUE
-            if CONTINUE.fullmatch(query):
+            if desktop_resume.command(query):
                 prior = lookup or last
                 return dict(goal=prior["goal"], start_url="current", allow_submit=False,
                             lookup_return=prior["mission_id"], max_steps=3, resuming=True)
@@ -2989,15 +2987,13 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                 last = {}
         popup = getattr(sandbox, "_popup_pauses", {}).get(browser_draft.owner())
         if not popup and not last and not pending:
-            from app.services.desktop_resume import CONTINUE
-            if CONTINUE.fullmatch(query):
+            if desktop_resume.command(query):
                 item = browser_signin.waiting_popup()
                 if item:
                     return dict(goal=item["goal"], start_url="current", allow_submit=False,
                                 popup_return=item["mission_id"], max_steps=25, resuming=True)
         if (popup or last.get("popup_handoff")) and not pending:
-            from app.services.desktop_resume import CONTINUE
-            if CONTINUE.fullmatch(query):
+            if desktop_resume.command(query):
                 prior = popup["previous"] if popup else last
                 return dict(goal=prior["goal"], start_url="current", allow_submit=False,
                             popup_return=prior["mission_id"], max_steps=25, resuming=True)
