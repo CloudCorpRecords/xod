@@ -709,9 +709,18 @@ def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], No
     start, end = selection & 65535, (selection >> 16) & 65535
     if not 0 <= start <= end <= len(before) // 2:
         raise DesktopError("Stopped: Windows could not confirm the text selection.")
-    expected = before[:start * 2] + replacement.encode("utf-16-le") + before[end * 2:]
+    # EM_GETSEL and EM_GETLIMITTEXT count UTF-16 units. Reject a selection
+    # that would leave half a surrogate pair in the receiving control.
+    for offset in (start, end):
+        if 0 < offset < len(before) // 2 and 0xDC <= before[offset * 2 + 1] <= 0xDF:
+            raise DesktopError("Stopped: the selection splits a Unicode character.")
+    encoded = replacement.encode("utf-16-le")
+    expected = before[:start * 2] + encoded + before[end * 2:]
     if len(expected) > 65534 * 2:
         raise DesktopError("Stopped: this edit is too large to verify safely.")
+    limit = _win_edit_message(hwnd, 0xD5)  # EM_GETLIMITTEXT
+    if len(expected) // 2 > limit:
+        raise DesktopError(f"Stopped before typing: the field limit is {limit} UTF-16 units.")
     if before != _win_edit_read(hwnd) or selection != _win_edit_message(hwnd, 0xB0):
         raise DesktopError("Stopped: the field or selection changed before typing.")
     _check_takeover()
@@ -726,7 +735,7 @@ def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], No
         if _win_edit_message(hwnd, 0xB0) != caret:
             raise DesktopError("Stopped: the selection changed after typing.")
 
-    pos = start + len(replacement.encode("utf-16-le")) // 2
+    pos = start + len(encoded) // 2
     caret = pos | (pos << 16)
     verify()
     return verify

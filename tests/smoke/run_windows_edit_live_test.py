@@ -129,14 +129,52 @@ async def test(d, child, handles):
         print("PASS native protected and read-only fields receive no reads or writes")
         focus[0] = second
         send(second, 0xC5, 3)  # EM_SETLIMITTEXT
-        try:
-            await d.type_text("abcdef", enter=True)
-        except d.DesktopError as exc:
-            assert "did not retain" in str(exc)
-        else:
-            raise AssertionError("Ignored truncation")
+        async def reject_before_write(value, reason="limit"):
+            original = read(second), send(second, 0xB0)
+            with patch.object(d, "_win_edit_message", wraps=send) as calls:
+                try:
+                    await d.type_text(value, enter=True)
+                except d.DesktopError as exc:
+                    assert reason in str(exc), exc
+                else:
+                    raise AssertionError("Ignored field limit")
+            assert not any(call.args[1] == 0xC2 for call in calls.call_args_list)
+            assert original == (read(second), send(second, 0xB0))
+
+        await reject_before_write("abcdef")
+        await d.type_text("abc")
+        send(second, 0xB1, 1, 2)
+        await reject_before_write("\U0001f600")
+        send(second, 0xB1, 1, 3)
+        await d.type_text("\U0001f600")
+        assert read(second) == "a\U0001f600"
+        send(second, 0xB1, 2, 3)
+        assert send(second, 0xB0) == 2 | (3 << 16)
+        await reject_before_write("x", "Unicode")
+        send(second, 0xB1, 1, 3)
+        await d.type_text("bc")
         assert read(second) == "abc"
-        print("PASS truncated insertion never pastes again or sends Enter")
+        print("PASS field limits checked before writing, including UTF-16 replacement at capacity")
+
+        # The receiving app may lower the limit after preflight. Never replay or press Enter.
+        def lower_limit(hwnd, message, *args):
+            if message == 0xC2:
+                send(second, 0xC5, 2)
+            return send(hwnd, message, *args)
+
+        send(second, 0xB1, 0, 3)
+        with patch.object(d, "_win_edit_message", side_effect=lower_limit):
+            try:
+                await d.type_text("xyz", enter=True)
+            except d.DesktopError as exc:
+                assert "did not retain" in str(exc)
+            else:
+                raise AssertionError("Ignored late truncation")
+        assert read(second) == "xy"
+        send(second, 0xC5, 3)
+        send(second, 0xB1, 0, 2)
+        await d.type_text("abc")
+        print("PASS late truncation never pastes again or sends Enter")
         focus[0] = first
 
         async def change_focus():

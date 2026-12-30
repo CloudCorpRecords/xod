@@ -84,6 +84,12 @@ def watch(hwnd, control, ready, done, stats, chrome_pid):
                                editor_active=win32gui.GetForegroundWindow()==hwnd,
                                visible=bool(win32gui.IsWindowVisible(window)),
                                window_class=win32gui.GetClassName(window) if kind=="Chrome" else None)
+                if kind == "Chrome":
+                    left, top, right, bottom = win32gui.GetWindowRect(window)
+                    details.update(size=[right-left, bottom-top],
+                                   owned=bool(win32gui.GetWindow(window, 4)),
+                                   object_id=obj, child_id=child,
+                                   noactivate=bool(win32gui.GetWindowLong(window, -20) & 0x08000000))
             except Exception:
                 details = dict(ms=millis)
             details.update(editor_keyboard=gui,callback_delay_ms=delay)
