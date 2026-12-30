@@ -6756,8 +6756,14 @@ class BrowserSandboxService:
                     except Exception:
                         logger.debug("Could not check whether the original tab still exists")
                     return stop
+                linked = previous.get("linked_handoff", False)
+                if linked:
+                    from app.services import activity
+                    if not await asyncio.to_thread(browser_choice.next_chat_turn, owner,
+                                                   previous.get("linked_turn"), activity.chat_turn.get()):
+                        return stop
                 if (not saved.get("form") or
-                        await browser_choice.form_stamp(self, port, tab, saved["url"]) != saved["form"]):
+                        await browser_choice.form_stamp(self, port, tab, saved["url"], bind_document=linked) != saved["form"]):
                     return dict(status="needs_input", steps=[], final_answer=browser_choice.FORM_STOP)
                 if self.claimed_tab_id or self.active_port() != port:
                     return stop
@@ -7089,7 +7095,8 @@ class BrowserSandboxService:
             if pausing_account and not account_write_attempted and form is None:
                 port, tab, _, _ = account_target
                 if self.claimed_tab_id == self.active_tab_id == tab:
-                    form = await browser_choice.form_stamp(self, port, tab, self.current_url)
+                    form = await browser_choice.form_stamp(self, port, tab, self.current_url,
+                        bind_document=mission_record.get("linked_handoff", False))
             if (status=="completed" and self.browser_mode=="user_chrome" and mission_record.get("chat_owner")
                     and activity.chat_turn.get() and self.active_tab_id and self.active_tab_id == self.claimed_tab_id
                     and self.current_url
@@ -7183,6 +7190,9 @@ class BrowserSandboxService:
                         answer += " Return to this page in the same tab and say Continue within 15 minutes."
                 chat = mission_record["chat_owner"]
                 prior = {k: mission_record[k] for k in ("mission_id", "goal", "chat_owner", "account_return")}
+                if mission_record.get("linked_handoff") and form:
+                    prior.update(linked_handoff=True, linked_turn=activity.chat_turn.get())
+                    answer += " Switch back to another tab and say Continue within 15 minutes to finish this unchanged draft."
                 if mission_record.get("mail_results"):
                     prior.update(mail_results=mission_record["mail_results"],mail_turn=activity.chat_turn.get(),
                                  mail_question=answer,
@@ -7195,7 +7205,7 @@ class BrowserSandboxService:
                     confirmed_write=mission_record.get("confirmed_write"),
                     write_attempted=account_write_attempted, until=time.monotonic()+900)
 
-                if ((sign_in_pause or mission_record.get("mail_results")) and not mission_record.get("steers")
+                if ((sign_in_pause or mission_record.get("mail_results") or prior.get("linked_handoff")) and not mission_record.get("steers")
                         and not draft_turn and not allow_submit and export_fields is None and not self.pending_submit):
                     try:
                         from app.services import browser_signin
@@ -7419,6 +7429,8 @@ class BrowserSandboxService:
         account_instruction = goal
         if return_url and self.current_url != return_url:
             return await finish("needs_input", ACCOUNT_STOP)
+        if return_record and return_record.get("linked_handoff"):
+            selected_link = return_url
         return_url = None
 
         async def same_previous():
@@ -7442,7 +7454,8 @@ class BrowserSandboxService:
                         and return_form == await browser_choice.form_stamp(
                             self, popup_binding["port"], popup_binding["tab"], popup_binding["url"], bind_document=True))
             port, tab, _, _ = account_target
-            return return_form == await browser_choice.form_stamp(self, port, tab, self.current_url)
+            return return_form == await browser_choice.form_stamp(self, port, tab, self.current_url,
+                bind_document=bool(return_record and return_record.get("linked_handoff")))
 
         async def same_account(*, editing=False):
             nonlocal edit_window
@@ -7705,6 +7718,14 @@ class BrowserSandboxService:
         # Only guard tabs this mission created in the background. A different
         # foreground tab (including the user's original draft) must not pause it.
         reserved_tabs = {}
+        if return_record and return_record.get("linked_handoff"):
+            linked_edit = mail_results.draft_values(goal, mail_request)
+            if (not linked_edit or not return_form or not account_target or not selected_link
+                    or selected_link != self.current_url or account_target[1] != self.claimed_tab_id):
+                return await finish("needs_input", browser_choice.FORM_STOP)
+            mail_phase = ""
+            reserved_tabs[self.claimed_tab_id] = return_form
+
         async def popup_handoff():
             if expected_tab not in reserved_tabs:
                 return None
@@ -7719,6 +7740,11 @@ class BrowserSandboxService:
             reason = "I couldn't confirm the new tab was still in the background. I paused to avoid interrupting you."
             if saved_receipts or verified_saves:
                 return await interrupted_write_report(reason)
+            if (account_target and linked_edit and not linked_written and not account_write_attempted
+                    and not mission_record.get("steers") and not allow_submit and not self.pending_submit
+                    and expected_tab == account_target[1] == self.claimed_tab_id == self.active_tab_id
+                    and selected_link == self.current_url and not draft_turn and export_fields is None):
+                mission_record["linked_handoff"] = True
             if not account_target:
                 mission_record["popup_handoff"] = True
                 from app.services import activity

@@ -12,7 +12,7 @@ By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PA
 with docs_pair, accounts, account_change or mail_multi to use two visible guest processes
 with native identification. For inbox tests use either visible focus or a headless pair.
 XOD_TEST_RESTART=1 includes fresh worker startup in each measured chat turn.
-mail_takeover deliberately selects the survey tab and requires a headless pair. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
+mail_takeover and mail_resume cases select the survey tab and require a headless pair. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
 profiles and a test-only classification override, incompatible with
 visible focus tests. Discovery is restricted to the two test ports. No personal tabs are used.
 Set XOD_TEST_SWITCH_PROFILE=1 with resume_popup or edited_popup to attach a different Chrome before continuing.
@@ -286,12 +286,12 @@ async def run():
                 if real:
                     from visible_profiles import pair
                     from account_pages import CROSS_SITE, SAVE_SWITCH, CRASH_SAVE, run_accounts
-                    from inbox_workflow import MAIL_CASES, run_mail
+                    from inbox_workflow import MAIL_CASES, RESUME_CASES, run_mail
                     docs = "docs_pair" in sys.argv[2:-1]
                     assert not docs or sys.argv[2:-1] == ["docs_pair"]
                     assert set(sys.argv[2:-1]) <= {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
                     headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
-                    assert "mail_takeover" not in sys.argv[2:-1] or headless_pair
+                    assert not (RESUME_CASES | {"mail_takeover"}).intersection(sys.argv[2:-1]) or headless_pair
                     assert not headless_pair or not visible
                     profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair,docs=docs))
                     if headless_pair:
@@ -403,7 +403,8 @@ async def run():
                             if restart:
                                 row["workers"]=list(workers)
                                 target=row.get("initial_pid",expected.proc.pid)
-                                expected_ids=([target,None,target] if case in {"mail_continue","mail_ambiguous"} else
+                                expected_ids=([target]*3 if case in RESUME_CASES else
+                                              [target,None,target] if case in {"mail_continue","mail_ambiguous"} else
                                               [target,None] if case in {"mail_switched","mail_late"} else
                                               [profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
                                               [target,None,target] if case=="site_retry" else

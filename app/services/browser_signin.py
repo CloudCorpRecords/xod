@@ -548,15 +548,19 @@ def remember_account(saved):
         return
     token = secrets.token_hex(16)
     binding = [owner, turn, saved["instance"], saved["url"]]
+    linked = prior.get("linked_handoff")
+    if linked:
+        binding.append("linked_handoff")
     if not requested:
         binding.append(address)
     proof = _proof(token, tab, port, binding, goal)
-    form = hashlib.sha256((token+saved["form"]).encode()).hexdigest()
+    form = (_proof(token, tab, port, saved["form"], proof) if linked else
+            hashlib.sha256((token+saved["form"]).encode()).hexdigest())
     now = time.time()
     with closing(storage.get_db_connection()) as db, db:
         row = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
                          (owner,)).fetchone()
-        if not row or row["id"] != turn or row["role"] != "user" or row["content"].strip() != goal:
+        if not row or row["id"] != turn or row["role"] != "user" or (not linked and row["content"].strip() != goal):
             return
         db.execute("""CREATE TABLE IF NOT EXISTS chat_chrome_wait (
             session_id TEXT PRIMARY KEY, turn TEXT, token TEXT, tab TEXT, port INTEGER,
@@ -598,6 +602,13 @@ def waiting_account():
             return
         pause = results[0] if results else {}
         if previous["id"] == item["turn"]:
+            if pause.get("linked_handoff"):
+                # The user picked an email on this turn. The original goal is
+                # authenticated by the page proof before attaching or editing.
+                if (n==0 and pause.get("account_return") and pause.get("chat_owner")==owner
+                        and pause.get("status")=="needs_input" and isinstance(pause.get("goal"),str)):
+                    return dict(item, goal=pause["goal"], linked_handoff=True)
+                return
             if "awaiting_signin" in pause:
                 if (pause["awaiting_signin"] and pause.get("account_return") and pause.get("chat_owner")==owner
                         and pause.get("goal")==previous["content"].strip() and pause.get("status")=="needs_input"):
@@ -698,6 +709,9 @@ async def recover_account(browser, token, goal, *, diagnostic=None, mail=False):
             diagnostic["missing_tab"] = True
         return
     binding = [owner, item["turn"], instance, url]
+    linked = item.get("linked_handoff", False)
+    if linked:
+        binding.append("linked_handoff")
     if not address:
         address = await browser_choice.visible_account(browser, port, {"id":tab, "url":url})
         if not address:
@@ -712,11 +726,14 @@ async def recover_account(browser, token, goal, *, diagnostic=None, mail=False):
     result = await browser.adopt_user_chrome(port=port, expected_instance=instance)
     if not result.get("success"):
         return
-    form = await browser_choice.form_stamp(browser, port, tab, url)
-    if not form or hashlib.sha256((token+form).encode()).hexdigest()!=item["form"]:
+    form = await browser_choice.form_stamp(browser, port, tab, url, bind_document=linked)
+    if not form or (_proof(token, tab, port, form, item["proof"]) if linked else
+                    hashlib.sha256((token+form).encode()).hexdigest())!=item["form"]:
         form = None
     prior = item["previous"] if mail else dict(mission_id=token, chat_owner=owner, goal=goal, account_return=True,
                  log=["Resuming in the original tab after a restart. Check the existing values before acting."])
+    if linked:
+        prior.update(linked_handoff=True, linked_turn=item["turn"])
     return dict(token=token, mission=token, target=(port, tab, (parsed.scheme, parsed.netloc), address),
                 previous=prior, form=form, instance=instance, url=url, context="", write_attempted=False,
                 until=time.monotonic()+item["expires"]-time.time())

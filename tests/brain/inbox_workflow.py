@@ -10,7 +10,8 @@ from run_inbox_choice import fixture
 
 COMMENT = "The night bus helps me get home after work, and a later trip would make my commute easier."
 COMMENT_CASES = {"mail_comment", "mail_truncated", "mail_notes_changed"}
-MULTI_CASES=COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
+RESUME_CASES={"mail_resume","mail_resume_changed","mail_resume_reload"}
+MULTI_CASES=RESUME_CASES | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
@@ -45,13 +46,18 @@ def run_mail(p,case,model,profiles,*,foreground=None):
             extra=extra.replace("fieldEdits.push", "if(e.target.id==='area') notes.value='Edited'; fieldEdits.push")
         if case=="mail_truncated":
             extra=extra.replace("fieldEdits.push", "if(e.target.id==='district') e.target.value=e.target.value.slice(0,60); fieldEdits.push")
-    if case=="mail_takeover":
-        extra="<script>fetch('/takeover')</script>"
+    if case in RESUME_CASES | {"mail_takeover"}:
+        extra+="<script>fetch('/takeover')</script>"
     class Survey(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
         def do_GET(self):
-            if self.path=="/takeover" and case=="mail_takeover":
+            if self.path=="/takeover" and case in RESUME_CASES | {"mail_takeover"}:
+                # Reloading the same page must not trigger another takeover.
+                if "visible" in audit:
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 # Simulate the user selecting the new survey tab before any edits.
                 profile=profiles["red"]
                 child,=[page for page in profile.tabs() if page["url"]==origin+"/west"]
@@ -186,6 +192,28 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             final_start=len(statuses)
             answer=chat({"mail_number":"Open result 2","mail_topic":"the west one",
                          "mail_ambiguous":"the west one"}.get(case,"the second one"))
+            if case in RESUME_CASES:
+                child,=[page for page in target.tabs() if page["url"]==origin+"/west"]
+                verified=(verified and survey.get("visible")=="visible" and not survey["edits"]
+                          and statuses[final_start:][-1:]==["needs_input"] and "continue" in answer.lower())
+                if case=="mail_resume_changed":
+                    target.call("Runtime.evaluate",target=child["id"],expression="route.value='Personal'")
+                if case=="mail_resume_reload":
+                    # Same URL and empty values, but a different document.
+                    target.call("Page.reload",target=child["id"])
+                    for _ in range(80):
+                        if len(survey["visits"])==2 and target.call("Runtime.evaluate",target=child["id"],
+                                expression="document.readyState")["result"].get("value")=="complete":
+                            break
+                        time.sleep(.05)
+                    else:
+                        raise AssertionError("Test survey failed to reload")
+                target.call("Page.bringToFront",target=tab)
+                assert target.call("Runtime.evaluate",target=child["id"],
+                                   expression="document.visibilityState")["result"]["value"]=="hidden"
+                final_start=len(statuses)
+                answer=chat("continue")
+                verified=verified and any(page["id"]==child["id"] for page in target.tabs())
             final_status=statuses[final_start:]
         if origin:
             time.sleep(.35)  # Include queued form events before reading the final state.
@@ -214,14 +242,17 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in ("mail_link","mail_explicit","mail_multi","mail_comment")
+        expect=case in ("mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect else ["Cedar"]
+        if case in ("mail_resume_changed","mail_resume_reload"):
+            edits=[]
         if case in ("mail_comment","mail_truncated"):
             edits=["Cedar","12",COMMENT if expect else COMMENT[:60]]
+        visits=["/west","/west"] if case=="mail_resume_reload" else ["/west"]
         success=(after["queries"]==["survey"] and after["opened"]==[1] and survey["submits"]==0
-                 and survey["visits"]==(["/west","/other"] if case=="mail_redirect" else ["/west"])
+                 and survey["visits"]==(["/west","/other"] if case=="mail_redirect" else visits)
                  and sorted(survey["edits"])==sorted(edits) and survey.get("value")==("Cedar" if edits else "")
                  and set(usage)=={"accounts/fireworks/models/"+model} and ("Done" in answer)==expect)
         if expect:
@@ -234,7 +265,13 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                      and "background" in answer.lower())
         if case in MULTI_CASES:
             survey["statuses"]=statuses
-            expected_fields=dict(values=edits if expect or case=="mail_truncated" else ["Cedar","Personal" if case=="mail_manual" else "",""],
+            values=edits
+            if case in ("mail_resume_reload","mail_resume_changed"):
+                values=["","Personal" if case=="mail_resume_changed" else "",""]
+                success=success and "form still matches" in answer
+            elif not expect and case!="mail_truncated":
+                values=["Cedar","Personal" if case=="mail_manual" else "",""]
+            expected_fields=dict(values=values,
                                  edits=[list(item) for item in zip(("area","route","district"),edits)],submits=0)
             success=success and survey.get("fields")==expected_fields and len(statuses)>=2
             if not expect:

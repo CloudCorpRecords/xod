@@ -96,6 +96,32 @@ async def account_restart():
             with concurrent.futures.ThreadPoolExecutor(2) as pool:
                 assert sum(pool.map(signin.consume_account,[saved,restored]))==1
         print("PASS restart checks chat, browser replacement, expiry, intervening messages and one-time consumption")
+        # A link selected in a follow-up is bound to the original request
+        # even though the selection itself contains no field instructions.
+        activity.chat_turn.set(storage.add_message(owner,"user","the second one")["id"])
+        pause=dict(chat_owner=owner,goal=goal,linked_handoff=True,account_return=True,status="needs_input")
+        linked=dict(saved,previous=pause,form=("loader-1","field-signature"))
+        signin.remember_account(linked)
+        assert linked["token"]!=saved["token"]
+        with closing(storage.get_db_connection()) as db:
+            contents=str(tuple(db.execute("SELECT * FROM chat_chrome_wait WHERE session_id=?", (owner,)).fetchone()))
+            assert not any(v in contents for v in (goal,"me@example.test",url,"loader-1","field-signature","browser-1"))
+        storage.add_message(owner,"assistant","Paused",tool_events=[
+            dict(type="tool_result",name="browser_run_mission",data=pause)])
+        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        assert signin.waiting_account()["goal"]==goal
+        with patch.object(bc,"ports",return_value=[9222]), patch.object(bc,"account_matches",return_value=True), \
+             patch.object(bc,"form_stamp",return_value=linked["form"]) as stamp:
+            assert not await signin.recover_account(browser,linked["token"],goal+" and submit")
+            restored=await signin.recover_account(browser,linked["token"],goal)
+            assert restored["form"]==linked["form"] and restored["previous"]["linked_handoff"]
+            assert stamp.call_args.kwargs["bind_document"]
+            stamp.return_value=("loader-2","field-signature")
+            assert (await signin.recover_account(browser,linked["token"],goal))["form"] is None
+        storage.add_message(owner,"assistant","A different task")
+        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        assert not signin.waiting_account()
+        print("PASS linked handoff binds the original goal, document and immediate reply without persisting fields")
     finally:
         activity.origin.reset(origin)
         activity.chat_turn.reset(turn)

@@ -120,8 +120,8 @@ def intent(goal):
     return request
 
 
-def linked_draft(goal, request, elements, index):
-    """Bind an explicit survey link and every requested edit, or decline the entire draft."""
+def draft_values(goal, request):
+    """Parse all literal edits from the original survey request."""
     if (not request or request[0] not in ("survey","questionnaire")
             or not re.search(r"\bdraft\b",goal,re.I)
             or re.search(r"https?://|(?<![@\w.-])[\w-]+\.[a-z]{2,}\b|"
@@ -168,8 +168,15 @@ def linked_draft(goal, request, elements, index):
         if value != value.strip() or not value:
             return None
         edits[label] = value
+    return edits or None
+
+
+def linked_draft(goal, request, elements, index):
+    """Authorize the destination only from a unique matching link in the selected message."""
+    edits = draft_values(goal, request)
     if not edits:
         return None
+    kind = request[0]
     links=[el for el in elements if el.get("tag")=="a" and el.get("href")
            and re.search(rf"\b{kind}\b",el.get("text") or "",re.I)]
     if len(links)!=1 or links[0].get("index")!=index or not re.fullmatch(
