@@ -2527,6 +2527,50 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
+            if "--keyboard-popup" in sys.argv:
+                from app.services.llm import llm_service
+                sb.headless = True
+                source = await sb.find_or_open_site_tab(url + "/work", False)
+                assert source["success"], source
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                assert await js("""document.body.innerHTML='<a id="review" href="/review" target="_blank">Review project</a>';
+                    window.clicks=0; review.addEventListener('click', e=>{if(e.isTrusted) clicks++});
+                    review.focus();document.activeElement===review""")
+                visited = []
+                async def choose(**kwargs):
+                    visited.append(sb.current_url)
+                    action = ({"action": "press_key", "key": "Enter"} if len(visited)==1 else
+                              {"action": "finish", "answer": "Opened the project review."})
+                    return {"content": json.dumps(action)}
+                token = bc.background.set("Review in background")
+                try:
+                    with patch.object(llm_service, "chat_completion", choose):
+                        result = await sb.run_browser_mission("Open the focused project link with Enter.",
+                                                              start_url="current", max_steps=4)
+                    pages = [t for t in (await sb.manage_tabs("list"))["tabs"] if t.get("url")==url+"/review"]
+                    print(result["status"], visited, len(pages), result["final_answer"][:150], flush=True)
+                    assert len(pages)==1 and result["status"]=="completed"
+                    assert len(visited)>=2 and visited[0]==url+"/work" and set(visited[1:])=={url+"/review"}
+                    assert sb.active_tab_id==pages[0]["id"]
+                    assert (await sb.claim_tab(source["tab_id"]))["success"]
+                    assert await js("clicks") == 1
+                    print("PASS Enter follows the newly opened tab exactly once")
+                    # The first identical destination is still open. A cancelled
+                    # Enter must neither reuse it nor replay the activation.
+                    visited.clear()
+                    assert await js("review.onclick=e=>e.preventDefault();review.focus();document.activeElement===review")
+                    sb.release_tab_claim()
+                    with patch.object(llm_service, "chat_completion", choose):
+                        result = await sb.run_browser_mission("Open the focused project link with Enter.",
+                                                              start_url="current", max_steps=4)
+                    assert result["status"]=="needs_input" and "new tab" in result["final_answer"], result["final_answer"]
+                    assert sb.active_tab_id==source["tab_id"] and await js("clicks")==2
+                    print("PASS cancelled Enter ignores a pre-existing matching tab and stops without retrying")
+                finally:
+                    sb.release_tab_claim()
+                    bc.background.reset(token)
+                return
             if "--keyboard-save" in sys.argv:
                 sb.headless = True
                 from app.services.llm import llm_service

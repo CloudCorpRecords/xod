@@ -5851,8 +5851,9 @@ class BrowserSandboxService:
             const anchor = el.matches('a[href],area[href]') ? el : null;
             const submitter = keyboardSubmitter(el);
             return {ready:true,
-                backgroundLink: !!anchor && !anchor.hasAttribute('download') &&
-                    ['http:', 'https:'].includes(anchor.protocol) && browsingTarget(anchor)?.toLowerCase()==='_blank',
+                backgroundLink: anchor && !anchor.hasAttribute('download') &&
+                    ['http:', 'https:'].includes(anchor.protocol) && browsingTarget(anchor)?.toLowerCase()==='_blank'
+                    ? anchor.href : null,
                 backgroundForm: !!submitter && browsingTarget(submitter)?.toLowerCase()==='_blank'};
         })()""")
         state, ref = await self._bound_input(ws, script)
@@ -5887,7 +5888,10 @@ class BrowserSandboxService:
             return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                     "error": "The keyboard target changed or delivery was uncertain. Inspect before retrying."}
 
-        return {"success": True, "ref": ref}
+        result = {"success": True, "ref": ref}
+        if key_name == "Enter" and state.get("backgroundLink"):
+            result.update(popup_expected=True, keyboard_link=state["backgroundLink"])
+        return result
 
     async def press_key(self, key: str, *, observed=None, gmail_query=None) -> Dict[str, Any]:
         """Send one key or a supported shortcut to the current browser target."""
@@ -5966,6 +5970,7 @@ class BrowserSandboxService:
                 return {
                     "success": True,
                     "key": key,
+                    **{k: sent[k] for k in ("popup_expected", "keyboard_link") if k in sent},
                     "url": self.current_url,
                     "title": self.current_title,
                     "screenshot_uri": self.latest_screenshot_uri
@@ -10235,9 +10240,10 @@ class BrowserSandboxService:
                 expected_tab = self.claimed_tab_id
                 queued.clear()
 
-            # Other people and workers can open tabs during this click.
-            if action in ("click", "choose") and step_res.get("success") and origin_tab in tabs_before:
-                href = (element or {}).get("href")
+            # Only follow keyboard links identified on the actual bound control.
+            keyboard_link = step_res.get("keyboard_link") if action == "press_key" else None
+            if (action in ("click", "choose") or keyboard_link) and step_res.get("success") and origin_tab in tabs_before:
+                href = keyboard_link or (element or {}).get("href")
                 link = urllib.parse.urljoin(url_before, href) if href else ""
                 # A scripted opener may cancel the link and open a different URL later.
                 # The href alone must never route input to another person's new tab.
@@ -10254,11 +10260,11 @@ class BrowserSandboxService:
                             break
                         matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint)
                     if matches == []:
-                        detail = "I clicked once but couldn't confirm the new tab opened. Check for a blocked or delayed popup."
+                        detail = "I tried once but couldn't confirm the new tab opened. Check for a blocked or delayed popup."
                         record(action, False, detail, index)
                         return await finish("needs_input", detail)
-                ambiguous = "I found multiple matching tabs. I stopped without repeating the click or entering anything in those tabs."
-                changed_tab = "The linked tab changed or disappeared. I stopped before repeating the click."
+                ambiguous = "I found multiple matching tabs. I stopped without repeating the action or entering anything in those tabs."
+                changed_tab = "The linked tab changed or disappeared. I stopped before repeating the action."
                 site_stop = ("I couldn't verify the destination for this account. I stopped before entering anything "
                              "there. Please check the open page and specify the intended editor URL.")
                 if account_target and link:
