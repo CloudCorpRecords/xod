@@ -49,6 +49,29 @@ def run():
                 assert result is None, case
             print("PASS", case)
 
+        for case in ("new wording", "old wording", "not a sign-in pause"):
+            owner = storage.create_session(case)["id"]
+            activity.origin.set("chat:" + owner)
+            goal = "Open the project, name it Harbor and save the draft."
+            original = storage.add_message(owner, "user", goal)
+            activity.chat_turn.set(original["id"])
+            signin.remember_account(dict(previous=dict(chat_owner=owner, goal=goal), instance="chrome",
+                target=(9222, "tab", None, "test@example.test"), url="https://example.test",
+                form="test snapshot", write_attempted=False))
+            data = dict(chat_owner=owner, account_return=True, status="needs_input", goal=goal)
+            if case!="old wording":
+                data["awaiting_signin"] = case=="new wording"
+            event = dict(type="tool_result", name="browser_run_mission", data=data)
+            answer = ("Sign in again." if case=="new wording" else "Return to the same tab and say Continue within 15 minutes.")
+            storage.add_message(owner, "assistant", answer, tool_events=[event])
+            activity.chat_turn.set(storage.add_message(owner, "user", "continue")["id"])
+            item = signin.waiting_account()
+            if case=="not a sign-in pause":
+                assert item is None
+            else:
+                assert item and item["goal"]==goal
+            print("PASS", case)
+
 
 if __name__ == "__main__":
     run()

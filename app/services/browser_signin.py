@@ -231,7 +231,7 @@ def waiting_account():
         item = db.execute("SELECT * FROM chat_chrome_wait WHERE session_id=?", (owner,)).fetchone()
         if not item:
             return
-        rows = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 11",
+        rows = db.execute("SELECT id,role,content,tool_events FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 11",
                           (owner,)).fetchall()
     if not rows or rows[0]["id"] != turn:
         return
@@ -243,6 +243,18 @@ def waiting_account():
                 or reply["role"]!="assistant" or previous["role"]!="user"):
             return
         if previous["id"] == item["turn"]:
+            try:
+                results = [e["data"] for e in json.loads(reply["tool_events"] or "[]")
+                           if e.get("type") == "tool_result" and e.get("name") == "browser_run_mission"]
+                pause = results[-1] if results else {}
+                if "awaiting_signin" in pause:
+                    if (pause["awaiting_signin"] and pause.get("account_return") and pause.get("chat_owner")==owner
+                            and pause.get("goal")==previous["content"].strip() and pause.get("status")=="needs_input"):
+                        return dict(item, goal=previous["content"].strip())
+                    return
+            except (KeyError, ValueError, TypeError, AttributeError):
+                return
+            # Older chat records predate the structured pause reason.
             if "same tab and say Continue within 15 minutes" in reply["content"]:
                 return dict(item, goal=previous["content"].strip())
             return

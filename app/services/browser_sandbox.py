@@ -6323,7 +6323,10 @@ class BrowserSandboxService:
                 answer += " The cloud connection failed, so I verified the draft with your local model."
             if pausing_account:
                 mission_record["account_return"] = True
-                if answer == browser_choice.ACCOUNT_STOP and not account_write_attempted:
+                # Preserve the reason before replacing the generic pause message.
+                sign_in_pause = answer == browser_choice.ACCOUNT_STOP and not account_write_attempted
+                if sign_in_pause:
+                    mission_record["awaiting_signin"] = True
                     if account_diagnostic.get("unauthorized"):
                         answer = ("This site returned HTTP 401 during editing. Check that you're signed in to the same "
                                   "account, then return to this page in the same tab and say Continue within 15 minutes.")
@@ -6342,7 +6345,7 @@ class BrowserSandboxService:
                     confirmed_write=mission_record.get("confirmed_write"),
                     write_attempted=account_write_attempted, until=time.monotonic()+900)
 
-                if (answer.startswith(browser_choice.ACCOUNT_STOP) and not mission_record.get("steers")
+                if (sign_in_pause and not mission_record.get("steers")
                         and not draft_turn and not allow_submit and export_fields is None and not self.pending_submit):
                     try:
                         from app.services import browser_signin
