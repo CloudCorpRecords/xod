@@ -335,7 +335,7 @@ def _short(res: Dict[str, Any]) -> str:
 
 
 def background_press(goal):
-    """Recognize explicit single-button requests. Never infer an action from screen text."""
+    """Recognize explicit button and checkbox requests. Never infer an action from screen text."""
     if not desktop.WIN or not isinstance(goal, str) or len(goal) > 500:
         return None
     goal = goal.strip()
@@ -347,7 +347,10 @@ def background_press(goal):
     mode = "" if prefix else r" (?:in the background|without switching windows|without taking focus)"
     verify = (r'(?:,? (?:and |then )?(?:verify|check|make sure|confirm) (?:that )?'
               r'(?:it says |it shows )?(?P<expect>.+?))?[.?!]?')
-    match = re.fullmatch(command + mode + verify, goal, re.I)
+    box = re.fullmatch(r'(?:(?:can|could|would) you )?(?:please )?(?P<verb>check|uncheck) '
+                       r'(?:the )?(?P<label>.+?) check ?box (?:in|on) (?P<title>.+?)'
+                       + mode + r'[.?!]?', goal, re.I)
+    match = box or re.fullmatch(command + mode + verify, goal, re.I)
     if not match:
         return None
     def clean(s):
@@ -357,24 +360,35 @@ def background_press(goal):
     fields = {key: clean(value) for key,value in match.groupdict().items()}
     if fields["title"] == match["title"]:
         fields["natural"] = True
-    if fields["label"] == match["label"]:
+    if box:
+        fields["checked"] = fields.pop("verb").lower() == "check"
+        fields["expect"] = None
+    elif fields["label"] == match["label"]:
         role = re.fullmatch(r"(?:the )?(.+?) button", fields["label"], re.I)
         if role:
             fields["button_name"] = clean(role[1])
     return fields if fields["title"] and fields["label"] else None
 
 
-async def _press_in_window(label, title, expect, natural=False, button_name=None):
+async def _press_in_window(label, title, expect, natural=False, button_name=None, checked=None):
     view = await desktop.look_window(title, natural=natural)
     if not view.get("success"):
         return view
     labels = {label.casefold()}
     if button_name:
         labels.add(button_name.casefold())
-    matches = [c for c in view["controls"] if c["label"].casefold() in labels]
+    matches = [c for c in view["controls"] if c["label"].casefold() in labels
+               and (c.get("role") == "CheckBox") == (checked is not None)]
     if not view["complete"] or len(matches) != 1:
-        raise DesktopError("I couldn't identify one enabled button with that name in the window. Nothing was pressed.")
+        raise DesktopError("I couldn't identify one enabled control with that name in the window. Nothing was pressed.")
     title, label = view["window_title"], matches[0]["label"]
+    if checked is not None:
+        receipt = await desktop.click(element=matches[0]["element"], background=True, checked=checked)
+        if receipt.get("success"):
+            state = "checked" if checked else "unchecked"
+            verb = "is now" if receipt["changed"] else "was already"
+            receipt.update(count=int(receipt["changed"]), summary=f'Verified “{label}” {verb} {state} in “{title}”.')
+        return receipt
     receipt = await desktop.click(element=matches[0]["element"], background=True, expect=expect)
     if receipt.get("success"):
         receipt.update(count=1, summary=f'Pressed “{label}” in “{title}”. ' + (

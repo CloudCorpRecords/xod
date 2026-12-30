@@ -628,6 +628,10 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                                   "password": protected, "frame": frame, "_el": None,
                                   "_runtime_id": _win_uia_prop(el, 30000),
                                   "enabled": _win_uia_prop(el, 30010) is not False})
+                    if role == "CheckBox" and not protected:
+                        state = _win_uia_prop(el, 30086)  # UIA_ToggleToggleStatePropertyId
+                        if type(state) is int and state in (0, 1):
+                            found[-1]["checked"] = bool(state)
                     if target_id and found[-1]["_runtime_id"] == target_id:
                         if on_target:
                             on_target(found[-1], el)
@@ -1627,7 +1631,8 @@ async def look_window(title, app_name=None, *, natural=False):
     if not _window_still_matches(app):
         raise DesktopError("The window changed while reading its controls.")
     buttons = [dict(e, n=next(_window_numbers), _window=(app["pid"],app["hwnd"]))
-               for e in rows if e["role"] == "Button" and e.get("_runtime_id") and
+               for e in rows if (e["role"] == "Button" or (e["role"] == "CheckBox" and "checked" in e))
+               and e.get("_runtime_id") and
                e.get("label") and not e.get("password") and e.get("enabled")]
     now = time.monotonic()
     with _window_lock:
@@ -1638,9 +1643,10 @@ async def look_window(title, app_name=None, *, natural=False):
             del _window_views[next(iter(_window_views))]
         _window_views[owner] = dict(app=app, elements=buttons, expires=now+90)
     return {"success": True, "app": app["name"], "window_title": app["observed_title"], "complete": bool(probe.get("complete")),
-            "controls": [{"element": e["n"], "label": e["label"]} for e in buttons],
+            "controls": [{"element": e["n"], "label": e["label"],
+                          **({"role":"CheckBox","checked":e["checked"]} if "checked" in e else {})} for e in buttons],
             "text": " | ".join(texts)[:700], "background": True,
-            "note": "Use desktop_click with background=true and one element number. Refresh after acting."}
+            "note": "Use desktop_click with background=true and one element number. For a checkbox set checked to the desired boolean. Refresh after acting."}
 
 
 def _background_view(number):
@@ -2157,10 +2163,13 @@ def _ax_press_el(el: Any) -> bool:
         return False
 
 
-def _win_invoke_button(app, element, expect=None):
+def _win_invoke_button(app, element, expect=None, *, checked=None):
     """Invoke one observed UIA button on its original COM thread. Never retry with a mouse."""
     runtime = element.get("_runtime_id")
-    if not runtime or element.get("role") != "Button" or not element.get("label") or element.get("password"):
+    toggle = checked is not None
+    if toggle and (type(checked) is not bool or type(element.get("checked")) is not bool or expect is not None):
+        raise DesktopError("A checkbox needs a known state and a boolean target.")
+    if not runtime or element.get("role") != ("CheckBox" if toggle else "Button") or not element.get("label") or element.get("password"):
         raise DesktopError("Background input needs a named Windows button from the latest look.")
     _check_numbered_window(app, element)
     api = _win_api()["user32"]
@@ -2181,16 +2190,21 @@ def _win_invoke_button(app, element, expect=None):
     if expect and confirmation_count() != 0:
         raise DesktopError("Stopped: the expected confirmation already exists or the window couldn't be checked.")
 
+    def read_state(node):
+        value = _win_uia_prop(node, 30086)
+        return bool(value) if type(value) is int and value in (0, 1) else None
+
     def invoke(row, node):
         nonlocal attempted, accepted
         if any(row.get(k) != element.get(k) for k in ("role","label","frame","enabled","password")):
             return
         pattern = ctypes.c_void_p()
-        iid = _win_guid("{fb377fbe-8ea6-46d5-9c73-6499642d3059}")
+        iid = _win_guid("{94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70}" if toggle else
+                        "{fb377fbe-8ea6-46d5-9c73-6499642d3059}")
         try:
             hr = _win_vcall(node, 14, ctypes.c_long,
                 [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
-                [10000, ctypes.byref(iid), ctypes.byref(pattern)])
+                [10015 if toggle else 10000, ctypes.byref(iid), ctypes.byref(pattern)])
             if hr or not pattern:
                 return
             if app.get("window_query"):
@@ -2198,13 +2212,19 @@ def _win_invoke_button(app, element, expect=None):
                 if any(fresh[k] != app[k] for k in ("pid", "hwnd", "observed_title", "bundle")):
                     raise DesktopError("Stopped: the requested window changed before the press.")
             if (_win_uia_prop(node, 30000) != runtime or _win_uia_prop(node, 30002) != app["pid"]
-                    or _win_uia_prop(node, 30003) != 50000 or _win_uia_prop(node, 30010) is not True
+                    or _win_uia_prop(node, 30003) != (50002 if toggle else 50000) or _win_uia_prop(node, 30010) is not True
                     or _win_uia_prop(node, 30019) is not False or _win_uia_prop(node, 30022) is not False
                     or " ".join(str(_win_uia_prop(node, 30005) or "").split()) != row["label"]
                     or ("observed_title" in app and not _window_still_matches(app))
                     or _win_hwnd_for_app(app) != app["hwnd"] or not api.IsWindowEnabled(app["hwnd"])
                     or not api.IsWindowVisible(app["hwnd"]) or api.IsIconic(app["hwnd"])):
                 return
+            if toggle:
+                if read_state(node) is not element["checked"]:
+                    raise DesktopError("The checkbox changed since the last look. Nothing was pressed.")
+                if checked is element["checked"]:
+                    accepted = True
+                    return
             _check_motion()
             attempted = True
             accepted = _win_vcall(pattern, 3, ctypes.c_long, [], []) == 0
@@ -2212,6 +2232,26 @@ def _win_invoke_button(app, element, expect=None):
             _win_release(pattern)
 
     _win_elements(app, target_id=runtime, on_target=invoke)
+    if toggle:
+        if not accepted:
+            raise DesktopError("Windows couldn't confirm the checkbox request. Inspect it before retrying.")
+        consecutive = 0
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            _check_motion()
+            rows, _ = _win_elements(app, budget=.8, target_id=runtime)
+            current = next((r for r in rows if r.get("_runtime_id") == runtime), None)
+            if (not current or not _window_still_matches(app) or
+                    any(current.get(k) != element.get(k) for k in ("role","label","frame","enabled","password"))):
+                break
+            consecutive = consecutive + 1 if current.get("checked") is checked else 0
+            if consecutive == 2:
+                return _did(f'Verified [{element["n"]}] {element["label"]}', app, {
+                    "method": "uia_toggle", "front_changed": foreground != api.GetForegroundWindow(),
+                    "changed": attempted, "checked": checked, "outcome_verified": True, "retryable": False})
+            time.sleep(.12)
+        return {"success": False, "outcome_verified": False, "retryable": False,
+                "error": "I couldn't verify the checkbox state. Inspect it before trying again."}
     if not attempted:
         raise DesktopError("Stopped: the Windows button changed or doesn't support background invocation.")
     if not accepted:
@@ -2239,8 +2279,10 @@ def _win_invoke_button(app, element, expect=None):
 
 
 async def click(element: Any = None, x: Any = None, y: Any = None, button: str = "left", clicks: int = 1,
-                prefer_ax: bool = False, *, background: bool = False, expect=None) -> Dict[str, Any]:
+                prefer_ax: bool = False, *, background: bool = False, expect=None, checked=None) -> Dict[str, Any]:
     _ready()
+    if checked is not None and (type(checked) is not bool or not background or expect is not None):
+        raise DesktopError("Use checked=true or false only with a background checkbox, without expect.")
     if expect is not None:
         if not background or not isinstance(expect,str) or not 1 <= len(expect.strip()) <= 70:
             raise DesktopError("Use a short expected confirmation with a background button.")
@@ -2258,6 +2300,8 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
         else:
             view = _pointer_view()
             _, _, entry = _target(number)
+        if (checked is not None) != (entry.get("role") == "CheckBox") or (checked is not None and not named):
+            raise DesktopError("A named-window checkbox requires an explicit checked state.")
         observed = view["elements"]
         pid, hwnd = entry["_window"]
         app = _win_app_of_pid(pid) if pid and hwnd else None
@@ -2273,6 +2317,8 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
                 raise DesktopError("Stopped: look again before requesting another background button press.")
             # Consume this observation under the input lock, even on an uncertain COM result.
             next(e for e in observed if e["n"] == entry["n"])["_invoked"] = True
+            if checked is not None:
+                return _win_invoke_button(app, entry, checked=checked)
             return _win_invoke_button(app, entry, expect)
         return await _run_input(invoke)
     _check_takeover()

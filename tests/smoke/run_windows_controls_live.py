@@ -23,6 +23,8 @@ def fixture():
     api.SetWindowPos.argtypes = [wt.HWND,wt.HWND,ctypes.c_int,ctypes.c_int,ctypes.c_int,ctypes.c_int,wt.UINT]
     windows = []
     hits = [0,0]
+    boxes = []
+    toggles = [0,0]
     controls = ctypes.WinDLL("comctl32")
     args = [wt.HWND,wt.UINT,wt.WPARAM,wt.LPARAM]
     callback = ctypes.WINFUNCTYPE(ctypes.c_ssize_t,*args,ctypes.c_size_t,ctypes.c_size_t)
@@ -32,17 +34,20 @@ def fixture():
 
     @callback
     def count(hwnd, msg, wp, lp, ident, index):
+        if msg==0x111 and wp>>16==0 and lp==boxes[index]:
+            toggles[index]+=1
         if msg==0x111 and wp>>16==0 and lp==windows[index][1]:  # WM_COMMAND, BN_CLICKED
             hits[index]+=1
             api.SetWindowTextW(wt.HWND(windows[index][2]),"Reviewed" if hits[index]==1 else "Archived")
         return controls.DefSubclassProc(hwnd,msg,wp,lp)
     for n in range(2):
         # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP
-        window = api.CreateWindowExW(0x08000080, "STATIC", f"XOD test {os.getpid()} {n}", 0x80000000, 24, 24+n*60, 150, 50,
+        window = api.CreateWindowExW(0x08000080, "STATIC", f"XOD test {os.getpid()} {n}", 0x80000000, 24, 24+n*90, 170, 80,
                                      None, None, None, None)
         button = api.CreateWindowExW(0, "BUTTON", f"Review {os.getpid()}", 0x50000000, 4, 2, 130, 22, window, None, None, None)
         status = api.CreateWindowExW(0, "STATIC", "Pending", 0x50000000, 4, 25, 130, 20, window,None,None,None)
-        assert status
+        boxes.append(api.CreateWindowExW(0,"BUTTON","Show labels",0x50000003,4,48,150,23,window,None,None,None))
+        assert status and boxes[-1]
         assert window and button and api.SetWindowPos(window,1,0,0,0,0,0x53)
         windows.append([window,button,status])
         assert controls.SetWindowSubclass(window,count,1,n)
@@ -61,6 +66,13 @@ def fixture():
         if msg.message in (0x8003,0x8004):
             api.SetWindowTextW(wt.HWND(windows[1][0]), f"XOD test {os.getpid()} {int(msg.message==0x8004)}")
             print("changed",flush=True)
+            continue
+        if msg.message == 0x8009:
+            api.SendMessageW(wt.HWND(boxes[1]),0x00f1,int(msg.wParam),0)
+            print("state",flush=True)
+            continue
+        if msg.message == 0x8008:
+            print(json.dumps([toggles,[api.SendMessageW(wt.HWND(h),0x00f0,0,0) for h in boxes]]),flush=True)
             continue
         if msg.message == 0x8002:
             print(json.dumps(hits),flush=True)
@@ -100,6 +112,9 @@ def run(d):
             def counts():
                 assert api.PostThreadMessageW(thread,0x8002,0,0)
                 return json.loads(child.stdout.readline())
+            def box_state():
+                assert api.PostThreadMessageW(thread,0x8008,0,0)
+                return json.loads(child.stdout.readline())
             def forbidden(*args,**kwargs):
                 raise AssertionError("Unexpected pointer or keyboard input")
             actual = dict(d._win_app_of_pid(child.pid),hwnd=a)
@@ -128,6 +143,19 @@ def run(d):
                 approved=asyncio.run(tools._desktop("desktop_look",dict(window_title=title_a,_grant=held["grant"])))
                 assert approved["success"],approved
                 print("PASS window discovery and approval without screenshots")
+                def checkbox(title):
+                    matches = [e for e in inspect(title)["controls"] if e["label"] == "Show labels"]
+                    assert len(matches)==1, matches
+                    return matches[0]
+                box = checkbox(title_b)
+                assert box["role"] == "CheckBox" and box["checked"] is False
+                req = dict(element=box["element"], background=True, checked=True)
+                result = asyncio.run(tools._desktop("desktop_click",req.copy()))
+                assert result.get("outcome_verified") and result.get("checked") is True, result
+                assert box_state()==[[0,1],[0,1]],box_state()
+                assert not asyncio.run(tools._desktop("desktop_click",req.copy()))["success"]
+                assert api.GetForegroundWindow()==prior
+                print("PASS background checkbox changed only in the requested window")
                 stale=request_for(title_b)
                 request=request_for(title_a)
                 reject(stale)
@@ -207,6 +235,22 @@ def run(d):
             assert not desktop_task.background_press("Don't press Review in Queue in the background")
             assert not desktop_task.background_press("Click Review in Queue in the background and close it")
             with patch.object(d,"_post_mouse",forbidden),patch.object(d,"_press",forbidden),patch.object(d,"_screenshot",forbidden):
+                assert not desktop_task.background_press("Check my mail in Queue in the background")
+                assert not desktop_task.background_press("Don't check the Show labels checkbox in Queue in the background")
+                check=f'In the background, check the Show labels checkbox in "{title_b}"'
+                undo=f'Uncheck the "Show labels" checkbox in "{title_b}" without taking focus'
+                for query,changed,n,state in [(check,False,1,1),(undo,True,2,0),(undo,False,2,0)]:
+                    assert desktop_task.background_press(query)
+                    result=asyncio.run(chat(query))
+                    assert result.get("outcome_verified") and result.get("changed") is changed,result
+                    assert box_state()==[[0,n],[0,state]]
+                print("PASS repeated chat checkbox requests verify state without toggling again")
+                stale=checkbox(title_b)
+                assert api.PostThreadMessageW(thread,0x8009,1,0)
+                assert child.stdout.readline().strip()=="state"
+                failed=asyncio.run(tools._desktop("desktop_click",dict(element=stale["element"],background=True,checked=False)))
+                assert not failed["success"] and box_state()==[[0,2],[0,1]],failed
+                print("PASS external checkbox change stops stale request")
                 missing=asyncio.run(chat(f"Click Review in {title_b} in the background"))
                 assert not missing["success"] and counts()==[1,1],missing
                 rows=d._win_elements
