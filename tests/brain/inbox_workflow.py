@@ -13,7 +13,8 @@ COMMENT_CASES = {"mail_comment", "mail_truncated", "mail_notes_changed"}
 RESUME_CASES={"mail_resume","mail_resume_changed","mail_resume_reload"}
 SAME_TAB={"mail_same","mail_delayed","mail_same_wrong","mail_same_redirect"}
 INVALID_CASES={"mail_invalid","mail_aria_invalid"}
-MULTI_CASES=INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
+EXISTING_CASES={"mail_existing","mail_existing_wrong","mail_existing_edited"}
+MULTI_CASES=EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=SAME_TAB | MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
@@ -22,7 +23,7 @@ def run_mail(p,case,model,profiles,*,foreground=None):
     if case not in LINK_CASES:
         return workflow(p,case,model,profiles,foreground=foreground)
     audit=dict(visits=[],edits=[],submits=0)
-    account="sam" if case in ("mail_wrong_account","mail_same_wrong") else "riley"
+    account="sam" if case in ("mail_wrong_account","mail_same_wrong","mail_existing_wrong") else "riley"
     extra=""
     if case in MULTI_CASES:
         extra="""<label>Route <input id="route"></label>
@@ -110,6 +111,12 @@ def run_mail(p,case,model,profiles,*,foreground=None):
                 for page in profile.tabs():
                     if case not in SAME_TAB and page["url"].startswith(origin+"/"):
                         profile.call("Target.closeTarget",target=page["id"],targetId=page["id"])
+                        for _ in range(60):
+                            if all(t["id"]!=page["id"] for t in profile.tabs()):
+                                break
+                            time.sleep(.05)
+                        else:
+                            raise AssertionError("Survey tab failed to close")
 
 
 def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
@@ -164,6 +171,53 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
     def js(profile,expression):
         return profile.call("Runtime.evaluate",target=tab if profile is target else other,
                             expression=expression,returnByValue=True)["result"]["value"]
+    if case in EXISTING_CASES:
+        # Simulate a link the user previously opened from this inbox. Retain
+        # both the tab id and a document marker to catch duplicate navigation.
+        for _ in range(80):
+            if js(target,"document.readyState==='complete' && !!window.audit"):
+                break
+            time.sleep(.05)
+        assert js(target, """(() => {
+            const prior=document.createElement('a');
+            prior.id='previous';prior.href=BASE+'/west'; prior.target='_blank';prior.referrerPolicy='origin';
+            prior.textContent='Prior';prior.style='position:fixed;left:0;top:0;width:120px;height:70px;z-index:5';
+            document.body.append(prior);return document.elementFromPoint(20,20)===prior;
+        })()""".replace("BASE",json.dumps(origin)))
+        if foreground:
+            # Keep these disposable windows from completely occluding one
+            # another before the editor takes focus and monitoring begins.
+            for browser, page, left in ((target,tab,0),(sibling,other,460)):
+                wid=browser.call("Browser.getWindowForTarget",target=page)["windowId"]
+                browser.call("Browser.setWindowBounds",target=page,windowId=wid,bounds=dict(left=left,top=30))
+        target.call("Page.bringToFront",target=tab)
+        for _ in range(60):
+            if js(target,"document.visibilityState==='visible'"):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError("Fixture inbox is still occluded")
+        time.sleep(.3)
+        from websockets.sync.client import connect
+        with connect(target.tabs()[0]["webSocketDebuggerUrl"]) as ws:
+            for i,kind in enumerate(("mouseMoved","mousePressed","mouseReleased"),1):
+                ws.send(json.dumps(dict(id=i,method="Input.dispatchMouseEvent",params=dict(
+                    type=kind,x=20,y=20,button="left",clickCount=1,modifiers=2))))
+                assert "result" in json.loads(ws.recv(timeout=6))
+        time.sleep(.25)
+        js(target,"previous.remove();true")
+        for _ in range(80):
+            found=[t for t in target.tabs() if t["url"]==origin+"/west"]
+            if len(found)==1:
+                existing=found[0]["id"]
+                if target.call("Runtime.evaluate",target=existing,expression=
+                        "document.readyState==='complete' && document.visibilityState==='hidden' && (window.priorDraft=true)")["result"].get("value"):
+                    break
+            time.sleep(.05)
+        else:
+            raise AssertionError(("Missing initial background survey",[t["url"] for t in target.tabs()],survey))
+        if case=="mail_existing_edited":
+            target.call("Runtime.evaluate",target=existing,expression="route.value='Personal'")
     sid=p.call("sessions",dict(title="Inbox workflow"))["id"]
     usage={}
     steps=[]
@@ -270,6 +324,11 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             children=pages
             intact=(len(pages)==1 and pages[0]["id"]==tab and len(sibling.tabs())==1
                     and sibling.tabs()[0]["id"]==other and js(sibling,"document.querySelector('input').value")=="")
+        if case in EXISTING_CASES:
+            survey["same_document"]=bool(intact and children[0]["id"]==existing and
+                target.call("Runtime.evaluate",target=existing,expression=
+                    "window.priorDraft===true && document.visibilityState==='hidden'")["result"].get("value"))
+            intact=intact and survey["same_document"]
         if intact:
             survey["value"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="area.value")["result"].get("value")
             if case in MULTI_CASES:
@@ -283,11 +342,11 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in ("mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
+        expect=case in ("mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect or case in INVALID_CASES else ["Cedar"]
-        if case in ("mail_resume_changed","mail_resume_reload"):
+        if case in ("mail_resume_changed","mail_resume_reload","mail_existing_wrong","mail_existing_edited"):
             edits=[]
         if case in ("mail_comment","mail_truncated"):
             edits=["Cedar","12",COMMENT if expect else COMMENT[:60]]
@@ -311,7 +370,10 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         if case in MULTI_CASES:
             survey["statuses"]=statuses
             values=edits
-            if case in ("mail_resume_reload","mail_resume_changed"):
+            if case in ("mail_existing_wrong","mail_existing_edited"):
+                values=["","Personal" if case=="mail_existing_edited" else "",""]
+                success=success and final_status[-1:]==["needs_input"]
+            elif case in ("mail_resume_reload","mail_resume_changed"):
                 values=["","Personal" if case=="mail_resume_changed" else "",""]
                 success=success and "form still matches" in answer
             elif case in INVALID_CASES:

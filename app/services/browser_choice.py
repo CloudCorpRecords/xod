@@ -63,6 +63,28 @@ def next_chat_turn(owner, prior, current):
     return [row[0] for row in rows] == [current, prior]
 
 
+async def same_browser_context(sb, port, *pages):
+    """A debugging port can expose tabs in separate Chrome cookie stores."""
+    import websockets
+    try:
+        async with asyncio.timeout(3):
+            contexts = set()
+            for page in pages:
+                tab = page["id"]
+                if not tab or port != sb.active_port():
+                    return False
+                async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}",
+                                              open_timeout=2, close_timeout=.5) as ws:
+                    info = (await sb._send_cdp(ws, "Target.getTargetInfo", timeout=2))["targetInfo"]
+                    if (info["targetId"] != tab or info["type"] != "page" or info["url"] != page["url"]
+                            or not info.get("browserContextId")):
+                        return False
+                    contexts.add(info["browserContextId"])
+            return len(contexts) == 1
+    except Exception:
+        return False
+
+
 async def form_stamp(sb, port, tab, url, *, bind_document=False):
     """Compare draft controls without sending their contents over CDP or to the planner."""
     import websockets

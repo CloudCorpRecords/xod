@@ -7518,7 +7518,8 @@ class BrowserSandboxService:
                             self, popup_binding["port"], popup_binding["tab"], popup_binding["url"], bind_document=True))
             port, tab, _, _ = account_target
             return return_form == await browser_choice.form_stamp(self, port, tab, self.current_url,
-                bind_document=bool(return_record and return_record.get("linked_handoff")))
+                bind_document=bool(mission_record.get("reused_link") or
+                                   (return_record and return_record.get("linked_handoff"))))
 
         async def same_account(*, editing=False):
             nonlocal edit_window
@@ -9180,6 +9181,43 @@ class BrowserSandboxService:
                 continue
             if (handoff := await popup_handoff()) is not None:
                 return handoff
+            # The selected message may point to a draft the user already has
+            # open. Do not dispatch a click or fabricate a navigation receipt.
+            if direct_link and self.browser_mode == "user_chrome" and background_chrome.get() is not None:
+                link, edits = mail_results.linked_draft(account_instruction, mail_request, elements, index)
+                existing = [p for p in live_pages if p.get("url") == link]
+                if existing:
+                    stop = ("The survey is already open, but I couldn't verify a single matching tab "
+                            "and account. I left it alone without opening another copy.")
+                    source = dict(id=expected_tab, url=self.current_url)
+                    page = existing[0]
+                    port = self.active_port()
+                    if (len(existing) != 1 or self.pending_submit or self._mission_steers or not await same_account()
+                            or not account_child(account_target, expected_tab, page, link, account_instruction,
+                                                 selected_link=link)
+                            or _sp.check_browser_allowed(link, self.browser_mode)
+                            or not await browser_choice.same_browser_context(self, port, source, page)):
+                        return await finish("needs_input", stop)
+                    stamp = await browser_choice.form_stamp(self, port, page["id"], link, bind_document=True)
+                    if not stamp or not (await self.manage_tabs("switch", target_id=page["id"])).get("success"):
+                        return await finish("needs_input", stop)
+                    selected_link = link
+                    binding = await cross_site_binding(page, link, source["url"])
+                    live = (await self.manage_tabs("list")).get("tabs", [])
+                    if (not binding or self.current_url != link or self._mission_steers
+                            or [t["id"] for t in live if t["type"] == "page" and t["url"] == link] != [page["id"]]
+                            or not await browser_choice.same_browser_context(self, port, source, page)):
+                        account_target = None
+                        return await finish("needs_input", stop)
+                    expected_tab = page["id"]
+                    account_target, linked_edit = binding, edits
+                    reserved_tabs[expected_tab] = return_form = stamp
+                    mission_record["reused_link"] = True
+                    queued.clear()
+                    record("switch", True, "Matched the open survey to the selected message and account.")
+                    if (handoff := await popup_handoff()) is not None:
+                        return handoff
+                    continue
             origin_tab = self.active_tab_id
             url_before = self.current_url
             watch_write = wait_receipt or plain_save

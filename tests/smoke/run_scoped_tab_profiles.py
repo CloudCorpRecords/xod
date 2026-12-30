@@ -109,6 +109,21 @@ async def run():
         assert sb.active_port() == red.port and sb.attached_identity["pid"] == red.proc.pid
         assert snapshot() == before
         print("PASS matching site and title select the right tab despite a competing preferred profile")
+        src, dest = dict(id=board,url=site+"/reports"), dict(id=notes,url=site+"/notes")
+        assert await bc.same_browser_context(sb,red.port,src,dest)
+        assert not await bc.same_browser_context(sb,red.port,src,dict(dest,url=site+"/other"))
+        assert not await bc.same_browser_context(sb,blue.port,src,dest)
+        send = sb._send_cdp
+        async def different_store(ws, method, *args, **kwargs):
+            result = await send(ws, method, *args, **kwargs)
+            info = result.get("targetInfo", {})
+            if info.get("targetId") == notes:
+                info["browserContextId"] = "other-store"
+            return result
+        with patch.object(sb, "_send_cdp", different_store):
+            assert not await bc.same_browser_context(sb,red.port,src,dest)
+        assert snapshot()==before
+        print("PASS changed URL, port and cookie store prevent existing draft reuse")
 
         conflict = await sb.find_tab(target, named_site=site + "/notes")
         assert not conflict["success"] and snapshot() == before and sb.active_tab_id == board, conflict
@@ -245,6 +260,12 @@ async def run():
         assert selected["success"] and selected["tab_id"] == board
         print("PASS short reply selects the original Team dashboard in the intended Chrome profile")
         red.call("Target.closeTarget", target=notes, targetId=board)
+        for _ in range(60):
+            if all(t["id"]!=board for t in red.tabs()):
+                break
+            time.sleep(.05)
+        else:
+            raise AssertionError("Old dashboard did not close")
         replacement = open_page(red,site+"/reports",new=True)
         assert replacement != board
         before = snapshot()
