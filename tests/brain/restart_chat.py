@@ -83,6 +83,7 @@ async def run():
     from time import perf_counter
     cdp_calls,model_calls=[],[]
     timings={"cdp": [], "model": [], "fireworks_headers": []}
+    cdp_sites={}
     send_cdp=sb._send_cdp
     complete=llm_service.chat_completion
     async def track_cdp(*args,**kwargs):
@@ -91,7 +92,14 @@ async def run():
         try:
             return await send_cdp(*args,**kwargs)
         finally:
-            timings["cdp"].append(perf_counter()-start)
+            elapsed=perf_counter()-start
+            timings["cdp"].append(elapsed)
+            # Aggregate call sites only. Expressions and arguments can contain page data.
+            caller=sys._getframe(1)
+            method=args[1] if len(args)>1 else kwargs.get("method","?")
+            site=f"{method}@{caller.f_code.co_name}:{caller.f_lineno}"
+            cdp_sites.setdefault(site,[]).append(elapsed)
+            del caller
     async def track_model(*args,**kwargs):
         model_calls.append(1)
         start=perf_counter()
@@ -150,7 +158,9 @@ async def run():
             response=await client.post("/api/chat",json=data["request"])
             response.raise_for_status()
     print(json.dumps(dict(worker=os.getpid(),models=models,cdp_calls=len(cdp_calls),model_calls=len(model_calls),chrome=(sb.attached_identity or {}).get("pid"),
-                          durations={k:round(sum(v),3) for k,v in timings.items()},
+                          durations=dict({k:round(sum(v),3) for k,v in timings.items()},
+                              slow_cdp={site:[len(samples),round(sum(samples),3),round(max(samples),3)]
+                                        for site,samples in cdp_sites.items() if sum(samples)>=.05}),
                           selected=selected[0] if selected else None,lookups=lookups,
                           lookup_evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
                                            if step.get("framed_lookup") or step.get("inline_lookup")],

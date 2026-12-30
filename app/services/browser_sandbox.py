@@ -4035,7 +4035,7 @@ class BrowserSandboxService:
 
                 }}
 
-                return {{controls: {scan_result}, hasFrames: window.frames.length > 0}};
+                return {{controls: {scan_result}, hasFrames: window.frames.length > 0, hidden: document.hidden}};
             }})()
             """
 
@@ -4078,9 +4078,24 @@ class BrowserSandboxService:
                     "title": self.current_title,
                     "element_count": len(elements),
                     "has_frames": bool(scan.get("hasFrames")),
+                    "hidden": scan.get("hidden") is True,
                     "elements": elements,
                     "text_map": "\n".join(text_map_lines)
                 }
+
+    async def _mission_preview(self, *, hidden, wanted):
+        """Refresh the live view without waiting for an unused hidden-tab frame."""
+        if background_chrome.get() is None:
+            return await self.take_screenshot(format="jpeg", quality=55, overlay_som=True)
+        # Clear any previous tab's picture even if the capture times out.
+        self.latest_screenshot_uri = None
+        if hidden and not wanted:
+            return {}
+        try:
+            return await asyncio.wait_for(self.take_screenshot(
+                format="jpeg", quality=55, overlay_som=False), timeout=3)
+        except (TimeoutError, ConnectionError):
+            return {}
 
     async def _input_preview(self, ws):
         # Background Chrome may never paint a hidden tab. A missing preview
@@ -8023,6 +8038,7 @@ class BrowserSandboxService:
                     return await finish("incomplete", "I couldn't verify the current cart. Please check it before continuing.")
             observed_guard = None
             has_frames = False
+            hidden_page = False
             if mail_phase == "results":
                 mail_state = await mail_results.settled(self, before_search, mail_request)
                 if not mail_state:
@@ -8048,6 +8064,7 @@ class BrowserSandboxService:
                 obs_res = await self._page_read(self.observe, max_results=70, **scan_options)
                 elements = obs_res.get("elements") or []
                 has_frames = bool(obs_res.get("has_frames"))
+                hidden_page = obs_res.get("hidden") is True
             element_text_map = _compact_element_map(elements)
             md_res = await self._page_read(self.extract_clean_markdown, max_length=40000)
             page_md = _strip_link_targets(md_res.get("markdown", "") or "")
@@ -8341,20 +8358,13 @@ class BrowserSandboxService:
             just_approved_before = just_approved
             just_approved, escalate_next, escalate_next_reason = False, False, ""
 
-            # Always keep a fresh picture for the live view; send it to the model only when it helps.
-            if use_vision and background_chrome.get() is not None:
-                # Hidden windows may not produce compositor frames. Never lose
-                # a successful DOM observation waiting on an optional picture.
-                try:
-                    shot = await asyncio.wait_for(self.take_screenshot(
-                        format="jpeg", quality=55, overlay_som=False), timeout=3)
-                except (TimeoutError, ConnectionError):
-                    shot = {}
-            else:
-                shot = await self.take_screenshot(format="jpeg", quality=55, overlay_som=True) if use_vision else {}
-            send_shot = bool(shot.get("screenshot_uri")) and (
-                MISSION_VISION == "always" or look_next or last_failed or last_no_change or think
-                or (len(elements) < 3 and len(page_md) > 0))
+            # The same observation supplies both the controls and tab visibility.
+            # A verified linked draft derives its next action from the field
+            # inventory, even when a value edit has not changed the page text.
+            want_picture = (MISSION_VISION == "always" or look_next or last_failed or think
+                            or (not linked_edit and (last_no_change or (len(elements) < 3 and bool(page_md)))))
+            shot = await self._mission_preview(hidden=hidden_page, wanted=bool(want_picture)) if use_vision else {}
+            send_shot = bool(want_picture and shot.get("screenshot_uri"))
             look_next = False
             mission_record["_looked_last"] = send_shot
 
