@@ -1227,6 +1227,50 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                 return
+            if "--parallel-read" in sys.argv:
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                source = await sb.find_or_open_site_tab(url+"/orders",False)
+                await js("""document.title='Order summary'
+                    document.body.innerHTML='<p>Delivery date: May 8</p><p hidden>Address: secret</p>'+
+                        '<p>Ref: 17</p><p>Ref: 25</p><table><tr><th>Status</th><td>In transit</td></tr></table>'
+                    true""")
+                target=source["tab_id"]
+                front=await sb.find_or_open_site_tab(url+"/editing",False)
+                await js("""item.focus(); item.value='unsaved';window.changes=0;
+                            document.addEventListener('visibilitychange',()=>changes++);true""")
+                assert (await sb.claim_tab(front["tab_id"]))["success"]
+                async def choose(browser,key,instances):
+                    instances[port]="test"
+                    return port
+                question="What's the delivery date on the Order summary tab?"
+                try:
+                    with patch.object(bc,"choose_chrome",choose):
+                        answer=await bc.read_labelled_tab(sb,question)
+                        assert answer and answer["tab_id"]==target and answer["final_answer"].endswith("May 8"),answer
+                        answer=await bc.read_labelled_tab(sb,"In Chrome use the Order summary tab. What is the status?")
+                        assert answer and answer["final_answer"].endswith("In transit"),answer
+                        print("PASS labelled text and table values from another tab")
+                        for text in ("What is the ref on the Order summary tab?",
+                                     "Read the address on the Order summary tab",
+                                     "Read the delivery date on the Order summary tab and submit",
+                                     "What is the password on the Order summary tab?",
+                                     "What is the delivery date on the Test tab?"):
+                            assert not await bc.read_labelled_tab(sb,text),text
+                        assert sb.claimed_tab_id==sb.active_tab_id==front["tab_id"]
+                        assert await js("item.value==='unsaved' && document.activeElement===item && changes===0")
+                        print("PASS hidden, ambiguous, active and compound reads skipped with draft and focus intact")
+                        async def replaced(browser,key,instances):
+                            replaced.count+=1
+                            instances[port]=str(replaced.count)
+                            return port
+                        replaced.count=0
+                        with patch.object(bc,"choose_chrome",replaced):
+                            assert not await bc.read_labelled_tab(sb,question) and replaced.count==2
+                        print("PASS Chrome replacement during a read discards the result")
+                finally:
+                    sb.release_tab_claim()
+                return
             if "--script-popup" in sys.argv or "--delayed-popup" in sys.argv:
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]

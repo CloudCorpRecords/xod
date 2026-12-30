@@ -856,3 +856,97 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
     if len(best) > 1:
         raise ValueError("Multiple Chrome profiles match. Select a profile in the desktop browser first.")
     return best[0]
+
+
+def labelled_question(goal):
+    """Only a standalone question about a value on an explicitly named tab."""
+    text = goal.strip()
+    if len(text)>260 or re.search(r"\b(?:and|or|then|password|secret|otp|token|credentials?|signed|logged|account|profile|private|incognito)\b|@", text, re.I):
+        return
+    tab = r"""(?:the |my )?(?:["“][\w .-]{2,90}["”]|[\w-]+(?: [\w-]+){0,5}) tab"""
+    question = r"(?:what(?: is|'s|’s)|tell me|read(?: me)?|show me) (?:the |my )?([\w-]+(?: [\w-]+){0,5}?)"
+    chrome = r"(?:(?:in|on) (?:my )?(?:google )?chrome[, ]+)?"
+    match = re.fullmatch(chrome+r"(?:use|on|in|from) "+tab+r"[.,:? ]+ *"+question+r"[?.]?",text,re.I)
+    if not match:
+        match = re.fullmatch(chrome+question+r" (?:on|in|from) "+tab+r"[?.]?",text,re.I)
+    if match:
+        target, site = tab_reference(text)
+        if target.startswith(TITLE_PREFIXES) and not site:
+            return target, match[1]
+
+
+async def read_labelled_tab(sb, goal):
+    """Read one visible field without adopting, activating or driving a browser."""
+    parsed = labelled_question(goal)
+    if not parsed:
+        return
+    import websockets
+    target, label = parsed
+    async def locate():
+        instances = {}
+        port = await choose_chrome(sb, target, instances=instances)
+        if port is None or port not in instances:
+            return
+        pages = json.loads(await sb._devtools(f"http://127.0.0.1:{port}/json", 1))
+        hits = named_candidates(target, pages, sb.reader_tabs)
+        if len(hits)!=1:
+            return
+        page = hits[0]
+        tab, url = page["id"], page["url"]
+        if (tab in (sb.active_tab_id, sb.claimed_tab_id) or not re.fullmatch(r"[A-Za-z0-9_-]+",tab)
+                or urlsplit(url).scheme not in ("http","https") or urlsplit(url).username is not None):
+            return
+        return port, instances[port], tab, url, page["title"]
+
+    try:
+        async with asyncio.timeout(4):
+            binding = await locate()
+            if not binding:
+                return
+            port, instance, tab, url, title = binding
+            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}",
+                                          open_timeout=1,close_timeout=.2) as ws:
+                # The normal CDP client auto-handles dialogs and tracks the
+                # mission's input state. This socket must do neither.
+                async def call(method, **params):
+                    await ws.send(json.dumps(dict(id=1,method=method,params=params)))
+                    while True:
+                        packet=json.loads(await ws.recv())
+                        if packet.get("method")=="Page.javascriptDialogOpening":
+                            raise ValueError("dialog")
+                        if packet.get("id")==1:
+                            return packet["result"]
+                frame=(await call("Page.getFrameTree"))["frameTree"]["frame"]
+                if not frame.get("loaderId"):
+                    return
+                world=await call("Page.createIsolatedWorld",frameId=frame["id"],worldName="xod-field-reader")
+                script = r"""([url,title,label])=>{
+                  if(location.href!==url || document.title!==title || document.readyState!=='complete'
+                     || !document.body || document.designMode==='on'
+                     || document.querySelector('[contenteditable]:not([contenteditable="false"]),textarea')) return null;
+                  const rows=document.body.innerText.split(/\r?\n/);
+                  const hits=[];
+                  for (const row of rows) {
+                    const parts=row.trim().match(/^([^:\t]{1,90}?)\s*[:\t]\s*(.+)$/);
+                    if(parts && parts[1].trim().toLowerCase()===label.toLowerCase())
+                      hits.push(parts[2].trim());
+                  }
+                  return hits.length===1 && hits[0].length<=120 ? hits[0] : null;
+                }"""
+                async def sample():
+                    result=await call("Runtime.evaluate",contextId=world["executionContextId"],
+                                      expression="("+script+")("+json.dumps([url,title,label])+")",
+                                      returnByValue=True, silent=True)
+                    return result["result"].get("value")
+                value=await sample()
+                if (not value or not re.fullmatch(r"[\w .,/$€£%:+()#'-]+",value)
+                        or await locate()!=binding or await sample()!=value):
+                    return
+                after=(await call("Page.getFrameTree"))["frameTree"]["frame"]
+                if after.get("loaderId")!=frame["loaderId"] or tab in (sb.active_tab_id,sb.claimed_tab_id):
+                    return
+                return dict(status="completed",tab_id=tab,browser_mode="user_chrome",
+                            read_only=True,step_count=1,final_answer=f"{label[0].upper()+label[1:]} — {value}")
+    except Exception:
+        # A stale match, navigation or unavailable renderer takes the normal queue.
+        return

@@ -3195,6 +3195,21 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         owned = _claim["claim_id"] if _claim.get("created") else None
         task = None
         try:
+            if (not _claim["granted"] and owned and _chat and pinned and tab_description
+                    and not resuming and not allow_submit and not export and not draft_turn
+                    and not explicit_private and not named_site and not approval):
+                from app.services.browser_choice import read_labelled_tab
+                fact = await read_labelled_tab(sandbox, goal)
+                if fact:
+                    _resources.release(owned)
+                    owned = None
+                    yield {"type":"tool_result","name":"browser_run_mission","summary":"Read a separate Chrome tab",
+                           "data":fact,"id":"mission_1"}
+                    yield {"type":"plan_step","step_id":1,"status":"completed"}
+                    yield {"type":"content","content":fact["final_answer"]}
+                    yield {"type":"plan_step","step_id":2,"status":"completed"}
+                    yield {"type":"done"}
+                    return
             if not _claim["granted"]:
                 yield {"type": "status", "content": f"⏳ Waiting for the browser ({_claim.get('reason') or 'another task is using it'})…"}
                 # AGE-111: chat used to wait only 30s — a working holder keeps
