@@ -106,6 +106,7 @@ def watch(hwnd, ready, done, stats, chrome_pid):
             if win32gui.GetForegroundWindow() != hwnd:
                 stats["away"] += 1
         win32gui.PumpWaitingMessages()
+        stats["monitor_completed"] = True
     finally:
         if focus_hook:
             user.UnhookWinEvent(ctypes.c_void_p(focus_hook))
@@ -195,9 +196,16 @@ def editor(stats, chrome_pid):
                 except desktop.DesktopError:
                     stats["same_control"] = False
                 stats.update(chars=len(typed),exact=text=="".join(typed),focused=focus,blur=losses)
-                stats["ok"] = bool(stats["samples"] and len(typed)>=3 and stats["exact"] and focus and stats["same_control"]
-                                   and not (losses or stats["departures"] or stats["away"]
-                                            or stats["keyboard_away"] or stats["focus_misses"]))
+                # A Windows foreground event can be delivered for an inactive
+                # Chrome window. Report keyboard evidence independently without
+                # discarding even transient events from the strict check.
+                stats["keyboard_intact"] = bool(
+                    stats.get("monitor_completed") and stats["samples"] and len(typed)>=3
+                    and stats["exact"] and focus and stats["same_control"]
+                    and not (losses or stats["away"] or stats["keyboard_away"] or stats["focus_misses"])
+                    and all(d.get("editor_keyboard") is True and d.get("editor_active") is True
+                            and d.get("active") is False for d in stats["details"]))
+                stats["ok"] = stats["keyboard_intact"] and not stats["departures"]
                 ws.send(json.dumps(dict(id=seq+1,method="Browser.close")))
                 proc.wait(timeout=6)
         finally:
@@ -233,5 +241,5 @@ if __name__ == "__main__":
                 win32gui.ShowWindow(test_window,9)
             time.sleep(.5)
         print(json.dumps(outcome))
-        assert outcome["keyboard_away"] and outcome["blur"] and not outcome["ok"]
+        assert outcome["keyboard_away"] and outcome["blur"] and not outcome["ok"] and not outcome["keyboard_intact"]
         print("PASS deliberate keyboard focus loss detected and minimized window rejected")

@@ -76,7 +76,7 @@ FOLLOW_DRAFT = NATURAL | {"site_follow_quoted","site_follow_restore","site_follo
 CROSS_SITE = RESUME | FOLLOW_DRAFT | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
-def run_accounts(p, case, model, profiles=None):
+def run_accounts(p, case, model, profiles=None, *, external_editor=False):
     accounts = {"red":"riley@example.test", "blue":"sam@example.test"}
     sessions = {k:secrets.token_hex(12) for k in accounts}
     opened, edits, saves = [], [], []
@@ -308,7 +308,7 @@ def run_accounts(p, case, model, profiles=None):
                         partial = status=="needs_input" and receipt in answer and "did not repeat" in answer
                         if partial:
                             chat("continue")
-        elif case in NATURAL:
+        elif case in NATURAL and not external_editor:
             profile=profiles["red"]
             source=next(i for i,v in owned.items() if v==p.origin+"/red/draft")
             scratch=profile.call("Target.createTarget",target=source,url="about:blank")["targetId"]
@@ -477,14 +477,18 @@ def run_accounts(p, case, model, profiles=None):
             name="Cedar, Inc." if case=="site_follow_quoted" else "Cedar"
             requested=f'"{name}"' if case=="site_follow_quoted" else name
             if case in NATURAL:
-                activity=foreground_activity(profile,parent,editor_id,lambda:
-                    chat("Actually change it to Cedar and save it again. What's the new receipt?"))
+                def correction():
+                    chat("Actually change it to Cedar and save it again. What's the new receipt?")
+                if external_editor:
+                    correction()
+                else:
+                    activity=foreground_activity(profile,parent,editor_id,correction)
             else:
                 chat(f"In that same tab, change the project name to {requested}, save the draft and tell me the new receipt number.")
             after=profile.value(editor_id)
             intact=(tabs()==owned and profile.value(parent)=="untouched" and profiles["blue"].value()=="untouched")
             other=dict(before=before,after=after,reloaded=first_loader!=loader())
-            if case in NATURAL:
+            if case in NATURAL and not external_editor:
                 other.update(activity)
                 other["initial"]=initial_activity
                 intact = (intact and uninterrupted(initial_activity)

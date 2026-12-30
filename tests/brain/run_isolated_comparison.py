@@ -3,7 +3,9 @@
 On Windows set XOD_TEST_WINDOWS_FOCUS=1 for visible Chrome and an Edge guest editor.
 Run with a new output path and case script_popup. If prompted by the terminal,
 activate the XOD focus test guest window before each chat. The observer requires
-two seconds of stable foreground focus. Use windows_focus.chat_seconds to exclude
+two seconds of stable foreground focus. With XOD_TEST_PROFILE_PAIR=1 the Edge
+editor stays open across all turns of an account case, including the gap between
+chats. Use windows_focus.turns for individual request timings and chat_seconds to exclude
 editor startup and teardown from elapsed times. Requires English Edge and pywin32.
 
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
@@ -135,8 +137,19 @@ async def run():
                 req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
                 return asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
             if visible and endpoint=="chat":
-                with editor(stats,profiles["red"].proc.pid if profiles else chrome.proc.pid):
-                    resp=request()
+                import time
+                def timed_request():
+                    start=time.monotonic()
+                    result=request()
+                    stats["turns"].append(round(time.monotonic()-start,3))
+                    return result
+                if profiles:
+                    resp=timed_request()
+                else:
+                    observation={}
+                    with editor(observation,chrome.proc.pid):
+                        resp=timed_request()
+                    stats["observations"].append(observation)
             else:
                 resp=request()
             resp.raise_for_status()
@@ -207,13 +220,18 @@ async def run():
                 for case in sys.argv[2:-1]:
                     for model in ab.models:
                         print(case,model,flush=True)
-                        stats={}
+                        stats={"turns":[],"observations":[]}
                         if profiles:
                             if sb.active_port()==profiles["red"].port:
                                 profiles["red"],profiles["blue"]=profiles["blue"],profiles["red"]
                             os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
                             workers.clear()
-                            row=await asyncio.to_thread(run_accounts,ab.p,case,model,profiles)
+                            def account_case():
+                                if not visible:
+                                    return run_accounts(ab.p,case,model,profiles)
+                                with editor(stats,profiles["red"].proc.pid):
+                                    return run_accounts(ab.p,case,model,profiles,external_editor=True)
+                            row=await asyncio.to_thread(account_case)
                             expected=profiles["blue" if case=="site_pair" else "red"]
                             row["correct_profile"]=(sb.active_port()==expected.port and
                                 sb.attached_identity["pid"]==expected.proc.pid)
@@ -562,8 +580,15 @@ async def run():
                             if case in ("embedded","embedded_draft") and sb.latest_mission is not previous_mission:
                                 row["chained_steps"]=(sb.latest_mission or {}).get("chained_steps",0)
                         if visible:
+                            row["task_passed"]=row["passed"]
+                            observations=stats["observations"]
+                            if observations:
+                                if len(observations)==1:
+                                    stats.update(observations[0])
+                                stats["ok"]=all(item.get("ok",False) for item in observations)
+                                stats["keyboard_intact"]=all(item.get("keyboard_intact",False) for item in observations)
                             row["windows_focus"]=stats
-                            row["passed"]=row["passed"] and stats.get("ok",False)
+                            row["passed"]=bool(row["passed"] and stats["turns"] and stats.get("ok",False))
                         # The loopback tab is gone. Drop its test-only paused claim.
                         from app.services import resources
                         resources.release_holder("chat:"+row["session"])
