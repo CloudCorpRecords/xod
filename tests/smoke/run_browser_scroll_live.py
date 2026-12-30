@@ -89,6 +89,34 @@ async def run(root):
         await setup((pane+pane).replace('65vh','42vh'))
         result=await sb.scroll("down",200)
         test("ambiguous panels",not result["success"] and await js("[...document.querySelectorAll('section')].every(s=>!s.scrollTop)"))
+        pair = ('<div style="display:flex">' + ''.join(
+            f'<section style="width:40%;height:200px;overflow:auto" aria-label="{name}">{tall}</section>'
+            for name in ("Messages","Deliveries")) + '</div>' + tall)
+        await setup(pair)
+        observed = await sb.observe()
+        panels = observed.get("panels", [])
+        test("panel names", [p["name"] for p in panels] == ["Messages","Deliveries"])
+        lookup = "Find the tracking code for delivery 13AD"
+        plural = [dict(name="Tickets", panel=2, below=True)]
+        request = "Find the tracking code for ticket 13AD"
+        test("lookup selects matching panel", bs._lookup_scroll(request, plural, [], "")["panel"] == 2)
+        test("no guessing ambiguous panel", not bs._lookup_scroll(request, plural*2, [], ""))
+        test("no unrelated scroll", not bs._lookup_scroll(lookup, plural, [], ""))
+        test("no scrolling past target", not bs._lookup_scroll(request, plural, [{"row_context":"Ticket 13AD"}], ""))
+        test("stop at boundary", not bs._lookup_scroll(request, [dict(plural[0],below=False)], [], ""))
+        positions = "[scrollY,...Array.from(document.querySelectorAll('section'),s=>s.scrollTop)]"
+        if panels:
+            result = await sb.scroll("down", 700, panel=2)
+            test("only requested panel with overlap", result["success"] and await js(positions)==[0,0,160])
+            test("stale position", not (await sb.scroll("down", panel=2))["success"])
+            await sb.observe()
+            await js("document.querySelectorAll('section')[1].setAttribute('aria-label','Other');true")
+            test("renamed panel", not (await sb.scroll("down", panel=2))["success"])
+            await sb.observe()
+            await js("let targetPane=document.querySelectorAll('section')[1];targetPane.replaceWith(targetPane.cloneNode(true));true")
+            test("replacement panel", not (await sb.scroll("down", panel=2))["success"])
+            test("unknown panel", not (await sb.scroll("down", panel=9))["success"])
+            test("no fallback to document", await js(positions)==[0,0,0])
         await setup('<input id="field">', "field.focus(); window.keys=0; field.onkeydown=()=>keys++")
         send = sb._send_cdp
         async def no_frame(ws, method, *args, **kwargs):

@@ -1508,6 +1508,10 @@ TOOL_DEFINITIONS = [
                         "type": "integer",
                         "description": "Scroll distance in pixels (default 500)."
                     },
+                    "panel": {
+                        "type": "integer",
+                        "description": "Optional panel number from the most recent browser_observe. Observe again after scrolling."
+                    },
                     "to_selector": {
                         "type": "string",
                         "description": "Optional CSS selector to scroll into center view."
@@ -5192,7 +5196,8 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return await browser_sandbox_service.scroll(
                 direction=arguments.get("direction", "down"),
                 amount=arguments.get("amount", 500),
-                to_selector=arguments.get("to_selector")
+                to_selector=arguments.get("to_selector"),
+                **({"panel": arguments["panel"]} if arguments.get("panel") is not None else {})
             )
 
         elif name == "browser_run_mission":

@@ -20,7 +20,7 @@ def api(path, data=None):
         return [json.loads(line[6:]) for line in resp if line.startswith(b"data: {")]
 
 
-def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False):
+def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False, panels=False):
     assert model in ("minimax-m3p1-flash", "glm-5p3-flash")
     status = api("browser/status")
     assert status["browser_mode"] == "sandbox" and not status["claimed_tab_id"]
@@ -46,7 +46,8 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
             pass
 
         def page(self, html, status=200):
-            body = ("<!doctype html><title>Pickup desk</title><h1>Pickup desk</h1>"+html).encode()
+            prefix = "" if self.path==base+"/more" else "<!doctype html><title>Pickup desk</title><h1>Pickup desk</h1>"
+            body = (prefix+html).encode()
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
@@ -74,10 +75,31 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
             elif self.path==base+"/changed":
                 changed.set()
                 self.page("ok")
+            elif self.path==base+"/more":
+                visits.append("more")
+                self.page(f'<a href="item2">Order {order}</a>')
+            elif self.path==base+"/wrong-panel":
+                visits.append("wrong-panel")
+                self.page("ok")
             elif self.path==base+"/orders":
                 visits.append("orders")
                 links = f'<p><a href="item1">Order {other}</a></p><p><a href="item2">Order {order}</a></p>'
-                if rows or cards:
+                if panels:
+                    sections = [
+                        '<section aria-label="Messages" onscroll="fetch(\'wrong-panel\')">'
+                        '<h3>Messages</h3><p>Delivery updates</p><div style="height:450px"></div></section>',
+                        f'<section aria-label="Orders" id="orders"><h3>Orders</h3>'
+                        f'<a href="item1">Order {other}</a><div style="height:205px"></div>'
+                        '<div id="next"></div><div style="height:150px"></div></section>']
+                    secrets.SystemRandom().shuffle(sections)
+                    links = ('<style>section{width:44%;height:220px;overflow:auto;border:1px solid}</style>'
+                             '<main style="display:flex">'+''.join(sections)+"""</main><script>
+                        document.getElementById('orders').addEventListener('scroll',async()=>{
+                            const response=await fetch('more');
+                            document.getElementById('next').innerHTML=await response.text();
+                        },{once:true});
+                    </script>""")
+                elif rows or cards:
                     numbers = [(1,other),(2,order)] + [(i,secrets.token_hex(3).upper()) for i in range(3,8)]
                     secrets.SystemRandom().shuffle(numbers)
                     def entry(i,number):
@@ -187,7 +209,7 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
             print("PASS stopped before writing to the replacement record")
             return
         assert writes==[("item2",shelf)] and receipt in answer
-        assert visits==["invite","orders","target"], visits
+        assert visits==(["invite","orders","more","target"] if panels else ["invite","orders","target"]), visits
         print("PASS authenticated chat follow-up and exactly one verified change")
     finally:
         server.shutdown()
@@ -196,4 +218,5 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False, c
 
 if __name__=="__main__":
     run(sys.argv[1],swap="--swap" in sys.argv[2:],during="--during" in sys.argv[2:],focus="--focus" in sys.argv[2:],
-        icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:], cards="--cards" in sys.argv[2:])
+        icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:], cards="--cards" in sys.argv[2:],
+        panels="--panels" in sys.argv[2:])
