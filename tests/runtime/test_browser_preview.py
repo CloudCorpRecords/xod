@@ -22,6 +22,39 @@ class Preview(unittest.IsolatedAsyncioTestCase):
         token = bs.background_chrome.set("")
         self.addCleanup(bs.background_chrome.reset, token)
 
+    def test_field_transition_ignores_other_changes(self):
+        before = dict(id="detail", fields=[["Owner:", "Avery"]], body="First", text="Owner: Avery")
+        for fields in ([], [["Owner", "AVERY"]], [["Owner", "Loading…"]],
+                       [["Owner", "Morgan"], ["Owner", "Casey"]], [["Coowner", "Morgan"]]):
+            with self.subTest(fields=fields):
+                self.assertFalse(bs._fresh_pane_detail(
+                    "Who is the owner?", dict(before, body="Second", fields=fields), before))
+        self.assertTrue(bs._fresh_pane_detail(
+            "Who is the owner?", dict(before, body="Second", fields=[["Owner", "Morgan"]]), before))
+
+    def test_partial_identifier_change_requires_one_new_code(self):
+        prior = dict(id="detail", text="Code 101")
+        for text in ("Loading", "Code 101 Updated", "Code 303 Code 101", "Code 303 Code 404"):
+            self.assertFalse(bs._fresh_pane_detail("What is the code?", dict(prior, text=text), prior))
+
+    async def test_pane_wait_aborts_when_ownership_changes(self):
+        prior = dict(id="detail", text="Code 101")
+        binding = self.sb._page_binding(), self.sb.current_url
+
+        async def switched(**kwargs):
+            self.sb.active_tab_id = "elsewhere"
+            return {"ordered_pane": dict(prior, text="Code 303", position=[3, 5], page=2)}
+
+        self.sb.observe = AsyncMock(side_effect=switched)
+        self.assertIsNone(await self.sb._wait_for_pane_detail("What is the code?", (3, 2), prior, binding, {}))
+        self.sb.observe.assert_awaited_once()
+
+    async def test_pane_wait_preserves_cancellation(self):
+        self.sb.observe = AsyncMock(side_effect=asyncio.CancelledError())
+        binding = self.sb._page_binding(), self.sb.current_url
+        with self.assertRaises(asyncio.CancelledError):
+            await self.sb._wait_for_pane_detail("Who is the owner?", (3, 2), {}, binding, {})
+
     async def test_hidden_optional_skips_capture_and_drops_old_frame(self):
         self.assertEqual(await self.sb._mission_preview(hidden=True, wanted=False), {})
         self.sb.take_screenshot.assert_not_awaited()

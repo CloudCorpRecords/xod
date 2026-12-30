@@ -18,7 +18,7 @@ BACKEND = Path(
 sys.path.insert(0, str(BACKEND))
 
 
-async def run(root, provider, model, seed, mixed, pane=False):
+async def run(root, provider, model, seed, mixed, pane=False, delayed=False):
     os.environ.update(XOD_DATA_DIR=str(root), XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
     logging.disable(logging.CRITICAL)
     from app.config import settings
@@ -111,13 +111,21 @@ async def run(root, provider, model, seed, mixed, pane=False):
         <script>
         let hits=[],stage="";
         const buttons=[...document.querySelectorAll("button")];
+        const delayed={str(delayed).lower()};
+        if(delayed){{
+            buttons[0].setAttribute("aria-expanded","true");
+            shipment.hidden=false;
+            shipment.querySelector("h2").textContent=buttons[0].textContent;
+            shipment.querySelector("p").textContent="Tracking reference {int(code) - 2}";
+        }}
         document.onclick=e=>{{
             if(!e.isTrusted || !buttons.includes(e.target))return;
             for(const b of buttons)b.setAttribute("aria-expanded",String(b===e.target));
             stage=e.target.textContent;hits.push(stage);
             shipment.hidden=false;
             shipment.querySelector("h2").textContent=stage;
-            shipment.querySelector("p").textContent="Tracking reference "+({code}+buttons.indexOf(e.target)-2);
+            const update=()=>shipment.querySelector("p").textContent="Tracking reference "+({code}+buttons.indexOf(e.target)-2);
+            if(delayed)setTimeout(update,3500);else update();
         }};
         </script>""".encode()
 
@@ -174,6 +182,11 @@ async def run(root, provider, model, seed, mixed, pane=False):
     async def counted(*args, **kwargs):
         assert len(calls) < 7
         calls.append(None)
+        if delayed:
+            prompt = str(kwargs.get("messages") or args)
+            assert str(int(code) - 2) not in prompt, (
+                "Previous reference reached inference"
+            )
         reply = await complete(*args, **kwargs)
         actual = (reply.get("_provider"), reply.get("_model"))
         calls[-1] = actual
@@ -230,10 +243,19 @@ if __name__ == "__main__":
     layouts = parser.add_mutually_exclusive_group()
     layouts.add_argument("--mixed", action="store_true")
     layouts.add_argument("--pane", action="store_true")
+    layouts.add_argument("--delayed-pane", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(
         prefix="xod-canvas-model-", ignore_cleanup_errors=True
     ) as tmp:
         asyncio.run(
-            run(Path(tmp), args.provider, args.model, args.seed, args.mixed, args.pane)
+            run(
+                Path(tmp),
+                args.provider,
+                args.model,
+                args.seed,
+                args.mixed,
+                args.pane or args.delayed_pane,
+                args.delayed_pane,
+            )
         )

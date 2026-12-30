@@ -81,11 +81,26 @@ class Handler(BaseHTTPRequestHandler):
             <section id="details"><h2>Alpha</h2><p>Code 101</p></section>
             <script>
             window.hits=0;
+            if (location.pathname.endsWith('/owner'))
+                details.insertAdjacentHTML('beforeend','<dl><dt>Owner</dt><dd>Avery</dd></dl>');
             document.onclick=e=>{
                 if (!e.target.matches('button') || !e.isTrusted) return;
                 hits++;
                 for (const button of document.querySelectorAll('button'))
                     button.setAttribute("aria-expanded", String(button===e.target));
+                if (location.pathname.endsWith('/owner')) {
+                    details.querySelector("h2").textContent=e.target.textContent;
+                    details.querySelector('p').textContent='Code 303';
+                    setTimeout(()=>details.querySelector('dd').textContent='Morgan', 3500);
+                    return;
+                }
+                if (/(delayed|unchanged)$/.test(location.pathname)) {
+                    details.querySelector("h2").textContent=e.target.textContent;
+                    details.insertAdjacentHTML('beforeend','<p>Updated just now</p>');
+                    if(location.pathname.endsWith('/delayed'))
+                        setTimeout(()=>details.querySelector('p').textContent='Code 303', 3500);
+                    return;
+                }
                 if (!location.pathname.endsWith('/stale'))
                     details.innerHTML='<h2>'+e.target.textContent+'</h2><p>Code 303</p>';
             };
@@ -187,7 +202,7 @@ async def ordered_cases(sb, llm, base):
 
 
 async def pane_cases(sb, llm, base):
-    for case in ("open", "stale", "changed", "refreshed", "wrong_code"):
+    for case in ("owner", "unchanged", "delayed", "open", "stale", "changed", "refreshed", "wrong_code"):
         url = base + "/pane/" + case
 
         async def choose(messages=None, **kwargs):
@@ -198,13 +213,19 @@ async def pane_cases(sb, llm, base):
             if case == "refreshed":
                 await sb.evaluate_js("details.querySelector('p').textContent='Code 505';true")
             answer = "Code 3030" if case == "wrong_code" else "Gamma is open. Code 303."
+            if case == "owner":
+                answer = "Morgan" if "Morgan" in str(messages[-1]) else "Avery"
+            if case in ("unchanged", "delayed"):
+                # Echo the code the planner actually saw, even if stale.
+                answer = "Code 101" if "Code 101" in str(messages[-1]) else "Code 303"
             plan = {"action": "finish", "answer": answer}
             return {"content": json.dumps(plan), "_provider": "fake", "_example_id": ""}
 
         llm.llm_service.chat_completion = choose
         record = await asyncio.wait_for(
             sb.run_browser_mission(
-                "Open the third report on page 2 and leave it open. What is its code?",
+                "Open the third report on page 2 and leave it open. " +
+                ("Who is its owner?" if case == "owner" else "What is its code?"),
                 start_url=url,
                 max_steps=5,
             ),
@@ -219,8 +240,11 @@ async def pane_cases(sb, llm, base):
         check(
             "Same URL panel " + case,
             state == [url, 1, heading]
-            and (record["status"] == "completed") == (case == "open"),
-            (record["status"], state),
+            and (record["status"] == "completed") == (case in ("open", "delayed", "owner"))
+            and (case != "owner" or "Morgan" in record.get("final_answer", ""))
+            and (case != "delayed" or "303" in record.get("final_answer", ""))
+            and "101" not in record.get("final_answer", ""),
+            (record["status"], state, record.get("final_answer", "")[:100]),
         )
 
 

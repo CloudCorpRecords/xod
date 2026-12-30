@@ -1385,15 +1385,19 @@ def _pane_lookup(goal):
                          goal, re.I)
 
 
-def _pane_identifier_mismatch(goal, text, answer):
-    """For a single labeled identifier require the full displayed token."""
+def _pane_identifiers(goal, text):
     question = re.split(r"[.!?] +", goal)[-1]
     label = re.search(r"\b(reference|code|id|tracking number)\??$", question.strip(), re.I)
     if not label:
-        return False
-    ids = {value for value in re.findall(
+        return set()
+    return {value for value in re.findall(
         rf"(?i)\b{re.escape(label[1])}\s*(?:is\b\s*)?[:#-]?\s*([a-z0-9][a-z0-9_-]{{2,63}})\b", text)
         if any(c.isdigit() for c in value)}
+
+
+def _pane_identifier_mismatch(goal, text, answer):
+    """For a single labeled identifier require the full displayed token."""
+    ids = _pane_identifiers(goal, text)
     if len(ids) != 1:
         return False
     expected = next(iter(ids))
@@ -1424,6 +1428,35 @@ def _direct_pane_choice(goal, wanted, elements, markdown):
             or _looks_like_final_submit(names[rank-1], chosen)):
         return None
     return dict(action="click", index=chosen["index"], reasoning="Open the requested numbered detail pane.")
+
+
+def _requested_pane_fields(goal, pane):
+    question = re.split(r"[.!?] +", goal)[-1].casefold()
+    fields = {}
+    for label, value in pane.get("fields", []):
+        key = label.casefold().rstrip(":").strip()
+        if key and re.search(r"(?<!\w)" + re.escape(key) + r"(?!\w)", question):
+            fields.setdefault(key, []).append(value.casefold())
+    return fields
+
+
+def _fresh_pane_detail(goal, pane, prior):
+    """A changed heading or timestamp alone cannot establish a new identifier."""
+    if not pane or pane.get("id") != prior.get("id"):
+        return False
+    before = _requested_pane_fields(goal, prior)
+    if before:
+        after = _requested_pane_fields(goal, pane)
+        for key, old in before.items():
+            current = after.get(key, [])
+            if (len(old) != 1 or len(current) != 1 or current == old or not current[0]
+                    or re.fullmatch(r"(?:loading|pending update|please wait|refreshing)?[ ….-]*", current[0])):
+                return False
+    previous = _pane_identifiers(goal, prior["text"])
+    if previous:
+        current = _pane_identifiers(goal, pane["text"])
+        return len(current) == 1 and previous.isdisjoint(current)
+    return bool(pane.get("body")) and pane["body"] != prior.get("body")
 
 
 def _ordered_pane(observation, markdown, wanted):
@@ -1633,7 +1666,18 @@ function observeDetail(el, position) {
     if (!heading || clean(heading.innerText) !== label) return;
     const text = clean(panel.innerText);
     if (text.length <= label.length || text.length > 40000) return;
-    detailPanes.push({position, page:pageNumber, id, text});
+    const body = text.replace(label, '').trim();
+    // Pair visible labels with their values, never unrelated changes such as
+    // timestamps or a heading repaint. Limit work on very large documents.
+    const fields = [];
+    for (const key of Array.from(panel.querySelectorAll('dt,th,[role=rowheader]')).slice(0,100)) {
+        const value = key.nextElementSibling;
+        if (!value || !value.matches('dd,td,[role=cell],[role=gridcell]') ||
+            !isVisible(key) || !isVisible(value)) continue;
+        const name = clean(key.innerText), data = clean(value.innerText);
+        if (name && name.length <= 80 && data.length <= 512) fields.push([name,data]);
+    }
+    detailPanes.push({position, page:pageNumber, id, text, body, fields});
 }
 """
 
@@ -3412,6 +3456,32 @@ class BrowserSandboxService:
             return True
 
         raise RuntimeError("Background Chrome failed to start or open remote debugging port.")
+
+    async def _wait_for_pane_detail(self, goal, wanted, prior, binding, options, timeout=4.0):
+        """Poll reads only, without holding the Chrome lock while the pane loads."""
+        def current():
+            return (binding == (self._page_binding(), self.current_url)
+                    and not self._mission_steers and not self.pending_submit)
+
+        stable = None
+        try:
+            async with asyncio.timeout(timeout):
+                while current():
+                    obs = await self._page_read(self.observe, max_results=70, **options)
+                    if not current():
+                        return None
+                    pane = obs.get("ordered_pane")
+                    if (pane and pane["position"][0] == wanted[0] and pane.get("page") in (None, wanted[1])
+                            and _fresh_pane_detail(goal, pane, prior)):
+                        if pane == stable:
+                            return obs
+                        stable = pane
+                    else:
+                        stable = None
+                    await asyncio.sleep(0.2)
+        except (TimeoutError, ConnectionError, websockets.ConnectionClosed):
+            pass
+        return None
 
     async def _page_read(self, read, **kwargs):
         """Retry only observations, on the same claimed tab and document URL."""
@@ -9529,6 +9599,7 @@ class BrowserSandboxService:
         selected_page = selected_source = None
         rechecked_departure = False
         pane_attempted = False
+        pane_transition = None
         bad_clicks = 0
         selection_note = ""
         prior_mail_checks = receipt.get("mail_checks", ()) if draft_turn else ()
@@ -9980,7 +10051,15 @@ class BrowserSandboxService:
                 scan_options["read_canvas"] = "auto"
                 if wanted_position and not selected_page and observed_guard is None:
                     scan_options["ordered_panes"] = True
-                obs_res = await self._page_read(self.observe, max_results=70, **scan_options)
+                if pane_transition and not mission_record["steers"]:
+                    prior, binding = pane_transition
+                    pane_transition = None
+                    obs_res = await self._wait_for_pane_detail(goal, wanted_position, prior, binding, scan_options)
+                    if not obs_res:
+                        return await finish("incomplete", "I clicked once but couldn't verify that the details "
+                                            "had updated. I stopped without clicking again.")
+                else:
+                    obs_res = await self._page_read(self.observe, max_results=70, **scan_options)
                 pane_observation = obs_res
                 elements = obs_res.get("elements") or []
                 has_frames = bool(obs_res.get("has_frames"))
@@ -12272,6 +12351,14 @@ class BrowserSandboxService:
                 ok, landing_kind, landing_detail = True, "read-back", write_effect
             record(action, ok, detail, target)
             if ok and action == "click" and self.active_tab_id == origin_tab and not recovered_step:
+                prior_pane = pane_observation.get("ordered_pane")
+                if (wanted_position and prior_pane and _pane_lookup(goal) and element
+                        and element.get("pane_control") and element.get("disclosure") == prior_pane["id"]
+                        and self.current_url == url_before and not mission_record["steers"]
+                        and (element.get("list_position") or [None])[0] == wanted_position[0]
+                        and prior_pane["position"][0] != wanted_position[0]):
+                    queued.clear()
+                    pane_transition = prior_pane, (self._page_binding(), self.current_url)
                 position = _list_arrival(element, url_before, self.current_url)
                 if position:
                     mission_record["steps"][-1]["list_position"] = position
