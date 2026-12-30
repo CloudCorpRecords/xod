@@ -1878,6 +1878,45 @@ async def live():
                     "Portland","97205","last",["city","postal","note"],1]
                 print("PASS unchanged form fills three fields and submits exactly once")
                 return
+            if "--save-selection" in sys.argv:
+                await sb.find_or_open_site_tab(url+"/work",False)
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                for mode,event in (("index","pointerdown"),("selector","mouseup"),("index","click"),
+                                   ("enter","click"),("selector","record"),("selector","stable"),
+                                   ("index","stable"),("enter","stable")):
+                    await js("""document.body.innerHTML='<div role="grid"><div role="row" aria-selected=true>Alpha</div>'
+                        + '<div role="row" aria-selected=false>Beta</div></div><form data-record-id=A>'
+                        + '<input value="note"><button id=store>Save</button></form>';
+                        window.writes=[];window.clicks=0;
+                        window.swap=()=>{
+                            const rows=document.querySelectorAll('[role=row]');
+                            rows[0].ariaSelected='false';rows[1].ariaSelected='true';
+                        };
+                        store.form.onsubmit=e=>{
+                            e.preventDefault();
+                            writes.push([document.querySelector('[aria-selected=true]').innerText,store.form.dataset.recordId]);
+                        };
+                        store.onclick=()=>clicks++;
+                        store.focus();true""")
+                    if event=="record":
+                        await js("store.onpointerdown=()=>store.form.dataset.recordId='B';true")
+                    elif event!="stable":
+                        await js("store.addEventListener("+json.dumps(event)+",swap);true")
+                    await sb.observe()
+                    if mode=="enter":
+                        result=await sb.press_key("Enter")
+                    elif mode=="index":
+                        idx=await js("store.getAttribute('data-xod-idx')")
+                        result=await sb.interact_by_index(index=idx,action="click")
+                    else:
+                        result=await sb.click("#store")
+                    actual=await js("[clicks,writes]")
+                    expected=[1,[["Alpha","A"]]] if event=="stable" else [int(event=="click"),[]]
+                    assert actual==expected,(mode,event,actual,result.get("success"))
+                    assert bool(result.get("success"))==(event=="stable"),(mode,event,result.get("error"))
+                    print("PASS save selection",mode,event,actual)
+                return
             if "--click-receipt" in sys.argv:
                 await sb.find_or_open_site_tab(url+"/check",False)
                 await sb.evaluate_js("window.presses=0;go.onclick=()=>{presses++;go.textContent='Done'}")

@@ -1659,10 +1659,40 @@ function submissionRoute(control) {
                 key => button.getAttribute(key))]
     ]);
 }
+// The selected list can be in a sibling component or same-origin frame.
+function bindPageSelection() {
+    function read() {
+        const selections = [];
+        const roots = new Set([document]);
+        for (const root of roots) {
+            const records = selectedRecords(root);
+            if (records.length) selections.push([root, JSON.stringify(records)]);
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
+            for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+                const shadow = el.shadowRoot;
+                if (shadow?.nodeType === 11) roots.add(shadow);
+                if (el.localName === 'iframe' && el.contentDocument) roots.add(el.contentDocument);
+            }
+        }
+        return selections;
+    }
+    const before = read();
+    return () => {
+        const current = read();
+        return current.length === before.length && current.every(([root, state], i) =>
+            root === before[i][0] && state === before[i][1]);
+    };
+}
 // Validation and submit listeners run after the trusted click or key.
-function guardSubmission(control, active, reject) {
+function bindActionRecord(control) {
+    const stable = bindPageSelection();
+    const scope = JSON.stringify(recordScope(control));
+    return () => JSON.stringify(recordScope(control)) === scope && stable();
+}
+function guardSubmission(control, active, reject, recordStable) {
     const form = control?.form;
     if (!form) return;
+    recordStable ??= bindActionRecord(control);
     const button = ['submit','image'].includes(control.type) ? control : null;
     const root = Node.prototype.getRootNode.call(form);
     const original = submissionRoute(control);
@@ -1670,7 +1700,7 @@ function guardSubmission(control, active, reject) {
     const guard = event => {
         if (event !== pending || event.defaultPrevented) return;
         if (event.target !== form || event.submitter !== button || control.form !== form ||
-            !control.isConnected || submissionRoute(control) !== original) {
+            !control.isConnected || submissionRoute(control) !== original || !recordStable()) {
             event.preventDefault();
             reject();
         }
@@ -1678,6 +1708,13 @@ function guardSubmission(control, active, reject) {
     const capture = event => {
         if (!active() || !event.isTrusted ||
             (event.target !== form && (!button || event.submitter !== button))) return;
+        // A click handler may switch records before a submit listener reads the form.
+        if (!recordStable()) {
+            event.preventDefault();
+            event.stopImmediatePropagation();
+            reject();
+            return;
+        }
         pending = event;
         detach?.();
         detach = guardEventPath(event, guard);
@@ -1845,30 +1882,6 @@ function keyboardSubmitter(el) {
     // The default submit button can be outside the form and linked via form=.
     return Array.from(el.getRootNode().querySelectorAll('button,input[type=submit],input[type=image]'))
         .find(button => button.form === el.form && ['submit','image'].includes(button.type)) || el;
-}
-// The selected list can be in a sibling component or same-origin frame.
-function bindPageSelection() {
-    function read() {
-        const selections = [];
-        const roots = new Set([document]);
-        for (const root of roots) {
-            const records = selectedRecords(root);
-            if (records.length) selections.push([root, JSON.stringify(records)]);
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT);
-            for (let el = walker.nextNode(); el; el = walker.nextNode()) {
-                const shadow = el.shadowRoot;
-                if (shadow?.nodeType === 11) roots.add(shadow);
-                if (el.localName === 'iframe' && el.contentDocument) roots.add(el.contentDocument);
-            }
-        }
-        return selections;
-    }
-    const before = read();
-    return () => {
-        const current = read();
-        return current.length === before.length && current.every(([root, state], i) =>
-            root === before[i][0] && state === before[i][1]);
-    };
 }
 function bindKeyboardTarget(selectionStable = bindPageSelection()) {
     const el = keyboardTarget();
@@ -2258,6 +2271,8 @@ function armDelayedLink(trigger, x, y) {
     return restore;
 }
 function bindTarget(el, frames = [], draftStable = () => true) {
+    const control = el.closest('button,[role=button],input[type=button],input[type=submit],input[type=image]');
+    const recordStable = control ? bindActionRecord(control) : () => true;
     // The button may disappear or change labels in the handler. Retain
     // only whether a trusted click reached it, independent of its new state.
     receipt = (quiet = false) => {
@@ -2272,7 +2287,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
         ];
         const route = destination(), bound = identity();
         const stopSubmit = action && ['submit','image'].includes(action.type)
-            ? guardSubmission(action, () => !!press, () => { blocked = true; }) : null;
+            ? guardSubmission(action, () => !!press, () => { blocked = true; }, recordStable) : null;
         const redirected = () => destination().some((v,i) => v !== route[i]);
         const matches = event => event.isTrusted && event.button === 0 &&
             event.composedPath().includes(el);
@@ -2290,7 +2305,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
             if (!matches(event)) return;
             if (press && event.pointerId === press.pointerId &&
                 (!el.isConnected || el.disabled || el.getAttribute('aria-disabled') === 'true' ||
-                 !draftStable() || redirected() || identity().some((v,i) => v !== bound[i]))) {
+                 !draftStable() || !recordStable() || redirected() || identity().some((v,i) => v !== bound[i]))) {
                 cancel(event);
                 return;
             }
@@ -2349,7 +2364,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
         if (mode === 'disarm') { disarm?.(); return true; }
         const arm = mode === 'arm';
         if (arm) mode = 'click';
-        if (!el.isConnected || location.href !== url || el.disabled ||
+        if (!el.isConnected || location.href !== url || el.disabled || !recordStable() ||
             el.getAttribute('aria-disabled') === 'true' ||
             identity().some((v,i) => v !== prior[i])) return false;
         let doc = document;
