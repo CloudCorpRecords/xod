@@ -646,13 +646,16 @@ def _win_edit_message(hwnd, message, wparam=0, lparam=0):
     return result.value
 
 
+_WIN_EDIT_CLASSES = {"edit", "richedit20w", "richedit50w"}
+
+
 def _win_edit_style(app):
     hwnd = app.get("focus")
     if not hwnd:
         return None
     api = _win_api()["user32"]
     kind = ctypes.create_unicode_buffer(64)
-    if not api.GetClassNameW(hwnd, kind, len(kind)) or kind.value.lower() != "edit":
+    if not api.GetClassNameW(hwnd, kind, len(kind)) or kind.value.lower() not in _WIN_EDIT_CLASSES:
         return None
     _same_front(app)
     pid = _wt.DWORD()
@@ -662,7 +665,7 @@ def _win_edit_style(app):
     style = api.GetWindowLongW(hwnd, -16)
     if style & 0x820 or not api.IsWindowEnabled(hwnd) or _win_edit_message(hwnd, 0xD2):
         raise DesktopError("Stopped: the field is protected, read-only or disabled.")
-    return style
+    return kind.value.lower(), style
 
 
 def _require_win_edit(app, style):
@@ -682,7 +685,14 @@ def _win_edit_read(app, style):
     copied = _win_edit_message(hwnd, 0xD, len(buf), ctypes.addressof(buf))
     if copied != length:
         raise DesktopError("Stopped: the text field changed while reading it.")
-    return buf.value.encode("utf-16-le")
+    text = buf.value
+    if style[0] != "edit":
+        # EM_GETSEL uses a single CR for each Rich Edit paragraph. WM_GETTEXT
+        # expands it to CRLF. Keep verification and selection in the same units.
+        text = text.replace("\r\n", "\r")
+        if "\ufffc" in text:
+            raise DesktopError("Stopped: this document contains embedded objects.")
+    return text.encode("utf-16-le")
 
 
 def _edit_stamp(data, selection):
@@ -707,15 +717,18 @@ def _check_edit_snapshot(target, current):
 
 
 def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], None]]:
-    """Replace the selection in a standard Windows EDIT control. Never replay a dispatched edit."""
+    """Replace a selection in a verified Windows text control without replaying the edit."""
     hwnd = app.get("focus")
     style = _win_edit_style(app)
     if style is None:
         _check_edit_snapshot(app, None)
         return None
-    if "\0" in text or (not style & 4 and ("\r" in text or "\n" in text)):
+    kind, flags = style
+    if ("\0" in text or (kind != "edit" and "\ufffc" in text)
+            or (not flags & 4 and ("\r" in text or "\n" in text))):
         raise DesktopError("Stopped: the field cannot accept that text.")
-    replacement = re.sub(r"\r\n?|\n", "\r\n", text) if style & 4 else text
+    newline = "\r\n" if kind == "edit" else "\r"
+    replacement = re.sub(r"\r\n?|\n", newline, text) if flags & 4 else text
 
     before = _win_edit_read(app, style)
     selection = _win_edit_message(hwnd, 0xB0)  # EM_GETSEL
@@ -730,7 +743,10 @@ def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], No
             raise DesktopError("Stopped: the selection splits a Unicode character.")
     encoded = replacement.encode("utf-16-le")
     expected = before[:start * 2] + encoded + before[end * 2:]
-    if len(expected) > 65534 * 2:
+    read_size = len(expected) // 2
+    if kind != "edit":
+        read_size += expected.decode("utf-16-le").count("\r")
+    if read_size > 65534:
         raise DesktopError("Stopped: this edit is too large to verify safely.")
     limit = _win_edit_message(hwnd, 0xD5)  # EM_GETLIMITTEXT
     if len(expected) // 2 > limit:
@@ -2085,7 +2101,7 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
             # A validation handler can redirect the click into a sibling field.
             api = _win_api()["user32"]
             kind = ctypes.create_unicode_buffer(64)
-            if api.GetClassNameW(app["focus"], kind, len(kind)) and kind.value.lower() == "edit":
+            if api.GetClassNameW(app["focus"], kind, len(kind)) and kind.value.lower() in _WIN_EDIT_CLASSES:
                 if api.WindowFromPoint(_wt.POINT(round(px), round(py))) != app["focus"]:
                     raise DesktopError("Stopped: the selected field did not receive focus.")
     if await asyncio.to_thread(_focused_is_password):

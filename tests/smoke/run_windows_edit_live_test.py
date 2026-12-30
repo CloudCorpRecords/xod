@@ -30,9 +30,13 @@ def fixture():
 
     window = make("STATIC")
     controls = [make("EDIT", 0x40000000 | flags, window) for flags in (0, 0, 0x20, 0x800, 4)]
+    # Load the system control classes in the fixture process only.
+    rich_libraries = [ctypes.WinDLL(name) for name in ("Msftedit.dll", "Riched20.dll")]
+    rich = [[make(kind, 0x40000000 | flags, window) for flags in (4, 0, 0x20, 0x800)]
+            for kind in ("RICHEDIT50W", "RichEdit20W")]
     other = make("STATIC")
     other_edit = make("EDIT", 0x40000000, other)
-    print(json.dumps([window, *controls, other, other_edit]), flush=True)
+    print(json.dumps([window, *controls, other, other_edit, rich]), flush=True)
     msg = wt.MSG()
     while api.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
         if msg.message==0x8001 and msg.wParam in (0xCC,0xCF):
@@ -50,7 +54,7 @@ if "--fixture" in sys.argv:
 
 
 async def test(d, child, handles):
-    window, first, second, password, readonly, multiline, other, other_edit = handles
+    window, first, second, password, readonly, multiline, other, other_edit, rich = handles
     app = dict(name="Fixture", hwnd=window, bundle="fixture.exe", pid=child.pid)
     send = d._win_edit_message
     focus = [first]
@@ -351,6 +355,78 @@ async def test(d, child, handles):
             assert result["verified"]=="read-back" and "directly" in result["did"]
             assert read(first)=="xxokr!eplacement"
         print("PASS native verified input reports direct editing and one Enter")
+
+        for kind, fields in zip(("RICHEDIT50W", "RichEdit20W"), rich):
+            multi, single, masked, locked = fields
+            focus[0] = multi
+            result = await d.type_text("A\U0001f600\nbeta\r\nend")
+            assert result["verified"]=="read-back"
+            assert read(multi)=="A\U0001f600\r\nbeta\r\nend"
+            # Rich Edit counts a paragraph as one UTF-16 unit even though
+            # WM_GETTEXT returns two. Replace the word on the second line.
+            send(multi, 0xB1, 4, 8)
+            result = await d.type_text("two\nthree")
+            assert result["verified"]=="read-back"
+            assert read(multi)=="A\U0001f600\r\ntwo\r\nthree\r\nend"
+            assert send(multi,0xB0)==13 | (13<<16)
+            print("PASS",kind,"multiline Unicode replacement and caret")
+
+            # An edit should be undoable in the receiving application, and
+            # stale selection state must be rejected even if text is identical.
+            assert send(multi,0xC7)  # EM_UNDO
+            assert read(multi)=="A\U0001f600\r\nbeta\r\nend"
+            send(multi,0xB1,4,8)
+            binding = dict(app,focus=multi)
+            stamp = d._win_edit_snapshot(binding)
+            assert stamp is not None
+            token = d._input_window.set(dict(binding,edit_stamp=stamp))
+            try:
+                send(multi,0xB1,9,12)
+                try:
+                    await d.type_text("stale",enter=True)
+                except d.DesktopError as exc:
+                    assert "selection changed" in str(exc), exc
+                else:
+                    raise AssertionError("Replaced a different Rich Edit selection")
+            finally:
+                d._input_window.reset(token)
+            assert read(multi)=="A\U0001f600\r\nbeta\r\nend"
+            print("PASS",kind,"undo and stale selection rejection")
+            with patch.object(d,"_win_edit_message",wraps=send) as calls:
+                try:
+                    await d.type_text("\ufffc")
+                except d.DesktopError:
+                    pass
+                else:
+                    raise AssertionError("Accepted embedded object marker")
+                assert not any(c.args[1]==0xC2 for c in calls.call_args_list)
+            print("PASS",kind,"embedded object marker refused before writing")
+
+            focus[0] = single
+            send(single,0xC5,4)
+            result = await d.type_text("A\U0001f600B")
+            assert result["verified"]=="read-back" and read(single)=="A\U0001f600B"
+            for invalid in ("x", "\n"):
+                try:
+                    await d.type_text(invalid)
+                except d.DesktopError:
+                    pass
+                else:
+                    raise AssertionError("Invalid single-line edit")
+                assert read(single)=="A\U0001f600B"
+            print("PASS",kind,"single-line checks and UTF-16 limit")
+
+            for control in (masked, locked):
+                focus[0] = control
+                with patch.object(d,"_win_edit_message",wraps=send) as calls:
+                    try:
+                        await d.type_text("blocked")
+                    except d.DesktopError as exc:
+                        assert "protected" in str(exc), exc
+                    else:
+                        raise AssertionError("Protected Rich Edit control")
+                    assert not any(c.args[1] in (0xD,0xE,0xC2) for c in calls.call_args_list)
+            print("PASS",kind,"protected controls left untouched")
 
 
 def main():
