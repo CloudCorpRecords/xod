@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
+from contextlib import closing
 import sys
 import tempfile
 from unittest.mock import AsyncMock, patch
@@ -69,6 +71,21 @@ async def check():
             assert not mouse.called and bc.background.get() is None
             assert any(e.get("content")=="Ambiguous inbox" for e in result),str(result)[:600]
             print("PASS old interrupted image turn + failed clarification -> same goal and image, no desktop fallback")
+            image_sid=storage.create_session()["id"]
+            storage.add_message(image_sid,"user",json.dumps(content))
+            storage.add_message(image_sid,"assistant",stop["error"],tool_events=events)
+            seen.clear()
+            model.reset_mock()
+            model.return_value={"content":""}
+            failed=await ask(image_sid,"continue")
+            assert not seen and not mouse.called and any("retry the paused task" in e.get("content","") for e in failed)
+            assert img in str(model.await_args_list)
+            model.reset_mock()
+            model.return_value={"content":"Reference 43"}
+            await ask(image_sid,"okay, resume")
+            assert img in str(model.await_args_list) and not mouse.called
+            assert len(seen)==1 and seen[0][0]=="mailbox" and "Reference 43" in seen[0][1]
+            print("PASS reference retry retained original image and resumed mailbox selection without mouse fallback")
         sid2=storage.create_session()["id"]
         turn=storage.add_message(sid2,"user","continue")["id"]
         assert not dr.lookup(sid2,turn,"continue")
@@ -88,6 +105,52 @@ async def check():
             assert "click" in runner.await_args_list[1].kwargs["context"]
             assert "recorded: 6" in runner.await_args_list[2].kwargs["context"]
             print("PASS two successive takeovers resume from server history with original goal and progress")
+        sid4=storage.create_session()["id"]
+        with patch.object(desktop,"status",return_value={"ready":True}) as status, \
+             patch.object(desktop_task,"run",AsyncMock(side_effect=[dict(stop,recent_actions=["click"]),
+                    {"success":True,"summary":"Recovered"}])) as runner:
+            await ask(sid4,request)
+            status.return_value={"ready":False,"enabled":False}
+            for _ in range(6):
+                events=await ask(sid4,"continue")
+                assert runner.await_count==1
+                assert any("desktop-control pack is off" in e.get("content","") for e in events), str(events)[:360]
+                assert not any(e.get("type")=="desktop_retry" for e in events)
+                with closing(storage.get_db_connection()) as db:
+                    raw=db.execute("SELECT tool_events FROM messages WHERE session_id=? AND role='assistant' ORDER BY rowid DESC LIMIT 1",(sid4,)).fetchone()[0]
+                assert json.loads(raw or "[]") and json.loads(raw)[0]["type"]=="desktop_retry" and request not in raw, "retry pointer missing"
+            child = """
+import sys
+sys.path.insert(0,sys.argv[1])
+from app.services import storage,desktop_resume as dr
+sid=sys.argv[2]
+turn=storage.add_message(sid,"user","continue")["id"]
+saved=dr.lookup(sid,turn,"continue")
+assert saved and saved["goal"]==sys.argv[3] and saved["count"]==3 and saved["actions"]==["click"]
+storage.add_message(sid,"assistant","Not ready",tool_events=[dr.retry(saved,turn)])
+"""
+            backend=str(Path(storage.__file__).resolve().parents[2])
+            subprocess.run([sys.executable,"-B","-c",child,backend,sid4,request],check=True,timeout=20)
+            print("PASS fresh backend interpreter recovered the saved task without prior process state")
+            status.return_value={"ready":True}
+            await ask(sid4,[{"type":"text","text":"Okay, keep going please!"}])
+            assert runner.await_count==2 and runner.await_args.args[0]==request
+            assert "recorded: 3" in runner.await_args.kwargs["context"] and "click" in runner.await_args.kwargs["context"]
+            print("PASS six unavailable desktop retries and structured chat text preserve original takeover progress")
+        sid5=storage.create_session()["id"]
+        storage.add_message(sid5,"user",request)
+        storage.add_message(sid5,"assistant",stop["error"],tool_events=[
+            dict(type="tool_call",name="desktop_task",args={"goal":request},id="surface_1"),
+            dict(type="tool_result",name="desktop_task",data=stop,id="surface_1")])
+        def interrupt():
+            storage.add_message(sid5,"user","stop")
+            return {"ready":True}
+        with patch.object(desktop,"status",side_effect=interrupt),patch.object(desktop_task,"run",AsyncMock()) as runner:
+            answer=await ask(sid5,"continue")
+            assert not runner.called and any("newer message" in e.get("content","") for e in answer),str(answer)[:350]
+        assert not dr.command([{"type":"text","text":"continue"},content[1]])
+        assert not dr.command("okay, continue and submit")
+        print("PASS newer stop during readiness check prevented desktop execution")
 
 
 async def chrome():
