@@ -73,6 +73,23 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif self.path in ("/Alpha", "/Beta", "/Gamma"):
             body = f"<!doctype html><title>Report</title><h1>{self.path[1:]}</h1>"
+        elif self.path.startswith("/pane/"):
+            body = """<!doctype html><title>Reports</title><nav><b aria-current="page">2</b></nav>
+            <ol><li><button aria-controls="details" aria-expanded="true">Alpha</button></li>
+            <li><button aria-controls="details" aria-expanded="false">Beta</button></li>
+            <li><button aria-controls="details" aria-expanded="false">Gamma</button></li></ol>
+            <section id="details"><h2>Alpha</h2><p>Code 101</p></section>
+            <script>
+            window.hits=0;
+            document.onclick=e=>{
+                if (!e.target.matches('button') || !e.isTrusted) return;
+                hits++;
+                for (const button of document.querySelectorAll('button'))
+                    button.setAttribute("aria-expanded", String(button===e.target));
+                if (!location.pathname.endsWith('/stale'))
+                    details.innerHTML='<h2>'+e.target.textContent+'</h2><p>Code 303</p>';
+            };
+            </script>"""
         data = body.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -169,6 +186,44 @@ async def ordered_cases(sb, llm, base):
             )
 
 
+async def pane_cases(sb, llm, base):
+    for case in ("open", "stale", "changed", "refreshed", "wrong_code"):
+        url = base + "/pane/" + case
+
+        async def choose(messages=None, **kwargs):
+            if case == "changed":
+                await sb.evaluate_js(
+                    "details.innerHTML='<h2>Beta</h2><p>Code 202</p>';true"
+                )
+            if case == "refreshed":
+                await sb.evaluate_js("details.querySelector('p').textContent='Code 505';true")
+            answer = "Code 3030" if case == "wrong_code" else "Gamma is open. Code 303."
+            plan = {"action": "finish", "answer": answer}
+            return {"content": json.dumps(plan), "_provider": "fake", "_example_id": ""}
+
+        llm.llm_service.chat_completion = choose
+        record = await asyncio.wait_for(
+            sb.run_browser_mission(
+                "Open the third report on page 2 and leave it open. What is its code?",
+                start_url=url,
+                max_steps=5,
+            ),
+            60,
+        )
+        state = (
+            await sb.evaluate_js(
+                "[location.href, hits, details.querySelector('h2').textContent]"
+            )
+        )["result"]
+        heading = {"stale": "Alpha", "changed": "Beta"}.get(case, "Gamma")
+        check(
+            "Same URL panel " + case,
+            state == [url, 1, heading]
+            and (record["status"] == "completed") == (case == "open"),
+            (record["status"], state),
+        )
+
+
 async def main():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     port = server.server_address[1]
@@ -217,6 +272,7 @@ async def main():
                 "Search for hello world, tick Agree, then open See results and report the heading.",
                 start_url=f"{base}/home"),
             timeout=240)
+        await pane_cases(sb, llm_mod, base)
         await ordered_cases(sb, llm_mod, base)
     finally:
         try:

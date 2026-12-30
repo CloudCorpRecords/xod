@@ -18,7 +18,7 @@ BACKEND = Path(
 sys.path.insert(0, str(BACKEND))
 
 
-async def run(root, provider, model, seed, mixed):
+async def run(root, provider, model, seed, mixed, pane=False):
     os.environ.update(XOD_DATA_DIR=str(root), XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
     logging.disable(logging.CRITICAL)
     from app.config import settings
@@ -93,6 +93,34 @@ async def run(root, provider, model, seed, mixed):
         .encode()
     )
 
+    goal = "Find the reference number for an express delivery on this page. Stay on this page and tell me the number."
+    expected = [2, ["Deliveries", "Express"]]
+    if pane:
+        goal = "Open the third shipment on page 2 and leave it open. What's the tracking reference?"
+        names = ["Orchid", "Jasmine", "Marigold", "Clover"]
+        if place:
+            names.reverse()
+        expected = [names[2], [names[2]]]
+        rows = "".join(
+            f'<li><button aria-expanded="false" aria-controls="shipment">{name}</button></li>'
+            for name in names
+        )
+        body = f"""<!doctype html><title>Shipments</title>
+        <nav><span aria-current="page">2</span></nav><ol>{rows}</ol>
+        <section id="shipment" hidden><h2></h2><p></p></section>
+        <script>
+        let hits=[],stage="";
+        const buttons=[...document.querySelectorAll("button")];
+        document.onclick=e=>{{
+            if(!e.isTrusted || !buttons.includes(e.target))return;
+            for(const b of buttons)b.setAttribute("aria-expanded",String(b===e.target));
+            stage=e.target.textContent;hits.push(stage);
+            shipment.hidden=false;
+            shipment.querySelector("h2").textContent=stage;
+            shipment.querySelector("p").textContent="Tracking reference "+({code}+buttons.indexOf(e.target)-2);
+        }};
+        </script>""".encode()
+
     async def serve(reader, writer):
         try:
             await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
@@ -158,7 +186,7 @@ async def run(root, provider, model, seed, mixed):
         with patch.object(llm_service, "chat_completion", counted):
             record = await asyncio.wait_for(
                 sb.run_browser_mission(
-                    "Find the reference number for an express delivery on this page. Stay on this page and tell me the number.",
+                    goal,
                     start_url=url,
                     max_steps=6,
                     allow_submit=False,
@@ -179,12 +207,15 @@ async def run(root, provider, model, seed, mixed):
             flush=True,
         )
         assert calls and all(pair == (provider, model) for pair in calls)
-        assert (
-            record["status"] == "completed"
-            and state == [2, ["Deliveries", "Express"]]
-            and code in answer
+        assert record["status"] == "completed" and state == expected and code in answer
+        if pane:
+            assert (await sb.evaluate_js("location.href"))["result"] == url
+        print(
+            "PASS same URL shipment lookup"
+            if pane
+            else "PASS autonomous two-step canvas lookup",
+            flush=True,
         )
-        print("PASS autonomous two-step canvas lookup", flush=True)
     finally:
         server.close()
         await asyncio.to_thread(sb.close)
@@ -196,9 +227,13 @@ if __name__ == "__main__":
     parser.add_argument("--provider", required=True, choices=["fireworks", "openai"])
     parser.add_argument("--model", required=True)
     parser.add_argument("--seed", type=int, default=secrets.randbelow(650000))
-    parser.add_argument("--mixed", action="store_true")
+    layouts = parser.add_mutually_exclusive_group()
+    layouts.add_argument("--mixed", action="store_true")
+    layouts.add_argument("--pane", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(
         prefix="xod-canvas-model-", ignore_cleanup_errors=True
     ) as tmp:
-        asyncio.run(run(Path(tmp), args.provider, args.model, args.seed, args.mixed))
+        asyncio.run(
+            run(Path(tmp), args.provider, args.model, args.seed, args.mixed, args.pane)
+        )

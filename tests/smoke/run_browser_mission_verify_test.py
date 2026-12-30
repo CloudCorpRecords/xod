@@ -361,7 +361,23 @@ async def scenario_public_form():
 
 
 async def scenario_ordered_result():
-    from app.services.browser_sandbox import _arrival_hint, _list_arrival, _requested_position, _source_page
+    from app.services.browser_sandbox import (
+        _arrival_hint, _list_arrival, _requested_position, _source_page, _direct_pane_choice, _pane_lookup
+    )
+    question = "Open the third report on page 2 and leave it open. What is the code?"
+    rows = [dict(index=10+i, tag="button", text=name, pane_control=True, disclosure="details",
+                 list_position=[i, 3], list_page=2, is_in_viewport=True)
+            for i, name in enumerate(("North", "East", "West"), 1)]
+    def resolve(items, request=question):
+        return _direct_pane_choice(request, (3,2), items, "")
+    check("A single complete group resolves by row", (resolve(rows) or {}).get("index")==13)
+    check("Incomplete group falls back", not resolve(rows[1:]))
+    check("Multiple groups fall back", not resolve(rows + rows))
+    check("Conditional requests fall back", not resolve(rows, question+" Only if approved."))
+    check("A compound request keeps its planner", not _pane_lookup(question+" Then download the attachment."))
+    for key, value in (("disclosure","other"), ("expanded",True), ("is_disabled",True),
+                       ("text","East"), ("text","Delete"), ("list_page",3), ("is_in_viewport",False)):
+        check("No direct expansion for "+key+"="+str(value), not resolve(rows[:2]+[dict(rows[2], **{key:value})]))
     check("Ordered request requires a keep-open instruction",
           _requested_position("Find the 3rd report on page 2") is None)
     check("Recognize numeric positions", _requested_position("Find the 3rd report on page 2 and leave it open") == (3, 2))
