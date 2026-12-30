@@ -6907,9 +6907,15 @@ class BrowserSandboxService:
                         and panel.tab == saved["tab"] and panel.url == saved["url"] and panel.port == saved["port"]
                         and (self.attached_identity or {}).get("browser_instance") == saved["instance"]
                         and await browser_choice.form_stamp(self, panel.port, panel.tab, panel.url,
-                                                            bind_document=True) == saved["form"] and panel.bound())
-            remaining = min(12, saved["until"] - time.monotonic())
-            code = await panel.fresh(timeout=remaining) if await same_lookup() else None
+                                                            bind_document=True) == saved["form"]
+                        and await asyncio.to_thread(browser_choice.next_chat_turn, mission_record["chat_owner"],
+                                                    saved["turn"], activity.chat_turn.get())
+                        and panel.bound() and time.monotonic() < saved["until"])
+            code = None
+            if await same_lookup():
+                remaining = min(12, saved["until"] - time.monotonic())
+                if remaining > 0:
+                    code = await panel.fresh(timeout=remaining)
             if (panel.timed_out and not self._mission_steers and time.monotonic() < saved["until"]
                     and await same_lookup()):
                 await remember_lookup(saved)

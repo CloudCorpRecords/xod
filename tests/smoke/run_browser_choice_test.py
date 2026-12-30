@@ -262,6 +262,21 @@ async def lookup_restart():
         results=await asyncio.gather(*(asyncio.to_thread(signin.consume_lookup,owner,s) for s in [saved,recovered]))
         assert sorted(results)==[False,True] and not signin.waiting_lookup()
         print("PASS live and restarted workers cannot both resume one lookup")
+        saved["turn"]=activity.chat_turn.get()
+        saved["lookup_token"]=signin.remember_lookup(owner,saved)
+        assert saved["lookup_token"]
+        storage.add_message(owner,"assistant","Paused")
+        activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
+        with closing(storage.get_db_connection()) as db, db:
+            db.execute("UPDATE chat_lookup_wait SET expires=0 WHERE session_id=?", (owner,))
+        assert not signin.consume_lookup(owner,saved)
+        with closing(storage.get_db_connection()) as db, db:
+            db.execute("UPDATE chat_lookup_wait SET expires=? WHERE session_id=?", (time.time()+60,owner))
+        storage.add_message(owner,"user","stop")
+        assert not signin.consume_lookup(owner,saved)
+        with closing(storage.get_db_connection()) as db:
+            assert db.execute("SELECT token FROM chat_lookup_wait WHERE session_id=?", (owner,)).fetchone()[0]==saved["lookup_token"]
+        print("PASS expired and superseded continuations cannot consume the pending lookup")
     finally:
         activity.origin.reset(origin)
         activity.chat_turn.reset(turn)

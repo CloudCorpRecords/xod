@@ -366,9 +366,10 @@ def remember_lookup(owner, saved):
     page = _proof(token, tab, port, binding, goal)
     proof = page + ":" + _proof(token, tab, port, saved["form"], page)
     with closing(storage.get_db_connection()) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT id,role,content FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1",
                          (owner,)).fetchone()
-        if (not row or row["id"] != turn or row["role"] != "user" or expires <= now or
+        if (not row or row["id"] != turn or row["role"] != "user" or expires <= time.time() or
                 (row["content"].strip() != goal and not desktop_resume.CONTINUE.fullmatch(row["content"].strip()))):
             return None
         db.execute("""CREATE TABLE IF NOT EXISTS chat_lookup_wait (
@@ -382,13 +383,16 @@ def remember_lookup(owner, saved):
 
 def consume_lookup(owner, saved):
     """A live and a restarted worker must not both consume the same pause."""
-    from app.services import storage
+    from app.services import activity, storage
     token = saved.get("lookup_token")
     if not token:
         return True
     with closing(storage.get_db_connection()) as db, db:
-        return db.execute("DELETE FROM chat_lookup_wait WHERE session_id=? AND token=? AND expires>?",
-                          (owner, token, time.time())).rowcount == 1
+        db.execute("BEGIN IMMEDIATE")
+        return db.execute("""DELETE FROM chat_lookup_wait WHERE session_id=? AND token=? AND expires>?
+                          AND ?=(SELECT id FROM messages WHERE session_id=? AND role='user'
+                                 ORDER BY created_at DESC,rowid DESC LIMIT 1)""",
+                          (owner, token, time.time(), activity.chat_turn.get(), owner)).rowcount == 1
 
 
 def prior_lookup_code(saved, code):
