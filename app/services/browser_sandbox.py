@@ -6197,10 +6197,40 @@ class BrowserSandboxService:
                     "title": self.current_title
                 }
 
+    async def _attachment_matches(self, ws, obj_id, expected):
+        result = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+            "objectId": obj_id, "returnByValue": True,
+            "functionDeclaration": """function() {
+                return this.isConnected && this.matches('input[type=file]') &&
+                    this.validity.valid && this.getAttribute('aria-invalid') !== 'true' &&
+                    Array.from(this.files, f => [f.name, f.size]);
+            }"""})
+        return result.get("result", {}).get("value") == expected
+
+    async def _attachments_present(self, receipts):
+        """Recheck the original file inputs, even if the planner renumbered them."""
+        # Background Chrome throttles validation timers. Overlap this settling
+        # window with planning and never hold the browser lock while waiting.
+        await asyncio.sleep(max(0, receipts[-1][4] - time.monotonic()))
+        try:
+            async with self._lock, asyncio.timeout(4):
+                ws_url = await self._get_active_tab_ws_url()
+                async with websockets.connect(ws_url, close_timeout=.2) as ws:
+                    await self._send_cdp(ws, "DOM.enable")
+                    for tab, url, node, expected, _ in receipts:
+                        if tab != self.claimed_tab_id or tab != self.active_tab_id or url != self.current_url:
+                            return False
+                        obj = await self._send_cdp(ws, "DOM.resolveNode", {"backendNodeId":node})
+                        if not await self._attachment_matches(ws, obj["object"]["objectId"], expected):
+                            return False
+                    return True
+        except Exception:
+            return False
+
     async def upload_file(
         self,
         file_paths: List[str],
-        selector_or_index: Optional[Any] = None
+        selector_or_index: Optional[Any] = None, *, receipts=None
     ) -> Dict[str, Any]:
         """
         Attaches local files to an <input type="file"> DOM element via CDP DOM.setFileInputFiles,
@@ -6250,25 +6280,35 @@ class BrowserSandboxService:
                 if not obj_id or remote_obj.get("subtype") == "null":
                     return {"success": False, "error": "Could not find file input element on page"}
 
+                if receipts is not None:
+                    node = (await self._send_cdp(ws, "DOM.describeNode", {"objectId":obj_id}))["node"]["backendNodeId"]
+                    if not self.claimed_tab_id or self.claimed_tab_id != self.active_tab_id:
+                        return {"success":False, "retryable":False, "error":"The attachment tab changed."}
+                    if any(saved[2] == node or saved[3] == expected for saved in receipts):
+                        return {"success":False, "retryable":False,
+                                "error":"I already attached this file or used this field. I stopped before a second upload."}
                 # Chrome fires input/change itself. Dispatch once and read the
                 # FileList from the very same node, even if the page re-rendered.
                 try:
                     await self._send_cdp(ws, "DOM.setFileInputFiles", {
                         "files": valid_files, "objectId": obj_id})
-                    result = await self._send_cdp(ws, "Runtime.callFunctionOn", {
-                        "objectId": obj_id, "returnByValue": True,
-                        "functionDeclaration": """function() {
-                            return this.isConnected && Array.from(this.files, f => [f.name, f.size]);
-                        }"""})
-                    verified = result.get("result", {}).get("value") == expected
+                    settle_until = time.monotonic() + 2.5
+                    verified = await self._attachment_matches(ws, obj_id, expected)
+                    if verified:
+                        # Sites often run file validation after the change event.
+                        await asyncio.sleep(.55)
+                        verified = await self._attachment_matches(ws, obj_id, expected)
                 except Exception:
                     verified = False
                 if not verified:
-                    return {"success": False, "outcome": "UNKNOWN",
-                            "error": "Could not verify the attachment. Inspect the form before retrying."}
+                    return {"success": False, "outcome": "UNKNOWN", "retryable": False,
+                            "error": "I couldn't verify the attachment after the form processed it. Please check it before retrying."}
 
+                if receipts is not None:
+                    receipts.append((self.claimed_tab_id, self.current_url, node, expected, settle_until))
                 return {
                     "success": True,
+                    "attachment_verified": True,
                     "files_uploaded": valid_files,
                     "count": len(valid_files),
                     "url": self.current_url
@@ -6809,6 +6849,7 @@ class BrowserSandboxService:
         edit_window = None
 
         from app.services import browser_download
+        attachments = []
         download_ext = browser_download.requested(goal)
         download_receipt = None
         previous_receipts = set()
@@ -8323,6 +8364,17 @@ class BrowserSandboxService:
                 mission_record["notes"] = mission_record["notes"][-30:]
 
             action = str(plan.get("action")).lower()
+            if attachments and not await self._attachments_present(attachments):
+                mission_record["notes"] = []
+                detail = ("I could no longer verify the attachment on the original form. "
+                          "I stopped without repeating the upload. Please check the form.")
+                if len(attachments) == 1:
+                    for step in reversed(mission_record["steps"]):
+                        if step["action"] in ("upload", "upload_resume"):
+                            step.update(status="failed", verified="none", landing=detail, reasoning=detail)
+                            break
+                record("verify_attachment", False, detail)
+                return await finish("needs_input", detail)
             if mission_record.get("identity_retry") and action != "finish":
                 return await finish("needs_input", "I couldn't verify the account name on this page.")
             if public_form and (action != "finish" or not str(plan.get("answer") or "").strip()
@@ -8874,14 +8926,14 @@ class BrowserSandboxService:
                 elif action == "upload":
                     explicit_file = _extract_explicit_file_path(plan, goal)
                     if explicit_file:
-                        step_res = await self.upload_file([explicit_file], selector_or_index=index)
+                        step_res = await self.upload_file([explicit_file], selector_or_index=index, receipts=attachments)
                     else:
                         step_res = {"success": False, "error": "No existing local file path provided for upload."}
                 elif action == "upload_resume":
                     explicit_file = _extract_explicit_file_path(plan, goal)
                     resume = explicit_file or (None if _UPLOAD_PATH.search(goal) else profile.get("resume_path"))
                     if resume and os.path.exists(os.path.expanduser(resume)):
-                        step_res = await self.upload_file([os.path.expanduser(resume)], selector_or_index=index)
+                        step_res = await self.upload_file([os.path.expanduser(resume)], selector_or_index=index, receipts=attachments)
                     else:
                         record("ask_user", True, "Resume file is not set in your profile", status="waiting")
                         return await finish("needs_input", "This form wants a resume, but I don't have one on file. "
@@ -8939,6 +8991,8 @@ class BrowserSandboxService:
                 record(action, False, "Could not confirm dispatch.", index)
                 return await finish("needs_input", "I could not confirm whether the click went through. Check the page before retrying.")
             if step_res.get("outcome") == "UNKNOWN" or step_res.get("retryable") is False:
+                if action in ("upload", "upload_resume"):
+                    mission_record["notes"] = []
                 detail = step_res.get("error") or "Check the current page before continuing."
                 record(action, False, detail, index)
                 return await finish("needs_input", detail)
@@ -9689,6 +9743,8 @@ class BrowserSandboxService:
             err = (step_res or {}).get("error") or (step_res or {}).get("message") or "action failed"
             return False, f"action reported failure: {err}", "none"
         try:
+            if action in ("upload", "upload_resume") and step_res.get("attachment_verified"):
+                return True, "Verified file name and size twice on the same input.", "read-back"
             if action == "navigate":
                 want = plan.get("url") or plan.get("target") or ""
                 got = self.current_url or ""

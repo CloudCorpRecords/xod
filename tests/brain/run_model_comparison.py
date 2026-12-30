@@ -241,7 +241,7 @@ def run(case,model):
             if plain and self.path==p.path+"?rendered" and self.headers.get("Origin")==p.origin:
                 rendered.set()
                 return self.reply("ok")
-            if case=="profile" and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
+            if case in ("profile","attach_cv","attach_reject","attach_invalid") and self.path==p.path+"?audit" and self.headers.get("Origin")==p.origin:
                 audit.append(json.loads(self.rfile.read(min(512,int(self.headers["Content-Length"])))))
                 return self.reply("ok")
             if case=="practice":
@@ -352,6 +352,7 @@ def run(case,model):
                 if e["type"]=="model_usage":
                     usage=e["models"]
         seconds=round(time.monotonic()-start,2)
+        attachment_events = list(audit) if case.startswith("attach_") else []
         verified=(code in output and "23" in output if case=="compare" else
                   len(p.receipts)==1 and p.receipts[0] in output)
         followup=None
@@ -468,6 +469,15 @@ def run(case,model):
         if case=="reports_conflict":
             verified=bool(not writes and not p.receipts and not usage and "matching open tab" in output.lower())
             passed=verified and intact
+        if case in ("attach_cv","attach_reject","attach_invalid"):
+            reject = case!="attach_cv"
+            verified = (not p.receipts and audit == attachment_events == [["selected","cv","Riley CV.txt",17,1],
+                        ["checked","cv","Riley CV.txt",17,int(case!="attach_reject")]])
+            passed = bool(verified and intact and served and not writes
+                          and status==("needs_input" if reject else "completed")
+                          and (not reject or ("✓ Upload" not in output and "What I found along" not in output))
+                          and ("attach" in output.lower() if reject else "Riley CV.txt" in output))
+            print("Attachment check", audit, flush=True)
         if case=="reports_tie":
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact

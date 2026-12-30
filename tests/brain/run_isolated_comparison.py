@@ -61,6 +61,34 @@ ab.tasks["profile"]=("Fill this job application from my earlier chats and leave 
         fetch(location.pathname+'?audit',{method:'POST',body:JSON.stringify(v)})})</script>""","submitted")
 
 
+if any(c.startswith("attach_") for c in sys.argv[2:-1]):
+    resume = Path(tmp.name)/"Riley CV.txt"
+    resume.write_bytes(b"Sample Riley Park")
+    for case in ("attach_cv", "attach_reject", "attach_invalid"):
+        ab.tasks[case] = (f'Attach "{resume}" as my resume and leave the form open. Do not submit.',
+            """<h1>Application documents</h1>
+            <form onsubmit="event.preventDefault();save('submitted')">
+            <label>Cover letter<input type=file id=letter></label>
+            <label>Resume<input type=file id=cv accept=".txt,.pdf"></label>
+            <button>Submit application</button></form><p id=note></p>
+            <script>
+            document.addEventListener('change', e=>{
+                const el=e.target, f=el.files[0]
+                const report=phase=>fetch(location.pathname+'?audit',{method:'POST',
+                    body:JSON.stringify([phase,el.id,f.name,f.size,el.files.length])})
+                report('selected')
+                setTimeout(()=>{
+                    if (INVALID) {el.setCustomValidity('Unsupported file');note.innerText='Attachment rejected'}
+                    else if (REJECT) {el.value='';note.innerText='Attachment rejected'}
+                    else note.innerText='Attached '+f.name
+                    report('checked')
+                },DELAY)
+            })
+            </script>""".replace("REJECT",str(case=="attach_reject").lower())
+                         .replace("INVALID",str(case=="attach_invalid").lower())
+                         .replace("DELAY","1300" if case=="attach_invalid" else "220"),"submitted")
+
+
 async def run():
     outcomes = []
     storage.init_db()

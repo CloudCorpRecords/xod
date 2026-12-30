@@ -2790,7 +2790,12 @@ async def live():
             assert lookup["reused_existing_tab"] and lookup["tab_id"]==first["tab_id"],lookup
             miss = await sb.find_tab(url+"/absent",False)
             assert not miss["success"] and not miss["opened"]
-            assert len((await sb.manage_tabs("list"))["tabs"])==len(before["tabs"])
+            after = await sb.manage_tabs("list")
+            # Chrome can load a New Tab iframe while the lookup runs.
+            def page_map(snapshot):
+                assert snapshot["success"]
+                return {t["id"]:t["url"] for t in snapshot["tabs"] if t["type"]=="page"}
+            assert page_map(before) == page_map(after), (before,after)
             second = await sb.find_or_open_site_tab(url + "/form?q=2", False)
             ambiguous = await sb.find_tab(url,False)
             assert not ambiguous["success"] and len(ambiguous["matches"])==2
@@ -3080,6 +3085,21 @@ async def live():
             uncertain = await sb.upload_file([path], "#cover")
             assert not uncertain["success"] and uncertain.get("outcome") == "UNKNOWN"
             print("PASS Windows attachment path, exact file field, one change event and rejected attachment")
+            assert (await sb.claim_tab(first["tab_id"]))["success"]
+            try:
+                await js("cover.onchange=null;changes=[]")
+                receipts = []
+                assert (await sb.upload_file([path], "#cover", receipts=receipts))["success"]
+                assert await sb._attachments_present(receipts)
+                assert not (await sb.upload_file([path], "#cover", receipts=receipts))["success"]
+                assert await js("changes") == ["cover"]
+                await js("cover.setCustomValidity('invalid')")
+                assert not await sb._attachments_present(receipts)
+                await js("cover.setCustomValidity('');cover.replaceWith(cover.cloneNode())")
+                assert not await sb._attachments_present(receipts)
+                print("PASS attachment recheck rejects duplicates, delayed invalidation and replaced nodes")
+            finally:
+                sb.release_tab_claim()
     finally:
         sb.close()
         server.shutdown()
