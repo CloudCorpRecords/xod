@@ -1489,6 +1489,81 @@ class _ClaimedPage:
                 return response["result"]
 
 
+class WriteRequestWatch(_ClaimedPage):
+    """Use write failures as a veto, never a successful HTTP status as proof."""
+
+    async def start(self):
+        import websockets
+        if not self.bound():
+            return False
+        self.pending = {}
+        self.failure = None
+        self.seen = False
+        try:
+            async with asyncio.timeout(2):
+                self.ws = await websockets.connect(
+                    f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",
+                    open_timeout=1, close_timeout=.2, max_queue=16)
+                await self.call("Network.enable", maxPostDataSize=0)
+                return self.bound()
+        except Exception:
+            return False
+
+    async def close(self):
+        if self.ws is not None:
+            await self.ws.close()
+            self.ws = None
+
+    def observe(self, event):
+        # Only keep IDs and response codes. A request already in flight
+        # before this observation has no matching start and cannot veto it.
+        method = event.get("method")
+        data = event.get("params", {})
+        key = data.get("requestId")
+        if not key:
+            return
+        if method == "Network.requestWillBeSent":
+            if key in self.pending:  # redirected request, wait for the final response
+                self.pending[key] = None
+            elif (data.get("type") in ("Fetch", "XHR") and
+                  data.get("request", {}).get("method") in ("POST", "PUT", "PATCH", "DELETE")):
+                self.seen = True
+                self.pending[key] = None
+        elif key in self.pending:
+            if method == "Network.responseReceived":
+                status = data["response"]["status"]
+                self.pending[key] = status
+                if status >= 400:
+                    self.failure = f"HTTP {int(status)}"
+            elif method == "Network.loadingFailed":
+                self.failure = "a failed network request"
+            elif method == "Network.loadingFinished":
+                status = self.pending.pop(key)
+                if not status or not 200 <= status < 300:
+                    self.failure = "an unconfirmed response"
+
+    async def settle(self, timeout):
+        # Drain events through a CDP reply, even when the first write ended
+        # before the page painted. Never replay a failed or uncertain action.
+        try:
+            async with asyncio.timeout(timeout):
+                self.sequence += 1
+                await self.ws.send(json.dumps(dict(id=self.sequence, method="Page.getFrameTree")))
+                barrier = False
+                while self.bound():
+                    event = json.loads(await self.ws.recv())
+                    if event.get("id") == self.sequence:
+                        if "error" in event:
+                            break
+                        barrier = True
+                    self.observe(event)
+                    if self.failure or (barrier and not self.pending):
+                        return self.failure
+        except Exception:
+            pass
+        return "an unconfirmed network result"
+
+
 class SaveResultWatch(_ClaimedPage):
     """Catch receipt replacements while Chrome is still settling after the click."""
 

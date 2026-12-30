@@ -10371,6 +10371,11 @@ class BrowserSandboxService:
             popup_route = {"origin": origin_tab, "urls": [], "watch_write": watch_write}
             route_token = self._popup_route.set(popup_route)
             try:
+                if watch_write:
+                    requests_watch = browser_choice.WriteRequestWatch(self)
+                    cleanup.push_async_callback(requests_watch.close)
+                    if not await requests_watch.start() or self._mission_steers:
+                        return await finish("needs_input", "I couldn't monitor the requested action. I stopped before sending it.")
                 if account_target and watch_write:
                     save_watch = browser_choice.SaveResultWatch(self)
                     if not await save_watch.check(start=True) or self._mission_steers:
@@ -10836,6 +10841,11 @@ class BrowserSandboxService:
                 observed = None
                 if self.claim_owner == write_owner and remaining > 0:
                     observed = await self._new_receipt(receipt_key[0], write_before, remaining, plain_save=plain_save)
+                failure = None
+                if observed and observed[0] != "rejected":
+                    remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
+                    failure = await requests_watch.settle(remaining)
+                await requests_watch.close()
                 if account_target:
                     # A successful click can be followed by a different signed-in
                     # page. Verify before recording a receipt or asking the planner.
@@ -10865,6 +10875,18 @@ class BrowserSandboxService:
                         mission_record["steps"][-1].update(verification="unconfirmed", screenshot_uri=None,
                                                             title="", url=url_before)
                         return await finish("needs_input", message)
+                if failure:
+                    message = (f"The page showed confirmation, but I saw {failure} during the action. "
+                               "I couldn't verify the result and didn't retry. Check the site before trying again.")
+                    record(action, False, message, target)
+                    mission_record["steps"][-1].update(verification="unconfirmed", screenshot_uri=None)
+                    return await finish("needs_input", message)
+                if not account_target and not failure and requests_watch.seen and observed and observed[0] != "rejected":
+                    # Re-read after the response in case the site rolled back
+                    # an optimistic success or replaced a tentative receipt.
+                    again = await self._new_receipt(receipt_key[0], write_before, 1, plain_save=plain_save)
+                    if not again or again[0] != observed[0]:
+                        observed = again if again and again[0] == "rejected" else None
                 if not observed or observed[0] == "rejected":
                     if observed:
                         message = "The site reported that the save failed. I did not retry."
