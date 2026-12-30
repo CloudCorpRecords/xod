@@ -1492,11 +1492,16 @@ class _ClaimedPage:
 class WriteRequestWatch(_ClaimedPage):
     """Use write failures as a veto, never a successful HTTP status as proof."""
 
+    QUEUED = "accepted but unverified"
+
     async def start(self):
         import websockets
         if not self.bound():
             return False
         self.pending = {}
+        self.jobs = set()
+        self.accepted_jobs = set()
+        self.polls = {}
         self.failure = None
         self.seen = False
         try:
@@ -1514,14 +1519,91 @@ class WriteRequestWatch(_ClaimedPage):
             await self.ws.close()
             self.ws = None
 
+    @staticmethod
+    def status_key(frame, url):
+        # Match only the site's own poll. Never request the URL ourselves
+        # or retain query parameters that may contain private job tokens.
+        from hashlib import sha256
+        return frame, sha256(url.encode()).digest()
+
+    def accepted(self, data):
+        from urllib.parse import urljoin
+        response = data["response"]
+        headers = {k.lower(): v for k, v in response.get("headers", {}).items()}
+        source = response["url"]
+        location = headers.get("operation-location") or headers.get("location")
+        frame = data.get("frameId")
+        if not frame or not location:
+            self.failure = self.QUEUED
+            return
+        url = urljoin(source, location).split("#", 1)[0]
+        dest = urlsplit(url)
+        key = self.status_key(frame, url)
+        if (dest.scheme not in ("http", "https") or dest.netloc != urlsplit(source).netloc
+                or dest.scheme != urlsplit(source).scheme or dest.username is not None
+                or key in self.accepted_jobs):
+            self.failure = self.QUEUED
+            return
+        self.accepted_jobs.add(key)
+        self.jobs.add(key)
+
+    def observe_poll(self, event, key, data):
+        method = event["method"]
+        if method == "Network.requestWillBeSent":
+            request = data["request"]
+            if key in self.polls:  # redirected, no longer the declared status resource
+                self.polls.pop(key)
+            elif request["method"] == "GET" and data.get("type") in ("Fetch", "XHR"):
+                job = self.status_key(data.get("frameId"), request["url"])
+                if job in self.jobs:
+                    self.polls[key] = (job, None)
+        elif key in self.polls:
+            job, size = self.polls[key]
+            if method == "Network.responseReceived":
+                r = data["response"]
+                if (r["status"] != 200 or r.get("fromDiskCache") or r.get("fromServiceWorker")
+                        or r.get("mimeType") != "application/json"
+                        or self.status_key(data.get("frameId"), r["url"]) != job):
+                    self.polls.pop(key)
+                else:
+                    self.polls[key] = job, 0
+            elif method == "Network.requestServedFromCache":
+                self.polls.pop(key)
+            elif method == "Network.dataReceived" and size is not None:
+                self.polls[key] = job, size + data["dataLength"]
+            elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+                self.polls.pop(key)
+                if method == "Network.loadingFinished" and size and 0 < size <= 16384:
+                    return job
+
+    def read_status(self, job, result):
+        body = result.get("body", "")
+        if result.get("base64Encoded") or len(body) > 16384:
+            return
+        try:
+            data = json.loads(body)
+        except ValueError:
+            return
+        if not isinstance(data, dict):
+            return
+        state = str(data.get("status", "")).strip().lower()
+        if state in ("failed", "rejected", "cancelled", "canceled", "error") or data.get("error"):
+            self.failure = "a failed background job"
+        elif state in ("completed", "succeeded") and data.get("success", True) is True:
+            self.jobs.discard(job)
+
     def observe(self, event):
-        # Only keep IDs and response codes. A request already in flight
+        # Keep only identifiers and response metadata. A request already in flight
         # before this observation has no matching start and cannot veto it.
         method = event.get("method")
         data = event.get("params", {})
         key = data.get("requestId")
         if not key:
             return
+        if self.jobs and key not in self.pending:
+            job = self.observe_poll(event, key, data)
+            if job:
+                return key, job
         if method == "Network.requestWillBeSent":
             if key in self.pending:  # redirected request, wait for the final response
                 self.pending[key] = None
@@ -1533,7 +1615,9 @@ class WriteRequestWatch(_ClaimedPage):
             if method == "Network.responseReceived":
                 status = data["response"]["status"]
                 self.pending[key] = status
-                if status >= 400:
+                if status == 202:
+                    self.accepted(data)
+                elif status >= 400:
                     self.failure = f"HTTP {int(status)}"
             elif method == "Network.loadingFailed":
                 self.failure = "a failed network request"
@@ -1550,18 +1634,29 @@ class WriteRequestWatch(_ClaimedPage):
                 self.sequence += 1
                 await self.ws.send(json.dumps(dict(id=self.sequence, method="Page.getFrameTree")))
                 barrier = False
+                barrier_id = self.sequence
+                checks = {}
                 while self.bound():
                     event = json.loads(await self.ws.recv())
-                    if event.get("id") == self.sequence:
+                    command = event.get("id")
+                    if command == barrier_id:
                         if "error" in event:
                             break
                         barrier = True
-                    self.observe(event)
-                    if self.failure or (barrier and not self.pending):
+                    elif command in checks:
+                        self.read_status(checks.pop(command), event.get("result", {}))
+                    poll = self.observe(event)
+                    if poll:
+                        key, job = poll
+                        self.sequence += 1
+                        checks[self.sequence] = job
+                        await self.ws.send(json.dumps(dict(id=self.sequence, method="Network.getResponseBody",
+                                                           params={"requestId": key})))
+                    if self.failure or (barrier and not self.pending and not self.jobs and not checks):
                         return self.failure
         except Exception:
             pass
-        return "an unconfirmed network result"
+        return self.QUEUED if self.jobs else "an unconfirmed network result"
 
 
 class SaveResultWatch(_ClaimedPage):

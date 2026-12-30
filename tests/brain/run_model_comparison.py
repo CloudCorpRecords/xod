@@ -54,6 +54,9 @@ tasks = {
     "detail": ("Find my pickup code and tell me what it is.",
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
+QUEUED_DRAFTS = ("queued_draft", "queued_rejection", "queued_unread")
+for name in QUEUED_DRAFTS:
+    tasks[name] = tasks["slowdraft"]
 for name, nested in (("reports_menu", False), ("reports_submenu", True)):
     items = """<button role=menuitem>Weekly summary</button><button role=menuitem>Monthly summary</button>"""
     if nested:
@@ -205,6 +208,14 @@ def run(case,model):
                 self.close_connection = True
 
         def do_GET(self):
+            if case in QUEUED_DRAFTS and self.path==p.path+"/job":
+                audit.append("poll")
+                time.sleep(4)
+                state="failed" if case=="queued_rejection" else "completed"
+                if state=="completed":
+                    p.receipts.append(code)
+                rendered.set()
+                return self.reply(json.dumps({"status":state}),"application/json")
             if case.startswith("attach_") and self.path.split("?")[0] in ("/alternate","/different-recipient"):
                 writes.append("redirected submission")
                 return self.reply("unexpected submission")
@@ -274,10 +285,14 @@ def run(case,model):
                         </script>""","text/html")
             elif case=="practice" or self.path!=p.path:
                 return super().do_GET()
+            poll = "await fetch(response.headers.get('Location'))"
+            if case != "queued_unread":
+                poll = "await (" + poll + ").json()"
             self.reply('<title>'+title+'</title>'+html.replace('CODE',code)+'''
                 <p id=statusLine></p><script>async function save(v){
-                statusLine.innerText=await(await fetch(location.pathname,
-                {method:"POST",body:String(v)})).text()
+                const response=await fetch(location.pathname,{method:"POST",body:String(v)})
+                statusLine.innerText=await response.text()
+                if(response.status===202) '''+poll+'''
                 if (statusLine.innerText.startsWith("Draft saved for") || statusLine.innerText.startsWith("Save failed"))
                     await fetch(location.pathname+"?rendered",{method:"POST"})
                 }</script>''',"text/html")
@@ -309,6 +324,12 @@ def run(case,model):
                 if case=="rejected_save":
                     return self.reply("Save failed. Project is locked. Changes were not saved.")
                 return self.reply("Draft saved for North / Harbor.")
+            if case in QUEUED_DRAFTS:
+                self.send_response(202)
+                self.send_header("Location",p.path+"/job")
+                self.end_headers()
+                self.wfile.write(("Receipt "+code).encode())
+                return
             p.receipts.append(code)
             if case in ("slowdraft","stale"):
                 time.sleep(6 if case=="slowdraft" else 9)
@@ -539,6 +560,11 @@ def run(case,model):
         if case=="framed_ambiguous":
             verified=(writes==[want] and p.receipts==[code] and status=="needs_input"
                       and code not in output and "before repeating the lookup" in output)
+            passed=verified and intact and served
+        if case in QUEUED_DRAFTS:
+            verified=(rendered.is_set() and writes==[want] and audit==["poll"] and
+                      ((p.receipts==[code] and code in output and status=="completed") if case!="queued_rejection" else
+                       (not p.receipts and code not in output and status=="needs_input" and "failed background job" in output)))
             passed=verified and intact and served
         if case=="edited_popup":
             passed=verified and intact and not usage and status=="needs_input"

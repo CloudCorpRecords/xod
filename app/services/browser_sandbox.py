@@ -10845,6 +10845,12 @@ class BrowserSandboxService:
                 if observed and observed[0] != "rejected":
                     remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
                     failure = await requests_watch.settle(remaining)
+                elif not observed and self.claim_owner == write_owner and not self._mission_steers:
+                    # Even without a visible receipt, distinguish accepted work
+                    # from a missing response. Do not start a second long wait.
+                    budget = min(.75, wall_sec - (time.time() - start_time)) if wall_sec else .75
+                    if budget > 0 and await requests_watch.settle(budget) == requests_watch.QUEUED:
+                        failure = requests_watch.QUEUED
                 await requests_watch.close()
                 if account_target:
                     # A successful click can be followed by a different signed-in
@@ -10878,6 +10884,9 @@ class BrowserSandboxService:
                 if failure:
                     message = (f"The page showed confirmation, but I saw {failure} during the action. "
                                "I couldn't verify the result and didn't retry. Check the site before trying again.")
+                    if failure == requests_watch.QUEUED:
+                        message = ("The server accepted the request for processing, but I couldn't verify completion. "
+                                   "I didn't send it again. Check the job status before retrying.")
                     record(action, False, message, target)
                     mission_record["steps"][-1].update(verification="unconfirmed", screenshot_uri=None)
                     return await finish("needs_input", message)

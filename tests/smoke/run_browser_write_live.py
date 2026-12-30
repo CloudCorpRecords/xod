@@ -24,6 +24,8 @@ async def run(root):
     sb=bs.BrowserSandboxService(port=port,data_dir=str(root/"chrome"),fresh_profile=True)
     sb.headless=True
     requests=[]
+    polls=[]
+    finished=set()
     failures=[]
 
     from app.services.llm import llm_service
@@ -37,8 +39,24 @@ async def run(root):
             method,path,_=header.splitlines()[0].split()
             key=path.decode()[1:]
             status="200 OK"
+            if key.startswith("jobs/"):
+                job=key.split("/",1)[1]
+                polls.append(job)
+                state="running"
+                if polls.count(job)>1:
+                    if "fast" not in job:
+                        await asyncio.sleep(3)
+                    state="failed" if job.endswith("failed") else "succeeded"
+                    finished.add(job)
+                body=json.dumps({"status":state}).encode()
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"+body)
+                await writer.drain()
+                return
             if method in (b"POST",b"PATCH",b"PUT"):
                 requests.append(key)
+                length=next((int(line.split(b":",1)[1]) for line in header.splitlines()
+                             if line.lower().startswith(b"content-length:")),0)
+                await reader.readexactly(length)
                 if key=="prior-error":
                     prior_started.set()
                     await asyncio.wait_for(release_prior.wait(),25)
@@ -54,6 +72,10 @@ async def run(root):
                     status="503 Service Unavailable"
                 if key.endswith("invalid"):
                     status="422 Unprocessable Content"
+                if key=="queued-noheader":
+                    status="202 Accepted"
+                elif key.startswith("queued-"):
+                    status="202 Accepted\r\nLocation: /jobs/"+key
                 replied.add(key)
             writer.write(f"HTTP/1.1 {status}\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<body>Project</body>".encode())
             await writer.drain()
@@ -66,22 +88,34 @@ async def run(root):
     try:
         await sb.ensure_browser_running()
         base=f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
-        for mode,method in [("fast-error","POST"),("slow-invalid","PATCH"),("fast-drop","PUT"),
+        cases=[("fast-error","POST"),("slow-invalid","PATCH"),("fast-drop","PUT"),
                             ("slow-success","POST"),("fast-success","PATCH"),
                             ("slow-rollback","POST"),("slow-xhr-error","POST"),
                             ("slow-receipt-error","PUT"),("overlap-success","POST"),
-                            ("pending","POST")]:
+                            ("pending","POST")]
+        if "--queued" in sys.argv:
+            cases=[("queued-failed","POST"),("queued-success","PATCH"),("queued-receipt","PUT"),
+                   ("queued-unrelated","POST"),("queued-fast-success","POST"),("queued-noheader","POST")]
+        for mode,method in cases:
             await sb.navigate(base+"/start?"+mode)
             setup="""document.body.innerHTML='<h1>Project</h1><input value="Harbor"><button id="store">Save draft</button><output id="note"></output>';
+                window.saveClicks=0;
                 store.onclick=e=>{
                     if(!e.isTrusted)return;
+                    window.saveClicks++;
                     note.innerText='MODE'.includes('receipt')?'Receipt: AB1234':'Draft saved';
+                    if ('MODE'==='queued-noheader') note.innerText='Processing';
                     if ('MODE'.includes('xhr')) {
                         const request=new XMLHttpRequest();
                         request.open('METHOD','/MODE');
                         request.send('test');
                     } else {
-                        fetch('/MODE',{method:'METHOD',body:'test'}).then(()=>{
+                        fetch('/MODE',{method:'METHOD',body:'test'}).then(async response=>{
+                            if ('MODE'.startsWith('queued-') && 'MODE'!=='queued-receipt' && response.headers.has('Location')) {
+                                const poll='MODE'==='queued-unrelated'?'/jobs/other':response.headers.get('Location');
+                                await fetch(poll);
+                                await fetch(poll);
+                            }
                             if ('MODE'.includes('rollback')) note.innerText='Save failed';
                         }).catch(()=>{});
                     }
@@ -102,18 +136,26 @@ async def run(root):
                 goal="Save my draft and report the receipt number." if "receipt" in mode else "Save my draft."
                 result=await sb.run_browser_mission(goal,start_url="current",max_steps=4)
             evidence=any(s.get("save_verified") or s.get("new_receipt") for s in result["steps"])
-            ok=requests.count(mode)==1
+            clicks=(await sb.evaluate_js("window.saveClicks"))["result"]
+            ok=requests.count(mode)==1 and clicks==1
             if mode.endswith("success"):
                 ok=ok and result["status"]=="completed" and evidence and mode in replied
             else:
                 ok=ok and result["status"]=="needs_input" and not evidence
+            if mode.startswith("queued-"):
+                job="other" if mode=="queued-unrelated" else mode
+                ok=ok and polls.count(job)==(0 if mode in ("queued-receipt","queued-noheader") else 2)
+                if "success" in mode or mode.endswith("failed"):
+                    ok=ok and mode in finished
+                if mode in ("queued-receipt","queued-unrelated","queued-noheader"):
+                    ok=ok and "accepted" in result["final_answer"].lower()
             if mode=="pending":
                 ok=ok and mode not in replied and "unconfirmed network result" in result["final_answer"]
             if mode=="overlap-success":
                 ok=ok and "prior-error" in replied
             if "receipt" in mode:
                 ok=ok and "AB1234" not in result["final_answer"]
-            print("PASS" if ok else "FAIL",mode,requests.count(mode),mode in replied,result["status"],evidence,result["final_answer"][:135],flush=True)
+            print("PASS" if ok else "FAIL",mode,requests.count(mode),f"clicks={clicks}",mode in replied,result["status"],evidence,result["final_answer"][:135],flush=True)
             if not ok:
                 failures.append(mode)
         assert not failures,failures

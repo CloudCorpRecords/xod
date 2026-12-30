@@ -87,6 +87,14 @@ def switching_activity(profile, parent, editor, run):
         expected = ["", ""]
         for tab in pads:
             profile.call("Page.bringToFront", target=tab)
+            # Target activation can finish after Page.bringToFront replies.
+            # Wait only during fixture setup, before starting the focus audit.
+            for _ in range(60):
+                if js(tab, "!!document.body && !document.hidden && document.hasFocus()"):
+                    break
+                time.sleep(.05)
+            else:
+                raise AssertionError("Scratchpad did not become active during setup")
             assert js(tab, """(() => {
                 const box = document.createElement('textarea');
                 window.pad = box;
