@@ -130,7 +130,8 @@ async def run(model, seed):
     rejected = seed.startswith("sessionRejected")
     queued = seed.startswith("sessionQueue")
     pending = seed.startswith("sessionQueuePending")
-    job_failed = seed.startswith(("sessionQueueFailed","sessionQueueLongFailed"))
+    silent = seed.startswith("sessionQueueLongWaitSilent")
+    job_failed = seed.startswith(("sessionQueueFailed","sessionQueueLongFailed","sessionQueueLongWaitFailed"))
     long_job = seed.startswith("sessionQueueLong")
     poll_count = 4 if long_job else 2
     polls = []
@@ -156,6 +157,12 @@ async def run(model, seed):
                                 await fetch(url);
                             }
                           }""" % (poll_count, 6000 if long_job else 2900))
+    if seed.startswith("sessionQueueLongWait"):
+        html=html.replace(b"out.textContent='Changes saved';", b"out.textContent='Processing';")
+        html=html.replace(b"await fetch(url);", b"""const state=await (await fetch(url)).json();
+            if(state.status==='completed') out.textContent=state.ok?'Changes saved':'Save failed';""")
+    if silent:
+        html=html.replace(b"if(state.status==='completed')",b"if(false)")
     if rejected:
         html=html.replace(b"'Changes saved '+await response.text()", b"'Changes saved'")
     class Page(BaseHTTPRequestHandler):
@@ -286,7 +293,9 @@ async def run(model, seed):
                 assert len(reads)>=2 and reads[-1] and attempts==[expected]
                 assert stored==([] if conflict else [expected])
                 assert data==[url.rstrip("/"),"reload",None if conflict else expected]
-                if conflict:
+                if silent:
+                    assert "processing finished" in result["final_answer"] and result.get("write_issue")=="uncertain"
+                if conflict or silent:
                     assert result["status"]=="needs_input" and result.get("write_issue")
                     assert not any(step.get("save_verified") for step in result["steps"])
                 else:

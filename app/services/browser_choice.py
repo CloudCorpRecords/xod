@@ -1898,7 +1898,7 @@ class WriteRequestWatch(_ClaimedPage):
                 if 0 < size <= 16384:
                     return key, None
 
-    async def settle(self, timeout, *, job_timeout=None):
+    async def settle(self, timeout, *, job_timeout=None, progress_window=None):
         # Drain events through a CDP reply, even when the first write ended
         # before the page painted. Never replay a failed or uncertain action.
         try:
@@ -1922,9 +1922,10 @@ class WriteRequestWatch(_ClaimedPage):
                     # renew the idle window. Ordinary page traffic cannot.
                     if progress != self.progress and deadline < limit and not self.failure:
                         progress = self.progress
-                        deadline = min(limit, loop.time() + timeout)
+                        window = max(timeout, progress_window or timeout)
+                        deadline = min(limit, loop.time() + window)
                         timer.reschedule(deadline)
-                        probe_at = deadline - .75 if timeout > 1.5 else None
+                        probe_at = deadline - .75 if window > 1.5 else None
                     if probe_at is not None and loop.time() >= probe_at:
                         probe_at = None
                         for key, job, size in self.buffered_candidates():

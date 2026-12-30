@@ -4638,7 +4638,7 @@ async def job_wait_bounds():
         async def recv(self):
             return await self.events.get()
 
-    for case in ("idle","unrelated","cap","steer","handoff"):
+    for case in ("idle","unrelated","cap","steer","handoff","renew-once","renew-cap"):
         browser=SimpleNamespace(active_tab_id="a",claimed_tab_id="a",active_port=lambda:1,
                                 claim_owner="mine",_mission_steers=[])
         watch=bc.WriteRequestWatch(browser)
@@ -4656,17 +4656,21 @@ async def job_wait_bounds():
                 while True:
                     watch.read_status("other" if case=="unrelated" else "job",{"body":'{"status":"running"}'})
                     watch.ws.events.put_nowait("{}")
+                    if case.startswith("renew"):
+                        return
                     await asyncio.sleep(.04)
         task=asyncio.create_task(updates())
         try:
             idle=3 if case in ("steer","handoff") else .2
-            limit=.45 if case=="cap" else 4
+            limit=.45 if case in ("cap","renew-cap") else 4
             start=asyncio.get_running_loop().time()
-            result=await asyncio.wait_for(watch.settle(idle,job_timeout=limit),1.5)
+            result=await asyncio.wait_for(watch.settle(idle,job_timeout=limit,progress_window=.8),1.5)
             elapsed=asyncio.get_running_loop().time()-start
             assert result==watch.QUEUED,(case,result)
-            if case=="cap":
-                assert .35<elapsed<1,(case,elapsed)
+            if case in ("cap","renew-cap"):
+                assert .35<elapsed<.75,(case,elapsed)
+            if case=="renew-once":
+                assert .75<elapsed<1.4,(case,elapsed)
             if case in ("idle","unrelated"):
                 assert elapsed<.7,(case,elapsed)
             print("PASS bounded job wait",case,round(elapsed,2))

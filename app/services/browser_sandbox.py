@@ -12412,6 +12412,7 @@ class BrowserSandboxService:
                 queued.clear()
                 remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
                 observed = None
+                job_finished = False
                 if self.claim_owner == write_owner and remaining > 0:
                     entered = tuple(value for value, _ in verified_edits.get(edit_page, {}).values())
                     observed = await self._new_receipt(receipt_key[0], write_before, remaining,
@@ -12422,13 +12423,21 @@ class BrowserSandboxService:
                     job_budget = min(120, wall_sec - (time.time() - start_time)) if wall_sec else 120
                     failure = await requests_watch.settle(remaining, job_timeout=job_budget)
                 elif not observed and self.claim_owner == write_owner and not self._mission_steers:
-                    # Even without a visible receipt, distinguish accepted work
-                    # from a missing response. Do not start a second long wait.
-                    budget = min(.75, wall_sec - (time.time() - start_time)) if wall_sec else .75
+                    # The page may show only "Processing" until its job completes.
+                    # Drain briefly unless a matching status response renews the wait.
+                    budget = min(120, wall_sec - (time.time() - start_time)) if wall_sec else 120
                     if budget > 0:
-                        issue = await requests_watch.settle(budget)
-                        if issue in (requests_watch.QUEUED, requests_watch.REPEATED):
+                        issue = await requests_watch.settle(min(.75, budget), job_timeout=budget,
+                                                            progress_window=12)
+                        if issue in (requests_watch.QUEUED, requests_watch.REPEATED, "a failed background job"):
                             failure = issue
+                        elif not issue and requests_watch.accepted_jobs and requests_watch.bound():
+                            job_finished = True
+                            # A finished poll alone cannot establish that the requested edit stuck.
+                            grace = min(2, wall_sec - (time.time() - start_time)) if wall_sec else 2
+                            if grace > 0:
+                                observed = await self._new_receipt(receipt_key[0], write_before, grace,
+                                                                   plain_save=plain_save, entered=entered)
                 await requests_watch.close()
                 if account_target:
                     # A successful click can be followed by a different signed-in
@@ -12466,7 +12475,9 @@ class BrowserSandboxService:
                 if failure:
                     message = (f"The page showed confirmation, but I saw {failure} during the action. "
                                "I couldn't verify the result and didn't retry. Check the site before trying again.")
-                    if failure == requests_watch.REPEATED:
+                    if failure == "a failed background job":
+                        message = "The site reported that the background job failed. I didn't submit it again."
+                    elif failure == requests_watch.REPEATED:
                         message = ("I clicked once, but the page sent matching requests more than once. "
                                    "There may be a duplicate submission. Check the site before trying again.")
                     elif failure == "a failed network request":
@@ -12491,6 +12502,9 @@ class BrowserSandboxService:
                                               write_turn=activity.chat_turn.get())
                     if observed:
                         message = "The site reported that the save failed. I did not retry."
+                    elif job_finished:
+                        message = ("The server reported that processing finished, but the page didn't confirm the result. "
+                                   "I submitted once. Check the saved record before trying again.")
                     else:
                         what = "the save" if plain_save else "a new receipt"
                         message = f"I tried once but could not verify {what}. Check the site before retrying."
