@@ -647,11 +647,32 @@ def _save_signal(before, after):
                      r"not saved|wasn't saved|weren't saved|error (?:while )?saving|save rejected|save unsuccessful)\b", line)
            for line in changed):
         return "rejected"
-    if any(re.fullmatch(
+    # A separate sync warning can qualify an otherwise affirmative status.
+    if any(re.search(r"\b(?:sync(?:hronization)?|upload|save|changes?) (?:is |still )?"
+                     r"(?:pending|queued|in progress|failed|offline)\b|\b(?:waiting to sync|unsaved changes|"
+                     r"offline mode|saved (?:locally|offline)|local only)\b", line)
+           for line in changed):
+        return None
+
+    def confirmation(line):
+        # Some apps append the saved record to their confirmation. Accept only
+        # bounded, complete structured data, never arbitrary trailing prose.
+        details = re.fullmatch(r"(.{0,96}\bsaved(?: successfully)?)\s+([\[{].{1,998}[\]}])", line)
+        if details:
+            try:
+                record = json.loads(details[2])
+            except (ValueError, RecursionError):
+                return False
+            if not record or re.search(r'\b(?:false|null|failure|queued|invalid|rejected|denied|errors?)\b', line):
+                return False
+            line = details[1]
+        return re.fullmatch(
             r"(?:(?:your |all )?(?:draft|changes|edits|settings|preferences|profile|project|application|progress)"
             r"(?: (?:has been|have been|was|were))? )?(?:successfully )?saved(?: successfully)?"
             r"(?:(?: (?:for|at|to|on)|:) .{1,100})?", line)
-           and not re.search(r"\b(?:error|pending|failed|unsaved|not|offline|locally|waiting|only)\b", line)
+
+    if any(confirmation(line)
+           and not re.search(r"\b(?:error|pending|failed|unsaved|not|offline|locally|waiting|only|queued|rejected)\b", line)
            for line in changed):
         return "saved"
     return None
@@ -1167,6 +1188,17 @@ def _match_element(elements: List[Dict[str, Any]], sig: Optional[Tuple], index: 
     sig = tuple(sig)
     same = [e for e in elements if _element_sig(e) == sig]
     return same[0] if len(same) == 1 else None
+
+
+def _chain_inputs_intact(elements, observed):
+    """Remember the first read-back after each edit, including any site formatting."""
+    for sig, previous in observed.items():
+        field = _match_element(elements, sig, None)
+        value = str((field or {}).get("value") or "").strip()
+        if not value or (previous is not None and previous != value):
+            return False
+        observed[sig] = value
+    return True
 
 
 def _menu_hover(goal, elements, tried):
@@ -8709,6 +8741,7 @@ class BrowserSandboxService:
         queued_url = ""
         tried_menus = set()
         queued_form = None
+        chain_inputs = {}
         frame_watch = None
 
         async def finish_frame_watch():
@@ -9266,6 +9299,13 @@ class BrowserSandboxService:
                 # The person chose this exact action. Do not ask a model to
                 # choose a new target or modify the form before submitting.
                 plan = {"action": "click", "index": approval["index"], "reasoning": "Checking the approved button"}
+            elif queued and not _chain_inputs_intact(elements, chain_inputs):
+                if queued_form is not None and queued_form != await chain_stamp():
+                    return await stop_changed_form()
+                queued.clear()
+                history.append("NOTE: An earlier field changed or disappeared after the last action. "
+                               "I stopped before the next action. Inspect the current form and restore "
+                               "the requested values before saving. Do not repeat completed changes.")
             elif queued:
                 nxt = queued.pop(0)
                 el = _match_element(elements, nxt.get("_sig"), nxt.get("index"))
@@ -9793,6 +9833,7 @@ class BrowserSandboxService:
                 look_next = True
             then = plan.get("then")
             if isinstance(then, list) and then and not queued:
+                chain_inputs.clear()
                 for t in then[:MISSION_MAX_CHAINED]:
                     if isinstance(t, dict) and str(t.get("action", "")).lower() in _CHAINABLE:
                         idx = t.get("index")
@@ -10613,6 +10654,11 @@ class BrowserSandboxService:
             # Snapshot after our own input, before landing verification, settling
             # and observation give another editor time to change sibling fields.
             queued_form = None
+            if (queued and action == "type" and step_res.get("success") and element
+                    and element.get("tag") in ("input", "textarea") and not _is_password_field(element)
+                    and str(plan.get("text") or "").strip() and not plan.get("press_enter")
+                    and not _looks_like_search_box(element)):
+                chain_inputs[_element_sig(element)] = None
             if queued and watch_form and step_res.get("success") and self.current_url == queued_url:
                 # The top-level stamp cannot see a different origin. Observe
                 # trusted edits there without exposing its values to the planner.

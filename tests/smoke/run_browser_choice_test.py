@@ -651,7 +651,15 @@ async def checks():
         assert "mine" not in sb._account_pauses
     print("PASS account pause checks chat, expiry, instance, previous writes and background restoration")
     from app.services.browser_sandbox import _receipt_requested, _receipt_ids, _lookup_receipt
-    from app.services.browser_sandbox import _save_signal, _save_button
+    from app.services.browser_sandbox import _save_signal, _save_button, _chain_inputs_intact, _element_sig
+    prior_field = dict(tag="input", label="Reference", index=2, value="AB 123")
+    observed = {_element_sig(prior_field): None}
+    assert _chain_inputs_intact([prior_field], observed)
+    assert _chain_inputs_intact([dict(prior_field, index=9)], observed)
+    assert not _chain_inputs_intact([], observed)
+    assert not _chain_inputs_intact([prior_field, dict(prior_field, index=4)], observed)
+    assert not _chain_inputs_intact([dict(prior_field, value="")], observed)
+    assert not _chain_inputs_intact([dict(prior_field, value="default")], observed)
     assert all(_save_button(label) for label in ("Save", "Save draft", "SAVE AS DRAFT", "Save changes"))
     assert not any(_save_button(label) for label in ("View saved", "Save as PDF", "Saved", "Save and continue"))
     old = "Draft saved successfully."
@@ -661,6 +669,15 @@ async def checks():
         assert _save_signal(old, old + "\n" + status) == "saved"
     assert _save_signal(old, "Saved\nChanges were not saved.") == "rejected"
     assert _save_signal(old, "Save failed. Project locked.") == "rejected"
+    for status in ('Changes saved ["item", "Blue"]', 'Profile saved {"revision": 4}', 'Saved {"count": 2}'):
+        assert _save_signal(old, status) == "saved"
+        assert _save_signal(status, status) is None
+        assert _save_signal(old, status + "\nSync pending") is None
+        assert _save_signal(old, status + "\nSave failed") == "rejected"
+    for status in ('Saved [pending]', 'Saved {"ok":false}', 'Changes saved []',
+                   'Changes saved ["a"] temporarily', 'Saved\nUnsaved changes',
+                   'Saved\nWaiting to sync', 'Saved\nChanges queued'):
+        assert _save_signal(old, status) is None
     print("PASS save evidence excludes stale, pending, negative and offline status messages")
     assert _lookup_receipt("Tracking receipt?", "Look up", "Order", "Success. Receipt ABC123") == "ABC123"
     assert not _lookup_receipt("Tracking receipt?", "Look up", "Receipt abc123", "Receipt ABC123")

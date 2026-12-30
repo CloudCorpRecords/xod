@@ -1,0 +1,152 @@
+"""Opt-in Fireworks browser benchmark. Real planner, local disposable workspace."""
+import asyncio
+import json
+import os
+from pathlib import Path
+import random
+import secrets
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import websockets
+
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", Path(__file__).resolve().parents[2]))
+sys.path.insert(0, str(backend))
+from app.config import settings
+
+
+def workspace(seed):
+    rng = random.Random(seed)
+    target, other, note = [secrets.token_hex(3) if not seed else f"{rng.getrandbits(24):06x}" for _ in range(3)]
+    cards = [f'<button onclick="edit(this.textContent)">{code}</button>' for code in (target, other)]
+    rng.shuffle(cards)
+    options = ["Coastal", "Mountain", "Urban"]
+    rng.shuffle(options)
+    html = """<!doctype html><title>Dispatch desk</title><h1>Dispatch desk</h1>
+    <main><h2>Choose a shipment</h2>CARDS</main><output></output>
+    <script>
+    const main=document.querySelector('main'), out=document.querySelector('output');
+    function show(){out.textContent=localStorage.record || 'No saved changes'}
+    show();
+    function edit(code){
+      main.innerHTML='<h2>Shipment '+code+'</h2><label>Route <select><option>Choose</option>OPTIONS</select></label>'+
+        '<label>Dispatch note <input></label><button>Save changes</button>';
+      const sel=main.querySelector('select');
+      sel.onchange=()=>{
+        const field=main.querySelector('input');
+        field.replaceWith(field.cloneNode());
+      };
+      main.querySelector('button').onclick=()=>{
+        const note=main.querySelector('input').value;
+        if(sel.selectedIndex===0 || !note){out.textContent='Both fields required';return}
+        localStorage.count=Number(localStorage.count||0)+1;
+        localStorage.record=JSON.stringify([code,sel.value,note]);
+        out.textContent='Changes saved '+localStorage.record;
+      }
+    }
+    </script>"""
+    html = html.replace("CARDS","".join(cards)).replace("OPTIONS","".join(f"<option>{x}</option>" for x in options))
+    goal = f"Set shipment {target} to the Mountain route, put {note} in the dispatch note and save the changes."
+    if seed.startswith("pending"):
+        html = html.replace("localStorage.record=JSON.stringify([code,sel.value,note]);", "")
+        html = html.replace("'Changes saved '+localStorage.record;", """'Changes saved';
+          setTimeout(()=>out.insertAdjacentHTML('afterend','<div role="status">Sync pending</div>'),800);""")
+        return html.encode(), goal, None
+    if seed.startswith("reset"):
+        html=html.replace("field.replaceWith(field.cloneNode());", """if(field.value) {
+            const blank=field.cloneNode();
+            blank.value='';
+            field.replaceWith(blank);
+            localStorage.reset='yes';
+        }""").replace("if(sel.selectedIndex===0 || !note)","if(sel.selectedIndex===0)")
+        goal=f"On shipment {target}, first enter dispatch note {note}, then choose Mountain as the route and save both."
+        return html.encode(), goal, [target,"Mountain",note]
+    if seed.startswith("studio"):
+        for old,new in [("Dispatch desk","Exhibition planner"),("shipment","exhibit"),("Shipment","Exhibit"),
+                        ("Dispatch note","Curator comment"),("Route","Gallery"),("Mountain","Orchard"),
+                        ("Coastal","River"),("Urban","Grove")]:
+            html = html.replace(old,new)
+        html=html.replace("const sel=", "main.prepend(main.querySelectorAll('label')[1]); const sel=")
+        goal=f"Move exhibit {target} into Orchard, leave {note} as the curator comment, and save it."
+        return html.encode(), goal, [target, "Orchard", note]
+    return html.encode(), goal, [target, "Mountain", note]
+
+
+async def run(model, seed):
+    from app.services.browser_sandbox import BrowserSandboxService
+    from app.services.llm import llm_service
+    settings.fixed_inference = True
+    settings.llm_provider = "fireworks"
+    settings.llm_model = "accounts/fireworks/models/" + model
+    settings.llm_base_url = "https://api.fireworks.ai/inference/v1"
+    settings.fireworks_api_key = sys.stdin.readline().strip()
+    assert settings.fireworks_api_key
+    html, goal, expected = workspace(seed)
+    class Page(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type","text/html")
+            self.end_headers()
+            self.wfile.write(html)
+        def log_message(self, *args):
+            pass
+    server = ThreadingHTTPServer(("127.0.0.1",0),Page)
+    threading.Thread(target=server.serve_forever,daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/"
+    with socket.socket() as s:
+        s.bind(("127.0.0.1",0))
+        port=s.getsockname()[1]
+    sb = BrowserSandboxService(port=port,data_dir=os.environ["XOD_DATA_DIR"],session_id="test-"+secrets.token_hex(8))
+    sb.headless = True
+    start = time.monotonic()
+    calls = []
+    original = llm_service.chat_completion
+    async def trace(*args, **kwargs):
+        calls.append(kwargs.get("task"))
+        kwargs["endpoint_override"] = llm_service.get_endpoint_info()
+        assert kwargs["endpoint_override"]["model"] == settings.llm_model
+        reply = await original(*args, **kwargs)
+        print("model",kwargs["endpoint_override"]["model"],calls[-1],str(reply.get("content"))[:240],flush=True)
+        return reply
+    llm_service.chat_completion = trace
+    try:
+        print(model,goal,flush=True)
+        result = await asyncio.wait_for(sb.run_browser_mission(goal,start_url=url,max_steps=12,allow_submit=True),240)
+        print(result.get("status"),str(result.get("final_answer"))[:400],str(result.get("log"))[-800:],flush=True)
+        async with websockets.connect(await sb._get_active_tab_ws_url(),ping_interval=None) as ws:
+            async def send(method,**kwargs):
+                return await sb._send_cdp(ws,method,kwargs)
+            await send("Page.reload",ignoreCache=True)
+            await asyncio.sleep(.7)
+            data=(await send("Runtime.evaluate",expression='[location.origin,performance.getEntriesByType("navigation")[0].type,JSON.parse(localStorage.record||"null"),Number(localStorage.count)]',returnByValue=True))["result"]["value"]
+            if seed.startswith("reset"):
+                assert (await send("Runtime.evaluate",expression="localStorage.reset"))["result"].get("value")=="yes"
+        print("after reload",data,"expected",expected,"seconds",round(time.monotonic()-start,1),"calls",len(calls),flush=True)
+        assert data == [url.rstrip("/"),"reload",expected,1]
+        if expected is None:
+            assert result["status"]=="needs_input" and result.get("write_issue")=="uncertain"
+        else:
+            assert result["status"]=="completed"
+    finally:
+        await asyncio.to_thread(sb.close)
+        server.shutdown()
+        server.server_close()
+
+
+if __name__=="__main__":
+    model,seed=sys.argv[1:3]
+    assert model in ("minimax-m3p1-flash","glm-5p3-flash")
+    if sys.argv[3:]==["--worker"]:
+        asyncio.run(run(model,seed))
+    else:
+        assert settings.llm_provider=="fireworks" and settings.fireworks_api_key and not settings.inference_paused
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            env=dict(os.environ,XOD_DATA_DIR=tmp,XOD_NO_UPDATE_CHECK="1",XOD_SPEECH="off",
+                     PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
+            raise SystemExit(subprocess.run([sys.executable,"-B","-u","-X","utf8",__file__,model,seed,"--worker"],
+                            input=settings.fireworks_api_key+"\n",text=True,env=env).returncode)
