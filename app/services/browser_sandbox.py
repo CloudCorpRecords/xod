@@ -6397,8 +6397,16 @@ class BrowserSandboxService:
     def mission_busy(self) -> bool:
         return bool(self._mission_lock and self._mission_lock.locked())
 
-    async def _run_browser_mission_unlocked(
+    async def _run_browser_mission_unlocked(self, *args, **kwargs):
+        # A queued action can span loop iterations, early returns and cancellation.
+        # Own its listener here so every exit releases the browser connection.
+        from contextlib import AsyncExitStack
+        async with AsyncExitStack() as cleanup:
+            return await self._browser_mission_loop(cleanup, *args, **kwargs)
+
+    async def _browser_mission_loop(
         self,
+        cleanup,
         goal: str,
         start_url: Optional[str] = None,
         max_steps: int = MISSION_DEFAULT_STEPS,
@@ -7023,6 +7031,14 @@ class BrowserSandboxService:
         queued: List[Dict[str, Any]] = []      # chained actions still to do on this page
         queued_url = ""
         queued_form = None
+        frame_watch = None
+
+        async def finish_frame_watch():
+            nonlocal frame_watch
+            watch, frame_watch = frame_watch, None
+            return watch is None or await watch.unchanged()
+
+        cleanup.push_async_callback(finish_frame_watch)
 
         async def chain_stamp():
             tab = self.claimed_tab_id
@@ -7450,6 +7466,12 @@ class BrowserSandboxService:
                     what = ((el.get("label") or el.get("text") or "") if el else "")[:40]
                     plan["reasoning"] = plan.get("reasoning") or f"(continuing) {nxt.get('action')} {what}".strip()
                     from_queue = True
+
+            if not from_queue and frame_watch is not None:
+                # The target was dropped or the user steered to a different task.
+                # Never carry its listener into a fresh model call.
+                if not await finish_frame_watch() and self.current_url == queued_url:
+                    return await stop_changed_form()
 
             # Fast by default. Thinking turns on when the model asks for it (escalate_next),
             # after a failure, when going in circles, or right after the user approved something.
@@ -8281,6 +8303,8 @@ class BrowserSandboxService:
             # asynchronous checks, even when the queued target still matches.
             if required_form is not None and required_form != await chain_stamp():
                 return await stop_changed_form()
+            if not await finish_frame_watch():
+                return await stop_changed_form()
             if from_queue:
                 mission_record["chained_steps"] = mission_record.get("chained_steps", 0) + 1
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
@@ -8430,9 +8454,18 @@ class BrowserSandboxService:
             # and observation give another editor time to change sibling fields.
             queued_form = None
             if queued and watch_form and step_res.get("success") and self.current_url == queued_url:
-                queued_form = await chain_stamp()
-                if queued_form is None:
-                    queued.clear()  # do not continue an unverifiable chain
+                # The top-level stamp cannot see a different origin. Observe
+                # trusted edits there without exposing its values to the planner.
+                if has_frames:
+                    watch = browser_choice.FormEditWatch(self)
+                    if await watch.start():
+                        frame_watch = watch
+                    else:
+                        queued.clear()
+                if queued:
+                    queued_form = await chain_stamp()
+                    if queued_form is None:
+                        queued.clear()  # do not continue an unverifiable chain
             if watch_write and not step_res.get("success"):
                 record(action, False, "Could not confirm dispatch.", index)
                 return await finish("needs_input", "I could not confirm whether the click went through. Check the page before retrying.")

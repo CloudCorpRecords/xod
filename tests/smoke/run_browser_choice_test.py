@@ -1283,7 +1283,8 @@ async def live():
                     sibling.shutdown()
                     sibling.server_close()
                 return
-            if "--chain-watch" in sys.argv:
+            framed = "--frame-chain" in sys.argv
+            if framed or "--chain-watch" in sys.argv:
                 import websockets
                 from app.services.llm import llm_service
                 await sb.find_or_open_site_tab(url+"/draft",False)
@@ -1291,12 +1292,34 @@ async def live():
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
                 with patch.object(sb,"browser_mode","user_chrome"):
-                    for manual in (True,False):
+                    for manual in (("cancel",True,False) if framed else (True,False)):
                         await js("""document.body.innerHTML='<label>Project<input id=project></label>'
                             +'<label>Notes<input id=notes></label><button id=preview>Preview</button><output></output>';
                             window.previews=0;window.edits=0;notes.oninput=e=>edits+=Number(e.isTrusted);
                             preview.onclick=()=>{previews++;document.querySelector('output').textContent='Preview ready'};true""")
+                        if framed:
+                            editor=f"http://localhost:{server.server_port}/embedded-editor"
+                            await js(f"""window.ready=false;
+                                window.onmessage=e=>{{
+                                    if(e.origin!==new URL('{editor}').origin || e.source!==frames[0]) return;
+                                    if(e.data==='ready') window.ready=true;
+                                    if(e.data==='trusted') edits++;
+                                }};
+                                document.body.insertAdjacentHTML('beforeend',
+                                    '<iframe style="position:absolute;left:0;top:60px;border:0" src="{editor}"></iframe>');
+                                true""")
+                            for _ in range(60):
+                                if await js("window.ready"): break
+                                await asyncio.sleep(.1)
+                            assert await js("window.ready && document.querySelector('iframe').contentDocument===null")
                         planned=[]
+                        watches=[]
+                        original_start=bc.FormEditWatch.start
+                        async def track(watch):
+                            started=await original_start(watch)
+                            if started:
+                                watches.append(watch)
+                            return started
                         async def choose(**kwargs):
                             if planned:
                                 return {"content":json.dumps({"action":"finish","answer":"Preview ready."})}
@@ -1306,20 +1329,46 @@ async def live():
                             return {"content":json.dumps({"action":"type","index":field,"text":"Harbor",
                                                           "then":[{"action":"click","index":button}]})}
                         async def between(action,*args,**kwargs):
+                            if action=="type" and manual=="cancel":
+                                assert len(watches)==2 and watches[-1].ws.close_code is None
+                                asyncio.current_task().cancel()
+                                await asyncio.sleep(0)
                             result=await landing(action,*args,**kwargs)
                             if action=="type" and manual:
                                 async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{sb.active_tab_id}") as ws:
-                                    await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"notes.focus()"})
+                                    if framed:
+                                        for event in ("mousePressed","mouseReleased"):
+                                            await sb._send_cdp(ws,"Input.dispatchMouseEvent",{"type":event,
+                                                "x":40,"y":80,"button":"left","clickCount":1})
+                                    else:
+                                        await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"notes.focus()"})
                                     await sb._send_cdp(ws,"Input.insertText",{"text":"manual note"})
+                                for _ in range(40):
+                                    if await js("edits===1"): break
+                                    await asyncio.sleep(.05)
+                                assert await js("edits===1")
                             return result
-                        with patch.object(llm_service,"chat_completion",choose),patch.object(sb,"_mission_step_landing",between):
-                            result=await sb.run_browser_mission("Name the project Harbor and click Preview.",
-                                                                start_url="current",max_steps=4)
+                        with (patch.object(llm_service,"chat_completion",choose),
+                              patch.object(sb,"_mission_step_landing",between),
+                              patch.object(bc.FormEditWatch,"start",track)):
+                            task=asyncio.create_task(sb.run_browser_mission(
+                                "Name the project Harbor and click Preview.",start_url="current",max_steps=4))
+                            try:
+                                result=await task
+                            except asyncio.CancelledError:
+                                if manual!="cancel":
+                                    raise
+                                assert task.cancelled() and len(watches)==2
+                                assert all(w.ws.close_code is not None for w in watches)
+                                assert not sb.claimed_tab_id and await js("previews===0")
+                                print("PASS cancellation closed both observers and released the tab without a click")
+                                continue
+                            assert manual!="cancel" and all(w.ws.close_code is not None for w in watches)
                         state=await js("[project.value,notes.value,edits,previews]")
                         verdict=result.get("verdict",{}).get("reason")
                         print("chain",manual,state,verdict,result.get("chained_steps"),result.get("final_answer","")[:130])
                         if manual:
-                            assert state==["Harbor","manual note",1,0] and verdict=="form_changed"
+                            assert state==["Harbor","" if framed else "manual note",1,0] and verdict=="form_changed"
                             assert result["status"]=="incomplete" and result.get("chained_steps",0)==0
                         else:
                             assert state==["Harbor","",0,1] and result.get("chained_steps")==1

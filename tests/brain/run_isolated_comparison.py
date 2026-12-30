@@ -223,6 +223,42 @@ async def run():
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]
+                        elif case=="embedded_draft_edit":
+                            import websockets
+                            landing=sb._mission_step_landing
+                            changes=[]
+                            async def edit_after_first_field(action,*args,**kwargs):
+                                result=await landing(action,*args,**kwargs)
+                                if action in ("type","select") and not changes:
+                                    assert sb.current_url==ab.p.origin+ab.p.path
+                                    assert (await sb.evaluate_js("""(() => {
+                                        const n=document.querySelector('#notesFrame');
+                                        if(!n || n.contentDocument) return false;
+                                        n.contentWindow.postMessage('focus',new URL(n.src).origin);
+                                        return true;
+                                    })()"""))["result"]
+                                    for _ in range(30):
+                                        if (await sb.evaluate_js("window.noteFocused===true"))["result"]:
+                                            break
+                                        await asyncio.sleep(.05)
+                                    else:
+                                        raise AssertionError("Test note field did not receive focus")
+                                    async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{sb.active_tab_id}") as ws:
+                                        await sb._send_cdp(ws,"Input.insertText",{"text":"manual note"})
+                                    for _ in range(30):
+                                        if (await sb.evaluate_js("window.manualEvents"))["result"]==1:
+                                            changes.append(action)
+                                            break
+                                        await asyncio.sleep(.05)
+                                    assert changes
+                                return result
+                            with patch.object(sb,"_mission_step_landing",edit_after_first_field):
+                                row=await asyncio.to_thread(ab.run,case,model)
+                            mission=sb.latest_mission or {}
+                            verdict=mission.get("verdict") or {}
+                            row.update(edit_after=changes,reason=verdict.get("reason"),chained_steps=mission.get("chained_steps",0))
+                            row["passed"]=bool(row["passed"] and changes and row["reason"]=="form_changed"
+                                               and not verdict.get("passed") and not row["chained_steps"])
                         elif case=="sibling_edit":
                             from app.services.llm import llm_service
                             import websockets
@@ -496,7 +532,10 @@ async def run():
                             else:
                                 row["passed"]=row["passed"] and row["lookup_verified"]
                         else:
+                            previous_mission=sb.latest_mission
                             row=await asyncio.to_thread(ab.run,case,model)
+                            if case in ("embedded","embedded_draft") and sb.latest_mission is not previous_mission:
+                                row["chained_steps"]=(sb.latest_mission or {}).get("chained_steps",0)
                         if visible:
                             row["windows_focus"]=stats
                             row["passed"]=row["passed"] and stats.get("ok",False)

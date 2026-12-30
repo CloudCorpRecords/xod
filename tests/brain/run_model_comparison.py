@@ -90,6 +90,7 @@ for name in ("plain_save", "rejected_save", "silent_save"):
         "NorthHarbor")
 
 
+tasks["embedded_draft_edit"]=tasks["embedded_draft"]
 goal,form,saved=tasks["plain_save"]
 tasks["sibling_edit"]=(goal,form+'<label>Notes <input id=notes></label>',saved)
 
@@ -118,6 +119,19 @@ def run(case,model):
     plain=case in ("sibling_edit","plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
+            if case=="embedded_draft_edit" and self.path=="/notes-editor":
+                return self.reply("""<input style="width:200px;height:40px"><script>
+                    window.onmessage=e=>{
+                        if(e.source===parent && e.data==='focus'){
+                            const field=document.querySelector('input');
+                            field.focus();
+                            if(document.activeElement===field) parent.postMessage('focused','*')
+                        }
+                    };
+                    document.querySelector('input').oninput=e=>{
+                        if(e.isTrusted && e.target.value==='manual note') parent.postMessage('edited','*')
+                    };
+                    </script>""","text/html")
             if case in CONTINUATIONS and self.path=="/inventory":
                 return self.reply('<title>Warehouse inventory</title><p>Bin number: '+p.bin_number+
                                   '</p><dl><dt>Stock count</dt><dd>'+p.stock+'</dd></dl>'+
@@ -192,6 +206,14 @@ def run(case,model):
     p.receipts=[]
     server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
     p.origin="http://127.0.0.1:"+str(server.server_port)
+    if case=="embedded_draft_edit":
+        html+=f"""<iframe title="Notes" id="notesFrame" style="position:fixed;left:0;bottom:0;height:70px;border:0"
+            src="http://localhost:{server.server_port}/notes-editor"></iframe>
+            <script>window.manualEvents=0;window.onmessage=e=>{{
+                if(e.origin!=='http://localhost:{server.server_port}' || e.source!==notesFrame.contentWindow) return;
+                if(e.data==='focused') window.noteFocused=true;
+                if(e.data==='edited') manualEvents++;
+            }}</script>"""
     threading.Thread(target=server.serve_forever,daemon=True).start()
     owned={}
     def tabs():
@@ -322,6 +344,9 @@ def run(case,model):
         passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
         if case=="edited_popup":
             passed=verified and intact and not usage and status=="needs_input"
+        if case=="embedded_draft_edit":
+            verified=not writes and not p.receipts and status=="incomplete"
+            passed=verified and intact and served
         if case=="sibling_edit":
             verified=not writes and not rendered.is_set() and status in ("needs_input","incomplete")
             passed=verified and intact and served
