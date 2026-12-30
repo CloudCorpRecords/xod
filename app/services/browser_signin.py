@@ -13,6 +13,11 @@ STOP = ("I couldn't verify the original tab and requested page after sign-in. "
         "Return to the requested page in that same tab and say Continue, or repeat the request.")
 
 
+MISSING_TAB = ("The original Chrome tab is no longer available. A reopened page may have lost your edits. "
+               "I left the current tabs untouched. Check the account and draft, then send a new request "
+               "naming the tab you want me to use.")
+
+
 def confirmation(text):
     return bool(re.fullmatch(
         r"(?:(?:i(?:['’]m| am| have)?\s+)?(?:signed|logged) in(?: now)?[.,! ]*)?"
@@ -242,22 +247,26 @@ def waiting_account():
         if (request["role"]!="user" or not confirmation(request["content"])
                 or reply["role"]!="assistant" or previous["role"]!="user"):
             return
+        try:
+            results = [e["data"] for e in json.loads(reply["tool_events"] or "[]")
+                       if e.get("type") == "tool_result" and e.get("name") == "browser_run_mission"]
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return
+        if len(results)>1 or (results and not isinstance(results[0], dict)):
+            return
+        pause = results[0] if results else {}
         if previous["id"] == item["turn"]:
-            try:
-                results = [e["data"] for e in json.loads(reply["tool_events"] or "[]")
-                           if e.get("type") == "tool_result" and e.get("name") == "browser_run_mission"]
-                pause = results[-1] if results else {}
-                if "awaiting_signin" in pause:
-                    if (pause["awaiting_signin"] and pause.get("account_return") and pause.get("chat_owner")==owner
-                            and pause.get("goal")==previous["content"].strip() and pause.get("status")=="needs_input"):
-                        return dict(item, goal=previous["content"].strip())
-                    return
-            except (KeyError, ValueError, TypeError, AttributeError):
+            if "awaiting_signin" in pause:
+                if (pause["awaiting_signin"] and pause.get("account_return") and pause.get("chat_owner")==owner
+                        and pause.get("goal")==previous["content"].strip() and pause.get("status")=="needs_input"):
+                    return dict(item, goal=previous["content"].strip())
                 return
             # Older chat records predate the structured pause reason.
             if "same tab and say Continue within 15 minutes" in reply["content"]:
                 return dict(item, goal=previous["content"].strip())
             return
+        if pause.get("missing_tab") and pause.get("status")=="needs_input":
+            continue
         if "I couldn't verify the original Chrome tab, page and account." not in reply["content"]:
             return
 
@@ -271,7 +280,7 @@ def consume_account(saved):
                           (saved["previous"]["chat_owner"], saved["token"], time.time())).rowcount==1
 
 
-async def recover_account(browser, token, goal):
+async def recover_account(browser, token, goal, *, diagnostic=None):
     """Rebuild a paused account task from the exact surviving Chrome document."""
     from app.services import browser_choice
     item = waiting_account()
@@ -290,6 +299,8 @@ async def recover_account(browser, token, goal):
     pages = json.loads(await browser._devtools(f"http://127.0.0.1:{port}/json", 2))
     url = next((p.get("url") for p in pages if p.get("type")=="page" and p.get("id")==tab), None)
     if not url:
+        if diagnostic is not None and isinstance(pages, list) and not any(p.get("id")==tab for p in pages):
+            diagnostic["missing_tab"] = True
         return
     binding = [owner, item["turn"], instance, url]
     if not address:

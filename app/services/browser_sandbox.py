@@ -5971,7 +5971,11 @@ class BrowserSandboxService:
                         if report and report["token"] == account_return and report["goal"] == goal:
                             return browser_signin.write_report(report["confirmed_write"], report["expires"])
                         return dict(status="needs_input", steps=[], final_answer="I couldn't verify the earlier receipt. I did not repeat the action.")
-                    saved = await asyncio.wait_for(browser_signin.recover_account(self, account_return, goal), 12)
+                    diagnostic = {}
+                    saved = await asyncio.wait_for(browser_signin.recover_account(
+                        self, account_return, goal, diagnostic=diagnostic), 12)
+                    if diagnostic.get("missing_tab"):
+                        return dict(status="needs_input", steps=[], missing_tab=True, final_answer=browser_signin.MISSING_TAB)
                 except Exception:
                     logger.warning("Could not restore Chrome after restart")
             if account_return and saved:
@@ -6004,9 +6008,20 @@ class BrowserSandboxService:
                     attached = await self.adopt_user_chrome(port=port, expected_instance=saved["instance"])
                     if not attached.get("success"):
                         return stop
-                if ((self.attached_identity or {}).get("browser_instance") != saved["instance"]
-                        or await asyncio.to_thread(self._probe_devtools, 2.5) != "ready"
-                        or not await browser_choice.account_matches(self, port, {"id":tab,"url":saved["url"]}, address)):
+                if (self.attached_identity or {}).get("browser_instance") != saved["instance"]:
+                    return stop
+                state = await asyncio.to_thread(self._probe_devtools, 2.5)
+                if state == "replaced":
+                    return dict(status="needs_input", steps=[], missing_tab=True, final_answer=browser_signin.MISSING_TAB)
+                if state != "ready":
+                    return stop
+                if not await browser_choice.account_matches(self, port, {"id":tab,"url":saved["url"]}, address):
+                    try:
+                        pages = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2))
+                        if isinstance(pages, list) and not any(p.get("id")==tab for p in pages):
+                            return dict(status="needs_input", steps=[], missing_tab=True, final_answer=browser_signin.MISSING_TAB)
+                    except Exception:
+                        logger.debug("Could not check whether the original tab still exists")
                     return stop
                 if (not saved.get("form") or
                         await browser_choice.form_stamp(self, port, tab, saved["url"]) != saved["form"]):

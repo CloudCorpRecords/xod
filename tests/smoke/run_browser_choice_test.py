@@ -47,6 +47,24 @@ async def account_restart():
         storage.add_message(owner,"assistant","Return to the same tab and say Continue within 15 minutes.")
         activity.chat_turn.set(storage.add_message(owner,"user","continue")["id"])
         assert signin.waiting_account()["goal"]==goal
+        sb = BrowserSandboxService()
+        sb.browser_mode = "user_chrome"
+        sb.cdp_port = 9222
+        sb.attached_identity = dict(browser_instance="browser-1")
+        sb._account_pauses[owner] = dict(saved, mission="active", until=time.monotonic()+900,
+            previous=dict(saved["previous"],mission_id="active"))
+        for state, pages, missing in (
+                ("slow", [], False), ("replaced", [], True),
+                ("ready", [page(url,"different-id")], True),
+                ("ready", [page(url,"page")], False)):
+            with patch.object(sb,"_probe_devtools",return_value=state), \
+                    patch.object(bc,"account_matches",return_value=False), \
+                    patch.object(sb,"_devtools",return_value=json.dumps(pages)), \
+                    patch.object(sb,"_run_browser_mission_unlocked") as dispatch:
+                result = await sb.run_browser_mission(goal,start_url="current",account_return="active")
+                dispatch.assert_not_called()
+                assert result["status"]=="needs_input" and bool(result.get("missing_tab"))==missing, result
+        print("PASS distinguishes slow Chrome and changed accounts from replaced browsers and missing tabs")
         other=activity.origin.set("chat:other")
         assert not signin.waiting_account()
         activity.origin.reset(other)

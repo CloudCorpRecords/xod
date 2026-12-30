@@ -187,10 +187,10 @@ async def run():
                                 sb.attached_identity["pid"]==expected.proc.pid)
                             if restart:
                                 row["workers"]=list(workers)
-                                target=expected.proc.pid
+                                target=row.get("initial_pid",expected.proc.pid)
                                 expected_ids=([profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
                                               [target,None,target] if case=="site_retry" else
-                                              [target,None,None] if case=="site_report_timeout" else
+                                              [target,None,None] if case in {"site_restore","site_replaced","site_report_timeout"} else
                                               [target,None] if case in {"site_moved","site_still_wrong","site_implicit_wrong"} else [target,target])
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)

@@ -32,6 +32,32 @@ class Profile:
                 if r.get("id")==1:
                     return r["result"]
 
+    def restart(self, editor_url):
+        """Let a disposable Chrome profile restore its last session on the same port."""
+        import psutil
+        args=self.proc.args
+        assert "--headless=new" in args and args[-1] in ("about:blank","--restore-last-session")
+        assert any(a.startswith("--user-data-dir=") and "XodBrowserTest-" in a for a in args)
+        def owns_port():
+            return any(c.status=="LISTEN" and c.laddr.port==self.port and c.laddr.ip=="127.0.0.1"
+                       for c in psutil.Process(self.proc.pid).net_connections(kind="tcp"))
+        assert owns_port()
+        with urlopen(f"http://127.0.0.1:{self.port}/json/version",timeout=2) as response:
+            ws_url=json.load(response)["webSocketDebuggerUrl"]
+        with connect(ws_url,open_timeout=2,close_timeout=1) as ws:
+            ws.send(json.dumps(dict(id=1,method="Browser.close")))
+        self.proc.wait(timeout=10)
+        self.proc=subprocess.Popen(args[:-1]+["--restore-last-session"],
+                                   stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for _ in range(150):
+            assert self.proc.poll() is None
+            if owns_port():
+                for tab in self.tabs():
+                    if tab["url"]==editor_url and self.value(tab["id"]) is not None:
+                        return tab["id"]
+            time.sleep(.1)
+        raise AssertionError(f"Expected restored editor, got {self.tabs()}")
+
     def prepare(self, url, start=None):
         original = self.tabs()[0]["id"]
         result = self.call("Page.navigate",url=start or url+"/start")
@@ -67,6 +93,7 @@ def profile(exe, port, *, downloads=None, headless=False):
             "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
             "--remote-debugging-address=127.0.0.1",f"--remote-debugging-port={port}",
             "--window-size=630,470","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        browser=None
         try:
             import psutil
             for _ in range(100):
@@ -81,6 +108,8 @@ def profile(exe, port, *, downloads=None, headless=False):
                 raise RuntimeError("Chrome did not open the dedicated test socket")
             yield browser
         finally:
+            if browser is not None:
+                proc=browser.proc
             if proc.poll() is None:
                 try:
                     with urlopen(f"http://127.0.0.1:{port}/json/version",timeout=2) as response:

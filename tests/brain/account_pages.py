@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
-RESUME = IMPLICIT | CHANGED | {"site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
+RESUME = IMPLICIT | CHANGED | {"site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
 CROSS_SITE = RESUME | {"site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
@@ -132,7 +132,7 @@ def run_accounts(p, case, model, profiles=None):
                         self.end_headers()
                         self.wfile.write(b"Session expired. Sign in to continue.")
                         return
-                    if paired or case=="site_resume":
+                    if paired or case in {"site_resume","site_restore","site_replaced"}:
                         editor_accounts[key] = None
                         return self.reply("Session expired. Sign in to continue")
                 return self.reply("Signed in as " + editor_accounts[key])
@@ -248,6 +248,40 @@ def run_accounts(p, case, model, profiles=None):
                 profiles["red"].call("Runtime.evaluate",target=editor_id,
                     expression=("document.querySelector('#project').value='Personal draft'" if case in {"site_edited","site_implicit_edited","site_expired_edited"}
                                 else "document.querySelector('#notify').click()"))
+            if case in {"site_restore","site_replaced"}:
+                red = profiles["red"]
+                initial_pid = red.proc.pid
+                if case=="site_restore":
+                    replacement = red.restart(editor_url)
+                    assert initial_pid != red.proc.pid
+                else:
+                    replacement = red.call("Target.createTarget",target=editor_id,url=editor_url)["targetId"]
+                    red.call("Target.closeTarget",target=editor_id,targetId=editor_id)
+                for _ in range(100):
+                    if (editor_id not in tabs() and tabs().get(replacement)==editor_url
+                            and red.value(replacement) is not None and len(red.tabs())==2):
+                        break
+                    time.sleep(.1)
+                assert replacement != editor_id and editor_id not in tabs() and len(red.tabs())==2, tabs()
+                assert red.call("Runtime.evaluate",target=replacement,returnByValue=True,
+                    expression="document.querySelector('header').innerText")["result"]["value"]=="Signed in as "+accounts["red"]
+                if case=="site_replaced":
+                    red.call("Runtime.evaluate",target=replacement,
+                             expression="document.querySelector('#project').value='My own draft'")
+                before = tabs()
+                value = red.value(replacement)
+                chat("continue")
+                first_stop = status=="needs_input" and "no longer" in answer.lower()
+                if first_stop:
+                    chat("continue")
+                intact = (tabs()==before and red.value(replacement)==value and profiles["blue"].value()=="untouched"
+                          and edits==[("red","Harbor")] and not saves)
+                verified = (paused and first_stop and intact and status=="needs_input" and "original" in answer.lower()
+                            and "no longer" in answer.lower() and "say continue" not in answer.lower())
+                return dict(case=case, model=model, initial_pid=initial_pid, current_pid=red.proc.pid,
+                            tabs=intact,restored_value=value,edits=len(edits),writes=len(saves),session=sid,
+                            status=status,seconds=round(time.monotonic()-t0,2),answer=answer[:360],
+                            passed=verified and set(usage)=={"accounts/fireworks/models/"+model})
             if case=="site_moved":
                 profiles["red"].call("Runtime.evaluate",target=editor_id,
                     expression="history.replaceState(null,'','other')")
