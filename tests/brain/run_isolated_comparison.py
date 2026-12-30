@@ -365,7 +365,18 @@ async def run():
                                     return run_accounts(ab.p,case,model,profiles)
                                 with editor(stats,profiles["red"].proc.pid):
                                     return run_accounts(ab.p,case,model,profiles,external_editor=True)
-                            row=await asyncio.to_thread(account_case)
+                            if os.getenv("XOD_TEST_EDGE_ACTIVITY")=="1":
+                                from account_pages import edge_activity
+                                assert headless_pair and not visible
+                                rows=[]
+                                edge=await asyncio.to_thread(edge_activity,lambda: rows.append(account_case()))
+                                row,=rows
+                                row["edge"]=edge
+                                row["passed"]=bool(row["passed"] and edge["focused"] and edge["preserved"]
+                                                   and not edge["losses"] and not any(edge["page_changes"].values())
+                                                   and edge["typed"]>=2 and edge["moves"]>=2)
+                            else:
+                                row=await asyncio.to_thread(account_case)
                             expected=profiles["blue" if case=="site_pair" else "red"]
                             row["correct_profile"]=(sb.active_port()==expected.port and
                                 sb.attached_identity["pid"]==expected.proc.pid)

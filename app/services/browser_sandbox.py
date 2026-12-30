@@ -7203,7 +7203,8 @@ class BrowserSandboxService:
             mission_record["tab_id"] = self.active_tab_id
             mission_record["browser_mode"] = self.browser_mode
             mission_record["elapsed_sec"] = round(time.time() - start_time, 2)
-            mission_record["latest_screenshot_uri"] = self.latest_screenshot_uri
+            mission_record["latest_screenshot_uri"] = (
+                None if mission_record.get("unverified_account_write") else self.latest_screenshot_uri)
             self.latest_mission = mission_record
             # Never send private form history through optional site-tip inference.
             # A local note about an observed popup must not delay or fail an export.
@@ -9140,6 +9141,9 @@ class BrowserSandboxService:
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
                 if account_target and watch_write:
+                    save_watch = browser_choice.SaveResultWatch(self)
+                    if not await save_watch.check(start=True) or self._mission_steers:
+                        return await finish("needs_input", "I couldn't monitor the signed-in page. I didn't click Save.")
                     account_write_attempted = True
                 if cart_edit:
                     current = await browser_catalog.cart_rows(self)
@@ -9521,11 +9525,37 @@ class BrowserSandboxService:
                 observed = None
                 if self.claim_owner == write_owner and remaining > 0:
                     observed = await self._new_receipt(receipt_key[0], write_before, remaining, plain_save=plain_save)
+                if account_target:
+                    # A successful click can be followed by a different signed-in
+                    # page. Verify before recording a receipt or asking the planner.
+                    confirmed = self.claim_owner == write_owner and await same_account()
+                    stable = True
+                    if confirmed and observed and observed[0] != "rejected":
+                        # A background tab may batch updates for a second. Require
+                        # the same account and result after the next update.
+                        await asyncio.sleep(1.1)
+                        confirmed = self.claim_owner == write_owner and await same_account()
+                        if confirmed:
+                            again = await self._new_receipt(receipt_key[0], write_before, 1, plain_save=plain_save)
+                            stable = bool(again and again[0] == observed[0])
+                            confirmed = self.claim_owner == write_owner and await same_account()
+                    stable = await save_watch.check() and stable
+                    if not confirmed or not stable:
+                        mission_record["unverified_account_write"] = True
+                        message = ("I clicked Save once, but I couldn't verify the same account afterward. "
+                                   "The save may have gone through. Check the original account before trying again.")
+                        if confirmed and not stable:
+                            message = ("I clicked Save once, but the confirmation changed. "
+                                       "Check the original account before trying again.")
+                        elif account_diagnostic.get("unauthorized"):
+                            message = ("The site returned HTTP 401 during the save. I couldn't verify the result and "
+                                       "didn't retry. Check your sign-in and the saved draft before trying again.")
+                        record(action, False, message, target)
+                        mission_record["steps"][-1].update(verification="unconfirmed", screenshot_uri=None,
+                                                            title="", url=url_before)
+                        return await finish("needs_input", message)
                 if not observed or observed[0] == "rejected":
-                    if account_target and not await same_account() and account_diagnostic.get("unauthorized"):
-                        message = ("The site returned HTTP 401 during the save. I couldn't verify the result and "
-                                   "didn't retry. Check your sign-in and the saved draft before trying again.")
-                    elif observed:
+                    if observed:
                         message = "The site reported that the save failed. I did not retry."
                     else:
                         what = "the save" if plain_save else "a new receipt"

@@ -1954,6 +1954,32 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                 return
+            if "--save-watch" in sys.argv:
+                from app.services.browser_choice import SaveResultWatch
+                page=await sb.find_or_open_site_tab(url+"/article",False)
+                assert (await sb.claim_tab(page["tab_id"]))["success"]
+                try:
+                    for replace in (False,True):
+                        await sb.evaluate_js("document.body.innerHTML='<output>Receipt OLD-77</output><div hidden role=status></div>';true")
+                        watcher=SaveResultWatch(sb)
+                        assert await watcher.check(start=True)
+                        await sb.evaluate_js("document.querySelector('output').innerText='Receipt NEW-33';true")
+                        await sb.evaluate_js("document.querySelector('div').innerText='Receipt HIDDEN-2';true")
+                        if replace:
+                            await sb.evaluate_js("document.querySelector('output').innerText='Receipt NEW-44';true")
+                        assert await watcher.check() == (not replace)
+                        assert not await watcher.check()
+                    print("PASS receipt watcher distinguishes replacements from past and hidden status and removes itself")
+                    watcher=SaveResultWatch(sb)
+                    assert await watcher.check(start=True)
+                    await sb.evaluate_js("location.reload();true")
+                    await asyncio.sleep(.4)
+                    assert not await watcher.check()
+                    print("PASS document replacement invalidates save watcher")
+                finally:
+                    sb.release_tab_claim()
+                return
+
             if "--passages" in sys.argv:
                 from app.services.browser_labels import passage
                 from app.services.llm import llm_service

@@ -1417,6 +1417,70 @@ class _ClaimedPage:
                 return response["result"]
 
 
+class SaveResultWatch(_ClaimedPage):
+    """Catch receipt replacements while Chrome is still settling after the click."""
+
+    async def check(self, *, start=False):
+        import secrets
+        import websockets
+        if not self.bound():
+            return False
+        try:
+            async with asyncio.timeout(2):
+                async with websockets.connect(
+                        f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",
+                        open_timeout=1, close_timeout=.2) as self.ws:
+                    frame = (await self.call("Page.getFrameTree"))["frameTree"]["frame"]
+                    world = await self.call("Page.createIsolatedWorld", frameId=frame["id"],
+                                            worldName="xod-save-status")
+                    if start:
+                        self.key = "save_" + secrets.token_hex(12)
+                    expression = (self._START if start else "(key => globalThis[key]?.())") + "(" + json.dumps(self.key) + ")"
+                    result = await self.call("Runtime.evaluate", contextId=world["executionContextId"],
+                                             expression=expression, returnByValue=True)
+                    return self.bound() and result["result"].get("value") is True
+        except Exception:
+            return False
+
+    _START = r"""(key => {
+        const selector = 'output,[role=status],[role=alert],[aria-live]';
+        const prior = new Set();
+        let first, changed = false;
+        function sample(initial=false) {
+            if (changed) return;
+            const regions = document.querySelectorAll(selector);
+            if (regions.length > 128) { changed = true; return; }
+            for (const el of regions) {
+                if (!el.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
+                const text = el.innerText;
+                if (!text || text.length > 1024) continue;
+                for (const match of text.matchAll(/\b(?:receipt|confirmation|reference)(?:\s+(?:number|code|id))?\s*(?:is\b\s*)?[:#-]?\s*([\w-]{3,64})\b/ig)) {
+                    const code = match[1];
+                    if (!/\d/.test(code) || prior.has(code)) continue;
+                    if (initial) { prior.add(code); continue; }
+                    if (first && first !== code) changed = true;
+                    first = code;
+                }
+            }
+        }
+        sample(true);
+        const observer = new MutationObserver(() => sample());
+        observer.observe(document.body,{childList:true,characterData:true,subtree:true});
+        function dispose() {
+            observer.disconnect();
+            delete globalThis[key];
+        }
+        const timer = setTimeout(dispose, 30000);
+        globalThis[key] = () => {
+            clearTimeout(timer);
+            dispose();
+            sample();
+            return !changed;
+        };
+        return true;
+    })"""
+
+
 class FramedLookup(_ClaimedPage):
     """Read a new, query-specific receipt from one visible result panel only."""
 

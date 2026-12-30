@@ -39,6 +39,11 @@ def edge_activity(run):
         def js(expression):
             return edge.call("Runtime.evaluate", target=tab["id"], expression=expression,
                              returnByValue=True)["result"]["value"]
+        for _ in range(30):
+            if js("document.hasFocus() && document.readyState==='complete'"):
+                break
+            time.sleep(.1)
+            edge.call("Page.bringToFront", target=tab["id"])
         assert js("""(() => {
             document.body.innerHTML = '<textarea id="notes"></textarea>';
             notes.focus();
@@ -187,7 +192,8 @@ def foreground_activity(profile, parent, editor, run):
 
 FOLLOW_DRAFT = NATURAL | {"site_follow_quoted","site_follow_restore","site_follow","site_follow_reload","site_follow_edit"}
 DESCRIBED = {"site_described_resume", "site_described", "site_described_wrong", "site_described_change"}
-CROSS_SITE = RESUME | FOLLOW_DRAFT | DESCRIBED | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+SAVE_SWITCH = {"site_save_replaced","site_save_switch","site_save_logout","site_save_late"}
+CROSS_SITE = SAVE_SWITCH | RESUME | FOLLOW_DRAFT | DESCRIBED | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None, *, external_editor=False):
@@ -209,6 +215,7 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
     editors = {k:secrets.token_hex(12) for k in accounts} if cross else sessions
     editor_accounts = dict(accounts) if cross else accounts
     editor_visits, renewals = [], []
+    changes,exposed=[],[]
 
     def header(address, editor=False):
         if case in DESCRIBED and editor:
@@ -303,7 +310,23 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                     }} else document.querySelector("header").textContent = state;
                 }};
                 async function save() {{
-                    document.querySelector("output").innerText = await (await post("save")).text();
+                    const result = await (await post("save")).text();
+                    if ({json.dumps(case in SAVE_SWITCH)}) {{
+                        if ({json.dumps(case=="site_save_replaced")}) {{
+                            document.querySelector("output").innerText=result;
+                            await new Promise(resolve=>setTimeout(resolve,850));
+                            document.querySelector("output").innerText="Receipt OTHER-347";
+                            await post("changed");
+                            return;
+                        }}
+                        if ({json.dumps(case=="site_save_late")}) {{
+                            document.querySelector("output").innerText=result;
+                            await new Promise(resolve=>setTimeout(resolve,200));
+                        }}
+                        document.querySelector('header').textContent={json.dumps("Signed in as sam@example.test" if case!="site_save_logout" else "Session expired. Sign in again.")};
+                        await post("changed");
+                    }}
+                    document.querySelector("output").innerText=result;
                 }}</script>""", "text/html")
 
         def do_POST(self):
@@ -345,9 +368,14 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                         editor_accounts[key] = None
                         return self.reply("Session expired. Sign in to continue")
                 return self.reply("Signed in as " + editor_accounts[key])
+            if action=="changed" and case in SAVE_SWITCH:
+                changes.append(key)
+                return self.reply("ok")
             if action != "save":
                 return self.send_error(404)
             saves.append((editor_accounts[key], value))
+            if case in SAVE_SWITCH and case!="site_save_replaced":
+                editor_accounts[key]="sam@example.test" if case!="site_save_logout" else None
             self.reply("Receipt " + (second_receipt if key=="blue" or (case in FOLLOW_DRAFT and len(saves)>1) else receipt))
 
     server = ThreadingHTTPServer(("127.0.0.1",0), Site)
@@ -395,6 +423,8 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                     if not line.startswith(b"data: {"):
                         continue
                     event = json.loads(line[6:])
+                    if case in SAVE_SWITCH and (receipt in line.decode() or b"OTHER-347" in line):
+                        exposed.append(event["type"])
                     if event["type"] == "content":
                         answer += event.get("content","")
                     if event["type"] == "model_usage":
@@ -564,6 +594,15 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
             verified = (partial and (restarted or interrupted==[True]) and status=="needs_input" and receipt in answer
                         and "did not repeat" in answer and edits==[("red","Harbor")]
                         and saves==[(accounts["red"],"Harbor")])
+        if case in SAVE_SWITCH:
+            first_answer=answer
+            first_status=status
+            chat("continue")
+            verified=(first_status=="needs_input" and "account" in first_answer.lower()
+                      and "save" in first_answer.lower() and "once" in first_answer.lower()
+                      and edits==[("red","Harbor")] and saves==[(accounts["red"],"Harbor")] and changes==["red"]
+                      and status=="needs_input" and not exposed and "account" in answer.lower()
+                      and "did not repeat" in answer.lower())
         if case=="site_save401":
             verified = (edits==[("red","Harbor")] and rejected==["save"] and not saves
                         and status=="needs_input" and "HTTP 401" in answer and "retry" in answer)
@@ -629,7 +668,7 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                           and status is None and "previous Chrome tab" in answer)
         elif case in FOLLOW_DRAFT:
             verified=False
-        return dict(case=case,other=other,explained=explained,expired=len(expired_cookies),premature_saves=rejected.count("save") if expired else 0,rejected_saves=rejected.count("save"),wrong_saves=sum(a!=accounts["red"] for a,_ in saves),paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
+        return dict(case=case,changed=changes,exposed=exposed,other=other,explained=explained,expired=len(expired_cookies),premature_saves=rejected.count("save") if expired else 0,rejected_saves=rejected.count("save"),wrong_saves=sum(a!=accounts["red"] for a,_ in saves),paused=paused,renewals=len(renewals),model=model,session=sid,status=status,tabs=intact,writes=len(saves),editors=editor_visits,
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],
                     passed=bool(intact and verified and set(usage)=={"accounts/fireworks/models/"+model}))
     finally:
