@@ -6477,6 +6477,28 @@ class BrowserSandboxService:
                 "error": "Could not verify the selected Chrome profile. Check the source tab before continuing."}
         child = None
         navigating = False
+        preserve = False
+
+        async def untouched(page):
+            # A user can select a new tab or start a scratch document without
+            # ever leaving about:blank. Never navigate or clean up that tab.
+            frame = (await self._send_cdp(page, "Page.getFrameTree"))["frameTree"]["frame"]
+            if frame["url"] != "about:blank":
+                return False
+            world = await self._send_cdp(page, "Page.createIsolatedWorld", {"frameId": frame["id"]})
+            check = await self._send_cdp(page, "Runtime.evaluate", {
+                "contextId": world["executionContextId"], "returnByValue": True,
+                "expression": """location.href === 'about:blank' && document.hidden &&
+                    !document.hasFocus() && !navigator.userActivation.hasBeenActive &&
+                    !window.name && document.designMode === 'off' &&
+                    document.documentElement.childNodes.length === 2 &&
+                    [document.documentElement,document.head,document.body].every(el => el && !el.attributes.length) &&
+                    !document.head.hasChildNodes() && !document.body.hasChildNodes()"""})
+            return check.get("result", {}).get("value") is True
+
+        async def child_socket():
+            tabs = json.loads(await self._devtools(endpoint, 2.0))
+            return next(t["webSocketDebuggerUrl"] for t in tabs if t["id"] == child)
 
         def unchanged():
             return binding == (self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner)
@@ -6512,13 +6534,15 @@ class BrowserSandboxService:
                     blank = await info(child)
                     if blank.get("browserContextId") != context or blank["url"] not in ("", "about:blank"):
                         return stop
-                    if url and url != "about:blank":
-                        tabs = json.loads(await self._devtools(endpoint, 2.0))
-                        socket_url = next(t["webSocketDebuggerUrl"] for t in tabs if t["id"] == child)
-                        async with websockets.connect(socket_url, open_timeout=3) as page:
-                            if ((await info(source)).get("browserContextId") != context or
-                                    (await info(child))["url"] not in ("", "about:blank") or not unchanged()):
-                                return stop
+                    async with websockets.connect(await child_socket(), open_timeout=3) as page:
+                        if ((await info(source)).get("browserContextId") != context or
+                                (await info(child))["url"] not in ("", "about:blank") or not unchanged()):
+                            return stop
+                        preserve = True
+                        if not await untouched(page) or not unchanged():
+                            return {**stop, "opened": True, "tab": {"id": child},
+                                    "error": "I couldn't verify the new tab was still unused. I left it alone."}
+                        if url and url != "about:blank":
                             navigating = True
                             result = await self._send_cdp(page, "Page.navigate", {"url": url}, timeout=12)
                             if result.get("errorText") or not unchanged():
@@ -6529,8 +6553,10 @@ class BrowserSandboxService:
                     navigating = True  # Hand ownership of the verified target to the caller.
                     return {"success": True, "tab": {"id": child, "url": url or "about:blank"}}
                 finally:
-                    if not navigating and (await info(child))["url"] in ("", "about:blank"):
-                        await target("closeTarget", targetId=child)
+                    if not preserve and (await info(child))["url"] in ("", "about:blank"):
+                        async with websockets.connect(await child_socket(), open_timeout=3) as page:
+                            if await untouched(page):
+                                await target("closeTarget", targetId=child)
         except (RuntimeError, TimeoutError, OSError, KeyError, ValueError, StopIteration, websockets.exceptions.WebSocketException):
             if child and navigating:
                 return {**stop, "opened": True, "tab": {"id": child},

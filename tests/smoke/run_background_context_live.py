@@ -88,6 +88,47 @@ async def run(root):
             else:
                 raise AssertionError("Left a blank tab in the wrong profile")
             print("PASS misrouted blank removed before any destination request")
+            failures=[]
+            for mode in ("visible", "draft", "blank", "wrong-profile"):
+                taken=[]
+                async def take_over(sock,method,params=None,**kwargs):
+                    if method!="Target.createTarget":
+                        return await send(sock,method,params,**kwargs)
+                    if mode=="wrong-profile":
+                        params={k:v for k,v in params.items() if k!="browserContextId"}
+                    result=await send(sock,method,params,**kwargs)
+                    tab=result["targetId"]
+                    taken.append(tab)
+                    if mode=="visible":
+                        await call("activateTarget",targetId=tab)
+                    else:
+                        async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}") as page:
+                            written=await send(page,"Runtime.evaluate",{"expression":
+                                "document.body.innerHTML='<textarea>New work</textarea>';document.hidden"})
+                            assert written["result"]["value"] is True, written
+                    return result
+
+                count=len(requests)
+                with patch.object(sb,"_send_cdp",take_over):
+                    result=await sb.manage_tabs("new",url="about:blank" if mode=="blank" else url)
+                await asyncio.sleep(.25)
+                live={t["targetId"]:t for t in (await call("getTargets"))["targetInfos"]}
+                tab,=taken
+                intact=tab in live and live[tab]["url"]=="about:blank"
+                if intact and mode!="visible":
+                    async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}") as page:
+                        read=await send(page,"Runtime.evaluate",{"expression":"document.querySelector('textarea')?.value"})
+                        intact=read["result"].get("value")=="New work"
+                ok=(intact and len(requests)==count and sb.claimed_tab_id==sb.active_tab_id==child
+                    and not result["success"] and result.get("retryable") is False)
+                print("PASS" if ok else "FAIL",mode,"preserved",intact,"requests",len(requests)-count,flush=True)
+                if not ok:
+                    failures.append(mode)
+                sb.active_tab_id=sb.claimed_tab_id=child
+                if tab in live:
+                    await call("closeTarget",targetId=tab)
+                await call("activateTarget",targetId=secondary)
+            assert not failures, failures
             sb.active_tab_id=sb.claimed_tab_id=None
             before=await call("getTargets")
             result=await sb.manage_tabs("new",url=url)

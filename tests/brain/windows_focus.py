@@ -100,8 +100,29 @@ def watch(hwnd, control, ready, done, stats, chrome_pid):
     hook = user.SetWinEventHook(3, 3, None, changed, 0, 0, 0)  # EVENT_SYSTEM_FOREGROUND
     if not hook:
         return
-    focus_hook = None
+    focus_hook = sink = atom = None
     try:
+        # Independently record shell activation and taskbar flashes. Keep WinEvents
+        # as a separate signal even when both the shell and keyboard stay put.
+        events = stats["shell_events"] = []
+        message = win32gui.RegisterWindowMessage("SHELLHOOK")
+        def on_shell(window, msg, code, other):
+            signal = {4:"activated", 0x8004:"rude-activated", 0x8006:"flash"}.get(code)
+            if signal:
+                try:
+                    pid = win32process.GetWindowThreadProcessId(other)[1]
+                    source = "Chrome" if pid == chrome_pid else "Edge" if pid == edge_pid else "other"
+                except Exception:
+                    source = "unknown"
+                events.append([round(time.monotonic()-start,3), signal, source])
+            return 0
+
+        wc = win32gui.WNDCLASS()
+        wc.lpszClassName = "XodFocusObserver" + str(time.monotonic_ns())
+        wc.lpfnWndProc = {message:on_shell}
+        atom = win32gui.RegisterClass(wc)
+        sink = win32gui.CreateWindow(atom, "", 0, 0, 0, 0, 0, 0, 0, wc.hInstance, None)
+        stats["shell_registered"] = bool(user.RegisterShellHookWindow(wintypes.HWND(sink)))
         focus_hook = user.SetWinEventHook(0x8005,0x8005,None,changed,0,0,0)  # EVENT_OBJECT_FOCUS
         if not focus_hook:
             return
@@ -118,6 +139,11 @@ def watch(hwnd, control, ready, done, stats, chrome_pid):
         win32gui.PumpWaitingMessages()
         stats["monitor_completed"] = True
     finally:
+        if sink:
+            user.DeregisterShellHookWindow(wintypes.HWND(sink))
+            win32gui.DestroyWindow(sink)
+        if atom:
+            win32gui.UnregisterClass(atom,wc.hInstance)
         if focus_hook:
             user.UnhookWinEvent(ctypes.c_void_p(focus_hook))
         user.UnhookWinEvent(ctypes.c_void_p(hook))
@@ -229,7 +255,10 @@ def editor(stats, chrome_pid):
                     and not (losses or stats["away"] or stats["keyboard_away"] or stats["focus_misses"])
                     and all(d.get("editor_keyboard") is True and d.get("editor_active") is True
                             and d.get("active") is False for d in stats["details"]))
-                stats["ok"] = stats["keyboard_intact"] and not stats["departures"]
+                stats["ok"] = (stats["keyboard_intact"] and not stats["departures"]
+                               and stats.get("shell_registered") is True and not any(
+                                   signal != "flash" or source == "Chrome"
+                                   for _, signal, source in stats["shell_events"]))
                 ws.send(json.dumps(dict(id=seq+1,method="Browser.close")))
                 proc.wait(timeout=6)
         finally:
