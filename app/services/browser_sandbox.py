@@ -2168,6 +2168,7 @@ class BrowserSandboxService:
         self.current_url: str = "about:blank"
         self.current_title: str = "Empty Tab"
         self.latest_screenshot_uri: Optional[str] = None
+        self._takeover_frame = None
         self.action_history: List[Dict[str, Any]] = []
         self.latest_mission: Optional[Dict[str, Any]] = None
         self._account_pauses = {}
@@ -6550,7 +6551,91 @@ class BrowserSandboxService:
         except Exception as e:
             return {"success": False, "error": str(e)}
 
-    async def click_coordinates(self, x: float, y: float, click_count: int = 1, button: str = "left") -> Dict[str, Any]:
+    async def _preview_geometry(self, ws):
+        tree = await self._send_cdp(ws, "Page.getFrameTree")
+        frame = tree["frameTree"]["frame"]
+        result = await self._send_cdp(ws, "Runtime.evaluate", {
+            "expression": """[innerWidth,innerHeight,devicePixelRatio,scrollX,scrollY,
+                visualViewport?.scale,visualViewport?.offsetLeft,visualViewport?.offsetTop,location.href]""",
+            "returnByValue": True})
+        metrics = result["result"]["value"]
+        return (self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner,
+                frame["id"], frame["loaderId"], *metrics)
+
+    async def takeover_preview(self):
+        """A one-use frame for a manual click. CSS pixels can differ from PNG pixels."""
+        async with self._lock:
+            self._takeover_frame = None
+            await self.ensure_browser_running()
+            ws_url = await self._get_active_tab_ws_url()
+            async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
+                before = await self._preview_geometry(ws)
+                width, height, _, _, _, scale = before[6:12]
+                if scale != 1 or not width or not height:
+                    return {"success": False, "error": "Reset pinch zoom before taking over."}
+                data = (await self._send_cdp(ws, "Page.captureScreenshot", {"format": "png"}, timeout=4))["data"]
+                if before != await self._preview_geometry(ws):
+                    return self._target_changed()
+                token = secrets.token_urlsafe(24)
+                self._takeover_frame = (token, time.monotonic(), before, data)
+
+                def expire():
+                    if self._takeover_frame and self._takeover_frame[0] == token:
+                        self._takeover_frame = None
+
+                asyncio.get_running_loop().call_later(90, expire)
+                return {"success": True, "preview_token": token, "width": width, "height": height,
+                        "screenshot_uri": "data:image/png;base64," + data}
+
+    @staticmethod
+    def _same_click_area(original, current, width, height, x, y):
+        if original == current:
+            return True
+        from io import BytesIO
+        from PIL import Image
+
+        def tile(data):
+            with Image.open(BytesIO(base64.b64decode(data))) as image:
+                sx, sy = image.width/width, image.height/height
+                return image.size, image.crop((int((x-16)*sx), int((y-16)*sy),
+                                               int((x+16)*sx), int((y+16)*sy))).tobytes()
+        return tile(original) == tile(current)
+
+    async def _click_preview(self, ws, token, x, y):
+        frame = self._takeover_frame
+        if not frame or frame[0] != token:
+            return self._target_changed()
+        self._takeover_frame = None
+        _, created, geometry, data = frame
+        width, height = geometry[6:8]
+        if (time.monotonic()-created > 90 or not (0 <= x < width and 0 <= y < height)
+                or geometry != await self._preview_geometry(ws)):
+            return self._target_changed()
+
+        async def hit():
+            result = await self._send_cdp(ws, "DOM.getNodeForLocation", {"x": int(x), "y": int(y)})
+            return result.get("backendNodeId")
+
+        node = await hit()
+        now = (await self._send_cdp(ws, "Page.captureScreenshot", {"format":"png"}, timeout=4))["data"]
+        if not node or not await asyncio.to_thread(self._same_click_area, data, now, width, height, x, y):
+            return self._target_changed()
+        if geometry != await self._preview_geometry(ws) or await hit() != node:
+            return self._target_changed()
+        await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved", "x":x, "y":y})
+        if geometry != await self._preview_geometry(ws) or await hit() != node:
+            return self._target_changed()
+        try:
+            for kind in ("mousePressed","mouseReleased"):
+                await self._send_cdp(ws, "Input.dispatchMouseEvent",
+                                     {"type":kind,"button":"left","clickCount":1,"x":x,"y":y})
+        except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+            return {"success":False, "retryable":False, "outcome":"UNKNOWN",
+                    "error":"Click delivery was uncertain. Check the page before trying again."}
+        return {"success":True, "action":"click_coordinates", "x":x, "y":y}
+
+    async def click_coordinates(self, x: float, y: float, click_count: int = 1, button: str = "left",
+                                *, preview_token: Optional[str] = None) -> Dict[str, Any]:
         """
         Dispatches a hardware-level CDP mouse click at explicit viewport coordinates (x, y).
         Allows direct human-in-the-loop take-over from the chat UI or Cockpit preview.
@@ -6560,6 +6645,10 @@ class BrowserSandboxService:
             ws_url = await self._get_active_tab_ws_url()
 
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
+                if preview_token is not None:
+                    if button != "left" or click_count != 1:
+                        return self._target_changed()
+                    return await self._click_preview(ws, preview_token, x, y)
                 # Move mouse to position
                 await self._send_cdp(ws, "Input.dispatchMouseEvent", {
                     "type": "mouseMoved",

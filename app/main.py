@@ -5498,6 +5498,7 @@ class BrowserTypeRequest(BaseModel):
     clear_first: Optional[bool] = True
 
 class BrowserClickCoordsRequest(BaseModel):
+    preview_token: Optional[str] = None
     x: float
     y: float
     button: Optional[str] = "left"
@@ -5782,11 +5783,17 @@ async def browser_type_endpoint(req: BrowserTypeRequest):
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/api/browser/takeover-preview")
+async def browser_takeover_preview():
+    return await browser_sandbox_service.takeover_preview()
+
+
 @app.post("/api/browser/click-coords")
 async def browser_click_coords_endpoint(req: BrowserClickCoordsRequest):
     """Dispatches a direct hardware/CDP click at exact (x, y) coordinates for human-in-the-loop intervention."""
     try:
-        return await browser_sandbox_service.click_coordinates(x=req.x, y=req.y, button=req.button or "left")
+        return await browser_sandbox_service.click_coordinates(x=req.x, y=req.y, button=req.button or "left",
+                                                                preview_token=req.preview_token)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
