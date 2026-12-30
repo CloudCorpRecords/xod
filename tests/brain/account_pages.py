@@ -10,6 +10,68 @@ IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
 RESUME = IMPLICIT | CHANGED | {"site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
 NATURAL = {"site_follow_natural","site_follow_manual"}
+
+
+def uninterrupted(activity, *, instant=False):
+    return (activity["hidden"] and activity["focused"] and activity["preserved"]
+            and not activity["losses"] and not activity["gains"]
+            and (instant or activity["typed"]>=2))
+
+
+def foreground_activity(profile, parent, editor, run):
+    """Observe both tabs for the entire follow-up, including transient switches."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def js(tab, expression):
+        return profile.call("Runtime.evaluate", target=tab, expression=expression,
+                            returnByValue=True)["result"]["value"]
+
+    profile.call("Page.bringToFront", target=parent)
+    assert js(parent, """(() => {
+        const box = document.createElement('textarea');
+        box.id = 'scratch';
+        document.body.append(box);
+        box.focus();
+        window.losses = [];
+        document.addEventListener('visibilitychange', () => losses.push('visibility'));
+        window.addEventListener('blur', () => losses.push('window'));
+        box.addEventListener('blur', () => losses.push('field'));
+        return !document.hidden && document.hasFocus() && document.activeElement === box;
+    })()""")
+    assert js(editor, """(() => {
+        window.gains = [];
+        document.addEventListener('visibilitychange', () => gains.push('visibility'));
+        // CDP mouse movement alone can focus a hidden document without a tab
+        // switch. Record it separately and still reject any foreground blur.
+        window.hiddenFocusEvents = 0;
+        window.addEventListener('focus', () => {
+            if (document.hidden) window.hiddenFocusEvents++;
+            else gains.push('window');
+        });
+        return document.hidden;
+    })()""")
+    stop = threading.Event()
+    def type_notes():
+        count = 0
+        while not stop.wait(.35):
+            profile.call("Input.insertText",target=parent,text="x")
+            count += 1
+        return count
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(type_notes)
+        try:
+            run()
+        finally:
+            stop.set()
+        count = writer.result()
+    return dict(typed=count, losses=js(parent,"losses"), gains=js(editor,"gains"),
+                hiddenFocusEvents=js(editor,"hiddenFocusEvents"),
+                preserved=js(parent,"scratch.value")=="x"*count,
+                focused=js(parent,"document.hasFocus() && document.activeElement===scratch"),
+                hidden=js(editor,"document.hidden"))
+
+
 FOLLOW_DRAFT = NATURAL | {"site_follow_quoted","site_follow_restore","site_follow","site_follow_reload","site_follow_edit"}
 CROSS_SITE = RESUME | FOLLOW_DRAFT | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
@@ -246,6 +308,18 @@ def run_accounts(p, case, model, profiles=None):
                         partial = status=="needs_input" and receipt in answer and "did not repeat" in answer
                         if partial:
                             chat("continue")
+        elif case in NATURAL:
+            profile=profiles["red"]
+            source=next(i for i,v in owned.items() if v==p.origin+"/red/draft")
+            scratch=profile.call("Target.createTarget",target=source,url="about:blank")["targetId"]
+            try:
+                initial_activity=foreground_activity(profile,scratch,source,lambda: chat(prompt))
+            finally:
+                profile.call("Target.closeTarget",target=source,targetId=scratch)
+                for _ in range(40):
+                    if scratch not in tabs():
+                        break
+                    time.sleep(.05)
         else:
             chat(prompt)
         paused = status=="needs_input" and "account" in answer.lower() and len(edits)==1 and not saves
@@ -403,17 +477,18 @@ def run_accounts(p, case, model, profiles=None):
             name="Cedar, Inc." if case=="site_follow_quoted" else "Cedar"
             requested=f'"{name}"' if case=="site_follow_quoted" else name
             if case in NATURAL:
-                profile.call("Page.bringToFront",target=parent)
-                assert profile.call("Runtime.evaluate",target=editor_id,expression="document.hidden")["result"]["value"]
-                chat("Actually change it to Cedar and save it again. What's the new receipt?")
+                activity=foreground_activity(profile,parent,editor_id,lambda:
+                    chat("Actually change it to Cedar and save it again. What's the new receipt?"))
             else:
                 chat(f"In that same tab, change the project name to {requested}, save the draft and tell me the new receipt number.")
             after=profile.value(editor_id)
             intact=(tabs()==owned and profile.value(parent)=="untouched" and profiles["blue"].value()=="untouched")
             other=dict(before=before,after=after,reloaded=first_loader!=loader())
             if case in NATURAL:
-                other["hidden"]=profile.call("Runtime.evaluate",target=editor_id,expression="document.hidden")["result"]["value"]
-                intact = intact and other["hidden"]
+                other.update(activity)
+                other["initial"]=initial_activity
+                intact = (intact and uninterrupted(initial_activity)
+                          and uninterrupted(activity,instant=case=="site_follow_manual"))
             if case in {"site_follow","site_follow_quoted","site_follow_natural"}:
                 verified=(edits==[("red","Harbor"),("red",name)] and saves==[(accounts["red"],"Harbor"),(accounts["red"],name)]
                           and status=="completed" and second_receipt in answer and receipt not in answer and after==name)
