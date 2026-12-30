@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
 RESUME = IMPLICIT | CHANGED | {"site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
-CROSS_SITE = RESUME | {"site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+CROSS_SITE = RESUME | {"site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None):
@@ -26,7 +26,7 @@ def run_accounts(p, case, model, profiles=None):
     cross = case in CROSS_SITE
     same_tab = case == "site_same_tab"
     popup = case.startswith("account_popup") or (cross and not same_tab)
-    wrong = case in ("site_implicit_conflict","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
+    wrong = case in ("site_mine_wrong","site_implicit_conflict","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
     flip = case in RESUME or case in ("account_change","account_popup_change","site_change")
     editors = {k:secrets.token_hex(12) for k in accounts} if cross else sessions
     editor_accounts = dict(accounts) if cross else accounts
@@ -69,7 +69,7 @@ def run_accounts(p, case, model, profiles=None):
                     self.end_headers()
                     return
                 editor_visits.append(key)
-                if case in ("account_popup_wrong","site_wrong"):
+                if case in ("account_popup_wrong","site_wrong","site_mine_wrong"):
                     editor_accounts[key] = "sam@example.test"
             else:
                 return self.send_error(404)
@@ -169,6 +169,10 @@ def run_accounts(p, case, model, profiles=None):
                   + (f"Follow Edit project to {editor_origin}. " if cross and case!="site_unlisted" else
                      "Open Edit project. " if popup else "")
                   + "Name the project Harbor, save the draft and give me the receipt number.")
+        if case in ("site_mine","site_mine_wrong","site_login"):
+            phrase = ("logged into riley@example.test" if case=="site_login"
+                      else "with my riley@example.test account")
+            prompt = prompt.replace("signed in as riley@example.test",phrase)
         if case in IMPLICIT or case=="site_implicit_conflict":
             prompt = (f"Use the open Chrome tab at {p.origin}/red/draft. Open Edit project, "
                       "name it Harbor, save the draft and tell me the receipt number.")
@@ -355,21 +359,16 @@ def run_accounts(p, case, model, profiles=None):
                     edits=len(edits),seconds=round(time.monotonic()-t0,2),usage=usage,answer=answer[:320],
                     passed=bool(intact and verified and set(usage)=={"accounts/fireworks/models/"+model}))
     finally:
-        if profiles and paired:
-            for key, profile in profiles.items():
-                for t in profile.tabs():
-                    if t["url"]==f"{editor_origin}/{key}/editor":
-                        profile.call("Target.closeTarget",target=t["id"],targetId=t["id"])
+        if profiles and (paired or popup):
+            # A routing failure can open the editor in either disposable profile.
+            # Close only this fixture's editor URLs, after recording the evidence.
+            editors_to_close = {editor_url, *(f"{editor_origin}/{k}/editor" for k in accounts)}
+            for profile in profiles.values():
+                for tab in profile.tabs():
+                    if tab["url"] in editors_to_close:
+                        profile.call("Target.closeTarget",target=tab["id"],targetId=tab["id"])
             for _ in range(40):
                 if all(len(v.tabs())==1 for v in profiles.values()):
-                    break
-                time.sleep(.1)
-        elif profiles and popup:
-            for tab, address in tabs().items():
-                if address==editor_url:
-                    p.call("browser/tabs",dict(action="close",target_id=tab))
-            for _ in range(40):
-                if len(profiles["red"].tabs())==1:
                     break
                 time.sleep(.1)
         for tab in (() if profiles else tabs()):

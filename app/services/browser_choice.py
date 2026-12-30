@@ -28,9 +28,20 @@ def wants_signed_in_tab(goal):
 def requested_account(goal):
     """Require a sign-in instruction, never a recipient or an address in form data."""
     from app.services.surface_policy import _EMAIL_RE
-    matches = re.findall(r"\b(?:(?:signed|logged)[ -]in as|using (?:the )?account|my account is)"
-                         r"[:\s]+(" + _EMAIL_RE.pattern + r")", goal, re.I)
-    unique = {value.casefold() for value in matches}
+    email = _EMAIL_RE.pattern + r"(?![\w@+-]|\.\w)"
+    # The address must be part of an account instruction, never just the
+    # first email on a page, in a search query, or in the form to fill.
+    instruction = re.compile(
+        r"\b(?:(?:(?:signed|logged)[ -]in(?:\s+as|(?:\s*to)(?:\s+as)?)|"
+        r"(?:use|using|with)\s+(?:(?:the|my)\s+)?account|my account is)"
+        r"[:\s]+(?P<after>" + email + r")|"
+        r"(?:use|using|with|in|under)\s+(?:(?:the|my)\s+)?"
+        r"(?P<before>" + email + r")\s+account\b)", re.I)
+    unique = set()
+    for match in instruction.finditer(goal):
+        if re.search(r"\b(?:not|never|avoid|don['’]t|do not)\s+$", goal[:match.start()], re.I):
+            raise ValueError("Which signed-in account should I use? Please specify the account to use.")
+        unique.add((match["after"] or match["before"]).casefold())
     if len(unique) > 1:
         raise ValueError("Which signed-in account should I use? I found more than one in the request.")
     return next(iter(unique), None)

@@ -678,6 +678,21 @@ async def checks():
         tabs[1] = tabs[2]
         assert bc.requested_account("search for mail from sam@example.test") is None
         assert bc.requested_account("signed in as Sam@example.test") == "sam@example.test"
+        for instruction in ("logged into Sam@example.test.", "signed in to Sam@example.test",
+                            "use my Sam@example.test account", "with the Sam@example.test account",
+                            "under Sam@example.test account", "using my account: Sam@example.test"):
+            assert bc.requested_account(instruction) == "sam@example.test",instruction
+        for data in ("Send the report to sam@example.test", "Search for mail from sam@example.test account",
+                     "Fill the email field with sam@example.test", "Use sam@example.test as my contact email"):
+            assert bc.requested_account(data) is None,data
+        for ambiguous in ("Use my a@example.test account, logged into b@example.test",
+                          "Don't use my a@example.test account"):
+            try:
+                bc.requested_account(ambiguous)
+            except ValueError:
+                continue
+            raise AssertionError(ambiguous)
+        print("PASS account wording distinguishes login identity, recipients, negation and conflicts")
         try:
             bc.requested_account("signed in as a@example.test or logged in as b@example.test")
         except ValueError:
@@ -734,6 +749,16 @@ async def live():
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
+        def handle_one_request(self):
+            # Chrome may drop a speculative connection before sending any request.
+            self.raw_requestline = None
+            try:
+                super().handle_one_request()
+            except ConnectionResetError:
+                if self.raw_requestline is not None:
+                    raise
+                self.close_connection = True
+
         def do_GET(self):
             if self.path == "/slow":
                 self.send_response(302)
@@ -2074,6 +2099,15 @@ async def live():
                     assert marker == (None if "<nav>" in html else ""), (html,marker)
                     rejected = await sb.find_tab(url, False, account=email)
                     assert not rejected["success"] and not rejected["opened"], rejected
+                await label("<header>Signed in as sam@example.test</header><main>Shared with riley@example.test</main>")
+                with patch.object(sb,"observe",side_effect=AssertionError("wrong profile observed")) as observed, \
+                     patch.object(sb,"extract_clean_markdown",side_effect=AssertionError("wrong account read")) as read:
+                    result=await sb.run_browser_mission("On this tab with my riley@example.test account, read the project.",
+                                                        start_url="current", max_steps=2)
+                    assert result["status"]=="needs_input" and result["final_answer"]==bc.ACCOUNT_STOP,result
+                    observed.assert_not_called()
+                    read.assert_not_called()
+                print("PASS current tab with a mismatched account stops before planner observation")
                 await label('<header><button aria-label="Account: riley@example.test">Profile</button></header>')
                 assert (await sb.find_tab(url, False, account=email))["account_verified"]
                 after = await sb.manage_tabs("list")

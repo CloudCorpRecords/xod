@@ -6978,6 +6978,21 @@ class BrowserSandboxService:
                     edit_window = (account_target, now)
             return matches
 
+        # Direct current-tab missions can bypass the chat's find_tab selector.
+        # Verify a named identity before observing page content for the planner.
+        if resume_here and not account_target:
+            try:
+                requested = browser_choice.requested_account(account_instruction)
+            except ValueError as exc:
+                return await finish("needs_input", str(exc))
+            if requested:
+                parsed = urllib.parse.urlsplit(self.current_url)
+                account_target = (self.active_port(), self.claimed_tab_id,
+                                  (parsed.scheme, parsed.netloc), requested)
+                if not await same_account():
+                    account_target = None  # Never park a draft against an unverified identity.
+                    return await finish("needs_input", ACCOUNT_STOP)
+
         async def cross_site_binding(page, link, previous_url):
             port, _, origin, address = account_target
             previous = urllib.parse.urlsplit(previous_url)
