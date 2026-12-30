@@ -119,7 +119,7 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=Fals
 DOM_STATE = r"""(linked=false) => {
     const inputs = __xodCollect('input:not([type=hidden]),textarea' + (linked ? ',select' : '')).map(hit => hit.el);
     const menu = e => e.tagName === 'SELECT';
-    if (inputs.some(e => menu(e) && (e.multiple || e.options.length > 300))) return null;
+    if (inputs.some(e => menu(e) && e.options.length > 300)) return null;
     const label = (e,l) => {
         if (!menu(e)) return l.innerText;
         const copy = l.cloneNode(true);
@@ -128,7 +128,8 @@ DOM_STATE = r"""(linked=false) => {
     };
     if (inputs.length > 16 || inputs.some(e => e.type === 'password')) return null;
     return [location.href, __xodPageText(), inputs.map(e => [
-        e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name, e.type, e.value, e.disabled, !!e.readOnly,
+        e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name, e.type,
+        menu(e) && e.multiple ? Array.from(e.selectedOptions,o=>o.value) : e.value, e.disabled, !!e.readOnly,
         e.getAttribute('aria-disabled'), e.getAttribute('aria-label'), e.getAttribute('aria-labelledby'),
         e.placeholder, e.title, Array.from(e.labels || [], l => label(e,l)),
         e.form && [e.form.id, e.form.name, e.form.action, e.form.method],
@@ -136,6 +137,10 @@ DOM_STATE = r"""(linked=false) => {
             o.matches(':disabled') || !!o.closest('[hidden],[aria-disabled=true]')])] : [])
     ])];
 }"""
+
+
+def display_value(value):
+    return ", ".join(value) if isinstance(value, tuple) else value
 
 
 def linked_fields(state, edits, written, *, diagnostic=None):
@@ -147,8 +152,8 @@ def linked_fields(state, edits, written, *, diagnostic=None):
     result = {}
     for field in state[2]:
         if (not isinstance(field, list) or len(field) < 15
-                or len(field) != (16 if field[4]=="select-one" else 15)
-                or field[4] not in ("text", "number", "textarea", "select-one")
+                or len(field) != (16 if field[4] in ("select-one","select-multiple") else 15)
+                or field[4] not in ("text", "number", "textarea", "select-one", "select-multiple")
                 or field[6] is not False or field[7] is not False or field[8] not in (None, "false")
                 or field[10] or not isinstance(field[13], list)):
             return None
@@ -175,32 +180,48 @@ def linked_fields(state, edits, written, *, diagnostic=None):
             continue
         value = edits[name]
         expected = written.get(name, "")
-        if field[4] == "select-one":
+        multiple = field[4]=="select-multiple"
+        if isinstance(value,tuple) != multiple:
+            return None
+        if multiple or field[4] == "select-one":
             # Match the displayed option, never an internal code or substring.
             # Do this for every requested menu before the first draft edit.
             options = field[15]
-            if not isinstance(options, list) or not isinstance(value, str) or any(
+            labels = value if multiple else (value,)
+            if not labels or any(not isinstance(v,str) or not v.strip() for v in labels):
+                return None
+            if not isinstance(options, list) or any(
                     not isinstance(o,list) or len(o)!=3 or not isinstance(o[0],str)
                     or not isinstance(o[1],str) or type(o[2]) is not bool for o in options):
                 return None
-            hits = [o for o in options if o[0].casefold()==value.casefold()]
+            codes = set()
             problem = None
-            if len(hits)>1:
-                problem = "has multiple options with the requested name"
-            elif not hits or hits[0][0]!=value:
-                problem = "has no exact match for the requested option"
-            elif hits[0][2]:
-                problem = "has the requested option disabled or hidden"
-            elif not hits[0][1].strip() or sum(o[1]==hits[0][1] for o in options)!=1:
-                problem = "doesn't provide a unique value for that option"
-            elif name not in written and field[5]:
-                problem = "already has a selection"
+            for choice in labels:
+                hits = [o for o in options if o[0].casefold()==choice.casefold()]
+                if len(hits)>1:
+                    problem = "has multiple options with the requested name"
+                elif not hits or hits[0][0]!=choice:
+                    problem = "has no exact match for the requested option"
+                elif hits[0][2]:
+                    problem = "has the requested option disabled or hidden"
+                elif not hits[0][1].strip() or sum(o[1]==hits[0][1] for o in options)!=1:
+                    problem = "doesn't provide a unique value for that option"
+                elif name not in written and field[5]:
+                    problem = "already has a selection"
+                if problem:
+                    break
+                codes.add(hits[0][1])
             if problem:
                 if diagnostic is not None:
                     diagnostic["menu_issue"] = f"The {name} dropdown {problem}."
                 return None
-            expected = hits[0][1] if name in written else ""
-        if (not isinstance(value, str) or not value.strip()
+            if len(codes)!=len(labels):
+                return None
+            if multiple:
+                expected = [o[1] for o in options if o[1] in codes] if name in written else []
+            else:
+                expected = hits[0][1] if name in written else ""
+        if (not multiple and (not isinstance(value, str) or not value.strip())
                 or (field[4] == "number" and not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value))
                 or (name in written and written[name] != value)
                 or field[5] != expected):
@@ -241,7 +262,7 @@ def guard_script(guard):
         const snapshot = """ + DOM_STATE + r""";
         const linked = """ + json.dumps(bool(guard.get("linked"))) + r""";
         const safe = () => {
-            const validType = act === 'select' ? linked && el.type === 'select-one'
+            const validType = act === 'select' ? linked && (el.type === 'select-one' || el.type === 'select-multiple')
                 : el.matches('input,textarea') && ['text','number','textarea'].includes(el.type);
             if (__xodIndex(targetIdx)?.el !== el || !validType || el.matches(':disabled')
                 || (el.value !== '' && !(clear && replacement?.[0]===targetIdx && replacement[1]===val))

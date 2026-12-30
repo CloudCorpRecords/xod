@@ -181,14 +181,22 @@ def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
         label, value = el.get("label") or el.get("text"), el.get("value")
         if menu:
             value = el.get("selected_label")
-            if not label or linked.get(label.casefold()) != value:
+            requested = linked.get(label.casefold()) if label else None
+            if isinstance(requested,tuple):
+                if (not isinstance(value,list) or not all(isinstance(v,str) for v in value)
+                        or sorted(requested)!=sorted(value)):
+                    return None
+                value = ", ".join(requested)
+            elif not isinstance(value,str) or requested != value:
                 return None
         if (not label or label in fields or not re.fullmatch(r"[\w -]{2,50}", label)
                 or not re.search(r"\b" + re.escape(label) + r"\b", goal, re.I)
                 or not re.fullmatch(value_pattern, value or "")):
             return None
         if prior and label.casefold() in prior:
-            if (not linked or linked.get(label.casefold()) != value or prior[label.casefold()] != value
+            from app.services.browser_draft import display_value
+            if (not linked or display_value(linked.get(label.casefold())) != value
+                    or display_value(prior[label.casefold()]) != value
                     or el.get("index") in written):
                 return None
             fields[label] = value

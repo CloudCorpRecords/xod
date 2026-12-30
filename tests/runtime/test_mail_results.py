@@ -95,6 +95,34 @@ class Mail(unittest.TestCase):
         self.assertIsNone(resolve(target,["North End","N2",False]))
         self.assertIsNone(resolve(target,["Other","N",False]))
 
+    def test_multi_choice_is_separate_from_text_and_other_instructions(self):
+        from app.services.browser_draft import linked_fields
+        def parse(phrase):
+            goal=GOAL+" Follow the survey link. "+phrase+" for District. Enter 12 for Route. Leave it as a draft."
+            return mail.draft_values(goal,mail.intent(goal))
+        expected={"district":("North End","South"),"route":"12"}
+        for phrase in ("Select North End and South", "Choose both North End and South", 'Pick "North End" and South'):
+            self.assertEqual(parse(phrase),expected)
+        self.assertEqual(parse("Choose North End, South, and West")["district"],("North End","South","West"))
+        self.assertEqual(parse('Enter "North End and South"')["district"], "North End and South")
+        for phrase in ("Select South or North End","Choose South and South","Do not choose South and North End"):
+            self.assertIsNone(parse(phrase))
+        options=[["South","S",False],["West","W",False],["North End","N",False]]
+        menu=[URL,"1","district","","select-multiple",[],False,False,None,None,None,None,"",["District"],None,options]
+        edits={"district":expected["district"]}
+        def resolve(written):
+            return linked_fields([URL,"",[menu]],edits,written)
+        self.assertEqual(resolve({}),{"district":1})
+        menu[5]=["S","N"]
+        self.assertEqual(resolve(edits),{"district":1})
+        for selected in (["W"],["S"],["S","W","N"]):
+            menu[5]=selected
+            self.assertIsNone(resolve({}))
+            self.assertIsNone(resolve(edits))
+        menu[5]=[]
+        menu[4]="select-one"
+        self.assertIsNone(resolve({}))
+
     def test_linked_inventory(self):
         from app.services.browser_draft import linked_fields
         edits = {"area": "North End", "route": "12"}

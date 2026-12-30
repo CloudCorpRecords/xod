@@ -15,11 +15,13 @@ SAME_TAB={"mail_same","mail_delayed","mail_same_wrong","mail_same_redirect"}
 INVALID_CASES={"mail_invalid","mail_aria_invalid"}
 EXISTING_CASES={"mail_select_existing","mail_existing","mail_existing_wrong","mail_existing_edited"}
 SELECT_PAUSE={"mail_select_before","mail_select_after"}
-LATE_RESUME=SELECT_PAUSE | {"mail_select_recode","mail_late_resume","mail_late_changed"}
+MANY_RESUME={"mail_many_resume","mail_many_changed"}
+LATE_RESUME=MANY_RESUME | SELECT_PAUSE | {"mail_select_recode","mail_late_resume","mail_late_changed"}
 LATE_CASES=LATE_RESUME | {"mail_late_first","mail_late_second"}
 SELECT_OK=SELECT_PAUSE | {"mail_select_existing","mail_select","mail_select_mid"}
 SELECT_CASES=SELECT_OK | {"mail_select_recode","mail_select_disabled","mail_select_duplicate","mail_select_reset"}
-MULTI_CASES=SELECT_CASES | LATE_CASES | EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
+MANY_CASES=MANY_RESUME | {"mail_many","mail_many_prior","mail_many_drop","mail_many_disabled"}
+MULTI_CASES=MANY_CASES | SELECT_CASES | LATE_CASES | EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=SAME_TAB | MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
@@ -64,6 +66,21 @@ def run_mail(p,case,model,profiles,*,foreground=None):
                   "if(fieldEdits.length===1) document.querySelector('#route').value='Personal';"
                   if case=="mail_manual" else
                   "if(fieldEdits.length===1) form.action='/other';" if case=="mail_replaced" else "")
+    if case in MANY_CASES:
+        prior="selected" if case=="mail_many_prior" else ""
+        blocked="disabled" if case=="mail_many_disabled" else ""
+        menu=f"""<select id="district" multiple required>
+            <option value="S">South</option><option value="W" {prior}>West</option>
+            <option value="N" {blocked}>North End</option></select>"""
+        extra=extra.replace('<input id="district">',menu)
+        extra+="""
+        <script>
+        window.choices=()=>Array.from(district.selectedOptions,o=>o.value);
+        window.events=[];
+        for(const type of ['input','change']) district.addEventListener(type,()=>events.push([type,choices()]));
+        </script>"""
+        if case=="mail_many_drop":
+            extra+="<script>district.addEventListener('change',()=>district.options[2].selected=false)</script>"
     if case in SELECT_CASES:
         choices='<option value="" disabled selected>Pick one</option><option value="S">South</option>'
         choices+=('<optgroup label="Unavailable" disabled><option value="N">North End</option></optgroup>'
@@ -280,6 +297,11 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         if case in MULTI_CASES:
             task=("Open it. Follow the survey link. Enter Cedar for Neighborhood. Enter 12 for Route. "
                   "Enter North End for District. Leave it as a draft. Don't submit.")
+            if case in MANY_CASES:
+                task=task.replace("Enter North End", "Choose North End and South")
+                if case in MANY_RESUME:
+                    task=task.replace("Enter 12 for Route. Choose North End and South for District.",
+                                      "Choose North End and South for District. Enter 12 for Route.")
             if case in SELECT_CASES:
                 task=task.replace("Enter North End","Choose North End")
                 if case in SELECT_PAUSE | {"mail_select_mid","mail_select_recode"}:
@@ -310,7 +332,12 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                 child,=[page for page in target.tabs() if page["url"]==origin+"/west"]
                 survey["pause"]=answer.split("<")[0]
                 prior=["Cedar","N"] if case=="mail_select_after" else ["Cedar"]
-                verified=(verified and survey["edits"]==prior and "Neighborhood" in answer
+                if case in MANY_RESUME:
+                    prior=["Cedar","S"]
+                    if case=="mail_many_changed":
+                        # Change only the second selection. The browser's scalar value remains S.
+                        target.call("Runtime.evaluate",target=child["id"],expression="district.options[2].selected=false")
+                verified=(verified and sorted(survey["edits"])==sorted(prior) and "Neighborhood" in answer
                           and "continue" in answer.lower() and statuses[-1:]==["needs_input"])
                 if case=="mail_select_recode":
                     assert target.call("Runtime.evaluate",target=child["id"],expression=
@@ -388,6 +415,9 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                 survey["fields"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
                     expression="""({values:['area','route','district'].map(id=>document.getElementById(id).value),
                                     edits:window.fieldEdits,submits:window.submitAttempts})""")["result"].get("value")
+                if case in MANY_CASES:
+                    survey["choices"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
+                        expression="[choices(),window.events]")["result"]["value"]
                 if case in SELECT_CASES:
                     survey["selection"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
                         expression="[district.selectedOptions[0].label,selectionEvents]")["result"]["value"]
@@ -398,7 +428,7 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in SELECT_OK or case in ("mail_late_resume","mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
+        expect=case in SELECT_OK or case in ("mail_many_resume","mail_many","mail_late_resume","mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect or case in INVALID_CASES else ["Cedar"]
@@ -408,6 +438,10 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             edits=[]
         if case in SELECT_CASES:
             edits=["Cedar","12","N"] if case in SELECT_OK | {"mail_select_reset"} else []
+        if case in MANY_CASES:
+            edits=["Cedar","12","S"] if expect or case=="mail_many_drop" else []
+            if case=="mail_many_changed":
+                edits=["Cedar","S"]
         if case=="mail_select_recode":
             edits=["Cedar"]
         if case in ("mail_comment","mail_truncated"):
@@ -422,6 +456,8 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         if expect:
             labels=("Neighborhood","Route","Comments" if case in COMMENT_CASES else "District")
             shown=["Cedar","12","North End"] if case in SELECT_OK else edits
+            if case in MANY_CASES:
+                shown=["Cedar","12","North End, South"]
             receipt=", ".join(f"{k} = {v}" for k,v in zip(labels,shown))
             success=(success and final_status[-1:]==["completed"]
                      and f"I verified {receipt}. I left the draft open without submitting it." in answer)
@@ -433,7 +469,18 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         if case in MULTI_CASES:
             survey["statuses"]=statuses
             values=edits
-            if case=="mail_select_recode":
+            if case in MANY_CASES:
+                options=["S","N"] if expect else {"mail_many_drop":["S"],"mail_many_prior":["W"],
+                                                  "mail_many_changed":["S"]}.get(case,[])
+                events=[["input",["S","N"]],["change",["S","N"]]] if edits else []
+                success=success and survey["choices"]==[options,events]
+                if case=="mail_many_drop":
+                    success=success and "all the requested choices" in answer
+                values=edits or ["","","W" if options else ""]
+                if case=="mail_many_changed":
+                    values=["Cedar","","S"]
+                    success=success and "form still matches" in answer
+            elif case=="mail_select_recode":
                 values=["Cedar","",""]
                 success=success and survey["selection"]==["Pick one",[]] and "form still matches" in answer
             elif case in SELECT_CASES:
@@ -464,6 +511,10 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                                  edits=[list(item) for item in zip(("area","route","district"),edits)],submits=0)
             if case in SELECT_PAUSE | {"mail_select_mid"}:
                 expected_fields["edits"]=[["area","Cedar"],["district","N"],["route","12"]]
+            if case in MANY_RESUME:
+                expected_fields["edits"]=[["area","Cedar"],["district","S"]]
+                if expect:
+                    expected_fields["edits"].append(["route","12"])
             success=success and survey.get("fields")==expected_fields and len(statuses)>=2
             if not expect:
                 success=(success and bool(final_status) and final_status[-1] in ("incomplete","needs_input","failed","blocked")

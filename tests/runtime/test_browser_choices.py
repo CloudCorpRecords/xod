@@ -199,6 +199,16 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(receipt(field,dict(step,action="type")))
         self.assertIsNone(receipt(field,dict(step,verified="state-read")))
 
+    def test_multiple_choices_require_every_displayed_label(self):
+        step=dict(self.steps[0],action="select",landing="Confirmed selected option on the bound control")
+        def receipt(labels):
+            field=dict(tag="select",index=1,label="District",value="S",selected_label=labels)
+            return draft_receipt("Choose North End and South for District in the draft.",
+                                 [step],[field],self.url,linked={"district":("North End","South")})
+        self.assertEqual(receipt(["South","North End"]), {"District":"North End, South"})
+        for labels in ("South", ["South"], ["South","West"], ["South","North End","West"]):
+            self.assertIsNone(receipt(labels))
+
     def test_resumed_fields_need_matching_prior_values_and_no_duplicate_writes(self):
         linked = {"order id": "E459", "net total": "88.10"}
         prior = {"order id": "E459"}

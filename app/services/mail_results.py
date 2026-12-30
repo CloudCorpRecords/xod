@@ -144,6 +144,23 @@ def draft_values(goal, request):
     if "@" in tail:
         return None
     tail = re.sub(r'''["“]([\w.,!? '’-]{1,150})["”]''', protect, tail)
+    # Protect only explicit option lists before splitting the separate field
+    # instructions. Keep the list typed so it cannot become a text entry.
+    def choices(match):
+        names = re.split(r", (?:and )?| and ",match["items"],flags=re.I)
+        values = tuple(quoted.get(name, name) for name in names)
+        if (not 2 <= len(values) <= 8 or len(", ".join(values)) > 60
+                or len({v.casefold() for v in values}) != len(values)
+                or any(not v.strip() or v != v.strip() or "," in v for v in values)):
+            return match[0]
+        token = f"@{len(quoted)}"
+        quoted[token] = values
+        return match["verb"] + token
+    word = r"(?!(?:and|or|then|not|but|for|in|into|enter|put|type|fill|select|choose|pick|submit|both)\b)[\w-]+"
+    option = rf"(?:@\d+|{word}(?: {word}){{0,4}})"
+    tail = re.sub(rf"(?P<verb>\b(?:choose|select|pick) )(?:both )?"
+                  rf"(?P<items>{option}(?:(?:, (?:and )?| and ){option}){{1,7}})(?= (?:for|in|into) )",
+                  choices,tail,flags=re.I)
     clauses = re.split(r"(?:[.!?,] +(?:and )?| and | then )", tail, flags=re.I)
     if re.fullmatch(r"(?:please )?(?:do not|don['’]t) submit(?: it)?", clauses[-1], re.I):
         clauses.pop()
@@ -165,7 +182,7 @@ def draft_values(goal, request):
         if label in edits or len(pair[1]) > 60 or not 2 <= len(pair[2]) <= 50:
             return None
         value = quoted.get(pair[1], pair[1])
-        if value != value.strip() or not value:
+        if not value or (isinstance(value,str) and value != value.strip()):
             return None
         edits[label] = value
     return edits or None

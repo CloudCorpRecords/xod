@@ -1354,20 +1354,25 @@ function viewportRect(frames, rect, cache) {
 # the entire node (including our temporary index) during its change handler.
 _JS_SELECT_BOUND = r"""
 const invalid = {found:false,blocked:true,error:'Expected one enabled matching option in a single-choice dropdown.'};
-if (el.tagName!=='SELECT' || el.multiple || el.matches(':disabled,[aria-disabled=true]') || !val.trim()) return invalid;
+if (el.tagName!=='SELECT' || el.multiple!==!!multiLabels || el.matches(':disabled,[aria-disabled=true]') || !val.trim()) return invalid;
 const norm = v=>v.trim().replace(/\s+/g,' ').toLowerCase();
 const options=Array.from(el.options), wanted=norm(val);
-let hits=exactDraft ? options.filter(o=>o.label===val) :
+let hits=multiLabels ? options.filter(o=>multiLabels.includes(o.label)) :
+    exactDraft ? options.filter(o=>o.label===val) :
     options.filter(o=>norm(o.text)===wanted || norm(o.value)===wanted);
 if (!exactDraft && !hits.length) hits=options.filter(o=>norm(o.text).includes(wanted));
-if (hits.length!==1 || hits[0].matches(':disabled,[hidden],[aria-disabled=true]')) return invalid;
-const index=hits[0].index, root=el.getRootNode(), url=location.href;
+if (multiLabels && (!exactDraft || multiLabels.length<2 || multiLabels.join(', ')!==val ||
+    el.selectedOptions.length || !multiLabels.every(label=>hits.filter(o=>o.label===label).length===1))) return invalid;
+if (hits.length!==(multiLabels?.length ?? 1) ||
+    hits.some(o=>o.matches(':disabled') || o.closest('[hidden],[aria-disabled=true]'))) return invalid;
+const indices=hits.map(o=>o.index), root=el.getRootNode(), url=location.href;
 const identity=node=>[node.id,node.name,node.getAttribute('data-test'),node.getAttribute('data-testid'),
     node.getAttribute('aria-label')];
 const key=JSON.stringify(identity(el)), form=el.form, destination=form?.action;
 const matches=()=>Array.from(root.querySelectorAll('select')).filter(node=>JSON.stringify(identity(node))===key);
 const canReplace=root===document && identity(el).some(Boolean) && matches().length===1;
-const signature=node=>JSON.stringify(Array.from(node.options,o=>[o.value,o.text,o.matches(':disabled'),o.hidden]));
+const signature=node=>JSON.stringify(Array.from(node.options,o=>[o.value,o.text,o.label,o.matches(':disabled'),
+    !!o.closest('[hidden],[aria-disabled=true]')]));
 const before=signature(el), original=check;
 check=(mode,...args)=>{
     if(mode!=='selected') return original(mode,...args);
@@ -1376,11 +1381,14 @@ check=(mode,...args)=>{
     const node=candidates[0];
     return candidates.length===1 && node.isConnected && node.getRootNode()===root &&
         (node===el || !el.isConnected) && JSON.stringify(identity(node))===key &&
-        node.form===form && form?.action===destination && !node.multiple &&
+        node.form===form && form?.action===destination && node.multiple===!!multiLabels &&
         node.getClientRects().length>0 && getComputedStyle(node).visibility==='visible' &&
-        signature(node)===before && node.selectedIndex===index;
+        signature(node)===before && node.selectedOptions.length===indices.length &&
+        indices.every((index,i)=>node.selectedOptions[i].index===index);
 };
-el.selectedIndex=index;
+if (multiLabels) {
+    for (const option of hits) option.selected=true;
+} else el.selectedIndex=indices[0];
 if (exactDraft) el.dispatchEvent(new Event('input',{bubbles:true}));
 el.dispatchEvent(new Event('change',{bubbles:true}));
 """
@@ -4010,7 +4018,8 @@ class BrowserSandboxService:
                         label: label,
                         value: value,
                         // Reading validity has no side effects. checkValidity() fires invalid events.
-                        ...(tag === 'select' ? {{selected_label: el.selectedOptions[0]?.label}} : {{}}),
+                        ...(tag === 'select' ? {{selected_label: el.multiple && {json.dumps(bool(kwargs.get("linked_draft")))}
+                            ? Array.from(el.selectedOptions,o=>o.label) : el.selectedOptions[0]?.label}} : {{}}),
                         is_invalid: (tag === 'input' || tag === 'textarea' || tag === 'select') && (
                             (el.willValidate && !el.validity.valid) ||
                             !['', 'false'].includes((el.getAttribute('aria-invalid') || '').trim().toLowerCase())),
@@ -4348,6 +4357,7 @@ class BrowserSandboxService:
                 }} else if (act === 'select') {{
                     {focus if draft_guard is not None else ""}
                     const exactDraft = {json.dumps(draft_guard is not None)};
+                    const multiLabels = {json.dumps((draft_guard or {}).get("multi_labels"))};
                     {_JS_SELECT_BOUND}
                 }}
 
@@ -4445,8 +4455,11 @@ class BrowserSandboxService:
                             "error": "I couldn't confirm the new tab opened as expected. I stopped before entering anything there."}
                 if act_str == "select":
                     if not await self._check_input(ws, ref, "selected"):
-                        return {"success": False, "retryable": False, "outcome": "UNKNOWN",
-                                "error": "I changed the dropdown once but couldn't confirm the selected option."}
+                        detail = "I changed the dropdown once but couldn't confirm the selected option."
+                        if (draft_guard or {}).get("multi_labels"):
+                            detail = ("I couldn't verify that the dropdown kept all the requested choices. "
+                                      "I left the partial draft open without retrying or submitting it.")
+                        return {"success": False, "retryable": False, "outcome": "UNKNOWN", "error": detail}
                     val["selection_verified"] = True
                 if act_str == "type" and not press_enter and not await self._check_input(ws, ref, "retained"):
                     return self._entry_unconfirmed()
@@ -7136,7 +7149,8 @@ class BrowserSandboxService:
                 return None
             fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, selected_link, linked=linked_edit, prior=linked_prior)
             if (fields and len(fields) == len(linked_edit)
-                    and {k.casefold(): v for k, v in fields.items()} == linked_edit):
+                    and {k.casefold(): v for k, v in fields.items()} ==
+                        {k:browser_draft.display_value(v) for k,v in linked_edit.items()}):
                 return fields
 
         async def finish(status: str, answer: str) -> Dict[str, Any]:
@@ -8403,7 +8417,7 @@ class BrowserSandboxService:
                 if (not indices or page_traps or walled or plan or self.pending_submit or self._mission_steers
                         or mission_record["steers"] or self.current_url != selected_link or not account_target
                         or self.claimed_tab_id != self.active_tab_id or not await same_account()):
-                    partial = ("I previously read back " + ", ".join(f"{k} = {v}" for k, v in linked_written.items())
+                    partial = ("I previously read back " + ", ".join(f"{k} = {browser_draft.display_value(v)}" for k, v in linked_written.items())
                                + ". ") if linked_written else ""
                     issue = (observed_guard or {}).get("menu_issue") or "I couldn't verify all the draft fields."
                     return await finish("needs_input", partial + issue + " I stopped without submitting.")
@@ -8413,8 +8427,11 @@ class BrowserSandboxService:
                 if not next_label:
                     return await finish("needs_input", "I couldn't confirm the final draft. I left it open without submitting.")
                 field = next(f for f in observed_guard["state"][2] if int(f[1])==indices[next_label])
-                linked_action = "select" if field[4]=="select-one" else "type"
-                plan = dict(action=linked_action, index=indices[next_label], text=linked_edit[next_label])
+                linked_action = "select" if field[4] in ("select-one","select-multiple") else "type"
+                if field[4]=="select-multiple":
+                    observed_guard["multi_labels"] = linked_edit[next_label]
+                plan = dict(action=linked_action, index=indices[next_label],
+                            text=browser_draft.display_value(linked_edit[next_label]))
             if mail_step:
                 if page_traps or walled or plan or self.pending_submit or self._mission_steers or mission_record["steers"]:
                     return await finish("needs_input", changed)
@@ -8990,7 +9007,7 @@ class BrowserSandboxService:
                         or not element or element.get("tag") not in (("select",) if action=="select" else ("input", "textarea"))
                         or element.get("type") not in ("", None, "text", "number", "textarea")
                         or (element.get("label") or label).strip().casefold() != next_label
-                        or element.get("value") or plan.get("text") != linked_edit[next_label]
+                        or element.get("value") or plan.get("text") != browser_draft.display_value(linked_edit[next_label])
                         or plan.get("press_enter") or plan.get("then")):
                     return await finish("needs_input", "I couldn't verify the requested draft field. I stopped without submitting.")
 
@@ -9969,7 +9986,10 @@ class BrowserSandboxService:
                 if ok and action in ("type", "select", "choose", "check", "uncheck") and self.current_url == url_before:
                     # Typing doesn't change the page text, so say what the field holds now: otherwise the model
                     # sees "no visible change" and types the same thing again.
-                    held = await self._field_state(index)
+                    read_args = {}
+                    if linked_edit and (draft_guard or {}).get("multi_labels"):
+                        read_args["expected"] = draft_guard["multi_labels"]
+                    held = await self._field_state(index, **read_args)
                     if held:
                         effect = held if effect == "no visible change" else f"{held}; {effect}"
                         if ((action == "type" or (linked_edit and action=="select"))
@@ -9996,7 +10016,7 @@ class BrowserSandboxService:
                                     fields = await linked_receipt()
                                     if not fields:
                                         return await finish("needs_input", batch_stop)
-                                    pairs = [(k, linked_edit[k.casefold()], v) for k, v in fields.items()]
+                                    pairs = [(k, browser_draft.display_value(linked_edit[k.casefold()]), v) for k, v in fields.items()]
                                 if completed_batch:
                                     current = (await self.observe(max_results=70)).get("elements") or []
                                     fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, url_before)
@@ -10045,7 +10065,7 @@ class BrowserSandboxService:
                                     or verification_backup.worker_endpoint(draft=True) != recovery.endpoint):
                                 return await finish("needs_input", "The local review could not confirm this draft. Nothing was submitted.")
                             if (summary and draft_tab and draft_tab == self.active_tab_id
-                                    and self.current_url == url_before and held == await self._field_state(index)):
+                                    and self.current_url == url_before and held == await self._field_state(index, **read_args)):
                                 if recovery.endpoint and review_checkpoint:
                                     if not await browser_draft.validate(self, goal, review_checkpoint, complete=True):
                                         return await finish("needs_input", draft_stop)
@@ -10163,7 +10183,12 @@ class BrowserSandboxService:
                 let v = el.tagName === 'SELECT' ? (el.selectedOptions[0] ? el.selectedOptions[0].text : '') : (el.value ?? el.innerText ?? '');
                 if (el.type === 'password') v = v ? '[password entered]' : '';
                 const expected = {json.dumps(expected)};
-                if (expected !== null && String(v) !== expected) return null;
+                if (Array.isArray(expected)) {{
+                    if (el.type!=='select-multiple') return null;
+                    const labels = Array.from(el.selectedOptions,o=>o.label);
+                    if (labels.length!==expected.length || !expected.every(name=>labels.includes(name))) return null;
+                    v = expected.join(', ');
+                }} else if (expected !== null && String(v) !== expected) return null;
                 return {{lab, v: Array.from(String(v).slice(0, 120)).slice(0, 60).join("")}};
             }})()""")
         except Exception:
