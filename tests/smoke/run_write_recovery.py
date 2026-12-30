@@ -49,6 +49,38 @@ def run():
                 assert result is None, case
             print("PASS", case)
 
+        for case in ("unverified", "unverified stale", "different chat", "unverified edited",
+                     "contradictory", "unverified sign-in", "unverified other task", "missing flag"):
+            owner = storage.create_session(case)["id"]
+            activity.origin.set("chat:" + owner)
+            original = "Save the Harbor draft."
+            storage.add_message(owner, "user", original)
+            data = dict(chat_owner="other" if case=="different chat" else owner,
+                        goal="changed" if case=="unverified edited" else original,
+                        account_return=True, status="needs_input", unverified_account_write=case!="missing flag")
+            if case=="contradictory":
+                data["confirmed_write"] = proof
+            if case=="unverified sign-in":
+                data["awaiting_signin"] = True
+            event = dict(type="tool_result", name="browser_run_mission", data=data)
+            reply = storage.add_message(owner, "assistant", "Check your account.", tool_events=[event])
+            if case=="unverified stale":
+                with closing(storage.get_db_connection()) as db, db:
+                    db.execute("UPDATE messages SET created_at=created_at-901 WHERE id=?", (reply["id"],))
+            query = "please continue" if case!="unverified other task" else "continue with a different task"
+            activity.chat_turn.set(storage.add_message(owner, "user", query)["id"])
+            item = signin.waiting_write()
+            if case=="unverified":
+                assert item and item["confirmed_write"] is None and original not in item["goal"]
+                report = signin.write_report(None,item["expires"])
+                assert not report["steps"] and "did not repeat" in report["final_answer"]
+                storage.add_message(owner, "assistant", report["final_answer"], tool_events=[dict(event,data=report)])
+                activity.chat_turn.set(storage.add_message(owner,"user","resume")["id"])
+                assert signin.waiting_write()["expires"]==item["expires"]
+            else:
+                assert item is None,case
+            print("PASS",case)
+
         for case in ("new wording", "old wording", "not a sign-in pause"):
             owner = storage.create_session(case)["id"]
             activity.origin.set("chat:" + owner)

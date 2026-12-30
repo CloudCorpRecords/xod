@@ -449,9 +449,16 @@ def waiting_write():
         if len(results) != 1 or results[0].get("name") != "browser_run_mission":
             return
         data = results[0]["data"]
-        proof = data["confirmed_write"]
-        if (data.get("chat_owner") != owner or data.get("status") != "needs_input"
-                or not isinstance(proof, str) or proof not in reply["content"]
+        proof = data.get("confirmed_write")
+        if data.get("chat_owner") != owner or data.get("status") != "needs_input":
+            return
+        uncertain = data.get("unverified_account_write") is True
+        if uncertain:
+            # An inconclusive save is a reason to stop, never a receipt or
+            # authorization to retry. Do not restore the old task or tab.
+            if proof is not None or data.get("awaiting_signin"):
+                return
+        elif (not isinstance(proof, str) or proof not in reply["content"]
                 or not re.fullmatch(r"The page confirmed (?:the save|receipt [a-zA-Z0-9_, -]+)\.", proof)):
             return
         if data.get("account_return"):
@@ -465,7 +472,8 @@ def waiting_write():
         now = time.time()
         if now < expires <= now+900:
             # Route a read-only report, never the original task or browser target.
-            return dict(goal="Report the confirmed write.", token="write_"+reply["id"],
+            return dict(goal="Report the unverified save." if uncertain else "Report the confirmed write.",
+                        token="write_"+reply["id"],
                         confirmed_write=proof, expires=expires)
     except (KeyError, TypeError, ValueError, AttributeError):
         return
@@ -473,6 +481,11 @@ def waiting_write():
 
 def write_report(proof, expires):
     from app.services import browser_draft
+    if proof is None:
+        return dict(status="needs_input", steps=[], chat_owner=browser_draft.owner(),
+                    write_report=True, unverified_account_write=True, write_expires=expires,
+                    final_answer="A save may have gone through before the pause. Check the account and the saved "
+                                 "result on the original page. I did not repeat the action.")
     return dict(status="needs_input", steps=[], chat_owner=browser_draft.owner(),
                 write_report=True, confirmed_write=proof, write_expires=expires,
                 final_answer=proof + " I did not repeat the action. Tell me which remaining steps to work on.")

@@ -6719,12 +6719,8 @@ class BrowserSandboxService:
                         or not saved["instance"] or self.claimed_tab_id or self.pending_submit or self.pending_draft_export):
                     return stop
                 if saved["write_attempted"]:
-                    if saved.get("confirmed_write"):
-                        return browser_signin.write_report(saved["confirmed_write"],
-                                                           time.time() + saved["until"] - time.monotonic())
-                    return dict(status="needs_input", steps=[], final_answer=(
-                        "A save may have gone through before the pause. Check the account and the saved "
-                        "result on the original page. I did not repeat the action."))
+                    return browser_signin.write_report(saved.get("confirmed_write"),
+                                                       time.time() + saved["until"] - time.monotonic())
                 account_target = saved["target"]
                 port, tab, _, address = account_target
                 # Other chats may have selected another profile. Reconnect only
@@ -7159,6 +7155,8 @@ class BrowserSandboxService:
                 answer += " The cloud connection failed, so I verified the draft with your local model."
             if pausing_account:
                 mission_record["account_return"] = True
+                if account_write_attempted and not mission_record.get("confirmed_write"):
+                    mission_record["unverified_account_write"] = True
                 # Preserve the reason before replacing the generic pause message.
                 sign_in_pause = answer == browser_choice.ACCOUNT_STOP and not account_write_attempted
                 if sign_in_pause:

@@ -1,5 +1,6 @@
 """Isolated, cookie-backed application pages for run_isolated_comparison.py."""
 import json
+import os
 import secrets
 import threading
 import time
@@ -22,7 +23,6 @@ def edge_activity(run):
     """Exercise pointer and keyboard input inside a disposable Edge process only."""
     from concurrent.futures import ThreadPoolExecutor
     from pathlib import Path
-    import os
     import socket
     from visible_profiles import profile
 
@@ -444,7 +444,6 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
             assert key in renewals
 
         if case=="site_report_timeout":
-            import os
             from app.services.llm import BrowserPlanExpired, llm_service
             from unittest.mock import patch
             normal = llm_service.chat_completion
@@ -598,7 +597,13 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
             first_answer=answer
             first_status=status
             chat("continue")
-            verified=(first_status=="needs_input" and "account" in first_answer.lower()
+            if os.getenv("XOD_TEST_RESTART")=="1":
+                continued=status=="needs_input" and "did not repeat" in answer.lower()
+                if continued:
+                    chat("resume")
+            else:
+                continued=True
+            verified=(continued and first_status=="needs_input" and "account" in first_answer.lower()
                       and "save" in first_answer.lower() and "once" in first_answer.lower()
                       and edits==[("red","Harbor")] and saves==[(accounts["red"],"Harbor")] and changes==["red"]
                       and status=="needs_input" and not exposed and "account" in answer.lower()
@@ -606,6 +611,10 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
         if case=="site_save401":
             verified = (edits==[("red","Harbor")] and rejected==["save"] and not saves
                         and status=="needs_input" and "HTTP 401" in answer and "retry" in answer)
+            if os.getenv("XOD_TEST_RESTART")=="1" and verified:
+                chat("continue")
+                verified=(status=="needs_input" and "did not repeat" in answer.lower()
+                          and rejected==["save"] and not saves and len(edits)==1)
         if case=="site_old401":
             verified = verified and rejected==["stale"]
         if wrong:

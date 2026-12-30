@@ -77,12 +77,22 @@ async def run():
     for port in data["ports"]:
         info=await sb.identify_chrome(port)
         assert info["kind"]=="user_chrome" and (data.get("profiles") or info["profile_mode"]=="guest")
-    with patch.object(browser_choice,"ports",return_value=data["ports"]), patch.object(
+    cdp_calls,model_calls=[],[]
+    send_cdp=sb._send_cdp
+    complete=llm_service.chat_completion
+    async def track_cdp(*args,**kwargs):
+        cdp_calls.append(1)
+        return await send_cdp(*args,**kwargs)
+    async def track_model(*args,**kwargs):
+        model_calls.append(1)
+        return await complete(*args,**kwargs)
+    with patch.object(sb,"_send_cdp",track_cdp), patch.object(llm_service,"chat_completion",track_model), patch.object(
+            browser_choice,"ports",return_value=data["ports"]), patch.object(
             desktop_task,"run",side_effect=AssertionError("desktop access")):
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=main.app),base_url="http://127.0.0.1") as client:
             response=await client.post("/api/chat",json=data["request"])
             response.raise_for_status()
-    print(json.dumps(dict(worker=os.getpid(),chrome=(sb.attached_identity or {}).get("pid"),
+    print(json.dumps(dict(worker=os.getpid(),cdp_calls=len(cdp_calls),model_calls=len(model_calls),chrome=(sb.attached_identity or {}).get("pid"),
                           selected=selected[0] if selected else None,lookups=lookups,
                           lookup_evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
                                            if step.get("framed_lookup") or step.get("inline_lookup")],

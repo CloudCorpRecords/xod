@@ -165,6 +165,7 @@ async def run():
         restart = os.environ.get("XOD_TEST_RESTART")=="1"
         workers = []
         restart_evidence = []
+        turn_activity = []
         def background_work(case):
             if profiles:
                 return False
@@ -196,6 +197,7 @@ async def run():
                     observed.extend(response["lookups"])
                 if payload["interrupt"]:
                     assert response["interruptions"]==1, "not interrupted after receipt"
+                turn_activity.append([response["cdp_calls"],response["model_calls"]])
                 workers.append((response["worker"],response["chrome"]))
                 return io.BytesIO(response["events"].encode())
             if restart and real and endpoint=="browser/tabs" and body and body.get("action")=="close":
@@ -268,7 +270,7 @@ async def run():
                 stack.enter_context(patch.object(desktop_task,"run",side_effect=AssertionError("desktop access")))
                 if real:
                     from visible_profiles import pair
-                    from account_pages import CROSS_SITE, run_accounts
+                    from account_pages import CROSS_SITE, SAVE_SWITCH, run_accounts
                     from inbox_workflow import MAIL_CASES, run_mail
                     docs = "docs_pair" in sys.argv[2:-1]
                     assert not docs or sys.argv[2:-1] == ["docs_pair"]
@@ -350,6 +352,7 @@ async def run():
                                 profiles["red"],profiles["blue"]=profiles["blue"],profiles["red"]
                             os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
                             workers.clear()
+                            turn_activity.clear()
                             def account_case():
                                 if docs:
                                     assert not restart
@@ -386,7 +389,13 @@ async def run():
                                 expected_ids=([profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else
                                               [target,None,target] if case=="site_retry" else
                                               [target,None,None] if case in {"site_restore","site_replaced","site_report_timeout"} else
-                                              [target,None] if case in {"site_moved","site_still_wrong","site_implicit_wrong"} else [target,target])
+                                              [target,None] if case in {"site_moved","site_still_wrong","site_implicit_wrong"} else
+                                              [target,None,None] if case in SAVE_SWITCH else
+                                              [target,None] if case=="site_save401" else [target,target])
+                                if case in SAVE_SWITCH or case in {"site_save401","site_report_timeout"}:
+                                    row["cdp_and_model_calls"]=list(turn_activity)
+                                    row["passed"]=bool(row["passed"] and all(turn_activity[0])
+                                                       and all(t==[0,0] for t in turn_activity[1:]))
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]
