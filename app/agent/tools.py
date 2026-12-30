@@ -5829,7 +5829,9 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             # about the person (services/user_memory.py), and notes saved with memory_store.
             from app.services import recall, user_memory
             q = arguments.get("query", "")
-            found = await recall.search(q, k=int(arguments.get("limit", 6)), when=arguments.get("when"))
+            scope = await asyncio.to_thread(recall.tool_scope, q)
+            found = await recall.search(q, k=int(arguments.get("limit", 6)), when=arguments.get("when"),
+                                        only_session=scope)
             notes = await memory_service.search_memories_async(query=q, category=arguments.get("category"), limit=3)
             facts = [f["text"] for f in user_memory.relevant(q, 6)]
             return {"query": q, "window": found.get("window"), "episodes": found.get("results", []),

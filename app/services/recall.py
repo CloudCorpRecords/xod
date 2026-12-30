@@ -322,8 +322,39 @@ def when_label(ts: float) -> str:
     return d.strftime(nopad("%b %-d, %Y"))
 
 
+def current_chat_only(query: str) -> bool:
+    """Treat references to earlier browser actions as local to this conversation."""
+    text = query or ""
+    if re.search(r"\b(?:this|current|same) (?:chat|thread|conversation)\b", text, re.I):
+        return True
+    if re.search(r"\b(?:(?:other|another|different|previous|prior|past|earlier|all|across|old) "
+                 r"(?:my |our )?(?:chats?|threads?|conversations?)|across (?:my |our )?sessions?)\b", text, re.I):
+        return False
+    history = re.search(r"\b(?:earlier|previously|last time|what was|which (?:one |page |tab )?did|"
+                        r"(?:you|we|i) (?:opened|clicked|found|filled|selected|typed|entered|saved|submitted|visited|used))\b", text, re.I)
+    return bool(history and re.search(
+        r"\b(?:browser|tabs?|chrome|edge|websites?|pages?|links?|urls?|forms?|fields?|drafts?|"
+        r"receipts?|tracking|pickup|confirmation|reference (?:code|number)|order (?:id|number)|"
+        r"clicked|typed|entered|selected|submitted|filled (?:in|out))\b", text, re.I))
+
+
+def tool_scope(query: str) -> Optional[str]:
+    """A rewritten memory-tool request must retain the user's original scope."""
+    from app.services import activity, browser_draft, storage
+    from contextlib import closing
+    owner = browser_draft.owner()
+    turn = activity.chat_turn.get()
+    if owner and turn:
+        with closing(storage.get_db_connection()) as db:
+            row = db.execute("SELECT content FROM messages WHERE session_id=? AND id=? AND role='user'",
+                             (owner, turn)).fetchone()
+        if row:
+            query = row["content"]
+    return owner if current_chat_only(query) else None
+
+
 async def search(query: str, k: int = 5, kinds: Optional[List[str]] = None, when: Optional[str] = None,
-                 exclude_session: str = "") -> Dict[str, Any]:
+                 exclude_session: str = "", only_session: Optional[str] = None) -> Dict[str, Any]:
     """Episodes that match the question, best first. {"results": [...], "window": label or None}."""
     try:
         await asyncio.wait_for(index_new(limit=60), 6)     # include what just happened
@@ -336,6 +367,11 @@ async def search(query: str, k: int = 5, kinds: Optional[List[str]] = None, when
         if kinds:
             where.append(f"kind IN ({','.join('?' * len(kinds))})")
             args += kinds
+        if only_session is not None:
+            if not only_session:
+                return {"results": [], "window": window[2] if window else None}
+            where.append("kind = 'chat' AND session_id = ?")
+            args.append(only_session)
         if exclude_session:
             where.append("(session_id IS NULL OR session_id != ?)")
             args.append(exclude_session)
@@ -352,7 +388,12 @@ async def search(query: str, k: int = 5, kinds: Optional[List[str]] = None, when
         fq = _fts_query(query)
         if fq:
             try:
-                hits = c.execute("SELECT id FROM episodes_fts WHERE episodes_fts MATCH ? ORDER BY bm25(episodes_fts) LIMIT 60", (fq,)).fetchall()
+                if only_session is not None:
+                    hits = c.execute("""SELECT id FROM episodes_fts WHERE episodes_fts MATCH ?
+                        AND id IN (SELECT id FROM episodes WHERE session_id=? AND kind='chat')
+                        ORDER BY bm25(episodes_fts) LIMIT 60""", (fq, only_session)).fetchall()
+                else:
+                    hits = c.execute("SELECT id FROM episodes_fts WHERE episodes_fts MATCH ? ORDER BY bm25(episodes_fts) LIMIT 60", (fq,)).fetchall()
                 for i, h in enumerate(x for x in hits if x["id"] in by_id):
                     kw_rank[h["id"]] = i
             except sqlite3.OperationalError:

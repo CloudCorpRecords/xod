@@ -522,9 +522,11 @@ class AgenticResearcher:
         except Exception:
             self._lessons = ""
 
+        from app.services import recall, browser_draft
         self._memory_context = ""
+        scope = browser_draft.owner() if recall.current_chat_only(user_query) else None
         if not has_image:
-            async for ev in self._recall_for(self._understood or user_query, messages):
+            async for ev in self._recall_for(self._understood or user_query, messages, scope):
                 yield ev
 
         # Most questions either need no tools or need a web search or two. One small routing call
@@ -555,7 +557,7 @@ class AgenticResearcher:
             about = user_memory.core_note()
             if about:
                 system_prompt += "\n\n" + about + user_memory.relevant_note(user_query or "")
-            recent_ctx = user_memory.recent_chats_note(exclude_session_id="")
+            recent_ctx = user_memory.recent_chats_note(exclude_session_id=browser_draft.owner()) if scope is None else ""
             if recent_ctx:
                 system_prompt += recent_ctx
             from app.services import remote_devices
@@ -1888,7 +1890,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         r"(what|anything) (i|we) (did|worked on|built|finished|asked|talked about)|my (day|week) so far|"
         r"(recap|summari[sz]e|sum up) (my|our|the) (day|week|today|morning|chats?|work))\b", re.I)
 
-    async def _recall_for(self, query: str, messages: List[Dict[str, Any]]) -> AsyncGenerator[Dict[str, Any], None]:
+    async def _recall_for(self, query: str, messages: List[Dict[str, Any]], scope=None) -> AsyncGenerator[Dict[str, Any], None]:
         """Sets self._memory_context for this turn (past episodes, Xod's own work, its notebook) and shows the lookup."""
         from app.services.recall import when_label as recall_when
         from app.services import work_state
@@ -1911,12 +1913,12 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             use_past = user_memory.load()["settings"].get("recall", True)
         except Exception:
             use_past = True
-        if use_past and self._PAST_RE.search(query or ""):
+        if use_past and (scope is not None or self._PAST_RE.search(query or "")):
             from app.services import recall
-            yield {"type": "status", "content": "Looking through your past chats…"}
+            yield {"type": "status", "content": "Checking this chat…" if scope is not None else "Looking through your past chats…"}
             yield {"type": "tool_call", "name": "memory_search", "args": {"query": query}, "id": "mem_recall"}
             try:
-                found = await recall.search(query, k=5)
+                found = await recall.search(query, k=5, only_session=scope)
             except Exception as e:
                 logger.debug(f"recall: {e}")
                 found = {"results": []}
@@ -1925,14 +1927,17 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if note:
                 blocks.append(note)
             where = f" from {found['window']}" if found.get("window") and found.get("in_window") else ""
-            summary = f"Found {len(res)} in your past chats and tasks{where}" if res else "Nothing in your past chats about that"
+            if scope is not None:
+                summary = f"Found {len(res)} in this chat{where}" if res else "No matching history in this chat"
+            else:
+                summary = f"Found {len(res)} in your past chats and tasks{where}" if res else "Nothing in your past chats about that"
             yield {"type": "tool_result", "name": "memory_search", "id": "mem_recall", "summary": summary,
                    "data": {"memories": [{"when": r["when"], "title": r["title"], "kind": r["kind_label"], "session_id": r["session_id"]}
                                          for r in res]}}
         # Its own notebook: something it read up on by itself because it wasn't sure (services/curiosity.py).
         # Skip embedding lookup on greetings or trivial short queries (< 3 words) to avoid pre-answer latency.
         known = []
-        if query and len(query.split()) >= 3:
+        if scope is None and query and len(query.split()) >= 3:
             try:
                 from app.services import curiosity
                 known = await asyncio.wait_for(curiosity.knowledge(query, k=2), 1.5)
@@ -2037,7 +2042,8 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         # A head start: a question that stands on its own gets searched (and its best pages opened) right away, while
         # the router decides whether it needs the web at all. Thrown away if it doesn't.
         reference = getattr(self, "thread_reference", "")
-        prefetch = None if reference else self._maybe_prefetch(full, has_history and not stands_alone)
+        from app.services import recall
+        prefetch = None if reference or recall.current_chat_only(query) else self._maybe_prefetch(full, has_history and not stands_alone)
         router_msgs = self.router_messages(query, messages[:-1], spoken=getattr(self, "spoken", False))
         if reference:
             router_msgs[-1]["content"] = reference + router_msgs[-1]["content"]

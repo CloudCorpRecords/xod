@@ -100,13 +100,20 @@ def switching_activity(profile, parent, editor, run):
                 window.pad = box;
                 document.body.append(box);
                 box.focus();
+                // The parent scratchpad survives follow-ups. Never count one
+                // blur multiple times through handlers from previous turns.
+                window.xodBlurAudit?.abort();
+                window.xodBlurAudit = new AbortController();
                 window.blurs = 0;
-                window.addEventListener('blur', () => blurs++);
+                window.addEventListener('blur', () => blurs++, {signal:xodBlurAudit.signal});
                 return document.hasFocus() && document.activeElement === pad;
             })()""")
         assert js(editor, """(() => {
             window.shown = 0;
-            document.addEventListener('visibilitychange', () => { if (!document.hidden) shown++ });
+            window.xodVisibilityAudit?.abort();
+            window.xodVisibilityAudit = new AbortController();
+            document.addEventListener('visibilitychange', () => { if (!document.hidden) shown++ },
+                                      {signal:xodVisibilityAudit.signal});
             return document.hidden;
         })()""")
         baseline = sum(js(tab, "blurs") for tab in pads)
