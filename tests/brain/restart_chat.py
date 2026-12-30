@@ -31,6 +31,9 @@ async def run():
     assert not getattr(sb,"_lookup_pauses",{})
     selected=[]
     lookups=[]
+    if data.get("late"):
+        from inbox_workflow import late_takeover
+        sb.interact_by_index=late_takeover(sb,data["late"],selected,data["ports"])
     if data.get("popup_test"):
         assert not sb._popup_pauses
         receipt=browser_sandbox._lookup_receipt

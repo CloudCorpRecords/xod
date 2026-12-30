@@ -551,6 +551,8 @@ def remember_account(saved):
     linked = prior.get("linked_handoff")
     if linked:
         binding.append("linked_handoff")
+        if prior.get("linked_count"):
+            binding.append(prior["linked_count"])
     if not requested:
         binding.append(address)
     proof = _proof(token, tab, port, binding, goal)
@@ -607,7 +609,8 @@ def waiting_account():
                 # authenticated by the page proof before attaching or editing.
                 if (n==0 and pause.get("account_return") and pause.get("chat_owner")==owner
                         and pause.get("status")=="needs_input" and isinstance(pause.get("goal"),str)):
-                    return dict(item, goal=pause["goal"], linked_handoff=True)
+                    return dict(item, goal=pause["goal"], linked_handoff=True,
+                                linked_count=pause.get("linked_count", 0))
                 return
             if "awaiting_signin" in pause:
                 if (pause["awaiting_signin"] and pause.get("account_return") and pause.get("chat_owner")==owner
@@ -712,6 +715,8 @@ async def recover_account(browser, token, goal, *, diagnostic=None, mail=False):
     linked = item.get("linked_handoff", False)
     if linked:
         binding.append("linked_handoff")
+        if item.get("linked_count"):
+            binding.append(item["linked_count"])
     if not address:
         address = await browser_choice.visible_account(browser, port, {"id":tab, "url":url})
         if not address:
@@ -733,7 +738,7 @@ async def recover_account(browser, token, goal, *, diagnostic=None, mail=False):
     prior = item["previous"] if mail else dict(mission_id=token, chat_owner=owner, goal=goal, account_return=True,
                  log=["Resuming in the original tab after a restart. Check the existing values before acting."])
     if linked:
-        prior.update(linked_handoff=True, linked_turn=item["turn"])
+        prior.update(linked_handoff=True, linked_turn=item["turn"], linked_count=item.get("linked_count", 0))
     return dict(token=token, mission=token, target=(port, tab, (parsed.scheme, parsed.netloc), address),
                 previous=prior, form=form, instance=instance, url=url, context="", write_attempted=False,
                 until=time.monotonic()+item["expires"]-time.time())

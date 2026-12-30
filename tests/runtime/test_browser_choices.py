@@ -187,6 +187,17 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
                                     harvested=["Order ID: E459."], draft_total="88.10")
         self.assertEqual(result, {"Order ID":"E459", "Net total":"88.10"})
 
+    def test_resumed_fields_need_matching_prior_values_and_no_duplicate_writes(self):
+        linked = {"order id": "E459", "net total": "88.10"}
+        prior = {"order id": "E459"}
+        def confirm(fields, steps, values):
+            return draft_receipt(self.goal, steps, fields, self.url, linked=linked, prior=values)
+        self.assertEqual(confirm(self.fields, self.steps[1:], prior), {"Order ID": "E459", "Net total": "88.10"})
+        self.assertIsNone(confirm(self.fields, self.steps, prior))
+        self.assertIsNone(confirm(self.fields, self.steps[1:], {"order id": "E123"}))
+        self.assertIsNone(confirm(self.fields[1:], self.steps[1:], prior))
+        self.assertIsNone(confirm([dict(self.fields[0], is_invalid=True), self.fields[1]], self.steps[1:], prior))
+
     def test_stale_or_unrequested_fields_block_completion(self):
         self.assertIsNone(draft_receipt(self.goal, self.steps, self.fields[1:], self.url))
         for change in ({"value": "E488"}, {"value": ""}, {"label": "Account"}, {"type": "password"},

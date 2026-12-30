@@ -212,8 +212,15 @@ def guard_script(guard):
                 r.left + r.width / 2, r.top + r.height / 2);
         };
         const changed = {found:false, error:'Draft changed before entry.'};
+        // A tab can be selected after the last Python-side account check.
+        // Check here as well, in the same JS task as the actual value setter.
+        const handedOff = () => """ + json.dumps(bool(guard.get("background_only"))) + r""" &&
+            (document.visibilityState !== 'hidden' || document.hasFocus());
+        const paused = {found:false, handoff:true, error:'Draft tab is no longer in the background.'};
+        if (handedOff()) return paused;
         if (!safe()) return changed;
         el.focus();
+        if (handedOff()) return paused;
         if (!check('focus') || !safe()) return changed;
     """
 

@@ -4373,6 +4373,8 @@ class BrowserSandboxService:
                     val, ref = res.get("result", {}).get("value") or {}, None
                 else:
                     val, ref = await self._bound_input(ws, script)
+                if draft_guard and draft_guard.get("background_only") and val.get("handoff"):
+                    return {"success": False, "retryable": False, "handoff": True, "error": val["error"]}
                 if val.get("stale"):
                     return {"success": False, "retryable": False,
                             "error": "The control changed after I read the page. I stopped before acting on it."}
@@ -7085,6 +7087,7 @@ class BrowserSandboxService:
         selected_link = None
         linked_edit = None
         linked_written = {}
+        linked_prior = {}
         linked_layout = None
 
         def linked_indices(guard):
@@ -7124,7 +7127,7 @@ class BrowserSandboxService:
             indices = linked_indices(guard)
             if not indices or not linked_validation(current, indices):
                 return None
-            fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, selected_link, linked=linked_edit)
+            fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, selected_link, linked=linked_edit, prior=linked_prior)
             if (fields and len(fields) == len(linked_edit)
                     and {k.casefold(): v for k, v in fields.items()} == linked_edit):
                 return fields
@@ -7254,7 +7257,8 @@ class BrowserSandboxService:
                 chat = mission_record["chat_owner"]
                 prior = {k: mission_record[k] for k in ("mission_id", "goal", "chat_owner", "account_return")}
                 if mission_record.get("linked_handoff") and form:
-                    prior.update(linked_handoff=True, linked_turn=activity.chat_turn.get())
+                    prior.update(linked_handoff=True, linked_turn=activity.chat_turn.get(),
+                                 linked_count=mission_record.get("linked_count", 0))
                     answer += " Switch back to another tab and say Continue within 15 minutes to finish this unchanged draft."
                 if mission_record.get("mail_results"):
                     prior.update(mail_results=mission_record["mail_results"],mail_turn=activity.chat_turn.get(),
@@ -7787,13 +7791,22 @@ class BrowserSandboxService:
             if (not linked_edit or not return_form or not account_target or not selected_link
                     or selected_link != self.current_url or account_target[1] != self.claimed_tab_id):
                 return await finish("needs_input", browser_choice.FORM_STOP)
+            count = return_record.get("linked_count", 0)
+            if type(count) is not int or not 0 <= count < len(linked_edit):
+                return await finish("needs_input", browser_choice.FORM_STOP)
+            # The count is bound to the prior tab and form receipt. Reconstruct
+            # only from the original goal and check every value before writing.
+            linked_prior = dict(list(linked_edit.items())[:count])
+            linked_written.update(linked_prior)
+            prior_mail_checks = ("previously selected message and account",)
             mail_phase = ""
             reserved_tabs[self.claimed_tab_id] = return_form
 
-        async def popup_handoff():
+        async def popup_handoff(*, detected=False):
+            nonlocal return_form
             if expected_tab not in reserved_tabs:
                 return None
-            if expected_tab == self.claimed_tab_id == self.active_tab_id:
+            if not detected and expected_tab == self.claimed_tab_id == self.active_tab_id:
                 try:
                     state = await self.evaluate_js("document.visibilityState")
                     if (state.get("result") == "hidden"
@@ -7801,14 +7814,28 @@ class BrowserSandboxService:
                         return None
                 except Exception:
                     logger.debug("Could not recheck the reserved tab", exc_info=True)
-            reason = "I couldn't confirm the new tab was still in the background. I paused to avoid interrupting you."
+            reason = "I couldn't confirm the task tab was still in the background. I paused to avoid interrupting you."
+            if linked_written:
+                labels = ", ".join(name.capitalize() for name in linked_written)
+                reason += f" I previously filled and checked {labels}. I didn't submit the draft."
+            elif linked_edit:
+                reason += " I didn't enter any draft values."
             if saved_receipts or verified_saves:
                 return await interrupted_write_report(reason)
-            if (account_target and linked_edit and not linked_written and not account_write_attempted
+            if (account_target and linked_edit and len(linked_written) < len(linked_edit) and not account_write_attempted
                     and not mission_record.get("steers") and not allow_submit and not self.pending_submit
                     and expected_tab == account_target[1] == self.claimed_tab_id == self.active_tab_id
                     and selected_link == self.current_url and not draft_turn and export_fields is None):
-                mission_record["linked_handoff"] = True
+                original = reserved_tabs[expected_tab]
+                stamp = await browser_choice.form_stamp(self, self.active_port(), expected_tab,
+                                                        self.current_url, bind_document=True)
+                if (original and stamp and original[0] == stamp[0] and (linked_written or stamp == original)
+                        and (not return_form or return_form == stamp)):
+                    # Bind the pause to this sample. A later edit, even while the
+                    # pause message is being prepared, must invalidate Continue.
+                    return_form = stamp
+                    mission_record["linked_handoff"] = True
+                    mission_record["linked_count"] = len(linked_written)
             if not account_target:
                 mission_record["popup_handoff"] = True
                 from app.services import activity
@@ -9284,6 +9311,8 @@ class BrowserSandboxService:
                 draft_guard = observed_guard
                 if not draft_guard.get("state") or draft_guard["state"][:2] != [url_before, text_before]:
                     return await finish("needs_input", batch_stop)
+            if draft_guard is not None and expected_tab in reserved_tabs:
+                draft_guard["background_only"] = True
             if linked_edit and (not draft_guard or draft_guard is not observed_guard):
                 return await finish("needs_input", "I couldn't verify the open form. Nothing was submitted.")
             if draft_turn or recovery.endpoint:
@@ -9500,6 +9529,9 @@ class BrowserSandboxService:
                     await self._wait_for_page_ready()
             except Exception as e:
                 step_res = {"success": False, "error": str(e) or type(e).__name__}
+
+            if step_res.get("handoff") and (handoff := await popup_handoff(detected=True)) is not None:
+                return handoff
 
             # Snapshot after our own input, before landing verification, settling
             # and observation give another editor time to change sibling fields.

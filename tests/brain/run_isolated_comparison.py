@@ -190,6 +190,7 @@ async def run():
                              lookup_test=lookup_test, popup_test=popup_test, select_url=ab.p.origin+ab.p.path+"/review" if popup_test and not workers else None,
                              profiles={str(port):chrome.proc.pid} if popup_test or lookup_test else
                                       {str(p.port):p.proc.pid for p in profiles.values()} if headless_pair else {},
+                             late=case if real and case in LATE_CASES and len(workers)==1 else None,
                              age_mail=case=="mail_late" and not workers,
                              crash_save=case if real and case in CRASH_SAVE and not workers else None,
                              interrupt=case=="site_report_timeout" and not workers)
@@ -199,6 +200,8 @@ async def run():
                 if visible:
                     stats["turns"].append(round(time.monotonic()-started,3))
                 response=json.loads(proc.stdout.splitlines()[-1])
+                if payload["late"]:
+                    assert response["selected"]=="visible"
                 if payload["crash_save"]:
                     assert proc.returncode==72 and set(response["models"])=={"accounts/fireworks/models/"+model},response.get("models")
                     messages=storage.get_session_messages(body["session_id"])
@@ -289,7 +292,7 @@ async def run():
                 if real:
                     from visible_profiles import pair
                     from account_pages import CROSS_SITE, SAVE_SWITCH, CRASH_SAVE, run_accounts
-                    from inbox_workflow import MAIL_CASES, RESUME_CASES, run_mail
+                    from inbox_workflow import MAIL_CASES, RESUME_CASES, LATE_CASES, LATE_RESUME, late_takeover, run_mail
                     shop_cases={"public_named","public_named_sort","public_sort","public_cart","public_cart_follow"}
                     shop=bool(shop_cases.intersection(sys.argv[2:-1]))
                     if shop:
@@ -298,7 +301,7 @@ async def run():
                     assert not docs or sys.argv[2:-1] == ["docs_pair"]
                     assert set(sys.argv[2:-1]) <= shop_cases | {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
                     headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
-                    assert not (RESUME_CASES | {"mail_takeover"}).intersection(sys.argv[2:-1]) or headless_pair
+                    assert not (RESUME_CASES | LATE_CASES | {"mail_takeover"}).intersection(sys.argv[2:-1]) or headless_pair
                     assert not headless_pair or not visible
                     profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair,docs=docs,shop=shop))
                     if headless_pair:
@@ -391,6 +394,13 @@ async def run():
                                 if case in MAIL_CASES:
                                     assert headless_pair or visible
                                     focus=editor(stats,profiles["red"].proc.pid) if visible else None
+                                    if case in LATE_CASES and not restart:
+                                        selected=[]
+                                        with patch.object(sb,"interact_by_index",late_takeover(sb,case,selected,allowed)):
+                                            trial=run_mail(ab.p,case,model,profiles)
+                                        trial["takeover"]=selected
+                                        trial["passed"]=trial["passed"] and selected==["visible"]
+                                        return trial
                                     return run_mail(ab.p,case,model,profiles,foreground=focus)
                                 if not visible:
                                     return run_accounts(ab.p,case,model,profiles)
@@ -414,7 +424,7 @@ async def run():
                             if restart:
                                 row["workers"]=list(workers)
                                 target=row.get("initial_pid",expected.proc.pid)
-                                expected_ids=([target]*3 if case in RESUME_CASES else
+                                expected_ids=([target]*3 if case in RESUME_CASES | LATE_RESUME else
                                               [target,None,target] if case in {"mail_continue","mail_ambiguous"} else
                                               [target,None] if case in {"mail_switched","mail_late"} else
                                               [profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else

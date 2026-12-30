@@ -14,9 +14,28 @@ RESUME_CASES={"mail_resume","mail_resume_changed","mail_resume_reload"}
 SAME_TAB={"mail_same","mail_delayed","mail_same_wrong","mail_same_redirect"}
 INVALID_CASES={"mail_invalid","mail_aria_invalid"}
 EXISTING_CASES={"mail_existing","mail_existing_wrong","mail_existing_edited"}
-MULTI_CASES=EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
+LATE_RESUME={"mail_late_resume","mail_late_changed"}
+LATE_CASES=LATE_RESUME | {"mail_late_first","mail_late_second"}
+MULTI_CASES=LATE_CASES | EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=SAME_TAB | MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
+
+
+def late_takeover(sb, case, selected, ports):
+    """Select the real fixture tab after account verification but before DOM dispatch."""
+    import websockets
+    original=sb.interact_by_index
+    async def takeover(*args,**kwargs):
+        if not selected and kwargs.get("draft_guard") and kwargs.get("text")==(
+                "Cedar" if case=="mail_late_first" else "12"):
+            tab,port=sb.active_tab_id,sb.active_port()
+            assert port in ports and sb.current_url.startswith("http://127.0.0.1:") and sb.current_url.endswith("/west")
+            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}") as ws:
+                await sb._send_cdp(ws,"Page.bringToFront")
+                state=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"document.visibilityState"})
+                selected.append(state["result"]["value"])
+        return await original(*args,**kwargs)
+    return takeover
 
 
 def run_mail(p,case,model,profiles,*,foreground=None):
@@ -268,6 +287,17 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             final_start=len(statuses)
             answer=chat({"mail_number":"Open result 2","mail_topic":"the west one",
                          "mail_ambiguous":"the west one"}.get(case,"the second one"))
+            if case in LATE_RESUME:
+                child,=[page for page in target.tabs() if page["url"]==origin+"/west"]
+                survey["pause"]=answer.split("<")[0]
+                verified=(verified and survey["edits"]==["Cedar"] and "Neighborhood" in answer
+                          and "continue" in answer.lower() and statuses[-1:]==["needs_input"])
+                if case=="mail_late_changed":
+                    target.call("Runtime.evaluate",target=child["id"],expression="route.value='Personal'")
+                target.call("Page.bringToFront",target=tab)
+                final_start=len(statuses)
+                answer=chat("continue")
+                verified=verified and any(page["id"]==child["id"] for page in target.tabs())
             if case in RESUME_CASES:
                 child,=[page for page in target.tabs() if page["url"]==origin+"/west"]
                 verified=(verified and survey.get("visible")=="visible" and not survey["edits"]
@@ -342,11 +372,13 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in ("mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
+        expect=case in ("mail_late_resume","mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect or case in INVALID_CASES else ["Cedar"]
         if case in ("mail_resume_changed","mail_resume_reload","mail_existing_wrong","mail_existing_edited"):
+            edits=[]
+        if case=="mail_late_first":
             edits=[]
         if case in ("mail_comment","mail_truncated"):
             edits=["Cedar","12",COMMENT if expect else COMMENT[:60]]
@@ -370,7 +402,14 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
         if case in MULTI_CASES:
             survey["statuses"]=statuses
             values=edits
-            if case in ("mail_existing_wrong","mail_existing_edited"):
+            if case=="mail_late_changed":
+                values=["Cedar","Personal",""]
+                success=success and "form still matches" in answer
+            elif case in LATE_CASES - LATE_RESUME:
+                values=["Cedar" if case=="mail_late_second" else "","",""]
+                success=(success and final_status[-1:]==["needs_input"] and "background" in answer.lower()
+                         and (case!="mail_late_second" or "Neighborhood" in answer))
+            elif case in ("mail_existing_wrong","mail_existing_edited"):
                 values=["","Personal" if case=="mail_existing_edited" else "",""]
                 success=success and final_status[-1:]==["needs_input"]
             elif case in ("mail_resume_reload","mail_resume_changed"):

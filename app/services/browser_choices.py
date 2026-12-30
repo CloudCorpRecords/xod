@@ -156,7 +156,7 @@ def still_current(before, after, index):
     return original is not None and original == identity(after)
 
 
-def draft_receipt(goal, steps, elements, url, *, linked=None):
+def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
     """A short review is eligible only for a fully populated, named draft."""
     if not re.search(r"\b(?:draft|without submitting|do not submit|don['’]t submit)\b", goal, re.I):
         return None
@@ -181,13 +181,21 @@ def draft_receipt(goal, steps, elements, url, *, linked=None):
                 or not re.search(r"\b" + re.escape(label) + r"\b", goal, re.I)
                 or not re.fullmatch(value_pattern, value or "")):
             return None
+        if prior and label.casefold() in prior:
+            if (not linked or linked.get(label.casefold()) != value or prior[label.casefold()] != value
+                    or el.get("index") in written):
+                return None
+            fields[label] = value
+            continue
         event = next((s for s in reversed(steps) if s.get("url") == url and s.get("action") == "type"
                       and s.get("target") == el.get("index")), None)
         if (not event or event.get("status") != "success" or event.get("verified") != "read-back"
                 or event.get("landing") != f'field read back: "{label}" now = "{value[:60]}"'):
             return None
         fields[label] = value
-    if len(fields) != len(written):
+    if prior and not prior.keys() <= {name.casefold() for name in fields}:
+        return None
+    if len(fields) != len(written) + len(prior or {}):
         return None
     return fields or None
 
