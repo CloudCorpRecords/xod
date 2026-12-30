@@ -174,12 +174,17 @@ def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
             continue
         combo = linked and el.get("tag") == "input" and el.get("role") == "combobox"
         menu = linked and el.get("tag") == "select"
-        if not (linked and el.get("tag") in ("textarea","select")) and (
+        if combo:
+            if el.get("type") not in (None, "", "text", "search"):
+                return None
+        elif not (linked and el.get("tag") in ("textarea","select")) and (
                 el.get("tag") != "input" or el.get("type") not in (None, "", "text", "number")):
             return None
         if el.get("is_invalid"):
             return None
         label, value = el.get("label") or el.get("text"), el.get("value")
+        if combo and (not label or value != linked.get(label.casefold())):
+            return None
         if menu:
             value = el.get("selected_label")
             requested = linked.get(label.casefold()) if label else None

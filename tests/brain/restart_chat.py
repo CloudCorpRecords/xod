@@ -80,20 +80,35 @@ async def run():
     for port in data["ports"]:
         info=await sb.identify_chrome(port)
         assert info["kind"]=="user_chrome" and (data.get("profiles") or info["profile_mode"]=="guest")
+    from time import perf_counter
     cdp_calls,model_calls=[],[]
+    timings={"cdp": [], "model": [], "fireworks_headers": []}
     send_cdp=sb._send_cdp
     complete=llm_service.chat_completion
     async def track_cdp(*args,**kwargs):
         cdp_calls.append(1)
-        return await send_cdp(*args,**kwargs)
+        start=perf_counter()
+        try:
+            return await send_cdp(*args,**kwargs)
+        finally:
+            timings["cdp"].append(perf_counter()-start)
     async def track_model(*args,**kwargs):
         model_calls.append(1)
-        return await complete(*args,**kwargs)
+        start=perf_counter()
+        try:
+            return await complete(*args,**kwargs)
+        finally:
+            timings["model"].append(perf_counter()-start)
     models=[]
     send=httpx.AsyncClient.send
     async def observe(client, request, **kwargs):
         if request.url.host=="api.fireworks.ai" and request.method=="POST":
             models.append(json.loads(request.content).get("model"))
+            start=perf_counter()
+            try:
+                return await send(client,request,**kwargs)
+            finally:
+                timings["fireworks_headers"].append(perf_counter()-start)
         return await send(client,request,**kwargs)
     httpx.AsyncClient.send=observe
     if data.get("age_mail"):
@@ -135,6 +150,7 @@ async def run():
             response=await client.post("/api/chat",json=data["request"])
             response.raise_for_status()
     print(json.dumps(dict(worker=os.getpid(),models=models,cdp_calls=len(cdp_calls),model_calls=len(model_calls),chrome=(sb.attached_identity or {}).get("pid"),
+                          durations={k:round(sum(v),3) for k,v in timings.items()},
                           selected=selected[0] if selected else None,lookups=lookups,
                           lookup_evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
                                            if step.get("framed_lookup") or step.get("inline_lookup")],

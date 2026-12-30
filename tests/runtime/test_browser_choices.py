@@ -197,6 +197,9 @@ class DraftReview(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(receipt(dict(field,is_invalid=True),step))
         self.assertIsNone(receipt(field,dict(step,action="type")))
         self.assertIsNone(receipt(dict(field,value=""),step))
+        self.assertEqual(receipt(dict(field,type="search"),step), {"District":"North End"})
+        self.assertIsNone(receipt(dict(field,type="search",value="North En"),step))
+        self.assertIsNone(receipt(dict(field,type="password"),step))
 
     def test_menu_receipt_requires_verified_selection_and_displayed_label(self):
         field=dict(tag="select", index=1, label="District", value="N", selected_label="North End")

@@ -179,7 +179,7 @@ def linked_fields(state, edits, written, *, diagnostic=None, resume_menu=None):
             return None
         if field[4] == "combobox":
             meta = field[15]
-            if (not isinstance(meta, list) or len(meta) != 4 or meta[0] != "text"
+            if (not isinstance(meta, list) or len(meta) != 4 or meta[0] not in ("text","search")
                     or not isinstance(meta[1], str) or not re.fullmatch(r"\S+", meta[1])
                     or meta[2] not in ("false", "true") or meta[3] is not False):
                 return None

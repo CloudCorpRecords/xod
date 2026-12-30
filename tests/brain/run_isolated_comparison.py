@@ -171,6 +171,7 @@ async def run():
         workers = []
         restart_evidence = []
         turn_activity = []
+        turn_durations = []
         def background_work(case):
             if profiles:
                 return False
@@ -218,6 +219,8 @@ async def run():
                     assert response["interruptions"]==1, "not interrupted after receipt"
                 if real and case in CRASH_SAVE and workers:
                     assert not response["models"], "Unexpected inference on crash recovery"
+                # These include nested/overlapping calls. Do not add them to get wall time.
+                turn_durations.append(dict(worker=round(time.monotonic()-started,3),**response.get("durations",{})))
                 turn_activity.append([response["cdp_calls"],response["model_calls"]])
                 workers.append((response["worker"],response["chrome"]))
                 return io.BytesIO(response["events"].encode())
@@ -383,6 +386,7 @@ async def run():
                             os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
                             workers.clear()
                             turn_activity.clear()
+                            turn_durations.clear()
                             def account_case():
                                 if docs:
                                     assert not restart
@@ -423,6 +427,7 @@ async def run():
                                 sb.attached_identity["pid"]==expected.proc.pid)
                             if restart:
                                 row["workers"]=list(workers)
+                                row["turn_seconds"]=list(turn_durations)
                                 target=row.get("initial_pid",expected.proc.pid)
                                 expected_ids=([target]*3 if case in RESUME_CASES | LATE_RESUME | COMBO_RESUME else
                                               [target,None,target] if case in {"mail_continue","mail_ambiguous"} else
@@ -526,6 +531,8 @@ async def run():
                             row = await run_search(ab.p, chrome, case, model)
                         elif case in ab.POPUPS:
                             workers.clear()
+                            turn_activity.clear()
+                            turn_durations.clear()
                             observed=[]
                             identify_receipt=bs._lookup_receipt
                             def capture(*args, **kwargs):
@@ -724,6 +731,7 @@ async def run():
                                     row["passed"]=row["passed"] and row["notes_preserved"]
                             if restart:
                                 row["workers"]=list(workers)
+                                row["turn_seconds"]=list(turn_durations)
                                 row["passed"]=row["passed"] and (len(workers)==2 and workers[0][0]!=workers[1][0]
                                     and all(pid==chrome.proc.pid for _,pid in workers))
                             if alternate:
@@ -754,11 +762,14 @@ async def run():
                                 row["passed"]=row["passed"] and row["lookup_verified"]
                         else:
                             workers.clear()
+                            turn_activity.clear()
+                            turn_durations.clear()
                             restart_evidence.clear()
                             previous_mission=sb.latest_mission
                             row=await asyncio.to_thread(ab.run,case,model)
                             if restart and case in ab.RESUME_RESULTS:
                                 row["workers"]=list(workers)
+                                row["turn_seconds"]=list(turn_durations)
                                 count=3 if case=="framed_retry" else 2
                                 row["distinct_workers"]=len(workers)==len({pid for pid,_ in workers})==count
                                 row["same_browser"]=all(pid==chrome.proc.pid for _,pid in workers)

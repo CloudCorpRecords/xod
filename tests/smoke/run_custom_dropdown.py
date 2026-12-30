@@ -21,7 +21,9 @@ const readline = require('node:readline');
   const session = await page.context().newCDPSession(page);
   console.log((await session.send('Target.getTargetInfo')).targetInfo.targetId);
   for await (const line of readline.createInterface({ input: process.stdin })) {
-    if (line === 'audit') {
+    if (line === 'search-audit') {
+      console.log(JSON.stringify(await page.evaluate(() => [...window.events, pick.value, other.value])));
+    } else if (line === 'audit') {
       await page.waitForFunction(() => document.getElementById('choices'), null, {timeout: 3000});
       await page.waitForTimeout(300);
       console.log(JSON.stringify(await page.evaluate(() => [window.clicks, document.querySelector('#pick').textContent, window.changes])));
@@ -146,6 +148,45 @@ async def run(root):
             print("PASS" if passed else "FAIL", name, actual, result.get("error", ""), flush=True)
             if not passed:
                 failures.append(name)
+        # An editable combobox starts empty and reveals its portal only after
+        # filtering. Audit both the temporary query and the real trusted click.
+        for case, script, expected, ok in (
+            ("search", "", ["North En", "trusted", "North End"], True),
+            ("ignored", "commit=false", ["North En", "trusted", "North En"], False),
+            ("cancel", "pick.onbeforeinput=e=>e.preventDefault()", [""], False),
+            ("repurpose", "pick.onbeforeinput=()=>pick.type='password'", [""], False),
+            ("redirect", "pick.onbeforeinput=()=>other.focus()", [""], False),
+        ):
+            fixture = root / (case + ".html")
+            fixture.write_text("""<!doctype html>
+                <input id="pick" type="search" aria-label="District" role="combobox"
+                       aria-controls="choices" aria-expanded="false" aria-autocomplete="list">
+                <input id="other">
+                <div role="listbox" id="choices" hidden><div role="option">North End</div></div>
+                <script>
+                window.events=[];window.commit=true;
+                pick.oninput=()=>{
+                    events.push(pick.value);
+                    pick.setAttribute('aria-expanded','true');
+                    choices.hidden=false;
+                };
+                choices.onclick=e=>{
+                    events.push(e.isTrusted?'trusted':'synthetic');
+                    choices.hidden=true;
+                    pick.setAttribute('aria-expanded','false');
+                    if(commit) pick.value=e.target.innerText;
+                };
+                SETUP
+                </script>""".replace("SETUP", script), encoding="utf8")
+            assert await exchange(fixture.as_uri()) == "ready"
+            observed = await sb.observe()
+            trigger = next(el for el in observed["elements"] if el["role"] == "combobox")
+            result = await sb._choose_custom_option(trigger["index"], "North End")
+            actual = json.loads(await exchange("search-audit"))
+            passed = result.get("success") is ok and actual == expected + [""]
+            print("PASS" if passed else "FAIL", case, actual, result.get("error", ""), flush=True)
+            if not passed:
+                failures.append(case)
     finally:
         if driver:
             driver.stdin.close()

@@ -22,8 +22,10 @@ SELECT_OK=SELECT_PAUSE | {"mail_select_existing","mail_select","mail_select_mid"
 SELECT_CASES=SELECT_OK | {"mail_select_recode","mail_select_disabled","mail_select_duplicate","mail_select_reset"}
 MANY_CASES=MANY_RESUME | {"mail_many","mail_many_prior","mail_many_drop","mail_many_disabled"}
 COMBO_RESUME={"mail_combo_resume","mail_combo_rebound"}
-COMBO_STOP={"mail_combo_rebound","mail_combo_duplicate","mail_combo_takeover","mail_combo_changed","mail_combo_account"}
-COMBO_CASES={"mail_combo","mail_combo_resume"} | COMBO_STOP
+FILTER_STOP={"mail_filter_noop","mail_filter_changed","mail_filter_redirect"}
+FILTER_CASES=FILTER_STOP | {"mail_filter","mail_filter_search"}
+COMBO_STOP=FILTER_STOP | {"mail_combo_rebound","mail_combo_duplicate","mail_combo_takeover","mail_combo_changed","mail_combo_account"}
+COMBO_CASES=FILTER_CASES | {"mail_combo","mail_combo_resume"} | COMBO_STOP
 MULTI_CASES=COMBO_CASES | MANY_CASES | SELECT_CASES | LATE_CASES | EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=SAME_TAB | MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
@@ -115,6 +117,27 @@ def run_mail(p,case,model,profiles,*,foreground=None):
             if case=="mail_combo_account":
                 change="document.querySelector('header').textContent='Signed in as sam@example.test'"
             extra=extra.replace("comboClicks.push('open');", "comboClicks.push('open');"+change+";")
+    if case in FILTER_CASES:
+        extra=extra.replace('readonly role="combobox"', 'aria-autocomplete="list" role="combobox"')
+        extra=extra.replace('fieldEdits.push', "if(e.target.id==='district' && !window.chosen) return; fieldEdits.push")
+        extra=extra.replace("district.onclick=()=>{", """
+          window.queries=[];
+          district.onclick=()=>{comboClicks.push('open')};
+          district.oninput=()=>{
+            if(window.chosen) return;
+            queries.push(district.value);
+            if(!district.value || !'North End'.startsWith(district.value)) return;
+        """).replace("comboClicks.push('open');\n            district.setAttribute", "district.setAttribute")
+        extra=extra.replace("district.value=e.target.innerText;", "window.chosen=true;district.value=e.target.innerText;")
+        if case=="mail_filter_search":
+            extra=extra.replace('id="district" aria-autocomplete="list"', 'id="district" type="search" aria-autocomplete="list"')
+        if case=="mail_filter_noop":
+            extra=extra.replace("window.chosen=true;district.value=e.target.innerText;", "").replace(
+                "district.dispatchEvent(new Event('input',{bubbles:true}));", "")
+        if case=="mail_filter_changed":
+            extra=extra.replace("queries.push(district.value);","queries.push(district.value);route.value='Personal';")
+        if case=="mail_filter_redirect":
+            extra+="<script>district.onbeforeinput=()=>route.focus()</script>"
     if case in SELECT_CASES:
         choices='<option value="" disabled selected>Pick one</option><option value="S">South</option>'
         choices+=('<optgroup label="Unavailable" disabled><option value="N">North End</option></optgroup>'
@@ -474,7 +497,7 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in {"mail_combo","mail_combo_resume"} or case in SELECT_OK or case in ("mail_many_resume","mail_many","mail_late_resume","mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
+        expect=case in {"mail_combo","mail_combo_resume","mail_filter","mail_filter_search"} or case in SELECT_OK or case in ("mail_many_resume","mail_many","mail_late_resume","mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect or case in INVALID_CASES else ["Cedar"]
@@ -520,7 +543,11 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             if case in COMBO_CASES:
                 survey["combo"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
                     expression="window.comboClicks")["result"]["value"]
-                success=success and survey["combo"]==(["open","North End"] if expect else ["open"])
+                success=success and survey["combo"]==(["open","North End"] if expect or case=="mail_filter_noop" else ["open"])
+                if case in FILTER_CASES:
+                    survey["queries"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
+                        expression="window.queries")["result"]["value"]
+                    success=success and survey["queries"]==([] if case=="mail_filter_redirect" else ["North En"])
                 if not expect:
                     success=success and final_status[-1:]==["needs_input"]
             if case in MANY_CASES:
@@ -561,6 +588,10 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                          and "Neighborhood" in answer and "invalid" in answer.lower())
             elif case in COMBO_STOP:
                 values=["Cedar","Personal" if case=="mail_combo_changed" else "12",""]
+                if case in {"mail_filter_noop","mail_filter_changed"}:
+                    values[2]="North En"
+                    if case=="mail_filter_changed":
+                        values[1]="Personal"
                 if case=="mail_combo_rebound":
                     success=success and "form still matches" in answer
                 elif case=="mail_combo_takeover":

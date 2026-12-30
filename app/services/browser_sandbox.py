@@ -9026,7 +9026,8 @@ class BrowserSandboxService:
                         or not element or element.get("tag") not in (("input",) if linked_combo else
                             ("select",) if action=="select" else ("input", "textarea"))
                         or linked_combo and element.get("role") != "combobox"
-                        or element.get("type") not in ("", None, "text", "number", "textarea")
+                        or (element.get("type") not in ("", None, "text", "number", "textarea")
+                            and not (linked_combo and element.get("type") == "search"))
                         or (element.get("label") or label).strip().casefold() != next_label
                         or element.get("value") or plan.get("text") != browser_draft.display_value(linked_edit[next_label])
                         or plan.get("press_enter") or plan.get("then")):
@@ -10025,7 +10026,8 @@ class BrowserSandboxService:
                         effect = held if effect == "no visible change" else f"{held}; {effect}"
                         if ((action == "type" or (linked_edit and action=="select"))
                                 and not batch and not allow_submit and not queued and not done_gated
-                                and not _looks_like_search_box(element) and not _is_password_field(element)
+                                and ((linked_edit and linked_combo) or not _looks_like_search_box(element))
+                                and not _is_password_field(element)
                                 and landing_kind == "read-back" and not plan.get("press_enter")
                                 and re.search(r"\bdraft\b|\bsubmit(?:ting)?\b|\bstop before sending\b", goal, re.I)
                                 and not await self._invalid_form_fields()):
@@ -10609,7 +10611,11 @@ class BrowserSandboxService:
         if draft_guard is None and element and (element.get("tag") or "").lower() == "select":
             return await self.interact_by_index(index=index, action="select", text=option_text)
 
+        filtering = False
+
         def stop(reason, uncertain=False):
+            if filtering:
+                reason += " Search text may remain in the field."
             return {"success": False, "retryable": False, "error": reason,
                     **({"outcome": "UNKNOWN"} if uncertain else {})}
 
@@ -10634,6 +10640,13 @@ class BrowserSandboxService:
                 const visible = n => !n.closest('[hidden],[inert],[aria-hidden=true]') &&
                     __xodIsVisible(n,n.ownerDocument.defaultView) && n.checkVisibility({opacityProperty:true});
                 const enabled = n => !n.closest(':disabled,[aria-disabled=true],[inert]');
+                // A filter must differ from the requested label. Otherwise the
+                // typed query alone could pass the post-click value check.
+                const autocomplete = el.getAttribute('aria-autocomplete');
+                const searchable = el.matches('input[role=combobox]') && ['text','search'].includes(el.type) &&
+                    ['list','both'].includes(autocomplete) && !el.readOnly && !el.value &&
+                    !!el.getAttribute('aria-controls') && !el.matches('[autocomplete=one-time-code]');
+                let query = '';
                 const intact = () => location.href === url && el.isConnected && enabled(el) &&
                     el.getRootNode() === root && __xodIndex(idx)?.el === el;
                 // Popup text and aria-expanded may change while loading. Keep the
@@ -10656,12 +10669,10 @@ class BrowserSandboxService:
                         return false;
                     const field = current[2].find(f => f[1] === idx);
                     if (!field || field[4] !== 'combobox' || field[15][3] ||
-                        field[5] !== (stage === 'verify' ? requested : '')) return false;
+                        field[5] !== (stage === 'verify' ? requested : query)) return false;
+                    field[5] = '';
                     const initial = draft.state[2].find(f => f[1] === idx)?.[15]?.[2];
-                    if (stage === 'verify') {
-                        if (field[15][2] !== 'false') return false;
-                        field[5] = '';
-                    }
+                    if (stage === 'verify' && field[15][2] !== 'false') return false;
                     if (stage !== 'start') field[15][2] = initial;
                     if ((stage === 'start' || (stage === 'verify' && initial === 'false')) &&
                         current[1] !== draft.state[1]) return false;
@@ -10707,11 +10718,37 @@ class BrowserSandboxService:
                 };
                 const open = el.getAttribute('aria-expanded') === 'true';
                 const start = point(el);
+                const filter = () => {
+                    const focused = () => intact() && root.activeElement === el && !el.readOnly &&
+                        el.getAttribute('aria-autocomplete') === autocomplete && ids() === priorIds &&
+                        el.matches('input[role=combobox]') && ['text','search'].includes(el.type) &&
+                        !el.matches('[autocomplete=one-time-code]') && sameControl(token,el,idx) &&
+                        !el.value && safeDraft('opening') && bound('focus');
+                    if (!searchable || query || !focused()) return false;
+                    const list = popup();
+                    if (list && list.getAttribute('aria-busy') !== 'true' && matches(list).length) return true;
+                    const pieces = Array.from(new Intl.Segmenter().segment(requested),s=>s.segment);
+                    const prefix = pieces.slice(0,-1).join('').trimEnd();
+                    if (!prefix || (el.maxLength >= 0 && prefix.length > el.maxLength)) return true;
+                    const win = el.ownerDocument.defaultView;
+                    const options = {inputType:'insertText',data:prefix,bubbles:true,composed:true};
+                    if (!el.dispatchEvent(new win.InputEvent('beforeinput',{...options,cancelable:true})) ||
+                        !focused()) return false;
+                    // Address the bound input directly. Never send keys to whatever
+                    // control happens to have focus after a page callback.
+                    Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype,'value').set.call(el,prefix);
+                    query = prefix;
+                    el.dispatchEvent(new win.InputEvent('input',options));
+                    return intact() && el.value === query && safeDraft('opening');
+                };
                 // _bound_input retains these two wrappers while point() changes the binding.
                 receipt = () => capture();
                 check = (mode,x,y) => {
                     if (!intact()) return false;
+                    if (mode === 'filter') return filter();
                     if (mode === 'verify' && draft) return safeDraft('verify');
+                    if (query && mode !== 'verify' && (el.value !== query || ids() !== priorIds ||
+                        el.getAttribute('aria-autocomplete') !== autocomplete || el.readOnly)) return false;
                     if (mode === 'beginPointer') {
                         if (!pointerStarted && draft?.background_only) {
                             if (!safeDraft('start')) return false;
@@ -10753,7 +10790,7 @@ class BrowserSandboxService:
                     }
                     return bound(mode,x,y);
                 };
-                return {...start,open};
+                return {...start,open,searchable};
             })()""")
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
                 start, ref = await self._bound_input(ws, script)
@@ -10773,6 +10810,10 @@ class BrowserSandboxService:
                 try:
                     if not start["open"] and not await click(start):
                         return self._target_changed()
+                    if start.get("searchable"):
+                        filtering = True
+                        if not await self._check_input(ws, ref, "filter"):
+                            return stop("The field or focus changed during the search. I couldn't confirm a selection.")
                     deadline = asyncio.get_running_loop().time() + 3
                     while True:
                         point = await self._check_input(ws, ref, "find")
