@@ -36,6 +36,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -1648,7 +1649,8 @@ def chrome_draft_text(query: str = "", text: str = "", window: Optional[int] = N
 def _cursor() -> Tuple[float, float]:
     if WIN:
         pt = _wt.POINT()
-        _win_api()["user32"].GetCursorPos(ctypes.byref(pt))
+        if not _win_api()["user32"].GetCursorPos(ctypes.byref(pt)):
+            raise DesktopError("Stopped: Windows could not verify the pointer position.")
         return (float(pt.x), float(pt.y))
     import Quartz
     p = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
@@ -1703,9 +1705,14 @@ def _post(ev: Any) -> None:
 def _post_mouse(kind: str, pt: Tuple[float, float], button: str = "left", clicks: int = 1) -> None:
     if WIN:
         user32 = _win_api()["user32"]
-        user32.SetCursorPos(int(round(pt[0])), int(round(pt[1])))
         if kind in ("move", "drag"):
-            return          # a drag's button is already down from the "down" call before it
+            if not user32.SetCursorPos(round(pt[0]), round(pt[1])):
+                raise DesktopError("Stopped: Windows could not move the pointer.")
+            return
+        # The glide already positioned the cursor. Never move it back on
+        # release, especially if a user took over or a drag was interrupted.
+        if kind == "down":
+            _check_motion(pt, exact=True)
         flags = {("down", "left"): 0x0002, ("up", "left"): 0x0004,
                  ("down", "right"): 0x0008, ("up", "right"): 0x0010}[(kind, button)]
         user32.mouse_event(flags, 0, 0, 0, 0)
@@ -1736,13 +1743,60 @@ def _post_scroll(dy: float, dx: float) -> None:
     _post(ev)
 
 
+_pointer_lock = threading.Lock()
+_pointer_cancelled = ContextVar("pointer_cancelled", default=None)
+
+
+async def _run_pointer(go):
+    """Do not let a cancelled task leave a Windows input thread driving the cursor."""
+    if not WIN:
+        return await asyncio.to_thread(go)
+    cancelled = threading.Event()
+
+    def run():
+        if not _pointer_lock.acquire(blocking=False):
+            raise DesktopError("Stopped: another operation is using the pointer.")
+        token = _pointer_cancelled.set(cancelled)
+        try:
+            _check_motion()
+            go()
+        finally:
+            _pointer_cancelled.reset(token)
+            _pointer_lock.release()
+
+    worker = asyncio.create_task(asyncio.to_thread(run))
+    try:
+        await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancelled.set()
+        # Give an in-flight drag its mouse-up before releasing the task.
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+
+
+def _check_motion(expected=None, *, exact=False):
+    if not WIN:
+        return
+    cancelled = _pointer_cancelled.get()
+    if _state.get("stop") or (cancelled and cancelled.is_set()):
+        raise DesktopError("Stopped: you pressed Stop.")
+    if expected is None:
+        return
+    x, y = _cursor()
+    if math.hypot(x - round(expected[0]), y - round(expected[1])) > (0 if exact else TAKEOVER_PT):
+        _state["left_at"] = None
+        raise DesktopError("You moved the mouse, so Xod stopped: you've taken over. Say continue when you want it to carry on.")
+
+
 @pooled
 def _glide(to: Tuple[float, float], steps: int = 12) -> None:
     """Moves the pointer there in a short visible glide, so you can see what Xod is doing."""
     x0, y0 = _cursor()
     for i in range(1, steps + 1):
-        _post_mouse("move", (x0 + (to[0] - x0) * i / steps, y0 + (to[1] - y0) * i / steps))
+        step = (x0 + (to[0] - x0) * i / steps, y0 + (to[1] - y0) * i / steps)
+        _post_mouse("move", step)
         time.sleep(0.012)
+        _check_motion(step, exact=i == steps)
 
 
 @pooled
@@ -1750,15 +1804,15 @@ def _app_at(pt: Tuple[float, float]) -> Dict[str, Any]:
     """The app whose window is under that point (what a click there would use)."""
     if WIN:
         user32 = _win_api()["user32"]
-        hwnd = user32.WindowFromPoint(_wt.POINT(int(pt[0]), int(pt[1])))
+        hwnd = user32.WindowFromPoint(_wt.POINT(round(pt[0]), round(pt[1])))
         if hwnd:
             root = user32.GetAncestor(hwnd, 2) or hwnd          # GA_ROOT
             pid = _wt.DWORD(0)
             user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
             a = _win_app_of_pid(int(pid.value))
             if a:
-                return {**a, "hwnd": int(root)}
-        return front_app()
+                return {**a, "hwnd": int(root), "control": int(hwnd)}
+        raise DesktopError("Stopped: Windows couldn't identify the window under the pointer.")
     import ApplicationServices as AS
     try:
         err, el = AS.AXUIElementCopyElementAtPosition(AS.AXUIElementCreateSystemWide(), pt[0], pt[1], None)
@@ -1821,13 +1875,13 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
     if not used_ax:
         def go():
             _glide((px, py))
-            _check_pointer_target(app, (px, py))
             for i in range(1, max(1, min(int(clicks), 3)) + 1):
+                _check_pointer_target(app, (px, py))
                 _post_mouse("down", (px, py), button, i)
                 _post_mouse("up", (px, py), button, i)
                 time.sleep(0.04)
             _mark_left()
-        await asyncio.to_thread(go)
+        await _run_pointer(go)
     front_after = front_app().get("name") or ""
     what = f"{'double-' if clicks == 2 else 'right-' if button == 'right' else ''}clicked " + (f"[{e['n']}] {e['role']} \"{e['label']}\"" if e else f"at ({x},{y})")
     return _did(what, app, {"method": "ax_press" if used_ax else "mouse",
@@ -1847,13 +1901,19 @@ async def drag(from_element: Any = None, to_element: Any = None, x1: Any = None,
     def go():
         _glide((ax, ay))
         _check_pointer_target(app, (ax, ay))
-        _post_mouse("down", (ax, ay))
-        for i in range(1, 21):
-            _post_mouse("drag", (ax + (bx - ax) * i / 20, ay + (by - ay) * i / 20))
-            time.sleep(0.015)
-        _post_mouse("up", (bx, by))
+        step = (ax, ay)
+        _post_mouse("down", step)
+        try:
+            for i in range(1, 21):
+                _check_motion(step)
+                step = (ax + (bx - ax) * i / 20, ay + (by - ay) * i / 20)
+                _post_mouse("drag", step)
+                time.sleep(0.015)
+            _check_motion(step, exact=True)
+        finally:
+            _post_mouse("up", step)
         _mark_left()
-    await asyncio.to_thread(go)
+    await _run_pointer(go)
     return _did("dragged", app)
 
 
@@ -1874,9 +1934,10 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
     def go():
         _glide((px, py), 6)
         _check_pointer_target(app, (px, py))
+        _check_motion((px, py), exact=True)
         _post_scroll(dy, dx)
         _mark_left()
-    await asyncio.to_thread(go)
+    await _run_pointer(go)
     return _did(f"scrolled {direction}", app)
 
 
@@ -1964,6 +2025,8 @@ def _check_pointer_target(app, point):
         now = _app_at(point)
         if not app.get("pid") or (now.get("pid"), now.get("hwnd")) != (app.get("pid"), app.get("hwnd")):
             raise DesktopError("Stopped: the window under the pointer changed.")
+        if app.get("control") != now.get("control"):
+            raise DesktopError("Stopped: the control under the pointer changed.")
 
 
 def _same_front(app: Dict[str, Any]) -> None:

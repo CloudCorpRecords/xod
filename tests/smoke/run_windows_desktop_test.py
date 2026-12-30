@@ -199,6 +199,77 @@ async def main() -> None:
     r = await desktop.drag(x1=0, y1=0, x2=10, y2=10)
     me = [e[1] for e in api.events if e[0] == "mouse_event"]
     check("drag is a down, moves, and an up", me[0] == 0x0002 and me[-1] == 0x0004, str(me))
+    from unittest.mock import patch
+    original = desktop._post_mouse
+    for scenario in ("replacement", "takeover", "stop", "drag_error", "move_error", "drag_takeover", "control", "normal_double"):
+        api.events.clear()
+        desktop._state.update(stop=False, left_at=None)
+        target = dict(fake.front, hwnd=41, control=50)
+        current = dict(target)
+        def post(kind, pt, *args):
+            if scenario=="drag_error" and kind=="drag":
+                raise desktop.DesktopError("injected drag error")
+            original(kind,pt,*args)
+            if scenario=="replacement" and kind=="up":
+                current["hwnd"]=42
+            if scenario=="control" and kind=="up":
+                current["control"]=51
+            if (scenario=="takeover" and kind=="move") or (scenario=="drag_takeover" and kind=="drag"):
+                api.cursor=(555.0,666.0)
+            if scenario=="stop" and kind=="drag":
+                desktop._state["stop"]=True
+        stopped = False
+        with (patch.object(desktop,"_post_mouse",post),
+              patch.object(desktop,"_app_at",lambda pt:dict(current)),
+              patch.object(api,"SetCursorPos", (lambda x,y:False) if scenario=="move_error" else api.SetCursorPos)):
+            try:
+                if scenario in ("drag_error","drag_takeover","stop"):
+                    await desktop.drag(x1=0,y1=0,x2=100,y2=100)
+                else:
+                    await desktop.click(x=30,y=40,clicks=2)
+            except desktop.DesktopError:
+                stopped = True
+            finally:
+                desktop._state.update(stop=False,left_at=None)
+        flags = [e[1] for e in api.events if e[0]=="mouse_event"]
+        expected = [] if scenario in ("takeover","move_error") else [2,4]* (2 if scenario=="normal_double" else 1)
+        ok = flags==expected and stopped==(scenario!="normal_double")
+        if scenario in ("takeover","drag_takeover"):
+            ok = ok and api.cursor==(555.0,666.0)
+        if scenario=="stop":
+            ok = ok and api.cursor!=(-1770.0,150.0)
+        check("pointer "+scenario,ok,str((flags,stopped,api.cursor)))
+    # Pause in a real worker thread with a fake button held. Cancellation must
+    # release that button before the coroutine returns, without finishing the drag.
+    import threading
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    def paused(kind, pt, *args):
+        original(kind,pt,*args)
+        if kind=="drag" and not release.is_set():
+            loop.call_soon_threadsafe(started.set)
+            release.wait(3)
+    api.events.clear()
+    with patch.object(desktop,"_post_mouse",paused):
+        drag = asyncio.create_task(desktop.drag(x1=0,y1=0,x2=100,y2=100))
+        try:
+            await asyncio.wait_for(started.wait(),2)
+            try:
+                await desktop.click(x=50,y=50)
+            except desktop.DesktopError as err:
+                check("concurrent pointer input rejected", "another operation" in str(err))
+            else:
+                check("concurrent pointer input rejected",False)
+            drag.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            await asyncio.gather(drag,return_exceptions=True)
+        flags = [e[1] for e in api.events if e[0]=="mouse_event"]
+        check("cancelled worker releases before returning",drag.cancelled() and flags==[2,4]
+              and api.cursor!=(-1770.0,150.0),str((flags,api.cursor)))
+    desktop._state.update(stop=False,left_at=None)
     api.events.clear()
     r = await desktop.scroll(direction="down", amount=5)
     me = [e for e in api.events if e[0] == "mouse_event"]

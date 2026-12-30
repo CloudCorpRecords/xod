@@ -7,7 +7,9 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
+checkout = Path(__file__).resolve().parents[2]
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", str(checkout))).resolve()
+sys.path[:0] = [str(backend), str(checkout)]
 root = tempfile.mkdtemp(prefix="xod_choice_")
 os.environ.update(XOD_DATA_DIR=root, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off",
                   PYTHON_KEYRING_BACKEND="tests.support.filekeyring.FileKeyring",
@@ -18,6 +20,7 @@ from app.services.browser_sandbox import _match_element, _element_sig
 
 
 async def main():
+    assert Path(d.__file__).resolve().parents[2] == backend
     print("Backend", d.__file__)
     link = dict(tag="a", text="Open", href="/a", index=1)
     other = dict(link, href="/b")
