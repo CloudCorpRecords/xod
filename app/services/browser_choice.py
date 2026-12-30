@@ -809,7 +809,21 @@ def _repeat_lookup(previous, term):
     return f'In that same tab, search for "{term}"{lookup["tail"]}.'
 
 
-def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None):
+_PAGE_QUESTION = re.compile(
+    r"(?:(?:and|also|please|can you tell me|could you tell me)[, ]+){0,2}"
+    r"(?:(?:what|which|how|when|where|why|does|is|are)\b.{0,260}?\b(?:that|this|the same|the previous) "
+    r"(?:page|article|tab|document)\b|(?:on|according to|from) (?:that|this|the same|the previous) "
+    r"(?:page|article|tab|document)[, ]+(?:what|which|how|when|where|why|does|is|are)\b)"
+    r".{0,300}", re.I)
+
+
+def page_question(text):
+    return bool(_PAGE_QUESTION.fullmatch(text.strip()) and not re.search(
+        r"https?://|\b(?:instead|another|other tab|new tab|search the web|click|navigate|submit|"
+        r"send|upload|delete|purchase|sign in|log in|do not use|don't use|not on)\b",text,re.I))
+
+
+def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None, reading=False):
     """Resolve a reference only against the immediately preceding Chrome turn."""
     import time
     from contextlib import closing
@@ -828,7 +842,7 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None):
                             END
                             FROM messages WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 3""",
                           (sid,)).fetchall()
-    if (edit or term or cart) and len(rows)<3:
+    if (edit or term or cart or reading) and len(rows)<3:
         return None
     if (len(rows)!=3 or [r[1] for r in rows]!=["user","assistant","user"]
             or rows[0][0]!=turn or rows[0][2].strip()!=text.strip()):
@@ -842,6 +856,8 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None):
             goal = _repeat_lookup(results[0].get("goal"), term)
             if not goal:
                 return None
+        if reading and not any(r.get("prior") for r in results):
+            return None
         if cart:
             if not any((r.get("prior") or {}).get("cart_digest") for r in results):
                 return None
@@ -873,7 +889,7 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None, cart=None):
                 goal += " and tell me the new receipt number"
             goal += "."
         return dict(goal=goal,content=text,surface="your Chrome profile",
-                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid,"repeat_lookup":bool(term),"cart_edit":cart})
+                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid,"repeat_lookup":bool(term),"cart_edit":cart,"page_question":reading})
     except (ValueError,TypeError,KeyError,AttributeError):
         return stop
 
@@ -942,6 +958,8 @@ def tab_reply(sid, turn, text):
     cart = cart_edit(text)
     if cart:
         return same_tab_reply(sid,turn,text,cart=cart)
+    if page_question(text):
+        return same_tab_reply(sid,turn,text,reading=True)
     lookup = _NEXT_LOOKUP.fullmatch(text.strip())
     if lookup:
         return same_tab_reply(sid, turn, text, term=lookup["term"])

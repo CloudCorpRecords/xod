@@ -7989,6 +7989,22 @@ class BrowserSandboxService:
                 sentinel.flagged(where, found, "Ignored them" + (f"; won't use {', '.join(found['targets'][:3])}." if found["targets"] else "."))
             trap_targets = {t for f in page_traps.values() for t in f["targets"]}
 
+            if prior_tab and prior_tab.get("page_question"):
+                from app.services import browser_labels
+                if (not mission_claimed or walled or page_traps or mail_request or draft_turn or public_form
+                        or self._mission_steers or mission_record["steers"] or self.pending_submit or allow_submit
+                        or any(_is_password_field(e) for e in elements) or not await same_previous()):
+                    return await finish("needs_input", browser_choice.SAME_TAB_STOP)
+                quote = await browser_labels.passage(self, goal)
+                if (self._mission_steers or mission_record["steers"] or not await same_previous()
+                        or (account_target and not await same_account())):
+                    return await finish("needs_input", browser_choice.SAME_TAB_STOP)
+                if not quote:
+                    return await finish("needs_input", "I couldn't verify a matching passage on that page.")
+                mission_record["verified_read"] = "passage"
+                record("finish",True,"Checked the passage twice on the original tab.")
+                return await finish("completed",quote)
+
             if (public_form and not page_traps and not self._mission_steers and not mission_record["steers"]
                     and not mail_request and not draft_turn and not export_fields and not self.pending_submit):
                 summary = _contact_requirements(goal, public_form)

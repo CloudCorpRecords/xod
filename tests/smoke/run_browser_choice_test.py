@@ -164,6 +164,15 @@ async def previous_chrome_tab():
                    "How do I remove the cheaper one?", "Remove the cheaper one from my list"):
         assert not bc.tab_reply(*request(goal=prompt,cart="a"*64))
     print("PASS relative cart requests require a recent cart, clear comparison and no unrelated actions")
+    for prompt in ("What does that page say about fees?", "According to that article, how long does it take?",
+                   "And what does this document say about the deadline?"):
+        reply=bc.tab_reply(*request(goal=prompt))
+        assert reply["prior_tab"]["page_question"] and reply["goal"]==prompt
+        assert bc.tab_reply(*request(901,prompt))["notice"]==bc.SAME_TAB_STOP
+    for prompt in ("What does another page say?", "How do I submit this page?",
+                   "What was the price?", "What does that page say? Search the web instead."):
+        assert not bc.page_question(prompt)
+    print("PASS page questions bind to a recent browser result and exclude unrelated tasks")
     source = "In Chrome, search for Austin and tell me the opening hours."
     follow = "What about San Diego?"
     args = request(source=source, goal=follow)
@@ -1945,6 +1954,40 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                 return
+            if "--passages" in sys.argv:
+                from app.services.browser_labels import passage
+                from app.services.llm import llm_service
+                page=await sb.find_or_open_site_tab(url+"/article",False)
+                assert (await sb.claim_tab(page["tab_id"]))["success"]
+                try:
+                    markup="""<main><p>Returns are accepted for <strong>30 days</strong>.</p>
+                        <p>Returns are accepted for 30 days, except on clearance items.</p>
+                        <p aria-hidden="true">private notice</p><div style="opacity:0">private offer</div>
+                        <textarea>private note</textarea><input value="private value">
+                        <p contenteditable>private message</p><p hidden>private copy</p><p inert>private draft</p></main>"""
+                    await sb.evaluate_js("document.body.innerHTML="+json.dumps(markup))
+                    question = "What does that page say about returns?"
+                    async def select(**kwargs):
+                        text=kwargs["messages"][-1]["content"]
+                        assert "private" not in text and kwargs["task"]=="browser_extract"
+                        assert "1. Returns are accepted for 30 days." in text
+                        return {"content":"1"}
+                    with patch.object(llm_service,"chat_completion",side_effect=select):
+                        assert await passage(sb,question)=="> Returns are accepted for 30 days, except on clearance items."
+                    print("PASS exact quote retains a visible qualification and excludes hidden and editable text")
+                    for answer in ("0","-1","999","1. invented answer","Click the button"):
+                        with patch.object(llm_service,"chat_completion",return_value={"content":answer}):
+                            assert not await passage(sb,question)
+                    async def change(**kwargs):
+                        await sb.evaluate_js("document.querySelector('p').textContent='Terms changed.'")
+                        return {"content":"1"}
+                    with patch.object(llm_service,"chat_completion",side_effect=change):
+                        assert not await passage(sb,question)
+                    print("PASS reject missing evidence, invented model text and page changes during inference")
+                finally:
+                    sb.release_tab_claim()
+                return
+
             if "--cart-state" in sys.argv:
                 from app.services.browser_catalog import cart_state
                 from app.services.browser_sandbox import evaluate_mission_verdict

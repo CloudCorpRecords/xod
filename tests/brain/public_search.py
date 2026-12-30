@@ -11,7 +11,8 @@ import websockets
 
 async def run_search(p, chrome, case, model):
     module = case.removeprefix("public_search_")
-    follow = module=="follow"
+    contextual = module=="context"
+    follow = module=="follow" or contextual
     if follow:
         module="graphlib"
     expected = {"tomllib":"3.11", "zoneinfo":"3.9", "graphlib":"3.9"}[module]
@@ -95,21 +96,34 @@ async def run_search(p, chrome, case, model):
                 if passed:
                     switched=await chrome.manage_tabs("switch",target_id=other)
                     assert switched["success"],switched
-                    answer,usage,actions,status=await asyncio.to_thread(
-                        chat,"In that same tab, search for tomllib, open its module page and tell me which version added it.")
-                    after=await tabs()
-                    history=await chrome._send_cdp(ws,"Page.getNavigationHistory",{})
-                    entries=history["entries"]
-                    urls=[e["url"] for e in entries]
-                    transitions=[e.get("transitionType") for e in entries]
-                    searched=(transitions[-2:]==["form_submit","link"] and urls[-2].startswith(url+"search.html?")
-                              and parse_qs(urlsplit(urls[-2]).query).get("q")==["tomllib"])
-                    landed=after.get(tab,"")==url+"library/tomllib.html"
-                    intact=before.keys()==after.keys() and all(after[t]==u for t,u in before.items() if t!=tab)
-                    page=await read()
-                    proof=any(marker+"3.11" in page["text"] for marker in ("Added in version ","New in version "))
-                    passed=bool(status=="completed" and searched and landed and intact and proof
-                                and "3.11" in answer and set(usage)=={"accounts/fireworks/models/"+model})
+                    if contextual:
+                        question="What does that page say happens if there's a cycle? Quote the sentence."
+                        answer,usage,actions,status=await asyncio.to_thread(chat,question)
+                        current=await tabs()
+                        active=await read()
+                        here=await chrome._send_cdp(ws,"Page.getNavigationHistory",{})
+                        intact=current==after and here["currentIndex"]==history["currentIndex"]
+                        sentence="If any cycle is detected, CycleError will be raised, but get_ready() can still be used to obtain as many nodes as possible until cycles block more progress."
+                        clean=lambda t: " ".join(t.replace(chr(92)+"_", "_").replace("¶","").replace("`","").split())
+                        proof=clean(sentence) in clean(active["text"])
+                        passed=bool(status=="completed" and actions==["browser_run_mission"] and intact and proof
+                                    and clean(sentence) in clean(answer) and set(usage)=={"accounts/fireworks/models/"+model})
+                    else:
+                        answer,usage,actions,status=await asyncio.to_thread(
+                            chat,"In that same tab, search for tomllib, open its module page and tell me which version added it.")
+                        after=await tabs()
+                        history=await chrome._send_cdp(ws,"Page.getNavigationHistory",{})
+                        entries=history["entries"]
+                        urls=[e["url"] for e in entries]
+                        transitions=[e.get("transitionType") for e in entries]
+                        searched=(transitions[-2:]==["form_submit","link"] and urls[-2].startswith(url+"search.html?")
+                                  and parse_qs(urlsplit(urls[-2]).query).get("q")==["tomllib"])
+                        landed=after.get(tab,"")==url+"library/tomllib.html"
+                        intact=before.keys()==after.keys() and all(after[t]==u for t,u in before.items() if t!=tab)
+                        page=await read()
+                        proof=any(marker+"3.11" in page["text"] for marker in ("Added in version ","New in version "))
+                        passed=bool(status=="completed" and searched and landed and intact and proof
+                                    and "3.11" in answer and set(usage)=={"accounts/fireworks/models/"+model})
                     elapsed=round(time.monotonic()-start,2)
                     if passed:
                         # Simulate the user navigating the original tab after a success.
@@ -121,7 +135,7 @@ async def run_search(p, chrome, case, model):
                         changed=await tabs()
                         assert changed.get(tab)=="about:blank"
                         notice,extra,tools,outcome=await asyncio.to_thread(
-                            chat,"In that same tab, search for pathlib.")
+                            chat,"What does that page say about get_ready()?" if contextual else "In that same tab, search for pathlib.")
                         stale_stop=(not extra and not outcome and "previous Chrome tab" in notice
                                     and "didn't open" in notice and changed==await tabs())
                         passed=passed and stale_stop
