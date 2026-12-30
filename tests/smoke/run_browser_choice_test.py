@@ -1058,7 +1058,7 @@ async def live():
             self.end_headers()
 
         def do_GET(self):
-            if self.path in ("/find?q=atlas", "/leave?q=atlas"):
+            if self.path in ("/find?q=atlas", "/leave?q=atlas", "/find?q="+"x"*140):
                 redirect_requests.append((self.command, self.path))
                 self.send_response(302)
                 self.send_header("Location", "/search-complete" if self.path.startswith("/find")
@@ -2633,12 +2633,75 @@ async def live():
                     assert not failures, failures
                     if destinations:
                         for mode, path in (("redirect","/find?q=atlas"), ("post","/submit-search"), ("missing","/other")):
-                            matches = await sb._popup_candidates(initial, source["tab_id"], url+path, native_form=True)
+                            matches = await sb._popup_candidates(initial, source["tab_id"], url+path, native_route=True)
                             expected = [destinations[mode]] if mode in destinations else []
                             assert matches is not None and [p["id"] for p in matches]==expected, matches
                         assert redirect_requests == [("GET","/find?q=atlas"), ("POST","/submit-search"),
                                                      ("GET","/leave?q=atlas")], redirect_requests
                         print("PASS identical final URLs resolved by original request, no network replay")
+                finally:
+                    sb.release_tab_claim()
+                    bc.background.reset(token)
+                return
+            if "--link-redirect" in sys.argv:
+                from app.services.llm import llm_service
+                sb.headless = True
+                source = await sb.find_or_open_site_tab(url + "/work", False)
+                assert source["success"], source
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                token = bc.background.set("Review in background")
+                failures = []
+                try:
+                    for mode in ("enter", "pointer", "long", "cancelled", "cross"):
+                        assert (await sb.claim_tab(source["tab_id"]))["success"]
+                        assert await js("""document.body.innerHTML='<a id="review" href="/find?q=atlas" target="_blank">Review project</a>';
+                            window.clicks=0; review.addEventListener('click',e=>{if(e.isTrusted) clicks++});
+                            review.focus();document.activeElement===review""")
+                        if mode=="long":
+                            await js("review.href='/find?q='+'x'.repeat(140)")
+                        if mode=="cross":
+                            await js("review.href='/leave?q=atlas'")
+                        if mode=="cancelled":
+                            await js("""review.href='/review';review.addEventListener('click',e=>{
+                                e.preventDefault(); window.open('/review','_blank','noopener');
+                            });true""")
+                        sb.release_tab_claim()
+                        before = {t["id"] for t in (await sb.manage_tabs("list"))["tabs"]}
+                        visited = []
+                        async def choose(**kwargs):
+                            visited.append(sb.current_url)
+                            if len(visited)>1:
+                                action = {"action":"finish","answer":"Opened the project review."}
+                            elif mode in ("pointer", "long"):
+                                idx = next(e["index"] for e in sb.indexed_elements if e["tag"]=="a")
+                                action = {"action":"click","index":idx}
+                            else:
+                                action = {"action":"press_key","key":"Enter"}
+                            return {"content":json.dumps(action)}
+                        with patch.object(llm_service,"chat_completion",choose):
+                            result = await sb.run_browser_mission("Open the project review link.",
+                                                                  start_url="current",max_steps=4)
+                        pages = [t for t in (await sb.manage_tabs("list"))["tabs"]
+                                 if t["type"]=="page" and t["id"] not in before]
+                        if mode in ("cancelled","cross"):
+                            ok = (len(pages)==1 and result["status"]=="needs_input" and len(visited)==1
+                                  and sb.active_tab_id==source["tab_id"])
+                        else:
+                            dest = url+"/search-complete"
+                            ok = (len(pages)==1 and pages[0]["url"]==dest and sb.active_tab_id==pages[0]["id"]
+                                  and result["status"]=="completed" and set(visited[1:])=={dest})
+                        assert (await sb.claim_tab(source["tab_id"]))["success"]
+                        count = await js("clicks")
+                        ok = ok and count==1
+                        print("PASS" if ok else "FAIL",mode,count,result["status"],visited,
+                              [t["url"] for t in pages],result["final_answer"][:100],flush=True)
+                        if not ok:
+                            failures.append(mode)
+                    assert not failures, failures
+                    assert redirect_requests==[("GET","/find?q=atlas")]*2+[("GET","/find?q="+"x"*140),("GET","/leave?q=atlas")]
                 finally:
                     sb.release_tab_claim()
                     bc.background.reset(token)
