@@ -2856,6 +2856,50 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
+            if "--stale-save" in sys.argv:
+                sb.headless = True
+                from app.services.llm import llm_service
+                opened = await sb.find_or_open_site_tab(url + "/work", False)
+                assert opened["success"], opened
+
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+
+                failures = []
+                for key in ("click", "Enter", "Space"):
+                    for phase in ("planning", "press", "unchanged"):
+                        assert await js("""document.body.innerHTML='<input id="subject" value="original"><button type="button" id="store">Save draft</button><p id="statusline"></p>';
+                            window.saves=0;store.focus();store.onclick=e=>{
+                                if(e.isTrusted){saves++;statusline.textContent='Draft saved'}
+                            };document.activeElement===store""")
+                        if phase == "press":
+                            event = "pointerdown" if key == "click" else "keydown"
+                            await js(f"store.on{event}=()=>subject.value='changed';true")
+                        plans = iter([key])
+
+                        async def choose(**kwargs):
+                            if not next(plans, None):
+                                return {"content":json.dumps({"action":"finish","answer":"Draft saved"})}
+                            if phase == "planning":
+                                await js("subject.value='changed';true")
+                            button = next(e["index"] for e in sb.indexed_elements if e["tag"] == "button")
+                            action = ({"action":"click","index":button} if key == "click" else
+                                      {"action":"press_key","key":key})
+                            return {"content":json.dumps(action)}
+
+                        with patch.object(llm_service, "chat_completion", choose):
+                            result = await sb.run_browser_mission("Save my draft.", start_url="current", max_steps=4)
+                        state = await js("[saves,subject.value]")
+                        ok = (state == [1,"original"] and result["status"] == "completed" and
+                              any(step.get("save_verified") for step in result["steps"])) if phase == "unchanged" else (
+                              state == [0,"changed"] and result["status"] in ("needs_input","incomplete"))
+                        if phase == "planning":
+                            ok = ok and "review the draft" in result["final_answer"]
+                        print("PASS" if ok else "FAIL", key, phase, state, result["status"], result["final_answer"][:100], flush=True)
+                        if not ok:
+                            failures.append((key, phase))
+                assert not failures, failures
+                return
             if "--keyboard-save" in sys.argv:
                 sb.headless = True
                 from app.services.llm import llm_service

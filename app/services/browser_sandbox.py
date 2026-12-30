@@ -1326,6 +1326,21 @@ function startScan(token) {
     if (scans.size > 8) scans.delete(scans.keys().next().value);
     return controls;
 }
+// Keep sibling values inside the observation, never in the model response.
+function bindDraft(fields, collect) {
+    const selector = 'input:not([type=hidden],[type=button],[type=submit],[type=reset],[type=image]),textarea,select,[contenteditable=true],[role=checkbox],[role=switch],[role=radio]';
+    const states = new WeakMap();
+    let count = 0;
+    for (const {el} of fields) {
+        if (!el.matches(selector)) continue;
+        states.set(el, fieldState(el, null));
+        count++;
+    }
+    return () => {
+        const live = collect(selector);
+        return live.length === count && live.every(({el}) => states.get(el) === fieldState(el, null));
+    };
+}
 function rememberControl(controls, el, index) {
     const signature = () => JSON.stringify([fieldState(el, index), el.href, el.formAction,
         el.getAttribute('title'), el.getAttribute('placeholder'),
@@ -1571,7 +1586,7 @@ function armDelayedLink(trigger, x, y) {
     schedule.call(window,restore,1000);
     return restore;
 }
-function bindTarget(el, frames = []) {
+function bindTarget(el, frames = [], draftStable = () => true) {
     // The button may disappear or change labels in the handler. Retain
     // only whether a trusted click reached it, independent of its new state.
     receipt = () => {
@@ -1601,7 +1616,7 @@ function bindTarget(el, frames = []) {
             if (!matches(event)) return;
             if (press && event.pointerId === press.pointerId &&
                 (!el.isConnected || el.disabled || el.getAttribute('aria-disabled') === 'true' ||
-                 redirected() || identity().some((v,i) => v !== bound[i]))) {
+                 !draftStable() || redirected() || identity().some((v,i) => v !== bound[i]))) {
                 cancel(event);
                 return;
             }
@@ -4069,6 +4084,7 @@ class BrowserSandboxService:
                 if (filter === 'all' || filter === 'links') selectors.push(cartIcon);
                 if (filter === 'all' || filter === 'buttons') selectors.push('div[onclick]', 'span[onclick]');
                 const rawElements = __xodCollect(selectors.join(','));
+                if (filter === 'all') controls.draft = bindDraft(rawElements, __xodCollect);
                 const isVisible = el => el.isConnected &&
                     __xodIsVisible(el, el.ownerDocument.defaultView) &&
                     el.checkVisibility({{visibilityProperty:true, opacityProperty:true}});
@@ -4441,12 +4457,15 @@ class BrowserSandboxService:
                 const guarded = targetIdx && (['type','select','check','uncheck'].includes(act) ||
                     (act === 'click' && el.matches('input[type=checkbox],input[type=radio],[role=checkbox],[role=switch],[role=radio]')));
                 const matches = guarded && document[fieldKey]?.get(el);
+                const verifyDraft = {json.dumps(bool((self._popup_route.get() or {}).get("watch_write")))};
+                const draftStable = () => !verifyDraft || document[scanKey]?.get(scanToken)?.draft?.() === true;
                 const observedFieldChanged = () => !targetIdx
                     ? initial !== fieldState(el, null) || resolveDirect()?.el !== el
                     : (!el.isConnected ||
                     el.getAttribute('data-xod-idx') !== targetIdx || !sameControl(scanToken, el, targetIdx) ||
                     (guarded && !matches?.(el, targetIdx)));
                 const stale = {{found:false, stale:true}};
+                if (!draftStable()) return {{found:false, draftChanged:true}};
                 if (observedFieldChanged()) return stale;
 
                 el.scrollIntoView({{ behavior: 'instant', block: 'center', inline: 'center' }});
@@ -4456,11 +4475,11 @@ class BrowserSandboxService:
                 const embedded = hit.frames.length || hit.root !== document;
                 const directPoint = (direct || embedded) ? __xodViewportPoint(hit, pointer) : null;
                 if ((direct || embedded) && !directPoint) return stale;
-                bindTarget(el, hit.frames);
+                bindTarget(el, hit.frames, draftStable);
                 if (['click','check','uncheck','hover'].includes(act)) {{
                     const originalCheck = check;
                     check = (...args) => {{
-                        if (observedFieldChanged()) return false;
+                        if (!draftStable() || observedFieldChanged()) return false;
                         if (args[0] !== 'linkPoint') return originalCheck(...args);
                         // Search results can shift while the page finishes rendering.
                         // Remeasure this exact scanned anchor only, before any press.
@@ -4564,6 +4583,8 @@ class BrowserSandboxService:
                     val, ref = await self._bound_input(ws, script)
                 if draft_guard and draft_guard.get("background_only") and val.get("handoff"):
                     return {"success": False, "retryable": False, "handoff": True, "error": val["error"]}
+                if val.get("draftChanged"):
+                    return {"success": False, "retryable": False, "draft_changed": True}
                 if val.get("stale"):
                     return {"success": False, "retryable": False,
                             "error": "The control changed after I read the page. I stopped before acting on it."}
@@ -5775,9 +5796,9 @@ class BrowserSandboxService:
         # Bind keydown and the optional character to one focused node.
         # A handler can move focus, replace the field or consume the key.
         script = ("(() => {" + _JS_OBSERVED_FIELDS +
-                  "const [token,key,query,printable,mods,code] = " +
+                  "const [token,key,query,printable,mods,code,verifyDraft] = " +
                   json.dumps([observed, key_name, gmail_query, bool(text_val) and not (manual_enter and field_ref and key_name == 'Enter'),
-                              modifiers, code_name]) + r""";
+                              modifiers, code_name, bool((self._popup_route.get() or {}).get("watch_write"))]) + r""";
             const el = keyboardTarget();
             if (!el || (token != null && !document[scanKey]?.get(token)?.keyboard?.()))
                 return {error:'Keyboard target changed since observation.'};
@@ -5786,7 +5807,10 @@ class BrowserSandboxService:
                 return {error:'Gmail search lost focus.'};
             if (printable && el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]'))
                 return {error:'Protected field. Use the dedicated input flow.'};
-            const stable = bindKeyboardTarget();
+            const targetStable = bindKeyboardTarget();
+            const draftStable = () => !verifyDraft || document[scanKey]?.get(token)?.draft?.() === true;
+            if (!draftStable()) return {draftChanged:true};
+            const stable = () => targetStable() && draftStable();
             const view = el.ownerDocument.defaultView;
             const editing = mods && key !== 'Tab';
             const editable = () => el.matches('input,textarea') && !el.readOnly &&
@@ -5817,6 +5841,15 @@ class BrowserSandboxService:
             };
             let down, blocked = false;
             const enter = key === 'Enter';
+            // Space activates on release even if the earlier keydown changed the form.
+            const guardActivation = event => {
+                if (down && event.isTrusted && event.detail === 0 && !stable()) {
+                    blocked = true;
+                    event.preventDefault();
+                    event.stopImmediatePropagation();
+                }
+            };
+            const disarm = () => view.removeEventListener('click',guardActivation,true);
             const listen = event => {
                 if (!event.isTrusted || event.key !== key || !event.composedPath().includes(el)) return;
                 if (mods && (event.code !== code || event.ctrlKey !== !!(mods & 2) ||
@@ -5852,11 +5885,16 @@ class BrowserSandboxService:
                 view.removeEventListener('keydown',guard);
                 view.removeEventListener('keypress',guardEnter);
             };
+            if (verifyDraft) {
+                view.addEventListener('click',guardActivation,true);
+                view.setTimeout(disarm,3000);
+            }
             if (enter || editing) view.addEventListener('keydown',guard);
             if (editing) view.addEventListener('beforeinput',guardEdit,true);
             view.addEventListener('keydown',listen,true);
             view.setTimeout(clear,3000);
             check = mode => {
+                if (mode === 'released') { disarm(); return !blocked; }
                 if (mode === 'armed') return !down && stable();
                 clear();
                 if (blocked) return mode === 'verify' ? false : 'changed';
@@ -5877,6 +5915,8 @@ class BrowserSandboxService:
                 backgroundForm: !!submitter && browsingTarget(submitter)?.toLowerCase()==='_blank'};
         })()""")
         state, ref = await self._bound_input(ws, script)
+        if state.get("draftChanged"):
+            return {"success": False, "retryable": False, "draft_changed": True}
         if not ref or not state.get("ready"):
             return {"success": False, "retryable": False,
                     "error": state.get("error") or "Keyboard target unavailable."}
@@ -5908,6 +5948,8 @@ class BrowserSandboxService:
                 if key_name == "Enter" and await self._check_input(ws, ref, "afterEnter") == "changed":
                     delivery = "changed"
             await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "keyUp", **event})
+            if route and route.get("watch_write") and not await self._check_input(ws, ref, "released"):
+                delivery = "changed"
         except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
             delivery = False
         if not delivery or (text_val and delivery == "changed"):
@@ -10127,7 +10169,7 @@ class BrowserSandboxService:
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             # Native _blank controls may omit openerId. Keep the full request
             # URL local to this dispatch, independent of the truncated preview.
-            popup_route = {"origin": origin_tab, "urls": []}
+            popup_route = {"origin": origin_tab, "urls": [], "watch_write": watch_write}
             route_token = self._popup_route.set(popup_route)
             try:
                 if account_target and watch_write:
@@ -10326,6 +10368,8 @@ class BrowserSandboxService:
                     queued_form = await chain_stamp()
                     if queued_form is None:
                         queued.clear()  # do not continue an unverifiable chain
+            if watch_write and step_res.get("draft_changed"):
+                return await stop_changed_form()
             if watch_write and not step_res.get("success"):
                 record(action, False, "Could not confirm dispatch.", index)
                 return await finish("needs_input", "I could not confirm whether the action went through. Check the page before retrying.")
