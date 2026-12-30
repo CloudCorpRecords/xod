@@ -1,5 +1,6 @@
 """Opt-in Windows focus probe. Only sends CDP input to its own temporary Edge page."""
 import ctypes
+from ctypes import wintypes
 import json
 import os
 import subprocess
@@ -32,6 +33,22 @@ def edge_page(profile, url, proc):
     raise RuntimeError("Disposable editor did not open")
 
 
+class GuiThreadInfo(ctypes.Structure):
+    _fields_ = [("cbSize",wintypes.DWORD),("flags",wintypes.DWORD),
+                *((name,wintypes.HWND) for name in ("active","focus","capture","menu","move","caret")),
+                ("caretRect",wintypes.RECT)]
+
+
+def keyboard_in_editor(hwnd):
+    """Check the foreground input queue, including child windows of the editor."""
+    info = GuiThreadInfo()
+    info.cbSize = ctypes.sizeof(info)
+    if not ctypes.windll.user32.GetGUIThreadInfo(0,ctypes.byref(info)):
+        return None
+    return info.active==hwnd and bool(info.focus) and (
+        info.focus==hwnd or bool(win32gui.IsChild(hwnd,info.focus)))
+
+
 def watch(hwnd, ready, done, stats, chrome_pid):
     user = ctypes.windll.user32
     start = time.monotonic()
@@ -41,6 +58,12 @@ def watch(hwnd, ready, done, stats, chrome_pid):
 
     @callback
     def changed(hook, event, window, obj, child, thread, millis):
+        gui = keyboard_in_editor(hwnd)
+        delay = (ctypes.windll.kernel32.GetTickCount()-millis) & 0xffffffff
+        if event == 0x8005:
+            if gui is not True:
+                stats["focus_misses"] += 1
+            return
         if window == hwnd:
             stats["returns"].append([round(time.monotonic()-start,3),millis])
         if window != hwnd:
@@ -59,6 +82,7 @@ def watch(hwnd, ready, done, stats, chrome_pid):
                                window_class=win32gui.GetClassName(window) if kind=="Chrome" else None)
             except Exception:
                 details = dict(ms=millis)
+            details.update(editor_keyboard=gui,callback_delay_ms=delay)
             stats["details"].append(details)
             stats["events"].append([round(time.monotonic()-start,3),kind])
 
@@ -66,15 +90,25 @@ def watch(hwnd, ready, done, stats, chrome_pid):
     hook = user.SetWinEventHook(3, 3, None, changed, 0, 0, 0)  # EVENT_SYSTEM_FOREGROUND
     if not hook:
         return
+    focus_hook = None
     try:
+        focus_hook = user.SetWinEventHook(0x8005,0x8005,None,changed,0,0,0)  # EVENT_OBJECT_FOCUS
+        if not focus_hook:
+            return
         ready.set()
-        while not done.wait(.01):
+        while not done.is_set():
+            # Wake for WinEvents immediately, even between regular samples.
+            user.MsgWaitForMultipleObjects(0,None,False,10,0x04ff)
             win32gui.PumpWaitingMessages()
             stats["samples"] += 1
+            if keyboard_in_editor(hwnd) is not True:
+                stats["keyboard_away"] += 1
             if win32gui.GetForegroundWindow() != hwnd:
                 stats["away"] += 1
         win32gui.PumpWaitingMessages()
     finally:
+        if focus_hook:
+            user.UnhookWinEvent(ctypes.c_void_p(focus_hook))
         user.UnhookWinEvent(ctypes.c_void_p(hook))
 
 
@@ -124,8 +158,12 @@ def editor(stats, chrome_pid):
                 else:
                     raise RuntimeError("Edge test window did not receive foreground at launch")
                 assert read("draft.focus();losses=0;document.hasFocus() && document.activeElement===draft")
+                from app.services import desktop
+                target = dict(hwnd=hwnd,pid=proc.pid)
+                control = desktop._win_focus_handle(target)
+                assert control, "Edge editor has no keyboard focus"
                 done, ready = threading.Event(), threading.Event()
-                stats.update(samples=0,departures=0,away=0,events=[],returns=[],details=[])
+                stats.update(keyboard_away=0,focus_misses=0,samples=0,departures=0,away=0,events=[],returns=[],details=[])
                 typed, errors = [], []
                 def type_text():
                     try:
@@ -142,7 +180,7 @@ def editor(stats, chrome_pid):
                     assert ready.wait(3), "Windows foreground hook failed"
                     writer.start()
                     start = time.monotonic()
-                    yield
+                    yield hwnd
                     stats["chat_seconds"] = round(time.monotonic()-start,2)
                 finally:
                     done.set()
@@ -152,12 +190,48 @@ def editor(stats, chrome_pid):
                 if errors:
                     raise errors[0]
                 focus, losses, text = read("[document.hasFocus() && document.activeElement===draft,losses,draft.value]")
+                try:
+                    stats["same_control"] = desktop._win_focus_handle(target)==control
+                except desktop.DesktopError:
+                    stats["same_control"] = False
                 stats.update(chars=len(typed),exact=text=="".join(typed),focused=focus,blur=losses)
-                stats["ok"] = bool(stats["samples"] and len(typed)>=3 and stats["exact"] and focus
-                                   and not (losses or stats["departures"] or stats["away"]))
+                stats["ok"] = bool(stats["samples"] and len(typed)>=3 and stats["exact"] and focus and stats["same_control"]
+                                   and not (losses or stats["departures"] or stats["away"]
+                                            or stats["keyboard_away"] or stats["focus_misses"]))
                 ws.send(json.dumps(dict(id=seq+1,method="Browser.close")))
                 proc.wait(timeout=6)
         finally:
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait(timeout=6)
+
+
+if __name__ == "__main__":
+    # Positive control. Only minimize the disposable editor owned by this test.
+    import sys
+    if sys.argv[1:] != ["--check-loss"]:
+        raise SystemExit("Pass --check-loss to briefly minimize a temporary Edge editor.")
+    sys.path.insert(0,os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as data:
+        os.environ.update(XOD_DATA_DIR=data,XOD_NO_UPDATE_CHECK="1",XOD_SPEECH="off")
+        outcome = {}
+        with editor(outcome,None) as test_window:
+            from app.services import desktop
+            target = dict(hwnd=test_window,pid=win32process.GetWindowThreadProcessId(test_window)[1])
+            time.sleep(.5)
+            assert win32gui.GetForegroundWindow()==test_window
+            win32gui.ShowWindow(test_window,6)
+            try:
+                time.sleep(.5)
+                try:
+                    desktop._win_focus_handle(target)
+                except desktop.DesktopError:
+                    outcome["stale_rejected"]=True
+                else:
+                    raise AssertionError("Minimized editor accepted as a keyboard destination")
+            finally:
+                win32gui.ShowWindow(test_window,9)
+            time.sleep(.5)
+        print(json.dumps(outcome))
+        assert outcome["keyboard_away"] and outcome["blur"] and not outcome["ok"]
+        print("PASS deliberate keyboard focus loss detected and minimized window rejected")

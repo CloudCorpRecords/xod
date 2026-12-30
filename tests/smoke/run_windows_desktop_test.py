@@ -28,7 +28,8 @@ os.environ.setdefault("XOD_SPEECH", "off")
 os.environ.update({"XOD_DATA_DIR": str(TMP / "data"), "PYTHON_KEYRING_BACKEND": "tests.support.filekeyring.FileKeyring",
                    "XOD_TEST_KEYRING_FILE": str(TMP / "keys.json"), "XOD_NO_UPDATE_CHECK": "1"})
 (TMP / "data").mkdir(parents=True)
-sys.path.insert(0, str(ROOT))
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", str(ROOT))).resolve()
+sys.path[:0] = [str(backend), str(ROOT)]
 
 results = []
 
@@ -131,6 +132,8 @@ class FakeWindows:
 
 async def main() -> None:
     from app.services import desktop, packs
+    assert Path(desktop.__file__).resolve().parents[2] == backend
+    print("Backend", desktop.__file__, flush=True)
     from app.services.desktop import DesktopError
     from app.agent import tools
 

@@ -59,6 +59,29 @@ async def test(d, child, handles):
     def forbidden(*args, **kwargs):
         raise AssertionError("Unexpected clipboard or keyboard operation")
 
+    # Simulate Windows switching input queues between front_app and dispatch.
+    # The windows, controls, process IDs and parent relationships are real.
+    native = d._win_api()
+    class Queues:
+        active, selected = window, first
+        def GetGUIThreadInfo(self, thread, result):
+            info = result._obj
+            info.hwndActive = window if thread else self.active
+            info.hwndFocus = first if thread else self.selected
+            return True
+        def __getattr__(self, name):
+            return getattr(native["user32"],name)
+    queues = Queues()
+    with patch.object(d, "_win_api", return_value=dict(native,user32=queues)):
+        assert d._win_focus_handle(app)==first
+        for queues.active, queues.selected in ((other,other_edit),(window,other_edit)):
+            try:
+                d._win_focus_handle(app)
+            except d.DesktopError:
+                pass
+            else:
+                raise AssertionError("Accepted stale keyboard focus across sibling windows")
+        print("PASS stale thread focus and sibling-window controls are rejected")
     with patch.multiple(d, front_app=lambda: dict(app), _win_focus_handle=lambda target: focus[0],
                         _ready=lambda **kwargs: None, _gate=lambda target: None,
                         _user_active=lambda: False, _check_takeover=lambda: None,

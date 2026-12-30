@@ -618,9 +618,16 @@ def _win_focus_handle(app: Dict[str, Any]) -> int:
     tid = api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     info = w["GUITHREADINFO"]()
     info.cbSize = ctypes.sizeof(info)
-    if not tid or pid.value != app.get("pid") or not api.GetGUIThreadInfo(tid, ctypes.byref(info)):
+    # A background UI thread can retain its last focused child. Thread zero
+    # queries the foreground input queue, even if the previous owner is alive.
+    if (not tid or pid.value != app.get("pid")
+            or not api.GetGUIThreadInfo(0, ctypes.byref(info))
+            or info.hwndActive != hwnd):
         raise DesktopError("Stopped: Windows could not confirm the input window.")
-    return int(info.hwndFocus or 0)
+    focus = int(info.hwndFocus or 0)
+    if focus and api.GetAncestor(focus, 2) != hwnd:  # GA_ROOT
+        raise DesktopError("Stopped: keyboard focus moved outside the intended window.")
+    return focus
 
 
 def _win_edit_message(hwnd, message, wparam=0, lparam=0):
