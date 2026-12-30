@@ -39,21 +39,21 @@ class GuiThreadInfo(ctypes.Structure):
                 ("caretRect",wintypes.RECT)]
 
 
-def keyboard_in_editor(hwnd):
+def keyboard_in_editor(hwnd, control):
     """Check the foreground input queue, including child windows of the editor."""
     # A minimized Edge window can keep both foreground and queue handles
     # even after its document has blurred.
-    if win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd):
+    if win32gui.IsIconic(hwnd) or not win32gui.IsWindowVisible(hwnd) or not win32gui.IsWindowEnabled(hwnd):
         return False
     info = GuiThreadInfo()
     info.cbSize = ctypes.sizeof(info)
     if not ctypes.windll.user32.GetGUIThreadInfo(0,ctypes.byref(info)):
         return None
-    return info.active==hwnd and bool(info.focus) and (
+    return info.active==hwnd and info.focus==control and (
         info.focus==hwnd or bool(win32gui.IsChild(hwnd,info.focus)))
 
 
-def watch(hwnd, ready, done, stats, chrome_pid):
+def watch(hwnd, control, ready, done, stats, chrome_pid):
     user = ctypes.windll.user32
     start = time.monotonic()
     edge_pid = win32process.GetWindowThreadProcessId(hwnd)[1]
@@ -62,7 +62,7 @@ def watch(hwnd, ready, done, stats, chrome_pid):
 
     @callback
     def changed(hook, event, window, obj, child, thread, millis):
-        gui = keyboard_in_editor(hwnd)
+        gui = keyboard_in_editor(hwnd, control)
         delay = (ctypes.windll.kernel32.GetTickCount()-millis) & 0xffffffff
         if event == 0x8005:
             if gui is not True:
@@ -105,7 +105,7 @@ def watch(hwnd, ready, done, stats, chrome_pid):
             user.MsgWaitForMultipleObjects(0,None,False,10,0x04ff)
             win32gui.PumpWaitingMessages()
             stats["samples"] += 1
-            if keyboard_in_editor(hwnd) is not True:
+            if keyboard_in_editor(hwnd, control) is not True:
                 stats["keyboard_away"] += 1
             if win32gui.GetForegroundWindow() != hwnd:
                 stats["away"] += 1
@@ -192,7 +192,7 @@ def editor(stats, chrome_pid):
                             typed.append(char)
                     except Exception as exc:
                         errors.append(exc)
-                observer = threading.Thread(target=watch,args=(hwnd,ready,done,stats,chrome_pid))
+                observer = threading.Thread(target=watch,args=(hwnd,control,ready,done,stats,chrome_pid))
                 writer = threading.Thread(target=type_text)
                 observer.start()
                 try:

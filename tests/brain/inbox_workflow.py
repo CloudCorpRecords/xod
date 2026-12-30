@@ -1,6 +1,6 @@
 """Synthetic inboxes on intercepted provider URLs for the isolated comparison."""
+from contextlib import nullcontext
 import json
-import re
 import secrets
 import threading
 import time
@@ -11,13 +11,13 @@ from run_inbox_choice import fixture
 COMMENT = "The night bus helps me get home after work, and a later trip would make my commute easier."
 COMMENT_CASES = {"mail_comment", "mail_truncated", "mail_notes_changed"}
 MULTI_CASES=COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
-LINK_CASES=MULTI_CASES | {"mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
+LINK_CASES=MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
 
-def run_mail(p,case,model,profiles):
+def run_mail(p,case,model,profiles,*,foreground=None):
     if case not in LINK_CASES:
-        return workflow(p,case,model,profiles)
+        return workflow(p,case,model,profiles,foreground=foreground)
     audit=dict(visits=[],edits=[],submits=0)
     account="sam" if case=="mail_wrong_account" else "riley"
     extra=""
@@ -45,10 +45,22 @@ def run_mail(p,case,model,profiles):
             extra=extra.replace("fieldEdits.push", "if(e.target.id==='area') notes.value='Edited'; fieldEdits.push")
         if case=="mail_truncated":
             extra=extra.replace("fieldEdits.push", "if(e.target.id==='district') e.target.value=e.target.value.slice(0,60); fieldEdits.push")
+    if case=="mail_takeover":
+        extra="<script>fetch('/takeover')</script>"
     class Survey(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
         def do_GET(self):
+            if self.path=="/takeover" and case=="mail_takeover":
+                # Simulate the user selecting the new survey tab before any edits.
+                profile=profiles["red"]
+                child,=[page for page in profile.tabs() if page["url"]==origin+"/west"]
+                profile.call("Page.bringToFront",target=child["id"])
+                audit["visible"]=profile.call("Runtime.evaluate",target=child["id"],
+                    expression="document.visibilityState")["result"]["value"]
+                self.send_response(204)
+                self.end_headers()
+                return
             if self.path not in ("/west","/east","/other"):
                 self.send_error(404)
                 return
@@ -79,7 +91,7 @@ def run_mail(p,case,model,profiles):
         origin="http://127.0.0.1:"+str(server.server_port)
         threading.Thread(target=server.serve_forever,daemon=True).start()
         try:
-            return workflow(p,case,model,profiles,origin,audit)
+            return workflow(p,case,model,profiles,origin,audit,foreground=foreground)
         finally:
             server.shutdown()
             for profile in profiles.values():
@@ -88,7 +100,7 @@ def run_mail(p,case,model,profiles):
                         profile.call("Target.closeTarget",target=page["id"],targetId=page["id"])
 
 
-def workflow(p,case,model,profiles,origin="",survey=None):
+def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
     target=profiles["red"]
     sibling=profiles["blue"]
     codes=[secrets.token_hex(5),secrets.token_hex(5)]
@@ -156,21 +168,27 @@ def workflow(p,case,model,profiles,origin="",survey=None):
             if case in COMMENT_CASES:
                 task=task.replace("North End for District", f'"{COMMENT}" for Comments')
     hint="" if case in ("mail_topic","mail_multi") else "I forgot the sender. "
-    question=chat("In my Chrome browser, search my email signed in as riley@example.test for a survey about night bus. "+hint+task)
-    before=js(target,"audit")
-    verified=("Which message" in question and "West" in question and "East" in question
-              and before==dict(queries=["survey"],opened=[]))
-    answer=""
-    if verified:
-        if case=="mail_changed":
-            js(target,"results.prepend(results.lastElementChild);true")
-        if case=="mail_switched":
-            js(target,"document.querySelector('header').innerHTML='Signed in as sam@example.test';true")
-        if case in ("mail_continue","mail_ambiguous"):
-            reminder=chat("okay, continue" if case=="mail_continue" else "the one about night bus")
-            verified=verified and "Which message" in reminder and js(target,"audit")==before
-        answer=chat({"mail_number":"Open result 2","mail_topic":"the west one",
-                     "mail_ambiguous":"the west one"}.get(case,"the second one"))
+    with foreground or nullcontext():
+        question=chat("In my Chrome browser, search my email signed in as riley@example.test for a survey about night bus. "+hint+task)
+        before=js(target,"audit")
+        verified=("Which message" in question and "West" in question and "East" in question
+                  and before==dict(queries=["survey"],opened=[]))
+        answer=""
+        final_status=[]
+        if verified:
+            if case=="mail_changed":
+                js(target,"results.prepend(results.lastElementChild);true")
+            if case=="mail_switched":
+                js(target,"document.querySelector('header').innerHTML='Signed in as sam@example.test';true")
+            if case in ("mail_continue","mail_ambiguous"):
+                reminder=chat("okay, continue" if case=="mail_continue" else "the one about night bus")
+                verified=verified and "Which message" in reminder and js(target,"audit")==before
+            final_start=len(statuses)
+            answer=chat({"mail_number":"Open result 2","mail_topic":"the west one",
+                         "mail_ambiguous":"the west one"}.get(case,"the second one"))
+            final_status=statuses[final_start:]
+        if origin:
+            time.sleep(.35)  # Include queued form events before reading the final state.
     after=js(target,"audit")
     intact=(len(target.tabs())==len(sibling.tabs())==1 and target.tabs()[0]["id"]==tab
             and sibling.tabs()[0]["id"]==other and js(sibling,"document.querySelector('input').value")=="")
@@ -206,16 +224,21 @@ def workflow(p,case,model,profiles,origin="",survey=None):
                  and survey["visits"]==(["/west","/other"] if case=="mail_redirect" else ["/west"])
                  and sorted(survey["edits"])==sorted(edits) and survey.get("value")==("Cedar" if edits else "")
                  and set(usage)=={"accounts/fireworks/models/"+model} and ("Done" in answer)==expect)
+        if expect:
+            labels=("Neighborhood","Route","Comments" if case in COMMENT_CASES else "District")
+            receipt=", ".join(f"{k} = {v}" for k,v in zip(labels,edits))
+            success=(success and final_status[-1:]==["completed"]
+                     and f"I verified {receipt}. I left the draft open without submitting it." in answer)
+        if case=="mail_takeover":
+            success=(success and survey.get("visible")=="visible" and final_status[-1:]==["needs_input"]
+                     and "background" in answer.lower())
         if case in MULTI_CASES:
             survey["statuses"]=statuses
             expected_fields=dict(values=edits if expect or case=="mail_truncated" else ["Cedar","Personal" if case=="mail_manual" else "",""],
                                  edits=[list(item) for item in zip(("area","route","district"),edits)],submits=0)
             success=success and survey.get("fields")==expected_fields and len(statuses)>=2
-            if expect:
-                success=(success and statuses[-1]=="completed"
-                         and all(f"{k} = {v}" in answer for k,v in zip(("Neighborhood","Route","Comments" if case in COMMENT_CASES else "District"),edits)))
-            else:
-                success=(success and statuses[-1] in ("incomplete","needs_input","failed","blocked")
+            if not expect:
+                success=(success and bool(final_status) and final_status[-1] in ("incomplete","needs_input","failed","blocked")
                          and bool(answer.strip()))
     return dict(case=case,model=model,session=sid,seconds=round(time.monotonic()-start,2),tabs=intact,
                 question=question[:440],answer=answer[:300],audit=after,usage=usage,steps=steps,

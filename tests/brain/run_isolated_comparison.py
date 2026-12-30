@@ -9,8 +9,10 @@ chats. Use windows_focus.turns for individual request timings and chat_seconds t
 editor startup and teardown from elapsed times. Requires English Edge and pywin32.
 
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
-with docs_pair, accounts or account_change to use two visible guest processes with native
-identification. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
+with docs_pair, accounts, account_change or mail_multi to use two visible guest processes
+with native identification. For inbox tests use either visible focus or a headless pair.
+XOD_TEST_RESTART=1 includes fresh worker startup in each measured chat turn.
+mail_takeover deliberately selects the survey tab and requires a headless pair. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
 profiles and a test-only classification override, incompatible with
 visible focus tests. Discovery is restricted to the two test ports. No personal tabs are used.
 Set XOD_TEST_SWITCH_PROFILE=1 with resume_popup or edited_popup to attach a different Chrome before continuing.
@@ -188,7 +190,11 @@ async def run():
                              age_mail=case=="mail_late" and not workers,
                              crash_save=case if real and case in CRASH_SAVE and not workers else None,
                              interrupt=case=="site_report_timeout" and not workers)
+                import time
+                started=time.monotonic()
                 proc=subprocess.run(cmd,input=json.dumps(payload),text=True,stdout=subprocess.PIPE,timeout=210,check=not payload["crash_save"])
+                if visible:
+                    stats["turns"].append(round(time.monotonic()-started,3))
                 response=json.loads(proc.stdout.splitlines()[-1])
                 if payload["crash_save"]:
                     assert proc.returncode==72 and set(response["models"])=={"accounts/fireworks/models/"+model},response.get("models")
@@ -285,6 +291,7 @@ async def run():
                     assert not docs or sys.argv[2:-1] == ["docs_pair"]
                     assert set(sys.argv[2:-1]) <= {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
                     headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
+                    assert "mail_takeover" not in sys.argv[2:-1] or headless_pair
                     assert not headless_pair or not visible
                     profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair,docs=docs))
                     if headless_pair:
@@ -371,8 +378,9 @@ async def run():
                                             return run_pair(ab.p, model, profiles)
                                     return run_pair(ab.p, model, profiles)
                                 if case in MAIL_CASES:
-                                    assert headless_pair
-                                    return run_mail(ab.p,case,model,profiles)
+                                    assert headless_pair or visible
+                                    focus=editor(stats,profiles["red"].proc.pid) if visible else None
+                                    return run_mail(ab.p,case,model,profiles,foreground=focus)
                                 if not visible:
                                     return run_accounts(ab.p,case,model,profiles)
                                 with editor(stats,profiles["red"].proc.pid):
@@ -406,7 +414,7 @@ async def run():
                                 if case in MAIL_CASES:
                                     row["cdp_and_model_calls"]=list(turn_activity)
                                     if case in ("mail_continue","mail_ambiguous","mail_late"):
-                                        row["passed"]=row["passed"] and turn_activity[1]==[0,0]
+                                        row["passed"]=row["passed"] and len(turn_activity)>1 and turn_activity[1]==[0,0]
                                 if case in SAVE_SWITCH | CRASH_SAVE | {"site_save401","site_report_timeout"}:
                                     row["cdp_and_model_calls"]=list(turn_activity)
                                     row["passed"]=bool(row["passed"] and all(turn_activity[0])

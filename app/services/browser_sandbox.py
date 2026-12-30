@@ -9452,7 +9452,11 @@ class BrowserSandboxService:
                         record(action, False, reason, index)
                         return await finish("needs_input", reason)
                     expected_tab = popup["id"]
-                    if step_res.get("reserved_url"):
+                    # Ctrl-clicked links also open background tabs. A user who
+                    # selects that child takes over, just as for a scripted popup.
+                    if step_res.get("reserved_url") or (
+                            step_res.get("popup_expected") and self.browser_mode == "user_chrome"
+                            and background_chrome.get() is not None):
                         reserved_tabs[expected_tab] = await browser_choice.form_stamp(
                             self, self.active_port(), expected_tab, popup["url"], bind_document=True)
                     self.current_url = current[0]["url"]
