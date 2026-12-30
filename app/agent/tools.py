@@ -3516,6 +3516,11 @@ def _localize_tools() -> None:
     }
     for t in kept:
         fn = t["function"]
+        if fn["name"] == "browser_observe":
+            fn["description"] += (" On Windows, canvas-only pages include visible text candidates from local OCR. "
+                                  "Use read_canvas for mixed pages. Verify changes after clicking a candidate.")
+            fn["parameters"]["properties"]["read_canvas"] = {
+                "type":"boolean", "description":"Read canvas text alongside ordinary controls with the all filter."}
         if fn["name"] == "browser_click":
             fn["description"] += (" For a control painted on a canvas, use its full visible label. "
                                   "If ordinary lookup misses, Windows can read a unique label locally. "
@@ -5336,6 +5341,7 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return await _with_signin_note(await browser_sandbox_service.observe(
                 filter_type=arguments.get("filter_type") or None,
                 max_results=int(arguments.get("max_elements") or 60),
+                **({"read_canvas": True} if arguments.get("read_canvas") is True else {}),
             ))
 
         elif name == "browser_interact":

@@ -51,6 +51,19 @@ async def run(root):
             assert (await sb.navigate(page.as_uri()))["success"]
             assert (await sb.claim_tab(owner="canvas-test"))["success"]
             assert await js("draw('Review queue',265,110);draw('Next report',540,320);true")
+            async def scan(**options):
+                result=await tools.execute_tool("browser_observe",options)
+                assert result["success"],result
+                return {e["text"]:e["index"] for e in result["elements"] if e.get("source")=="windows_ocr"}
+            async def press(index):
+                return await tools.execute_tool("browser_interact",{"action":"click","index":index})
+            labels=await scan()
+            assert set(labels)=={"Next report","Review queue"},labels
+            result=await press(labels["Next report"])
+            assert result.get("method")=="windows_ocr" and await js("hits.length")==1,result
+            assert not (await press(labels["Next report"]))["success"]
+            assert await js("hits.splice(0).length")==1
+            print("PASS discovery and one-use canvas interaction through standard tools")
             for label,x,y in [("Next report",540,320),("Review queue",265,110)]:
                 result=await click(label)
                 actual=await js("hits.splice(0)")
@@ -83,6 +96,52 @@ async def run(root):
                 assert not (await click("#absent"))["success"]
                 assert probe.await_count==0
             print("PASS ordinary DOM button and missing CSS selector skip OCR")
+            await js("""panel.onmousemove=null;hits=[];ctx.clearRect(0,0,880,480);
+                draw("Archive batch",540,320);true""")
+            assert not await scan()
+            mixed=await scan(read_canvas=True)
+            assert set(mixed)=={"Archive batch"},mixed
+            await js("ctx.clearRect(0,0,880,480);draw('Archive batch',265,110);true")
+            moved=await press(mixed["Archive batch"])
+            assert not moved["success"] and not await js("hits.length"),moved
+            print("PASS mixed pages opt in and a moved label invalidates the number")
+            await js("""ok.remove();ctx.clearRect(0,0,880,480);
+                const stages=[['Open folder',245,130],['Review files',538,335],['Files ready',369,205]];
+                window.stage=0;
+                function paint() { ctx.clearRect(0,0,880,480);draw(...stages[stage]); }
+                paint();
+                panel.onclick=e=>{
+                    const [,x,y]=stages[stage];
+                    if (stage<2 && e.isTrusted && Math.abs(e.clientX-x)<18 && Math.abs(e.clientY-y)<18){
+                        stage++;paint();
+                    }
+                };true""")
+            seen=[]
+            for _ in range(3):
+                found=await scan()
+                assert len(found)==1,found
+                label,index=next(iter(found.items()))
+                seen.append(label)
+                if label=="Files ready":
+                    break
+                assert label.split()[0] in {"Open","Review"},label
+                assert (await press(index))["success"]
+            assert seen==["Open folder","Review files","Files ready"],seen
+            assert await js("[stage,hits.length]")==[2,2]
+            print("PASS two-step canvas workflow with a fresh OCR read of the final status",seen)
+            recognize=windows_ocr.unique_lines
+            async def repaint(png):
+                # Use a separate page connection while observe owns the service lock.
+                import websockets
+                labels=await recognize(png)
+                assert any(label=="Files ready" for label,_ in labels)
+                async with websockets.connect(await sb._get_active_tab_ws_url()) as ws:
+                    await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"draw('Still working',369,205)"})
+                return labels
+            with patch.object(windows_ocr,"unique_lines",repaint):
+                assert not await scan()
+            assert "Still working" in await scan()
+            print("PASS a status repainted during recognition is not reported as current")
     finally:
         sb.close()
         bs.background_chrome.reset(token)

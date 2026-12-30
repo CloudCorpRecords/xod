@@ -1,5 +1,7 @@
 """Offline label location for controls painted into a Windows browser canvas."""
 import asyncio
+import base64
+from io import BytesIO
 import json
 import os
 import re
@@ -7,7 +9,7 @@ import subprocess
 import sys
 
 # Use the inbox Windows PowerShell WinRT bridge. No page text or image is placed
-# in a command, on disk, or in logs. Only the numeric match crosses back.
+# in a command, on disk, or in logs. Only a targeted lookup or a bounded scan is returned locally.
 _SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
@@ -35,16 +37,20 @@ $stream.Seek(0)
 $decoder = Wait-WinOperation ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
 $bitmap = Wait-WinOperation $decoder.GetSoftwareBitmapAsync() ([Windows.Graphics.Imaging.SoftwareBitmap])
 $result = Wait-WinOperation $engine.RecognizeAsync($bitmap) ([Windows.Media.Ocr.OcrResult])
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $found = @($result.Lines | Where-Object {
-    [string]::Equals(($_.Text.Trim() -replace '\s+', ' '), $target, [StringComparison]::OrdinalIgnoreCase)
+    !$target -or [string]::Equals(($_.Text.Trim() -replace '\s+', ' '), $target, [StringComparison]::OrdinalIgnoreCase)
 })
-if ($found.Count -ne 1) { exit 0 }
-$rects = $found[0].Words | ForEach-Object { $_.BoundingRect }
-$x0 = ($rects | Measure-Object X -Minimum).Minimum
-$y0 = ($rects | Measure-Object Y -Minimum).Minimum
-$x1 = ($rects | ForEach-Object { $_.X + $_.Width } | Measure-Object -Maximum).Maximum
-$y1 = ($rects | ForEach-Object { $_.Y + $_.Height } | Measure-Object -Maximum).Maximum
-@($x0,$y0,$x1,$y1) | ConvertTo-Json -Compress
+if ($found.Count -gt 128 -or ($target -and $found.Count -ne 1)) { exit 0 }
+$lines = @(foreach ($line in $found) {
+    $rects = $line.Words | ForEach-Object { $_.BoundingRect }
+    $x0 = ($rects | Measure-Object X -Minimum).Minimum
+    $y0 = ($rects | Measure-Object Y -Minimum).Minimum
+    $x1 = ($rects | ForEach-Object { $_.X + $_.Width } | Measure-Object -Maximum).Maximum
+    $y1 = ($rects | ForEach-Object { $_.Y + $_.Height } | Measure-Object -Maximum).Maximum
+    @{text=$line.Text; box=@($x0,$y0,$x1,$y1)}
+})
+ConvertTo-Json -InputObject $lines -Depth 4 -Compress
 """
 
 
@@ -65,9 +71,35 @@ def _recognize(label, png):
 async def locate(label, image):
     if not eligible(label) or not image.startswith("data:image/png;base64,"):
         return None
-    box = await asyncio.to_thread(_recognize, label, image.split(",", 1)[1])
-    if not box:
+    rows = await asyncio.to_thread(_recognize, label, image.split(",", 1)[1])
+    if not rows:
         return None
-    left, top, right, bottom = box
+    left, top, right, bottom = rows[0]["box"]
     if right > left and bottom > top:
         return left, top, right, bottom
+
+
+async def unique_lines(png):
+    """Return only complete unambiguous lines that can be located again."""
+    from collections import Counter
+
+    rows = await asyncio.to_thread(_recognize, "", png) or []
+    labels = [" ".join(row["text"].split()) for row in rows]
+    counts = Counter(label.casefold() for label in labels)
+    return [(label, tuple(row["box"])) for row, label in zip(rows, labels)
+            if eligible(label) and counts[label.casefold()] == 1]
+
+
+def unchanged_lines(lines, original, fresh):
+    """A changing clock elsewhere on the page should not invalidate every label."""
+    from PIL import Image
+    with Image.open(BytesIO(base64.b64decode(original))) as a, Image.open(BytesIO(base64.b64decode(fresh))) as b:
+        if a.size != b.size or a.mode != b.mode:
+            return []
+        stable = []
+        for label, bounds in lines:
+            left, top, right, bottom = bounds
+            region = (int(left)-2, int(top)-2, int(right)+3, int(bottom)+3)
+            if a.crop(region).tobytes() == b.crop(region).tobytes():
+                stable.append((label, bounds))
+        return stable
