@@ -360,6 +360,57 @@ async def scenario_public_form():
         check("No interaction or false success at a protected form",result["status"]=="incomplete" and not log["interacts"],str(result["status"]))
 
 
+async def scenario_ordered_result():
+    from app.services.browser_sandbox import _arrival_hint, _list_arrival, _requested_position, _source_page
+    check("Ordered request requires a keep-open instruction",
+          _requested_position("Find the 3rd report on page 2") is None)
+    check("Recognize numeric positions", _requested_position("Find the 3rd report on page 2 and leave it open") == (3, 2))
+    check("Reject ambiguous or impossible page indicators",
+          _source_page("Page 2 of 3\nPage 3 of 4") is None and _source_page("Page 7 of 5") is None)
+    listing = "https://docs.example.org/list/2"
+    desired = "https://docs.example.org/details/42"
+    wrong = "https://docs.example.org/details/43"
+    selected = dict(local_link=True, href=desired, list_position=[3, 8])
+    check("A redirect cannot borrow the position", _list_arrival(selected, listing, wrong) is None)
+    step = dict(url=desired, list_position=(3,8), source_page=2)
+    check("Extraction preserves row evidence",
+          "item 3 of 8" in _arrival_hint([step, dict(url=desired, action="extract")], desired))
+    check("Do not carry position through a different click",
+          not _arrival_hint([step, dict(url=desired, action="click")], desired))
+    goal = "Open the third report on the second page and keep it open."
+    done = plan("finish", answer="The report is open.")
+    for restore in (False, True, "reconsider"):
+        actions = [plan("click", index=0), plan("click", index=2),
+                   plan("navigate", url=wrong), done]
+        if restore == "reconsider":
+            actions[2] = plan("navigate", url=listing)
+        elif restore:
+            actions.append(plan("navigate", url=desired))
+        sb, _ = make_service(actions + [done], FakePage())
+        sb.active_tab_id = "tab1"
+        presses = []
+        async def observe(**kwargs):
+            sb.indexed_elements = [dict(index=2, text="Report", tag="a", local_link=True,
+                                        href=desired, list_position=[3, 8], is_in_viewport=True)]
+            return {"elements": sb.indexed_elements}
+        async def read(**kwargs):
+            return {"markdown": "Reports\n- Page 2 of 5" if sb.current_url == listing else "Annual report"}
+        async def click(index=None, **kwargs):
+            presses.append(index)
+            sb.current_url = desired
+            return {"success": True}
+        sb.observe, sb.extract_clean_markdown, sb.interact_by_index = observe, read, click
+        rec = await sb.run_browser_mission(goal, start_url=listing, max_steps=9)
+        check("Invalid control does not trigger an input", presses == [2], presses)
+        if restore == "reconsider":
+            check("Reconsider a round trip before leaving the requested page",
+                  rec["status"] == "completed" and sb.current_url == desired and not rec.get("return_item_retry"))
+            continue
+        check("Require the selected report open, restore=" + str(restore),
+              rec["status"] == ("completed" if restore else "incomplete") and rec.get("return_item_retry"),
+              str((rec["status"], [s["action"] for s in rec["steps"]])))
+
+
 async def scenario_search_result():
     url = "https://docs.example.org/search.html?q=harbor"
     detail = "https://docs.example.org/library/harbor.html"
@@ -428,6 +479,7 @@ async def main():
             result = await sb.run_browser_mission("Prepare the message as a draft.",
                                                   start_url="http://t.local/form",max_steps=3)
             check("Focused Send button "+key, not log.get("keys") and result["status"]!="completed",result["status"])
+    await scenario_ordered_result()
     await scenario_search_result()
     await scenario_public_form()
     await scenario_a()

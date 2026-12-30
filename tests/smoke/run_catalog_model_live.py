@@ -82,6 +82,20 @@ async def run(root, category, second_page):
     calls = []
 
     async def counted(*args, **kwargs):
+        if sb.current_url == product:
+            prompt = str(kwargs.get("messages") or args)
+            print(
+                "on product",
+                "position",
+                "Navigation evidence:" in prompt,
+                "page and rank",
+                "page number matched" in prompt,
+                "UPC visible",
+                upc in prompt,
+                "stock visible",
+                quantity + " available" in prompt,
+                flush=True,
+            )
         reply = await complete(*args, **kwargs)
         calls.append((reply.get("_provider"), reply.get("_model")))
         try:
