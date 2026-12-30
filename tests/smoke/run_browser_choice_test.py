@@ -2389,6 +2389,66 @@ async def live():
                 finally:
                     sb.release_tab_claim()
                 return
+            if "--quill" in sys.argv:
+                # Set XOD_TEST_QUILL_JS to quill@2.0.3/dist/quill.js from npm.
+                import hashlib
+                source=Path(os.environ["XOD_TEST_QUILL_JS"]).read_bytes()
+                assert hashlib.sha256(source).hexdigest()=="f6157c72ac9b3f51cdead426335688a027b12405d9d6a4daadd38a676b2d7ff2"
+                task=await sb.find_or_open_site_tab(url+"/work",False)
+                await sb.find_or_open_site_tab(url+"/typing",False)
+                token=bc.background.set("Edit formatted note")
+                assert (await sb.claim_tab(task["tab_id"]))["success"]
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                try:
+                    assert await js(source.decode()+"\n;Quill.version")=="2.0.3"
+                    for mode in ("index","selector"):
+                        for clear in (False,True):
+                            assert await js("""document.body.innerHTML='<div id=compose></div>';
+                                window.editor=new Quill('#compose',{modules:{toolbar:false}});
+                                editor.setContents([{insert:'See ',attributes:{bold:true}},
+                                    {insert:'schedule',attributes:{link:'https://example.org/'}},
+                                    {insert:' today\\n'}]);
+                                window.events=[];
+                                for (const kind of ["beforeinput","input"])
+                                    editor.root.addEventListener(kind,e=>events.push([kind,e.isTrusted,e.defaultPrevented]));
+                                window.updates=[];
+                                editor.on('text-change',(delta,prior,source)=>updates.push(source));
+                                document.visibilityState==='hidden'""")
+                            before=await js("editor.getContents().ops")
+                            addition="Approved" if clear else " at noon"
+                            if mode=="index":
+                                await sb.observe()
+                                index=await js("editor.root.getAttribute('data-xod-idx')")
+                                assert index
+                                result=await sb.interact_by_index(index=index,action="type",text=addition,clear_first=clear)
+                            else:
+                                result=await sb.type_text(".ql-editor",addition,clear_first=clear)
+                            await asyncio.sleep(.25)
+                            after,updates=await js("[editor.getContents().ops,updates]")
+                            # Quill replaces a selection with a delete and an insert,
+                            # inheriting the first character's style from the original.
+                            expected=([{"attributes":{"bold":True},"insert":"Approved"},{"insert":"\n"}]
+                                      if clear else before[:-1]+[{"insert":" today at noon\n"}])
+                            assert after==expected,(mode,clear,after,result.get("error"))
+                            events=await js("events")
+                            assert sum(e[:2]==["beforeinput",True] for e in events)==1,events
+                            assert result["success"] and updates==["user"]*(2 if clear else 1),(mode,clear,updates,result.get("error"))
+                            print("PASS Quill",mode,"replace" if clear else "append preserves bold and link",updates)
+                            if not clear and mode=="index":
+                                await sb.observe()
+                                index=await js("editor.root.getAttribute('data-xod-idx')")
+                                await js("editor.formatText(4,8,'link','https://example.org/changed');true")
+                                changed=await js("editor.getContents().ops")
+                                assert changed!=after
+                                result=await sb.interact_by_index(index=index,action="type",text="Other")
+                                assert not result["success"] and result.get("retryable") is False
+                                assert await js("editor.getContents().ops")==changed
+                                print("PASS changed link with identical visible text blocks stale edit")
+                finally:
+                    sb.release_tab_claim()
+                    bc.background.reset(token)
+                return
             if "--rich-race" in sys.argv:
                 await sb.find_or_open_site_tab(url+"/work",False)
                 await sb.find_or_open_site_tab(url+"/typing",False)
@@ -2405,6 +2465,7 @@ async def live():
                         ("iframe","frame.contentDocument.querySelector('input').focus()"),
                         ("nested handler","editor.onbeforeinput=e=>{trap.focus();e.stopPropagation()}"),
                         ("cancel","editor.onbeforeinput=e=>e.preventDefault()"),
+                        ("partial","editor.onbeforeinput=e=>{e.preventDefault();editor.innerText='New but wrong'}"),
                         ("selection","getSelection().collapse(editor.firstChild,2)"),
                         ("record","document.querySelector('h2').innerText='Other'"),
                         ("user","editor.firstChild.data='My work'"),
@@ -2425,7 +2486,7 @@ async def live():
                             result=await sb.type_text("#editor","New",clear_first=case!="append",press_enter=not stable)
                         state=await js("[editor.innerText,trap.value,inputs,keys]")
                         assert await js("frame.contentDocument.querySelector('input').value")=="" ,case
-                        expected={"replace":"New","append":"OriginalNew","user":"My work"}.get(case,"Original")
+                        expected={"replace":"New","append":"OriginalNew","user":"My work","partial":"New but wrong"}.get(case,"Original")
                         assert state==[expected,"",["editor"] if stable else [],[]],(case,state)
                         assert result["success"]==stable and (stable or result.get("retryable") is False),(case,result.get("error"))
                         print("PASS background rich text",case)

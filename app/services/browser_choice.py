@@ -146,7 +146,7 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False, record=False, h
                 const value = el.localName === 'select'
                     ? Array.from(el.options, o=>[o.selected,o.value,o.label,o.matches(':disabled'),
                         !!o.closest('[hidden],[aria-disabled=true]')])
-                    : el.isContentEditable ? el.innerHTML : el.value;
+                    : el.isContentEditable ? editorMarkup(el) : el.value;
                 state.push([el.localName,el.type,el.id,el.name,el.form?.action,
                             el.getAttribute('aria-label'),value,el.checked,el.indeterminate,
                             ...(el.matches('input[role=combobox]') ? ['combobox',el.getAttribute('aria-controls'),

@@ -1601,6 +1601,14 @@ def browser_idle_minutes() -> int:
 # A consistency check for edits between observation and dispatch. Keep the
 # unabridged draft inside a closure, out of the public observation and model.
 _JS_BROWSING_TARGET = r"""
+// Scanning may number a link inside an already observed editor. Ignore
+// only those annotations, preserving the actual formatting and destinations.
+function editorMarkup(el) {
+    if (!el.querySelector('[data-xod-idx]')) return el.innerHTML;
+    const copy = el.cloneNode(true);
+    for (const child of copy.querySelectorAll('[data-xod-idx]')) child.removeAttribute('data-xod-idx');
+    return copy.innerHTML;
+}
 // Compare record metadata locally only. Never put these values in observations.
 const recordAttributes = ['data-record-id','data-record-key','data-entity-id','data-row-key','data-row-id'];
 const recordSelector = recordAttributes.map(a=>'['+a+']').join(',') +
@@ -2052,7 +2060,7 @@ function rowContext(el) {
 function fieldState(el, index) {
     const sensitive = el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]');
     const value = sensitive ? Boolean(el.value) :
-        el.isContentEditable ? el.innerHTML :
+        el.isContentEditable ? editorMarkup(el) :
         el.tagName === 'SELECT' ? Array.from(el.options, o=>[o.selected,o.value,o.text,o.disabled]) :
         el.value;
     return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,browsingTarget(el),
@@ -2596,12 +2604,24 @@ const __xodLabelText = (inp, root) => {
 _JS_RICH_INSERT = """
 // Input.insertText targets the focused editor, which can change after our
 // last CDP check. Validate the actual beforeinput path and selection.
+function prepareRich(el, clear, text, stable) {
+    expectedValue = clear ? text : el.innerText + text;
+    const selection = el.ownerDocument.defaultView.getSelection();
+    const range = el.ownerDocument.createRange();
+    range.selectNodeContents(el);
+    if (!clear) range.collapse(false);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const target = check;
+    check = protectInsertion(el, selection, (...args) => stable() && target(...args), text);
+}
 function protectInsertion(el, selection, originalCheck, text) {
     const position = () => [selection.anchorNode, selection.anchorOffset,
         selection.focusNode, selection.focusOffset, el.innerHTML];
     const before = position();
     const intact = () => originalCheck('editor') && position().every((v,i)=>v===before[i]);
-    let delivered = false, blocked = false, detach, timer;
+    const originalText = el.innerText;
+    let delivered = false, blocked = false, detach, timer, insertion;
     const views = new Set();
     const clear = () => {
         clearTimeout(timer);
@@ -2612,6 +2632,7 @@ function protectInsertion(el, selection, originalCheck, text) {
         }
     };
     const guard = event => {
+        if (event.defaultPrevented) return;
         if (!event.composedPath().includes(el) || !intact()) {
             blocked = true;
             event.preventDefault();
@@ -2619,9 +2640,12 @@ function protectInsertion(el, selection, originalCheck, text) {
         }
     };
     const capture = event => {
-        if (!event.isTrusted || event.data !== text) return;
+        if (!event.isTrusted || event.data !== text || event.defaultPrevented) return;
         guard(event);
-        if (!blocked) detach = guardEventPath(event, guard);
+        if (!blocked) {
+            insertion = event;
+            detach = guardEventPath(event, guard);
+        }
     };
     const read = event => {
         if (!event.isTrusted || !event.composedPath().includes(el)) return;
@@ -2641,7 +2665,11 @@ function protectInsertion(el, selection, originalCheck, text) {
         }
         if (mode === 'read') {
             clear();
-            if (blocked || (!delivered && text)) return false;
+            // Some editors consume beforeinput and update their model directly.
+            // Require a real change to the exact intended value on this field.
+            const handled = insertion?.defaultPrevented && originalText !== expectedValue &&
+                el.innerText === expectedValue;
+            if (blocked || (!delivered && !handled && text)) return false;
         }
         return originalCheck(mode,...args);
     };
@@ -5407,6 +5435,23 @@ class BrowserSandboxService:
             "objectId": ref, "functionDeclaration": "function(){return this.data}", "returnByValue": True})
         return res.get("result", {}).get("value") or {}, ref
 
+    async def _insert_rich(self, ws, ref, text, clear_first, info):
+        if not await self._check_input(ws, ref, "editor"):
+            return self._target_changed()
+        # Replace the selected range directly. No blind click, Backspace or second insertion.
+        try:
+            await self._send_cdp(ws, "Input.insertText", {"text": text})
+        except Exception:
+            return {"success": False, "outcome": "UNKNOWN",
+                    "retryable": False, "error": "Text insertion uncertain. Inspect the editor before retrying."}
+        read = await self._check_input(ws, ref, "read")
+        if not isinstance(read, dict):
+            return self._target_changed()
+        info["readBack"] = read.get("text", "")
+        info["verified"] = (info["readBack"] == text if clear_first else info["readBack"].endswith(text))
+        if not info["verified"]:
+            return {"success": False, "retryable": False, "error": "Editor did not confirm the text."}
+
     async def _check_input(self, ws, ref, mode, x=0, y=0):
         try:
             res = await self._send_cdp(ws, "Runtime.callFunctionOn", {
@@ -5611,6 +5656,7 @@ class BrowserSandboxService:
                 const clear = {json.dumps(clear_first)};
 
                 {_JS_ACTION_TARGETS}
+                {_JS_RICH_INSERT if act_str == 'type' else ''}
                 const resolveDirect = () => resolveAction(targetSel || targetTxt, act === 'type', !targetSel, act === 'hover');
                 const direct = targetIdx ? null : resolveDirect();
                 if (direct?.blocked) return direct;
@@ -5710,8 +5756,8 @@ class BrowserSandboxService:
                         if (setter) setter.call(el, next);
                         else el.value = next;
                     }} else if (el.isContentEditable) {{
-                        expectedValue = clear ? val : el.innerText + val;
-                        el.innerText = expectedValue;
+                        prepareRich(el, clear, val, recordStable);
+                        return {{found:true, index:targetIdx, tag:el.tagName, action:act, needsCdpInsert:true}};
                     }} else {{
                         expectedValue = clear ? val : el.value + val;
                         el.value = expectedValue;
@@ -5780,6 +5826,10 @@ class BrowserSandboxService:
                     return {"success": False, "error": val.get("error", "Element not found"),
                             **({"retryable": False} if idx_str or val.get("blocked") else {})}
 
+                if val.pop("needsCdpInsert", False):
+                    failure = await self._insert_rich(ws, ref, text or "", clear_first, {})
+                    if failure:
+                        return failure
                 x = val.get("x", 0)
                 y = val.get("y", 0)
 
@@ -6634,14 +6684,7 @@ class BrowserSandboxService:
                 const isCE = Boolean(el.isContentEditable || el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '');
                 const nextVal = clear ? val : ((isCE ? (el.innerText || '') : (el.value || '')) + val);
                 if (isCE) {{
-                    expectedValue = nextVal;
-                    const selection = ownerWin.getSelection();
-                    const range = ownerWin.document.createRange();
-                    range.selectNodeContents(el);
-                    if (!clear) range.collapse(false);
-                    selection.removeAllRanges();
-                    selection.addRange(range);
-                    check = protectInsertion(el, selection, check, val);
+                    prepareRich(el, clear, val, recordStable);
                     return {{found:true, strategy, tagName:el.tagName, isContentEditable:true,
                             needsCdpInsert:true, valueLength:val.length, entered:enter}};
                 }}
@@ -6700,22 +6743,9 @@ class BrowserSandboxService:
                             **({"retryable": False} if result_val.get("blocked") else {})}
 
                 if result_val.get("needsCdpInsert"):
-                    if not await self._check_input(ws, ref, "editor"):
-                        return self._target_changed()
-                    # Replace the selected range directly. No blind click, Backspace or second insertion.
-                    try:
-                        await self._send_cdp(ws, "Input.insertText", {"text": text})
-                    except Exception:
-                        return {"success": False, "outcome": "UNKNOWN",
-                                "retryable": False, "error": "Text insertion uncertain. Inspect the editor before retrying."}
-                    read = await self._check_input(ws, ref, "read")
-                    if not isinstance(read, dict):
-                        return self._target_changed()
-                    result_val["readBack"] = read.get("text", "")
-                    result_val["verified"] = (text in result_val["readBack"] if text else
-                                              not clear_first or not result_val["readBack"].strip())
-                    if not result_val["verified"]:
-                        return {"success": False, "retryable": False, "error": "Editor did not confirm the text."}
+                    failure = await self._insert_rich(ws, ref, text, clear_first, result_val)
+                    if failure:
+                        return failure
 
                 if press_enter:
                     sent = await self._dispatch_bound_key(ws, 13, "Enter", "Enter", "\r", field_ref=ref)
