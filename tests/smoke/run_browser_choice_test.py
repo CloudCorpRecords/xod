@@ -2668,20 +2668,23 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
-            if "--reuse-draft" in sys.argv:
+            if "--reuse-draft" in sys.argv or "--reuse-race" in sys.argv:
+                import websockets
                 from app.services.llm import llm_service
                 sb.headless = True
                 failures = []
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
-                for mode in ("same", "reload", "other", "missing", "ambiguous", "fresh", "start"):
+                races = ("replacement", "changed", "sibling", "sibling-edit", "final-edit", "switch-edit")
+                modes = races if "--reuse-race" in sys.argv else ("same","reload","other","missing","ambiguous","fresh","start")
+                for mode in modes:
                     dest = url + "/typing?draft=" + mode
                     draft = await sb.find_or_open_site_tab(dest, False)
                     assert draft["success"],draft
                     assert await js("item.value='unsaved notes';window.draftMarker=true;true")
                     if mode=="ambiguous":
                         assert (await sb.manage_tabs("new",url=dest))["success"]
-                    if mode in ("other","ambiguous"):
+                    if mode in ("other","ambiguous","sibling","sibling-edit","switch-edit"):
                         assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
                     source = sb.active_tab_id
                     requested = dest if mode!="missing" else dest+"-absent"
@@ -2689,13 +2692,35 @@ async def live():
                     seen = []
                     async def choose(**kwargs):
                         seen.append(sb.active_tab_id)
+                        if mode in races and mode!="switch-edit" and len(seen)==(2 if mode=="final-edit" else 1):
+                            endpoint = f"ws://127.0.0.1:{port}/devtools/page/{draft['tab_id']}"
+                            async with websockets.connect(endpoint) as ws:
+                                if mode in ("replacement","sibling"):
+                                    await sb._send_cdp(ws,"Page.reload")
+                                    for _ in range(60):
+                                        await asyncio.sleep(.05)
+                                        check = await sb._send_cdp(ws,"Runtime.evaluate",{
+                                            "expression":"document.readyState==='complete' && !window.draftMarker && !!document.getElementById('item')"})
+                                        if check.get("result",{}).get("value"):
+                                            break
+                                    else:
+                                        raise AssertionError("No new document")
+                                change = ("item.value='unsaved notes';window.draftMarker=true;true"
+                                          if mode in ("replacement","sibling") else "item.value='my newer draft';true")
+                                assert (await sb._send_cdp(ws,"Runtime.evaluate",{"expression":change}))["result"]["value"]
                         plan = ({"action":"navigate" if mode=="reload" else "open_tab","url":requested}
                                 if len(seen)==1 else {"action":"finish","answer":"Found the project draft."})
                         return {"content":json.dumps(plan)}
                     goal = ("Open a fresh tab for " if mode=="fresh" else "Use the existing tab for ") + requested
                     token = bc.background.set("Use the assigned tab") if mode in ("same","missing","reload") else None
                     try:
-                        with patch.object(llm_service,"chat_completion",choose):
+                        manage = sb.manage_tabs
+                        async def switching(action, *args, **kwargs):
+                            response = await manage(action,*args,**kwargs)
+                            if mode=="switch-edit" and action=="switch" and response.get("success"):
+                                await js("item.value='my newer draft';true")
+                            return response
+                        with patch.object(llm_service,"chat_completion",choose), patch.object(sb,"manage_tabs",switching):
                             result = await sb.run_browser_mission(goal,start_url=dest if mode=="start" else "current",max_steps=4)
                     finally:
                         if token is not None:
@@ -2703,6 +2728,10 @@ async def live():
                     after = {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
                     if mode=="fresh":
                         ok = len(after-before)==1 and sb.active_tab_id in after-before and result["status"]=="completed"
+                    elif mode in races:
+                        expected = draft["tab_id"] if mode=="switch-edit" else source
+                        ok = (after==before and sb.active_tab_id==expected and result["status"]=="needs_input"
+                              and len(seen)==(2 if mode=="final-edit" else 1))
                     elif mode in ("missing","ambiguous"):
                         ok = after==before and sb.active_tab_id==source and result["status"]=="needs_input"
                     else:
@@ -2711,7 +2740,8 @@ async def live():
                                   s.get("verified")=="read-back" and "without reloading" in s.get("landing","")
                                   for s in result["steps"]))
                     assert (await sb.claim_tab(draft["tab_id"]))["success"]
-                    retained = await js("window.draftMarker===true && item.value==='unsaved notes'")
+                    value = "my newer draft" if mode in ("changed","sibling-edit","final-edit","switch-edit") else "unsaved notes"
+                    retained = await js("window.draftMarker===true && item.value==="+json.dumps(value))
                     sb.release_tab_claim()
                     print("PASS" if ok and retained else "FAIL",mode,len(after-before),retained,result["status"],
                           result["final_answer"][:100],flush=True)
