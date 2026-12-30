@@ -76,7 +76,7 @@ class Profile:
 
 
 @contextmanager
-def profile(exe, port, *, downloads=None, headless=False):
+def profile(exe, port, *, downloads=None, headless=False, docs=False):
     with tempfile.TemporaryDirectory(prefix="XodBrowserTest-",dir=os.environ["LOCALAPPDATA"],
                                      ignore_cleanup_errors=True) as root:
         flags = ["--headless=new"] if headless else ["--guest"]
@@ -90,7 +90,8 @@ def profile(exe, port, *, downloads=None, headless=False):
             flags = ["--start-minimized"]
         proc=subprocess.Popen([exe,"--user-data-dir="+root,*flags,"--disable-sync","--no-first-run",
             "--disable-background-networking","--no-default-browser-check","--disable-background-mode",
-            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost",
+            "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost"
+            + (", EXCLUDE docs.python.org" if docs else ""),
             "--remote-debugging-address=127.0.0.1",f"--remote-debugging-port={port}",
             "--window-size=630,470","about:blank"],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         browser=None
@@ -126,7 +127,7 @@ def profile(exe, port, *, downloads=None, headless=False):
 
 
 @contextmanager
-def pair(exe, excluded, *, headless=False):
+def pair(exe, excluded, *, headless=False, docs=False):
     profiles={}
     with ExitStack() as stack:
         for port in range(9299,9226,-1):
@@ -146,7 +147,7 @@ def pair(exe, excluded, *, headless=False):
             stack.enter_context(lease)
             print("Reserved guest port",port,flush=True)
             key="blue" if not profiles else "red"
-            profiles[key]=stack.enter_context(profile(exe,port,headless=headless))
+            profiles[key]=stack.enter_context(profile(exe,port,headless=headless,docs=docs))
             if len(profiles)==2:
                 break
         assert len(profiles)==2

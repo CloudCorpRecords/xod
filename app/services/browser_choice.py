@@ -710,6 +710,27 @@ SAME_TAB_STOP = "I couldn't verify the previous Chrome tab. Please name the open
 _SAME_TAB = re.compile(r"^(?:now[,\s]+)?(?:(?:in|on|from|use|using|stay (?:in|on))\s+)(?:that (?:same )?|the same |this same )tab[,.:\s]+(?=\S)",re.I)
 
 
+# Preserve an explicit tab reference even when the action comes first.
+# Do not interpret a quoted search term or a negated reference as a target.
+_INLINE_TAB = re.compile(
+    r"^(?:(?:now|please|(?:can|could|would) you)[, ]+){0,3}"
+    r"(?:search|look up|find|check|read|open|show|tell|summarize|compare|what|when|which|where)\b"
+    r"(?P<before>[^\n]{0,400}?)\s+(?:in|on|from|using) (?:that same|the same|this same|that) tab"
+    r"(?=$|[.!?,:]|\s+(?:and|then|please|for|to|again|instead)\b)", re.I)
+
+
+def _references_previous_tab(text):
+    if _SAME_TAB.match(text):
+        return True
+    match = _INLINE_TAB.match(text)
+    if not match:
+        return False
+    before = match["before"]
+    return (not re.search(r"\b(?:not|except|never|avoid|without|don['’]t|other tab|new tab)\b", before, re.I)
+            and before.count('"') % 2 == 0 and before.count("“") == before.count("”")
+            and before.count("`") % 2 == 0)
+
+
 _DRAFT_EDIT = re.compile(
     r"(?:(?:actually|now|please|instead)[, ]+){0,2}(?:change|rename|update|set) "
     r"(?:it|that|the name|its name) to (?P<value>[\w.-]+(?: [\w.-]+){0,5}|\"[^\"\n]{1,100}\")"
@@ -831,7 +852,7 @@ def tab_reply(sid, turn, text):
     from app.services.storage import get_db_connection
     if not sid or not turn:
         return
-    if _SAME_TAB.match(text.strip()):
+    if _references_previous_tab(text.strip()):
         return same_tab_reply(sid,turn,text)
     if len(text)>500:
         return

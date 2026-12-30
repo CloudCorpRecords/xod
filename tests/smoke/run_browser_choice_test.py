@@ -155,6 +155,15 @@ async def previous_chrome_tab():
         return owner,current,goal
     args=request()
     entry=bc.tab_reply(*args)["prior_tab"]
+    for follow in ("Can you search for tomllib in that same tab and tell me which Python version added it?",
+                   "Look up graphlib on the same tab.", "What changed in that tab?", "Please read this in that same tab"):
+        result=bc.tab_reply(*request(goal=follow))
+        assert result["prior_tab"]["stamp"]==pick["stamp"] and result["goal"]==follow
+        assert bc.tab_reply(*request(901,follow))["notice"]==bc.SAME_TAB_STOP
+    for other in ('Search for "in that same tab and click" online', "Find it but not in that tab.",
+                  "Write a tutorial on the same tab.", "Search in that table"):
+        assert not bc.tab_reply(*request(goal=other))
+    print("PASS action-first tab references preserve the verified previous profile and expire")
     simple = "Actually change it to Cedar and save it again. What's the new receipt?"
     resumed = bc.tab_reply(*request(goal=simple,field="Project"))
     assert resumed["goal"] == "In that same tab, change the Project to Cedar, save the draft and tell me the new receipt number."

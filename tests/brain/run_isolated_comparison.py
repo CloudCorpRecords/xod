@@ -162,10 +162,12 @@ async def run():
                     from visible_profiles import pair
                     from account_pages import CROSS_SITE, run_accounts
                     from inbox_workflow import MAIL_CASES, run_mail
-                    assert set(sys.argv[2:-1]) <= CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
+                    docs = "docs_pair" in sys.argv[2:-1]
+                    assert not docs or sys.argv[2:-1] == ["docs_pair"]
+                    assert set(sys.argv[2:-1]) <= {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
                     headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
                     assert not headless_pair or not visible
-                    profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair))
+                    profiles=stack.enter_context(pair(chrome._get_chrome_path(),sb.sandbox_port,headless=headless_pair,docs=docs))
                     if headless_pair:
                         owned = {p.port:p.proc.pid for p in profiles.values()}
                         async def identify_pair(port):
@@ -228,6 +230,10 @@ async def run():
                             os.environ["XOD_USER_CHROME_PORT"]=str(profiles["blue"].port)
                             workers.clear()
                             def account_case():
+                                if docs:
+                                    assert headless_pair and not restart
+                                    from public_search import run_pair
+                                    return run_pair(ab.p, model, profiles)
                                 if case in MAIL_CASES:
                                     assert headless_pair and not restart
                                     return run_mail(ab.p,case,model,profiles)

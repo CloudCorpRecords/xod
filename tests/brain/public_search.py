@@ -131,3 +131,75 @@ async def run_search(p, chrome, case, model):
         await chrome.manage_tabs("close",target_id=tab)
         if other:
             await chrome.manage_tabs("close",target_id=other)
+
+
+def run_pair(p, model, profiles):
+    """Type into the other browser while XOD searches real documentation."""
+    from concurrent.futures import ThreadPoolExecutor
+    target, other = profiles["red"], profiles["blue"]
+    base = "https://docs.python.org/3.12/"
+    rival = "https://docs.python.org/3.13/"
+    def evaluate(profile, expression):
+        return profile.call("Runtime.evaluate", expression=expression, returnByValue=True)["result"].get("value")
+    def snapshot(profile):
+        return [(t["id"], t["url"]) for t in profile.tabs()]
+    def history(profile):
+        return [(e["url"], e["transitionType"]) for e in profile.call("Page.getNavigationHistory")["entries"]]
+    for profile, url in ((target, base), (other, rival)):
+        profile.call("Page.navigate", url=url)
+        for _ in range(120):
+            if evaluate(profile, "document.readyState==='complete' && !!document.querySelector('input[name=q]')") and snapshot(profile)[0][1]==url:
+                break
+            time.sleep(.15)
+        else:
+            raise AssertionError(evaluate(profile,"document.body.innerText.slice(0,200)"))
+        print("Ready", evaluate(profile,"document.title"),flush=True)
+    before, side, prior = snapshot(target), snapshot(other), history(other)
+    assert evaluate(other, "document.querySelector('input[name=q]').focus(); document.activeElement.name==='q'")
+    sid=p.call("sessions",dict(title="Public docs across profiles"))["id"]
+    def chat(prompt):
+        answer, usage, state = "", {}, None
+        with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as res:
+            for line in res:
+                if not line.startswith(b"data: {"):
+                    continue
+                event=json.loads(line[6:])
+                if event["type"]=="content":
+                    answer+=event.get("content","")
+                if event["type"]=="model_usage":
+                    usage.update(event["models"])
+                if event["type"]=="tool_result" and event.get("name")=="browser_run_mission":
+                    state=event["data"].get("status")
+        return answer, usage, state
+    start=time.monotonic()
+    typed=""
+    turns=[]
+    for module, version, char, prompt in (
+        ("graphlib", "3.9", "x", "In Chrome, use the Python 3.12 docs tab I have open. Search for graphlib, "
+                                  "open its module page and tell me which Python version added it."),
+        ("tomllib", "3.11", "y", "Can you search for tomllib in that same tab, open its module page and tell me which Python version added it?"),
+    ):
+        previous = len(typed)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            job=pool.submit(chat,prompt)
+            while not job.done() and len(typed)<previous+120:
+                other.call("Input.insertText",text=char)
+                typed+=char
+                time.sleep(.35)
+            answer,usage,status=job.result()
+        visits=history(target)
+        page=evaluate(target,"document.body.innerText") or ""
+        proof=any(marker+version in page for marker in ("Added in version ", "New in version "))
+        intact=(snapshot(other)==side and history(other)==prior and len(typed)>previous+1
+                and evaluate(other,"document.activeElement.name==='q' && document.activeElement.value")==typed)
+        searched=(len(visits)>=3 and visits[-2][1]=="form_submit" and visits[-2][0].startswith(base+"search.html?")
+                  and parse_qs(urlsplit(visits[-2][0]).query).get("q")==[module] and visits[-1][1]=="link")
+        landed=snapshot(target)==[(before[0][0],base+"library/"+module+".html")]
+        passed=bool(intact and proof and searched and landed and status=="completed" and version in answer
+                    and set(usage)=={"accounts/fireworks/models/"+model})
+        turns.append(dict(module=module,passed=passed,characters=len(typed)-previous,intact=intact,proof=proof,
+                          searched=searched,landed=landed,answer=answer[:360],status=status,usage=usage))
+        if not passed:
+            break
+    return dict(case="docs_pair",model=model,session=sid,seconds=round(time.monotonic()-start,2),
+                passed=passed,turns=turns,history=visits,characters=len(typed))
