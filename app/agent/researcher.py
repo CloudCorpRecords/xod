@@ -3214,6 +3214,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         yield {"type": "content", "content": str(exc)}
                         return
                     kwargs = {"account":account} if account else {}
+                    pick = (getattr(self, "desktop_resume", None) or {}).get("tab_pick")
+                    if pick:
+                        kwargs["tab_pick"] = pick
                     if named_site:
                         kwargs["named_site"] = named_site
                     if tab_description or (target_hint or "").startswith(TITLE_PREFIXES) or existing_tab_request(goal):
@@ -3222,6 +3225,10 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                         selection = await sandbox.find_or_open_site_tab(target_hint, **kwargs)
                     if not selection.get("success"):
                         _resources.release(_claim["claim_id"])
+                        if pinned and selection.get("tab_options") and not pick and _activity.chat_turn.get():
+                            import time as _clock
+                            yield {"type":"tab_clarification", "turn":_activity.chat_turn.get(),
+                                   "at":_clock.time(),"options":selection["tab_options"]}
                         if not account and not pinned and selection.get("next_tool") == "desktop_task":
                             desktop_goal = goal + (f" Start at {start_url}." if start_url else "")
                             async for ev in self._stream_named_surface(desktop_goal, "your browser", workspace=workspace):
@@ -3445,7 +3452,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         from app.services import desktop, desktop_resume, browser_choice, activity
         from app.services.storage import get_setting
         saved = getattr(self, "desktop_resume", None)
-        context = desktop_resume.reminder(saved)
+        picking = (saved or {}).get("tab_pick")
+        if picking and (get_setting("prefer_live_chrome","1") == "0" or not browser_choice.background_site(goal,surface)):
+            yield {"type":"content","content":"Chrome selection changed. Please choose the tab again."}
+            return
+        context = "" if picking else desktop_resume.reminder(saved)
         images = getattr(self, "surface_images", [])
         description = getattr(self, "surface_description", "")
         if images:

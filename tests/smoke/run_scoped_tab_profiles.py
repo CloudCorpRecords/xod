@@ -124,6 +124,33 @@ async def run():
                         returnByValue=True)["result"]["value"] == "unsaved"
         print("PASS conflicting exact URL does not change selection, tabs or the notes field")
 
+        def rename_notes(label):
+            red.call("Runtime.evaluate", target=notes, expression="document.title="+repr(label))
+            for _ in range(60):
+                if any(t["id"] == notes and t["title"] == label for t in red.tabs()):
+                    return
+                time.sleep(.05)
+            raise AssertionError("Notes title did not update")
+
+        rename_notes("Personal dashboard")
+        question = await sb.find_tab(target, named_site=site)
+        assert not question["success"] and len(question["tab_options"]) == 2
+        pick = dict(text="team", options=question["tab_options"])
+        selected = await sb.find_tab(target, named_site=site, tab_pick=pick)
+        assert selected["success"] and selected["tab_id"] == board
+        print("PASS short reply selects the original Team dashboard in the intended Chrome profile")
+        red.call("Target.closeTarget", target=notes, targetId=board)
+        replacement = open_page(red,site+"/reports",new=True)
+        assert replacement != board
+        before = snapshot()
+        rejected = await sb.find_tab(target,named_site=site,tab_pick=pick)
+        assert not rejected["success"] and not rejected["opened"] and snapshot()==before, rejected
+        assert red.call("Runtime.evaluate", target=notes, expression="document.querySelector('input').value",
+                        returnByValue=True)["result"]["value"] == "unsaved"
+        print("PASS a replacement tab with identical title and URL cannot inherit the prior selection")
+        rename_notes("Notes")
+        board = replacement
+        assert (await sb.find_tab(target,named_site=site))["tab_id"] == board
         open_page(blue, site + "/reports", new=True)
         before = snapshot()
         tie = await sb.find_tab(target, named_site=site)

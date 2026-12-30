@@ -2843,6 +2843,9 @@ async def chat_endpoint(request: ChatRequest):
                 and not request.attached_document and isinstance(last_msg, str)):
             from app.services import desktop_resume
             researcher.desktop_resume = await asyncio.to_thread(desktop_resume.lookup, session_id, chat_turn_id, last_msg)
+            if not researcher.desktop_resume and request.persona in (None, "", "ultimate_researcher"):
+                from app.services.browser_choice import tab_reply
+                researcher.desktop_resume = await asyncio.to_thread(tab_reply, session_id, chat_turn_id, last_msg)
         if (not researcher.desktop_resume and chat_turn_id and isinstance(last_msg, str) and not request.attached_document
                 and not request.voice and not request.route and not request.source
                 and request.persona in (None, "", "ultimate_researcher")):
@@ -2968,7 +2971,7 @@ async def chat_endpoint(request: ChatRequest):
             )) as events:
                 async for event in events:
                     event_type = event.get("type")
-                    if event_type == "lookup_clarification":
+                    if event_type in ("lookup_clarification", "tab_clarification"):
                         tool_events.append(event)
                         continue
                     if event_type == "content":

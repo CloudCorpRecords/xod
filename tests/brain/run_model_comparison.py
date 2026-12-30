@@ -70,6 +70,7 @@ for name, nested in (("reports_menu", False), ("reports_submenu", True)):
 
 tasks["reports_short"] = tasks["reports_submenu"]
 tasks["reports_tie"] = tasks["reports_menu"]
+tasks["reports_clarify"] = tasks["reports_submenu"]
 tasks["reports_scoped"] = tasks["reports_submenu"]
 tasks["reports_conflict"] = tasks["reports_menu"]
 
@@ -100,7 +101,7 @@ def run(case,model):
     class Fixture(p.Handler):
         def do_GET(self):
             if case.startswith("reports_") and self.path=="/notes":
-                other = "Personal dashboard" if case=="reports_tie" else "Notes"
+                other = "Personal dashboard" if case in ("reports_tie","reports_clarify") else "Notes"
                 return self.reply(f'<title>{other}</title><input autofocus value="unsaved">',"text/html")
             if case=="script_popup" and self.path==p.path:
                 return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
@@ -169,11 +170,19 @@ def run(case,model):
             prompt=f'In my Chrome browser on the {title} tab. '+goal
         if case in ("reports_short","reports_tie"):
             prompt="In Chrome use the dashboard tab. "+goal
-        if case=="reports_scoped":
+        if case in ("reports_scoped","reports_clarify"):
             prompt=f"Use the dashboard tab at {p.origin} in Chrome. "+goal
         if case=="reports_conflict":
             prompt=f'Use the already open dashboard tab at {p.origin}/notes in Chrome. '+goal
         start=time.monotonic()
+        first_reply=None
+        if case=="reports_clarify":
+            with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
+                events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+            first_reply="".join(e.get("content","") for e in events if e.get("type")=="content")
+            assert "multiple matching tabs" in first_reply.lower() and not writes and tabs()==owned, first_reply
+            assert "Personal dashboard" not in first_reply and title not in first_reply
+            prompt="the team one"
         output=""
         usage={}
         status=None
@@ -230,7 +239,7 @@ def run(case,model):
         if case=="reports_tie":
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact
-        return dict(passed=passed,followup=followup,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
+        return dict(passed=passed,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
                     review_loads=len(audit) if case=="script_popup" else None,
                     writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:

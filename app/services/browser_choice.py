@@ -432,6 +432,71 @@ def named_candidates(target, tabs, excluded, *, site=None):
     return matches
 
 
+def tab_stamp(instance, tab):
+    """Bind a clarification to one observed browser, tab, document URL and title."""
+    import hashlib
+    fields = [instance, tab["id"], tab.get("url"), tab.get("title")]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode()).hexdigest()
+
+
+def narrow_tabs(matches, instance, pick):
+    if not pick:
+        return matches
+    text = pick["text"]
+    if text.startswith(("https://", "http://")):
+        narrowed = [t for t in matches if t.get("url") == text]
+    else:
+        narrowed = title_tabs(text, matches, (), words=True)
+    if len(narrowed) != 1 or tab_stamp(instance, narrowed[0]) not in pick["options"]:
+        return []
+    return narrowed
+
+
+def tab_reply(sid, turn, text):
+    """Only the immediate reply to a server-recorded tab question can resume it."""
+    import time
+    from contextlib import closing
+    from app.services.storage import get_db_connection
+    if not sid or not turn or len(text) > 500:
+        return
+    text = text.strip()
+    phrase = re.fullmatch(r"(?:please )?(?:use |pick |choose )?(?:the |my )?"
+                          r"([\w-]+(?: [\w-]+){0,5}) (?:one|tab)(?: please)?[.!]?", text, re.I)
+    if phrase:
+        text = phrase[1]
+        if re.search(r"\b(?:not|other|first|second|last|next|new|any|cancel|stop|or|instead)\b", text, re.I):
+            return
+    elif not re.fullmatch(r"https?://[^\s<>]+",text):
+        return
+    with closing(get_db_connection()) as db:
+        rows = db.execute("""SELECT id,role,content,tool_events FROM messages WHERE session_id=?
+            ORDER BY created_at DESC,rowid DESC LIMIT 3""",(sid,)).fetchall()
+    if len(rows)!=3 or [r[1] for r in rows]!=["user","assistant","user"] or rows[0][0]!=turn:
+        return
+    try:
+        events = json.loads(rows[1][3] or "[]")
+    except (TypeError, ValueError):
+        return
+    if not isinstance(events,list) or len(events)!=2 or not all(isinstance(e,dict) for e in events):
+        return
+    call, receipt = events
+    if (call.get("name")!="browser_run_mission" or call.get("type")!="tool_call"
+            or call.get("id")!="mission_1" or receipt.get("type")!="tab_clarification"
+            or receipt.get("turn")!=rows[2][0]):
+        return
+    at = receipt.get("at")
+    options = receipt.get("options")
+    if (not isinstance(at,(int,float)) or not 0 <= time.time()-at <= 600 or
+            not isinstance(options,list) or not 2 <= len(options) <= 32):
+        return
+    goal = rows[2][2]
+    args = call.get("args")
+    if not isinstance(args,dict) or not isinstance(goal,str) or goal.strip() != args.get("goal"):
+        return
+    return dict(goal=goal.strip(), content=goal, surface="your Chrome profile",
+                tab_pick={"text":text,"options":options}, original_turn=rows[2][0])
+
+
 def tab_reference(goal):
     """Return an existing-tab lookup key and its optional site constraint."""
     key = named_tab(goal, phrases=True)

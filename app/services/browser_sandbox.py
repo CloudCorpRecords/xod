@@ -1874,17 +1874,17 @@ class BrowserSandboxService:
             "steer": entry,
         }
 
-    async def find_tab(self, site_or_url, adopt_first=True, open_if_missing=False, *, account=None, named_site=None):
+    async def find_tab(self, site_or_url, adopt_first=True, open_if_missing=False, *, account=None, named_site=None, tab_pick=None):
         """Bind to a matching tab without foreground activation or implicit creation."""
         token = background_chrome.set(background_chrome.get() or "")
         try:
             return await self.find_or_open_site_tab(site_or_url, adopt_first,
-                lookup=True, open_if_missing=open_if_missing, account=account, named_site=named_site)
+                lookup=True, open_if_missing=open_if_missing, account=account, named_site=named_site, tab_pick=tab_pick)
         finally:
             background_chrome.reset(token)
 
     async def find_or_open_site_tab(self, site_or_url: str, adopt_first: bool = True, *,
-                                    lookup=False, open_if_missing=True, account=None, named_site=None) -> Dict[str, Any]:
+                                    lookup=False, open_if_missing=True, account=None, named_site=None, tab_pick=None) -> Dict[str, Any]:
         """Select a site without navigating an unrelated tab or guessing a profile."""
         from app.services.browser_choice import (best_tabs, choose_chrome, destination, lookup_target,
                                                  account_tabs, account_matches, ACCOUNT_STOP, TITLE_PREFIXES, named_candidates)
@@ -1897,6 +1897,8 @@ class BrowserSandboxService:
             if mailbox and not adopt_first:
                 return {"success": False, "error": "Select the requested mailbox first."}
             by_title = background and adopt_first and not open_if_missing and site_or_url.startswith(TITLE_PREFIXES)
+            if tab_pick and not by_title:
+                return {"success":False,"error":"Tab selection changed. Please choose the tab again."}
             if named_site:
                 if not by_title:
                     return {"success": False, "opened": False, "error": "A site and title require an existing Chrome tab."}
@@ -1919,7 +1921,19 @@ class BrowserSandboxService:
                     candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
                     matches = named_candidates(site_or_url, candidates, self.reader_tabs, site=named_site)
                     matches = await account_tabs(self, port, matches, account, mode="user_chrome")
+                    from app.services.browser_choice import tab_stamp, narrow_tabs
+                    if tab_pick:
+                        matches = narrow_tabs(matches,instances[port],tab_pick)
+                        if not matches:
+                            return {"success":False,"error":"I couldn't verify that choice against the original tabs. "
+                                    "Please give the full tab title and task again.","opened":False}
                     if len(matches) != 1:
+                        if 2 <= len(matches) <= 32 and instances.get(port):
+                            return {"success":False,"opened":False,
+                                    "error":"I found multiple matching tabs. Which one should I use? "
+                                            "Reply with a title clue like 'the work one' or paste the exact page URL. "
+                                            "No tab was opened.",
+                                    "tab_options":[tab_stamp(instances[port],t) for t in matches]}
                         detail = ("I found multiple matching tabs. Give a more specific title or the page URL."
                                   if matches else "I couldn't find a matching open tab. Check the title or give the page URL.")
                         return {"success": False, "error": detail + " No tab was opened.", "opened": False}
@@ -1954,6 +1968,8 @@ class BrowserSandboxService:
                 hits = await account_tabs(self, port, hits, account)
                 if not hits or port != self.active_port() or self.claimed_tab_id:
                     return {"success": False, "error": ACCOUNT_STOP, "opened": False}
+            if tab_pick:
+                hits = narrow_tabs(hits,instances[port],tab_pick)
             if len(hits) > 1:
                 return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
                         "next_tool": "browser_tabs", "matches": [t["id"] for t in hits]}

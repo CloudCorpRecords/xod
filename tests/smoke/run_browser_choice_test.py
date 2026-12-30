@@ -78,8 +78,46 @@ async def account_restart():
         activity.chat_turn.reset(turn)
 
 
+def tab_followup():
+    import time
+    from app.services import storage
+    goal = "In Chrome use the dashboard tab. Get the report."
+    team = dict(page("https://example.org/a","team"),title="Team dashboard")
+    personal = dict(page("https://example.org/b","other"),title="Personal dashboard")
+    choices = [team,personal]
+    def prompt(reply, age=0, *, marker=True):
+        sid = storage.create_session("Clarify tab")["id"]
+        original = storage.add_message(sid,"user",goal)["id"]
+        events = [{"type":"tool_call","id":"mission_1","name":"browser_run_mission","args":{"goal":goal}},
+                  {"type":"tab_clarification","turn":original,"at":time.time()-age,
+                   "options":[bc.tab_stamp("browser",t) for t in choices]}]
+        storage.add_message(sid,"assistant","Which one?",tool_events=events if marker else [])
+        turn = storage.add_message(sid,"user",reply)["id"]
+        return sid,turn,reply
+    args = prompt("the team one")
+    resumed = bc.tab_reply(*args)
+    assert resumed["goal"] == goal and resumed["tab_pick"]["text"] == "team"
+    pick = resumed["tab_pick"]
+    assert bc.narrow_tabs(choices,"browser",pick) == [team]
+    assert bc.narrow_tabs(choices,"browser",bc.tab_reply(*prompt(personal["url"]))["tab_pick"]) == [personal]
+    assert not bc.narrow_tabs(choices,"replacement",pick)
+    for change in (dict(id="new"),dict(url="https://example.org/changed"),dict(title="Team dashboard two")):
+        assert not bc.narrow_tabs([dict(team,**change),personal],"browser",pick)
+    assert not bc.narrow_tabs(choices+[dict(team,id="copy")],"browser",pick)
+    print("PASS tab clarification verifies Chrome instance, tab identity, URL, title and fresh uniqueness")
+    for text in ("continue","yes","do it","the other one","the first tab","open a new tab","stop","cancel"):
+        assert not bc.tab_reply(*prompt(text))
+    assert not bc.tab_reply(*prompt("the team one",601))
+    assert not bc.tab_reply(*prompt("the team one",marker=False))
+    assert not bc.tab_reply(prompt("the team one")[0],args[1],args[2])
+    storage.add_message(args[0],"assistant","Unrelated")
+    assert not bc.tab_reply(*args)
+    print("PASS stale, unrelated, ambiguous and cross-chat replies cannot resume tab selection")
+
+
 async def checks():
     await account_restart()
+    tab_followup()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
     import unittest.mock as mock
     from app.services import browser_draft

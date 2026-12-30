@@ -138,6 +138,23 @@ async def run():
                     await chrome.ensure_browser_running()
                     stack.enter_context(patch.object(bc,"ports",return_value=[port]))
                     stack.enter_context(patch.object(sb,"identify_chrome",fixture))
+                if os.getenv("XOD_TRACE_MENU") == "1" and set(sys.argv[2:-1]) <= {"reports_clarify","reports_scoped"}:
+                    bind, check = sb._bound_input, sb._check_input
+                    async def traced_bind(ws, script):
+                        result = await bind(ws, script)
+                        print("MENU bind",result[0],flush=True)
+                        return result
+                    async def traced_check(ws, ref, mode, x=0, y=0):
+                        ok = await check(ws, ref, mode, x, y)
+                        if not ok:
+                            expr = f"""[document.elementFromPoint({x},{y})?.innerText,
+                              Array.from(document.querySelectorAll('button'),b=>[b.innerText,b.getAttribute('data-xod-idx'),
+                              b.offsetWidth,b.offsetTop]),document.visibilityState]"""
+                            evidence = await sb._send_cdp(ws,"Runtime.evaluate",{"expression":expr,"returnByValue":True})
+                            print("MENU miss",mode,x,y,evidence,flush=True)
+                        return ok
+                    stack.enter_context(patch.object(sb,"_bound_input",traced_bind))
+                    stack.enter_context(patch.object(sb,"_check_input",traced_check))
                 for case in sys.argv[2:-1]:
                     for model in ab.models:
                         print(case,model,flush=True)
