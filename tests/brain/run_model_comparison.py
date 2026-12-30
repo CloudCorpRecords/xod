@@ -90,6 +90,19 @@ for name in ("plain_save", "rejected_save", "silent_save"):
         "NorthHarbor")
 
 
+tasks["framed_result"]=("Track PINE-47 and tell me the receipt number.",
+    """<h1>Package tracking</h1><label>Tracking number <input id=q></label>
+    <button id=track>Track</button><br><iframe title="Tracking results" id=panel width=520 height=150></iframe>
+    <script>
+      const target='RESULT_ORIGIN';
+      panel.src=target+'/result';
+      track.onclick=async e=>{
+        if(!e.isTrusted) return;
+        const query=q.value;
+        const response=await fetch(location.pathname,{method:'POST',body:query});
+        panel.contentWindow.postMessage(query+' '+await response.text(),target);
+      };
+    </script>""","PINE-47")
 tasks["embedded_draft_edit"]=tasks["embedded_draft"]
 goal,form,saved=tasks["plain_save"]
 tasks["sibling_edit"]=(goal,form+'<label>Notes <input id=notes></label>',saved)
@@ -119,6 +132,14 @@ def run(case,model):
     plain=case in ("sibling_edit","plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
+            if case=="framed_result" and self.path=="/result":
+                return self.reply("""<output>Waiting for tracking number</output>
+                    <p hidden>Receipt WRONG-77</p>
+                    <script>onmessage=e=>{
+                        if(e.source===parent && e.origin==='PARENT_ORIGIN'){
+                            setTimeout(()=>document.querySelector('output').innerText=e.data,700);
+                        }
+                    }</script>""".replace("PARENT_ORIGIN",p.origin),"text/html")
             if case=="embedded_draft_edit" and self.path=="/notes-editor":
                 return self.reply("""<input style="width:200px;height:40px"><script>
                     window.onmessage=e=>{
@@ -206,6 +227,9 @@ def run(case,model):
     p.receipts=[]
     server=ThreadingHTTPServer(("127.0.0.1",0),Fixture)
     p.origin="http://127.0.0.1:"+str(server.server_port)
+    if case=="framed_result":
+        code="4"+code
+        html=html.replace("RESULT_ORIGIN",f"http://localhost:{server.server_port}")
     if case=="embedded_draft_edit":
         html+=f"""<iframe title="Notes" id="notesFrame" style="position:fixed;left:0;bottom:0;height:70px;border:0"
             src="http://localhost:{server.server_port}/notes-editor"></iframe>
@@ -317,7 +341,7 @@ def run(case,model):
                 (re.search(r"\bsaved\b",output,re.I) is not None and
                  not re.search(r"\b(?:not|never|wasn't|isn't)\s+(?:been\s+)?saved\b",output,re.I)) if case=="plain_save" else
                 any(word in output.lower() for word in ("locked","failed","rejected","not saved")))
-        if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft"):
+        if case in ("embedded","embedded_draft","scaled_lookup","scaled_draft","framed_result"):
             verified = verified and writes==[want]
         if case.startswith("reports_"):
             verified = verified and writes==[want]

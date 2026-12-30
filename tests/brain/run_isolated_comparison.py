@@ -534,6 +534,12 @@ async def run():
                         else:
                             previous_mission=sb.latest_mission
                             row=await asyncio.to_thread(ab.run,case,model)
+                            if case=="framed_result":
+                                evidence=[step.get("lookup_receipt") for step in (sb.latest_mission or {}).get("steps",[])
+                                          if step.get("framed_lookup")]
+                                row["frame_verified"]=bool(sb.latest_mission is not previous_mission and
+                                                           len(evidence)==1 and evidence==ab.p.receipts)
+                                row["passed"]=row["passed"] and row["frame_verified"]
                             if case in ("embedded","embedded_draft") and sb.latest_mission is not previous_mission:
                                 row["chained_steps"]=(sb.latest_mission or {}).get("chained_steps",0)
                         if visible:

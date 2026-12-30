@@ -7967,6 +7967,15 @@ class BrowserSandboxService:
                     record("finish", False, _MISSING_RECEIPT)
                     return await finish("needs_input", _MISSING_RECEIPT)
                 answer = plan.get("answer") or reasoning or "Done."
+                if (lookup_result and not mission_record["steers"] and not self._mission_steers
+                        and not _reported_incomplete(answer)):
+                    code = lookup_result[2]
+                    verified_codes = {step.get("lookup_receipt") for step in mission_record["steps"]}
+                    verified_codes.update(saved_receipts.values())
+                    if (not re.search(r"(?<![\w-])"+re.escape(code)+r"(?![\w-])", str(answer))
+                            or _receipt_ids(str(answer)) - verified_codes):
+                        record("finish", False, "The answer did not match the verified lookup receipt.")
+                        return await finish("incomplete", f"The page returned receipt {code}. I couldn't verify the proposed answer against it.")
                 if session_read and _unsupported_session_identity(answer, page_md):
                     dataset_recorder.label(step_example, 0, "unsupported account identity")
                     record("finish", False, "No matching signed-in identity on the page. Use finish to report only visible facts. Do not act again.")
@@ -8051,7 +8060,9 @@ class BrowserSandboxService:
                     self, self.active_port(), self.claimed_tab_id, self.current_url)
                 if lookup_here and lookup_stamp and lookup_result[3:] == (receipt_key[2], lookup_stamp):
                     live = await self._write_status_text(await self._page_text_snapshot())
-                    repeat_lookup = lookup_result[2] in _receipt_ids(live)
+                    repeat_lookup = (lookup_result[2] in _receipt_ids(live) or any(
+                        step.get("framed_lookup") and step.get("lookup_receipt") == lookup_result[2]
+                        for step in mission_record["steps"]))
             if reload_page or repeat_write or repeat_lookup:
                 queued.clear()
                 proof = (f"The lookup returned receipt {lookup_result[2]}" if (reload_page or repeat_lookup) and lookup_here else
@@ -8229,6 +8240,8 @@ class BrowserSandboxService:
             text_before = await self._page_text_snapshot()
             write_before = await self._write_status_text(text_before) if watch_write or watch_lookup else None
             write_owner = self.claim_owner
+            panel = (await browser_choice.FramedLookup.prepare(self, elements, goal)
+                     if watch_lookup and has_frames and write_before else None)
             if watch_write and (not write_before or not expected_tab or self.claimed_tab_id != expected_tab
                                 or self.active_tab_id != expected_tab or origin_tab != receipt_key[0]):
                 return await finish("needs_input", "I could not verify the original page before the click.")
@@ -8745,6 +8758,12 @@ class BrowserSandboxService:
                         if watch_lookup and write_before:
                             lookup_after = await self._write_status_text(after_text)
                             found_code = _lookup_receipt(goal, label, write_before, lookup_after)
+                            if panel and not found_code:
+                                found_code = await panel.fresh()
+                                if not found_code or self._mission_steers:
+                                    queued.clear()
+                                    return await finish("needs_input", "I ran the lookup once but couldn't confirm a new receipt for this number. Please check the results panel.")
+                                mission_record["steps"][-1]["framed_lookup"] = True
                         if found_code:
                             lookup_result = (origin_tab, url_before, found_code, receipt_key[2], lookup_stamp)
                             mission_record["steps"][-1]["lookup_receipt"] = found_code

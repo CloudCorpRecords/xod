@@ -985,8 +985,8 @@ class FormChanged(Exception):
     pass
 
 
-class FormEditWatch:
-    """Listen only on the working tab while inference is in flight. Never read field values."""
+class _ClaimedPage:
+    """CDP connection scoped to the current task and tab."""
 
     def __init__(self, browser):
         self.browser = browser
@@ -1017,6 +1017,142 @@ class FormEditWatch:
                     self.children.append(info["sessionId"])
             if response.get("id") == self.sequence and response.get("sessionId") == session:
                 return response["result"]
+
+
+class FramedLookup(_ClaimedPage):
+    """Read a new, query-specific receipt from one visible result panel only."""
+
+    def __init__(self, browser, query):
+        super().__init__(browser)
+        self.url = browser.current_url
+        self.query = query
+        self.baseline = None
+
+    @classmethod
+    async def prepare(cls, browser, elements, goal):
+        queries = {e["value"] for e in elements if e.get("tag") == "input"
+                   and e.get("type") in (None, "", "text", "search", "tel", "number")
+                   and re.fullmatch(r"[A-Za-z0-9_-]{4,60}", e.get("value") or "")
+                   and re.search(r"\d", e["value"]) and e["value"].casefold() in re.findall(r"[a-z0-9_-]+", goal.casefold())}
+        if len(queries) != 1:
+            return None
+        obj = cls(browser, queries.pop())
+        obj.baseline = await obj.read()
+        return obj if obj.baseline else None
+
+    async def read(self):
+        import websockets
+        if not self.bound() or self.browser.current_url != self.url:
+            return None
+        try:
+            async with asyncio.timeout(2):
+                self.children.clear()
+                async with websockets.connect(
+                        f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",
+                        open_timeout=1, close_timeout=.2) as self.ws:
+                    result = await self.snapshot()
+                    if self.bound() and self.browser.current_url == self.url:
+                        return result
+        except Exception:
+            logging.getLogger(__name__).debug("Embedded lookup unavailable", exc_info=True)
+        return None
+
+    async def snapshot(self):
+        tree = (await self.call("Page.getFrameTree"))["frameTree"]
+        top = tree["frame"]
+        if top["url"] != self.url:
+            return None
+        world = await self.call("Page.createIsolatedWorld", frameId=top["id"], worldName="xod-result")
+        panel = await self.call("Runtime.evaluate", contextId=world["executionContextId"], expression=r"""
+            (() => {
+                const matches = [...document.querySelectorAll("iframe[title]")].filter(f =>
+                    !f.contentDocument && /^(?:(?:tracking|order|shipment|search|lookup|package)\s+)?(?:results?|status|receipt)$/i.test(f.title.trim())
+                    && f.checkVisibility({opacityProperty:true,visibilityProperty:true})
+                    && !f.closest('[inert],[aria-hidden=true]'));
+                return matches.length===1 ? matches[0] : null;
+            })()
+        """)
+        ref = panel["result"].get("objectId")
+        if not ref:
+            return None
+        node = (await self.call("DOM.describeNode",objectId=ref))["node"]
+        frame_id = node.get("frameId")
+        if not frame_id:
+            return None
+        session = None
+        frame = next((n["frame"] for n in tree.get("childFrames",[]) if n["frame"]["id"]==frame_id),None)
+        if not frame:
+            await self.call("Target.setAutoAttach", autoAttach=True, waitForDebuggerOnStart=False,
+                            flatten=True, filter=[{"type":"iframe"}])
+            for child in self.children:
+                candidate = (await self.call("Page.getFrameTree",session=child))["frameTree"]["frame"]
+                if candidate["id"] == frame_id:
+                    session, frame = child, candidate
+                    break
+        if not frame or not frame.get("loaderId") or not top.get("loaderId"):
+            return None
+        from app.services.surface_policy import check_browser_allowed
+        if check_browser_allowed(frame["url"], self.browser.browser_mode):
+            return None
+        url = urlsplit(frame["url"])
+        if url.scheme != "https" and not (url.scheme=="http" and url.hostname in ("127.0.0.1","localhost","::1")):
+            return None
+        child_world = await self.call("Page.createIsolatedWorld", session=session, frameId=frame_id, worldName="xod-result")
+        status = await self.call("Runtime.evaluate", session=session, contextId=child_world["executionContextId"],
+            returnByValue=True, expression=r"""
+            (query => {
+                const hits=[];
+                for(const el of document.querySelectorAll('output,[role=status],[aria-live=polite]')){
+                    if(el.closest('[inert],[aria-hidden=true]') || !el.checkVisibility({opacityProperty:true,visibilityProperty:true})) continue;
+                    const text=el.innerText.trim();
+                    if(!text || text.length>280) continue;
+                    const r=el.getBoundingClientRect(), x=r.x+r.width/2, y=r.y+r.height/2;
+                    if(r.left<0 || r.top<0 || r.right>innerWidth || r.bottom>innerHeight ||
+                       !el.contains(document.elementFromPoint(x,y))) continue;
+                    const codes=[...text.matchAll(/\b(?:receipt|confirmation|reference)(?:\s+(?:number|code|id))?\s*[:#-]?\s*([a-z0-9][a-z0-9_-]{2,63})\b/ig)]
+                        .map(m=>m[1]).filter(c=>/\d/.test(c));
+                    if(codes.length) hits.push({codes,x,y,matched:!/\b(?:failed|invalid|expired|rejected|previous|old|example)\b/i.test(text)
+                        && (text.match(/[a-z0-9_-]+/ig)||[]).includes(query)});
+                }
+                return hits;
+            })
+        """ + "(" + json.dumps(self.query) + ")")
+        hits = status["result"]["value"]
+        if len(hits)>1:
+            return None
+        hit = hits[0] if hits else {}
+        visible = await self.call("Runtime.callFunctionOn", objectId=ref, returnByValue=True,
+            arguments=[{"value":frame["url"]},{"value":hit.get("x")},{"value":hit.get("y")}],
+            functionDeclaration="""function(url,x,y){
+                if(!this.isConnected || new URL(this.src).origin!==new URL(url).origin ||
+                   !this.checkVisibility({opacityProperty:true,visibilityProperty:true})) return false;
+                const r=this.getBoundingClientRect();
+                return r.width>0 && r.height>0 && document.elementFromPoint(
+                    r.x+(this.clientLeft+(x??this.clientWidth/2))*r.width/this.offsetWidth,
+                    r.y+(this.clientTop+(y??this.clientHeight/2))*r.height/this.offsetHeight)===this;
+            }""")
+        if visible["result"].get("value") is not True:
+            return None
+        identity = (top["loaderId"],frame_id,frame["loaderId"],node["backendNodeId"])
+        codes = hit.get("codes",[])
+        matched = hit.get("matched") is True
+        return identity, codes, matched
+
+    async def fresh(self):
+        for delay in (0,.2,.4,.8):
+            if delay:
+                await asyncio.sleep(delay)
+            now = await self.read()
+            if not now or now[0] != self.baseline[0]:
+                break
+            excluded = {code.casefold() for code in [self.query, *self.baseline[1]]}
+            if now[2] and len(now[1]) == 1 and now[1][0].casefold() not in excluded:
+                return now[1][0]
+        return None
+
+
+class FormEditWatch(_ClaimedPage):
+    """Listen only on the working tab while inference is in flight. Never read field values."""
 
     async def __aenter__(self):
         if not await self.start():

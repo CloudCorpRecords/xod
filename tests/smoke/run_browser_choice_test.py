@@ -632,6 +632,12 @@ async def live():
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
+            if self.path == "/status-panel":
+                self.wfile.write(b"""<output>Waiting</output><output hidden>PINE-47 Receipt FAKE123</output>
+                    <script>onmessage=e=>{if(e.source===parent){
+                        document.querySelector('output').innerText=e.data;parent.postMessage('ack','*')
+                    }};parent.postMessage('ready','*')</script>""")
+                return
             if self.path == "/embedded-editor":
                 self.wfile.write(b"""<input style="width:200px;height:40px"><script>
                     document.querySelector('input').oninput=e=>{if(e.isTrusted) parent.postMessage('trusted','*')};
@@ -1201,6 +1207,61 @@ async def live():
                         assert not result["success"],result
                         assert (await sb.evaluate_js("presses"))["result"]==expected
                     print("PASS missing click proof prevents success",fragment)
+                return
+            if "--frame-result" in sys.argv:
+                tab=await sb.find_or_open_site_tab(url+"/lookup",False)
+                assert (await sb.claim_tab(tab["tab_id"]))["success"]
+                src=f"http://localhost:{server.server_port}/status-panel"
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                async def show(value):
+                    await js(f"window.ack=false;panel.contentWindow.postMessage({json.dumps(value)},new URL(panel.src).origin);true")
+                    for _ in range(60):
+                        if await js("window.ack"): return
+                        await asyncio.sleep(.05)
+                    raise AssertionError("panel unavailable")
+                try:
+                    await js(f"""window.loaded=false;window.onmessage=e=>{{
+                        if(e.source===frames[0] && e.origin===new URL('{src}').origin){{
+                            if(e.data==='ready') window.loaded=true;
+                            if(e.data==='ack') window.ack=true;
+                        }}
+                    }};
+                    document.body.innerHTML='<input value="PINE-47"><br><iframe id=panel width=560 title="Tracking results" src="{src}"></iframe>';true""")
+                    for _ in range(60):
+                        if await js("window.loaded"): break
+                        await asyncio.sleep(.05)
+                    assert await js("window.loaded && !panel.contentDocument")
+                    elements=(await sb.observe())["elements"]
+                    async def prepare():
+                        return await bc.FramedLookup.prepare(sb,elements,"Track PINE-47 and get the receipt number.")
+                    reader=await prepare()
+                    assert reader and reader.baseline[1]==[],reader
+                    await show("PINE-47 Receipt A321")
+                    assert await reader.fresh()=="A321"
+                    print("PASS fresh receipt bound to requested shipment")
+                    reader=await prepare()
+                    assert not await reader.fresh()
+                    print("PASS stale receipt rejected")
+                    for text in ("PINE-470 Receipt A322","PINE-47 Receipt A333 Receipt A444","PINE-47 previous receipt A777"):
+                        await show(text)
+                        assert not await reader.fresh()
+                    print("PASS unrelated shipment and competing receipts rejected")
+                    await show("PINE-47 Receipt A555")
+                    await js("panel.style.opacity='0';true")
+                    assert not await reader.fresh()
+                    await js("panel.style.opacity='1';panel.title='Sponsored';true")
+                    assert not await prepare()
+                    print("PASS invisible and unrelated panels ignored")
+                    await js("panel.title='Tracking results';window.loaded=false;panel.src=panel.src;true")
+                    for _ in range(60):
+                        if await js("window.loaded"): break
+                        await asyncio.sleep(.05)
+                    await show("PINE-47 Receipt A666")
+                    assert not await reader.fresh()
+                    print("PASS replacement panel at the same address rejected")
+                finally:
+                    sb.release_tab_claim()
                 return
             if "--frame-watch" in sys.argv:
                 import websockets
@@ -2204,7 +2265,19 @@ async def live():
                                                           start_url="current",max_steps=5)
                 assert (await sb.evaluate_js("window.lookups"))["result"]==3
                 assert [s["lookup_receipt"] for s in result["steps"] if s.get("lookup_receipt")]==["L-772","L-773"]
+                assert result["status"]=="completed"
                 print("PASS a changed order in the same form gets a new lookup")
+                decisions.clear()
+                async def wrong_receipt(**kwargs):
+                    decisions.append(len(decisions))
+                    button=next(e for e in sb.indexed_elements if "Look up" in e.get("text",""))
+                    return {"content":json.dumps({"action":"click","index":button["index"]} if len(decisions)==1
+                                                 else {"action":"finish","answer":"Receipt L-7740"})}
+                with patch.object(llm_service,"chat_completion",wrong_receipt):
+                    result=await sb.run_browser_mission("Look up MAPLE-12 and report the receipt.",start_url="current",max_steps=4)
+                assert result["status"]=="incomplete" and "L-774" in result["final_answer"] and "L-7740" not in result["final_answer"]
+                assert (await sb.evaluate_js("window.lookups"))["result"]==4
+                print("PASS incorrect receipt cannot claim success or trigger a repeat")
                 return
             first = await sb.find_or_open_site_tab(url + "/keep", False)
             home = await sb.find_or_open_site_tab(url + "/",False)
