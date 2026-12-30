@@ -3277,8 +3277,14 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if allow_submit and (not approval or sandbox.pending_submit is not approval
                                  or not approval.get("approval_token")):
                 from app.services.browser_approval import STOP
+                if owned:
+                    _resources.release(owned)
                 yield {"type": "content", "content": STOP}
                 return
+            # A staged click spans two chat turns. Inherit only the exact grant
+            # that this mission parked, never a grant borrowed from other work.
+            if allow_submit and _chat and approval.get("_mission_claim") == _claim["claim_id"]:
+                owned = _claim["claim_id"]
             if not resuming or allow_submit:
                 sandbox.pending_submit = None
             if export and target is not None:
@@ -3446,7 +3452,12 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             overall = "incomplete"
         # A terminal chat has no more browser operations. Let the next
         # conversation take the slot now, while keeping paused drafts pinned.
+        if (_chat and owned and overall=="needs_confirmation" and sandbox.pending_submit
+                and sandbox.pending_submit.get("chat_owner")==_origin[5:] and not draft_turn and not export):
+            sandbox.pending_submit["_mission_claim"] = owned
         releasable = (overall in ("completed", "failed") or result.get("account_return") or account_return
+                      or (allow_submit and overall=="needs_input" and not sandbox.claimed_tab_id
+                          and not result.get("signin_return") and not result.get("pending_tab"))
                       or result.get("popup_handoff") or popup_return
                       or (overall == "incomplete" and not result.get("pending_tab")
                           and not result.get("signin_return") and not sandbox.claimed_tab_id))

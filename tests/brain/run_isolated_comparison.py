@@ -13,6 +13,7 @@ profiles and a test-only classification override, incompatible with
 visible focus tests. Discovery is restricted to the two test ports. No personal tabs are used.
 Set XOD_TEST_SWITCH_PROFILE=1 with resume_popup or edited_popup to attach a different Chrome before continuing.
 Use XOD_TEST_SWITCH_PROFILE=chat to let a separate chat discover and read that profile.
+Use overlap to send Continue while the inventory chat holds the browser.
 With the accounts pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
 """
@@ -170,7 +171,7 @@ async def run():
                     await chrome.ensure_browser_running()
                     ports=[port]
                     switch=os.getenv("XOD_TEST_SWITCH_PROFILE")
-                    if switch in ("1","chat"):
+                    if switch in ("1","chat","overlap"):
                         assert not restart and not visible and set(sys.argv[2:-1])<=ab.CONTINUATIONS
                         from visible_profiles import profile
                         with socket.socket() as sock:
@@ -257,6 +258,7 @@ async def run():
                                     before_switch=ab.p.call
                                     switched=[]
                                     interleaved=[]
+                                    overlap=[]
                                     ab.p.bin_number=secrets.token_hex(5)
                                     def switch_profile(endpoint,body=None):
                                         if endpoint!="chat" or body["messages"][-1]["content"]!="continue":
@@ -264,23 +266,56 @@ async def run():
                                         def adopt(p):
                                             assert not sb.claimed_tab_id
                                             assert asyncio.run_coroutine_threadsafe(sb.adopt_user_chrome(port=p),loop).result(10)["success"]
-                                        if switch=="chat":
+                                        if switch in ("chat","overlap"):
                                             result=alternate.call("Page.navigate",url=ab.p.origin+"/inventory")
                                             assert not result.get("errorText")
                                             session=before_switch("sessions",dict(title="Inventory"))["id"]
                                             assert session!=body["session_id"]
                                             prompt="In Chrome use the Warehouse inventory tab. What is the bin number?"
                                             request=dict(session_id=session,fireworks_model=model,messages=[dict(role="user",content=prompt)])
-                                            with before_switch("chat",request) as stream:
-                                                events=[json.loads(line[6:]) for line in stream if line.startswith(b"data: {")]
-                                            answer="".join(e.get("content","") for e in events if e["type"]=="content")
-                                            interleaved.append(ab.p.bin_number in answer and sb.active_port()==other)
-                                            print("Inventory",answer[:350],flush=True)
+                                            def inventory():
+                                                with before_switch("chat",request) as stream:
+                                                    events=[json.loads(line[6:]) for line in stream if line.startswith(b"data: {")]
+                                                answer="".join(e.get("content","") for e in events if e["type"]=="content")
+                                                interleaved.append(ab.p.bin_number in answer and any(
+                                                    e.get("name")=="browser_run_mission" and e.get("type")=="tool_result"
+                                                    and e["data"].get("tab_id")==inventory_id for e in events))
+                                                print("Inventory",answer[:350],flush=True)
+                                            inventory_id,=[tab["id"] for tab in alternate.tabs()]
+                                            if switch=="overlap":
+                                                from concurrent.futures import ThreadPoolExecutor
+                                                from app.services import resources
+                                                import threading,time
+                                                ready=threading.Event()
+                                                original=sb.run_browser_mission
+                                                async def hold(**kwargs):
+                                                    if kwargs["goal"]==prompt:
+                                                        assert sb.active_port()==other
+                                                        ready.set()
+                                                        for _ in range(200):
+                                                            state,=resources.status("browser")
+                                                            if any(c["holder_id"]=="chat:"+body["session_id"] for c in state["queue"]):
+                                                                assert [c["holder_id"] for c in state["holders"]]==["chat:"+session]
+                                                                overlap.append(True)
+                                                                break
+                                                            await asyncio.sleep(.05)
+                                                    return await original(**kwargs)
+                                                with patch.object(sb,"run_browser_mission",hold), ThreadPoolExecutor(2) as pool:
+                                                    first=pool.submit(inventory)
+                                                    assert ready.wait(20), "Inventory did not start"
+                                                    second=pool.submit(before_switch,endpoint,body)
+                                                    first.result()
+                                                    released=time.monotonic()
+                                                    response=second.result()
+                                                    print("Overlap",overlap,"seconds after inventory",time.monotonic()-released,flush=True)
+                                            else:
+                                                inventory()
                                         else:
                                             alternate.call("Runtime.evaluate",expression="document.body.innerHTML='<input value=unsaved>'")
                                             adopt(other)
                                             assert sb.attached_identity["pid"]==alternate.proc.pid
-                                        response=before_switch(endpoint,body)
+                                        if switch!="overlap":
+                                            response=before_switch(endpoint,body)
                                         unchanged=alternate.call("Runtime.evaluate",expression="document.querySelector('input').value")
                                         switched.append(sb.active_port()==port and unchanged["result"]["value"]=="unsaved")
                                         if sb.active_port()!=port:
@@ -350,9 +385,12 @@ async def run():
                                 row["passed"]=row["passed"] and (len(workers)==2 and workers[0][0]!=workers[1][0]
                                     and all(pid==chrome.proc.pid for _,pid in workers))
                             if alternate:
-                                if switch=="chat":
+                                if switch in ("chat","overlap"):
                                     row["second_chat"]=interleaved==[True]
                                     row["passed"]=row["passed"] and row["second_chat"]
+                                if switch=="overlap":
+                                    row["queued_during_inventory"]=overlap==[True]
+                                    row["passed"]=row["passed"] and row["queued_during_inventory"]
                                 row["profile_return"]=switched==[True]
                                 row["passed"]=row["passed"] and row["profile_return"]
                             row["lookup_verified"]=observed==ab.p.receipts and len(observed)==1

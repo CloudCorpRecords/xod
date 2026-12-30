@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
 tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
 os.environ.update(XOD_DATA_DIR=tmp.name, XOD_SPEECH="off", XOD_NO_UPDATE_CHECK="1",
                   PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
@@ -92,10 +92,14 @@ async def run():
         llm.llm_service.chat_completion = decide
         goal = "Submit this test ticket."
         from app.agent.researcher import AgenticResearcher
+        from app.services import activity, resources
+        activity.origin.set("chat:"+storage.create_session()["id"])
         researcher = AgenticResearcher()
 
         async def approve():
-            result = await sb.run_browser_mission(goal=goal, start_url=url, max_steps=5)
+            async for _ in researcher._stream_browser_mission(goal, url, False, 5, False):
+                pass
+            result = sb.latest_mission
             assert result["status"] == "needs_confirmation", (result["status"], result.get("final_answer"))
             pending = sb.pending_submit
             assert pending["approval_token"] and not posts
@@ -103,15 +107,23 @@ async def run():
             assert request and request.get("approval") is pending
             return request
 
+        delays=[]
         for change in ("edit", "inert", "none"):
             request = await approve()
             if change == "edit":
                 await sb.evaluate_js("document.querySelector('input').value='Edited'")
             elif change == "inert":
                 await sb.evaluate_js("document.forms[0].onsubmit = () => false")
+            queued=resources.acquire("browser","chat:waiting")
+            assert not queued["granted"]
             events = [e async for e in researcher._stream_browser_mission(**request, user_request="go ahead")]
             assert request["approval"]["approval_token"] not in str(events)
             assert not await guard.consume(sb, request["approval"], "")
+            state,=resources.status("browser")
+            if [h["id"] for h in state["holders"]]!=[queued["claim_id"]]:
+                delays.append(change)
+                resources.release_holder(activity.origin.get())
+            resources.release(queued["claim_id"])
             result = sb.latest_mission
             if change != "none":
                 assert not posts and result["status"] == "needs_input", (change, result.get("final_answer"))
@@ -120,6 +132,8 @@ async def run():
                 assert posts == [("/store", b"topic=Sample&order=001")], (posts, result.get("final_answer"))
                 assert result["status"] == "completed", result.get("final_answer")
                 print("PASS original form accepted once", result["status"])
+        assert not delays, f"Waiting chat still blocked after approval: {delays}"
+        print("PASS queued chat gets the browser immediately after each approval attempt")
     finally:
         sb.close()
         server.shutdown()

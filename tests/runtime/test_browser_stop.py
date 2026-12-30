@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
 tmp = tempfile.TemporaryDirectory()
 os.environ.update(XOD_DATA_DIR=tmp.name, HOME=tmp.name, XOD_NO_UPDATE_CHECK="1",
                   PYTHON_KEYRING_BACKEND="keyring.backends.null.Keyring")
@@ -31,7 +31,7 @@ class Stop(unittest.IsolatedAsyncioTestCase):
         self.actions = []
 
         async def stall(goal, *args):
-            self.sb.latest_mission = dict(goal=goal, status="running", mission_id="test", now="Thinking")
+            self.sb.latest_mission = dict(goal=goal, status="running", mission_id="test", now="Thinking", chat_owner=self.owner[5:])
             self.entered.set()
             await self.resume.wait()
             self.actions.append("click")
@@ -108,6 +108,31 @@ class Stop(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(resources.status("browser")[0]["queue"])
         resources.release(prior["claim_id"])
         self.assertFalse(resources.status("browser")[0]["holders"])
+
+    async def test_stale_approval_does_not_block_next_chat(self):
+        stream = AgenticResearcher()._stream_browser_mission(
+            "submit form", "current", True, 4, True, approval={"approval_token":"expired"})
+        events = [event async for event in stream]
+        self.assertTrue(any(e["type"]=="content" for e in events))
+        self.assertFalse(self.entered.is_set())
+        self.assertEqual(resources.status("browser")[0]["holders"], [])
+
+    async def test_approval_cannot_release_borrowed_grant(self):
+        prior = resources.acquire("browser", self.owner)
+        pending = {"approval_token":"test", "chat_owner":self.owner[5:]}
+        async def staged(**kwargs):
+            if not kwargs["allow_submit"]:
+                self.sb.pending_submit = pending
+                return dict(status="needs_confirmation", steps=[])
+            return dict(status="completed", steps=[])
+        self.sb.run_browser_mission = staged
+        for approve in (False, True):
+            stream = AgenticResearcher()._stream_browser_mission(
+                "submit form", "current", approve, 4, approve, approval=pending if approve else None)
+            async for _ in stream:
+                pass
+            self.assertNotIn("_mission_claim", pending)
+            self.assertEqual(resources.status("browser")[0]["holders"][0]["id"], prior["claim_id"])
 
     async def test_close_in_queue(self):
         other = resources.acquire("browser", "other")
