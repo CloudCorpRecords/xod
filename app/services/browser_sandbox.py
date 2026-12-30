@@ -6336,23 +6336,23 @@ class BrowserSandboxService:
         return None if value[1] == receipt.expected else "field"
 
     async def _attachment_problem(self, receipts):
-        """Recheck the original controls and their destinations before proceeding."""
+        """Return the failure and number of receipts verified in this pass, or None."""
         await asyncio.sleep(max(0, receipts[-1].settle_until - time.monotonic()))
         try:
             async with self._lock, asyncio.timeout(4):
                 ws_url = await self._get_active_tab_ws_url()
                 async with websockets.connect(ws_url, close_timeout=.2) as ws:
                     await self._send_cdp(ws, "DOM.enable")
-                    for receipt in receipts:
+                    for index, receipt in enumerate(receipts):
                         if (receipt.tab != self.claimed_tab_id or receipt.tab != self.active_tab_id
                                 or receipt.url != self.current_url):
-                            return "tab"
+                            return "tab", 0
                         obj = await self._send_cdp(ws, "DOM.resolveNode", {"backendNodeId":receipt.node})
                         issue = await self._attachment_issue(ws, obj["object"]["objectId"], receipt)
                         if issue:
-                            return issue
+                            return issue, index if issue == "field" else 0
         except Exception:
-            return "field"
+            return "field", 0
 
     async def upload_file(
         self,
@@ -8374,7 +8374,15 @@ class BrowserSandboxService:
                      'if the information is missing or the user wants anything entered.'},
                     {"role":"user","content":json.dumps({"request":goal,"opened_url":self.current_url,"opened_title":self.current_title,"visible_form":public_form})},
                 ]
-            if expired_plans and recovery_order and original_document:
+            # For an exact, attachment-only order there is no remaining action
+            # once each requested field has a receipt. Skip the next model call
+            # but still run the common settle/validation and finish checks below.
+            order_filled = bool(recovery_order and len(attachments) == len(recovery_order)
+                                and {r.role for r in attachments} == set(recovery_order))
+            if recovery_order and original_document and (expired_plans or order_filled):
+                if order_filled and not just_approved_before:
+                    queued.clear()
+                    plan = None
                 if (plan or self.pending_submit or self._mission_steers or mission_record["steers"] or page_traps
                         or walled or not mission_claimed or self.active_tab_id != self.claimed_tab_id
                         or recovery_order != await asyncio.to_thread(_attachment_order, goal, self.current_url,
@@ -8385,7 +8393,8 @@ class BrowserSandboxService:
                         or original_document != await browser_choice.form_stamp(
                             self, self.active_port(), self.claimed_tab_id, self.current_url, bind_document=True)):
                     return await finish("needs_input", "The application changed while waiting. I left the files untouched.")
-                mission_record["local_attachment_recovery"] = True
+                if expired_plans:
+                    mission_record["local_attachment_recovery"] = True
                 roles = [key for key in recovery_order if not any(r.role==key for r in attachments)]
                 if roles:
                     field = (await self.evaluate_js("(() => {const fields=" + _DOCUMENT_FIELDS
@@ -8395,10 +8404,12 @@ class BrowserSandboxService:
                     plan = dict(action="upload", index=int(field), file_path=recovery_order[roles[0]],
                                 reasoning="Using the exact file and field specified in chat after a planner timeout.")
                 else:
-                    summary = ", ".join(os.path.basename(path) + " as the " +
+                    summary = " and ".join(os.path.basename(path) + " as the " +
                                        ("cover letter" if key=="letter" else "resume") for key,path in recovery_order.items())
-                    plan = dict(action="finish", answer="After a model timeout I verified " + summary +
-                                " on the form locally. I left it open without submitting.")
+                    prefix = "After a model timeout I verified " if expired_plans else "I verified "
+                    plan = dict(action="finish", answer=prefix + summary +
+                                " on the form. I left it open without submitting.",
+                                reasoning="Checking the selected documents against your request.")
             retry_menu = False
             if think and not escalate_reason:
                 escalate_reason = ("the user just approved a click; check what the page shows now" if just_approved_before
@@ -8589,20 +8600,27 @@ class BrowserSandboxService:
                 mission_record["notes"] = mission_record["notes"][-30:]
 
             action = str(plan.get("action")).lower()
-            issue = await self._attachment_problem(attachments) if attachments else None
-            if issue:
+            problem = await self._attachment_problem(attachments) if attachments else None
+            if problem:
+                issue, confirmed = problem
                 mission_record["notes"] = []
-                detail = ("I could no longer verify the attachment on the original form. "
+                remaining = [f for r in attachments[confirmed:] for f in r.expected]
+                names = ", ".join(name for name, _ in remaining)
+                detail = (f"I could no longer verify the attachment for {names} on the original form. "
                           "I stopped without repeating the upload. Please check the form.")
                 if issue == "destination":
-                    detail = _destination_warning([f for r in attachments for f in r.expected], bool(document_pair))
-                if len(attachments) == 1:
-                    for step in reversed(mission_record["steps"]):
-                        if step["action"] in ("upload", "upload_resume"):
-                            step.update(status="failed", verified="none", landing=detail, reasoning=detail)
-                            break
+                    detail = _destination_warning(remaining, bool(document_pair))
+                uploads = [step for step in mission_record["steps"]
+                           if step["action"] in ("upload", "upload_resume") and step["status"] == "success"]
+                for step in uploads[-len(attachments):][confirmed:]:
+                    step.update(status="failed", verified="none", landing=detail, reasoning=detail)
                 record("verify_attachment", False, detail)
                 return await finish("needs_input", detail)
+            if order_filled and action == "finish" and original_document:
+                if self._mission_steers or mission_record["steers"]:
+                    return await finish("needs_input", "Your instructions changed while I checked the attachments. "
+                                        "Please review the selected files before continuing.")
+                mission_record["attachment_order_verified"] = True
             if document_pair and action == "finish" and {r.role for r in attachments} != set(document_pair):
                 mission_record["notes"] = []
                 return await finish("needs_input", _DOCUMENT_STOP)

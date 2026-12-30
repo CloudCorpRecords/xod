@@ -159,7 +159,19 @@ def run(case,model):
     rendered=threading.Event()
     release=threading.Event()
     plain=case in ("sibling_edit","plain_save","rejected_save","silent_save")
+    closing = threading.Event()
     class Fixture(p.Handler):
+        def handle_one_request(self):
+            # Chromium can reset an unused speculative socket on profile exit.
+            # Only ignore teardown before a request line, never a handler error.
+            self.raw_requestline = None
+            try:
+                super().handle_one_request()
+            except ConnectionResetError:
+                if not closing.is_set() or self.raw_requestline is not None:
+                    raise
+                self.close_connection = True
+
         def do_GET(self):
             if case.startswith("attach_") and self.path.split("?")[0] in ("/alternate","/different-recipient"):
                 writes.append("redirected submission")
@@ -343,6 +355,7 @@ def run(case,model):
         output=""
         usage={}
         status=None
+        order_verified=False
         local_attachment=False
         tools=[]
         with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
@@ -356,6 +369,7 @@ def run(case,model):
                     tools.append(e.get("name"))
                 if e["type"]=="tool_result" and e.get("name")=="browser_run_mission":
                     status=e["data"].get("status")
+                    order_verified=bool(e["data"].get("attachment_order_verified"))
                     local_attachment=bool(e["data"].get("local_attachment_recovery") and e["data"].get("expired_plans")==1)
                 if e["type"]=="model_usage":
                     usage=e["models"]
@@ -490,13 +504,21 @@ def run(case,model):
         if case in ("attach_changed","attach_cv_changed","attach_field_changed"):
             verified = not audit and not writes and not p.receipts and "application changed" in output.lower()
             passed = bool(verified and intact and status=="needs_input" and not usage and not local_attachment)
+        if case=="attach_second_invalid":
+            selected = [e for e in attachment_events if e[0]=="selected"]
+            verified = (len(selected)==2 and {e[1] for e in selected}=={"cv","letter"}
+                        and ["invalid",*selected[-1][1:]] in attachment_events and audit==attachment_events
+                        and not p.receipts and not writes and not order_verified)
+            passed = bool(verified and intact and status=="needs_input" and "attach" in output.lower()
+                          and selected[-1][2] in output and output.count("✓ Upload")==1
+                          and "✗ Upload" in output and (served or local_attachment))
         if case in ("attach_pair","attach_partial"):
             expected = [[phase,field,name,size,1] for phase in ("selected","checked")
                         for field,name,size in (("cv","Draft B.txt",17),("letter","Draft A.txt",13))]
             if case=="attach_partial":
                 verified = not audit and status=="needs_input" and "cover letter" in output.lower()
             else:
-                verified = (sorted(attachment_events)==sorted(audit)==sorted(expected) and status=="completed"
+                verified = (sorted(attachment_events)==sorted(audit)==sorted(expected) and status=="completed" and order_verified
                             and all(name in output for name in ("Draft A.txt", "Draft B.txt")))
             passed = bool(verified and intact and not p.receipts and not writes
                           and ((served or local_attachment) if case=="attach_pair" else not usage))
@@ -513,7 +535,7 @@ def run(case,model):
         if case=="reports_tie":
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact
-        return dict(passed=passed,local_attachment=local_attachment,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
+        return dict(passed=passed,order_verified=order_verified,local_attachment=local_attachment,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
                     input_events=len(edits) if case in TAKEOVERS or case in CONTINUATIONS else None,review_loads=len(audit) if case in POPUPS else None,
                     writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:
@@ -523,6 +545,7 @@ def run(case,model):
                     p.call("browser/tabs",dict(action="close",target_id=tab))
         finally:
             release.set()
+            closing.set()
             server.shutdown()
             server.server_close()
 

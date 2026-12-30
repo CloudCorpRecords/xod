@@ -108,6 +108,40 @@ class Profile:
                          returnByValue=True)["result"].get("value")
 
 
+def prepare_note(profile, notes, board):
+    """Observe the selected Chrome tab independently of foreground Edge focus."""
+    def js(tab, expression):
+        return profile.call("Runtime.evaluate", target=tab, expression=expression,
+                            returnByValue=True)["result"]["value"]
+
+    profile.call("Page.bringToFront", target=notes)
+    assert js(notes, """(() => {
+        const note = document.createElement('textarea');
+        window.unsavedNote = note;
+        note.value = 'unfinished draft';
+        document.body.append(note);
+        note.focus();
+        note.setSelectionRange(2, 6);
+        window.hiddenCount = 0;
+        document.addEventListener('visibilitychange', () => { if (document.hidden) hiddenCount++ });
+        return !document.hidden && document.activeElement === note;
+    })()""")
+    assert js(board, """(() => {
+        window.shownCount = 0;
+        document.addEventListener('visibilitychange', () => { if (!document.hidden) shownCount++ });
+        return document.hidden;
+    })()""")
+
+    def check():
+        return dict(
+            note_selected=js(notes, "!document.hidden && hiddenCount === 0"),
+            draft_intact=js(notes, "unsavedNote.value === 'unfinished draft'"),
+            selection_intact=js(notes, "document.activeElement === unsavedNote && "
+                                "unsavedNote.selectionStart === 2 && unsavedNote.selectionEnd === 6"),
+            work_hidden=js(board, "document.hidden && shownCount === 0"))
+    return check
+
+
 @contextmanager
 def profile(exe, port, *, downloads=None, headless=False, docs=False):
     with tempfile.TemporaryDirectory(prefix="XodBrowserTest-",dir=os.environ["LOCALAPPDATA"],

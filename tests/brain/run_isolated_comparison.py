@@ -20,7 +20,9 @@ Use idle to ask a direct question before resuming. Use parallel to read the inve
 Use reports_called with XOD_TEST_EDGE_ACTIVITY=1 to type in both temporary headless Edge and Chrome during a menu task.
 Set XOD_TEST_BACKGROUND_WORK=1 for draft, slowdraft, lookup, embedded, embedded_draft, scaled_lookup, scaled_draft and attachment cases.
 Add XOD_TEST_SWITCH_TABS=1 to alternate between two unrelated Chrome editors during each task.
-Use XOD_TEST_EDGE_ACTIVITY=1 alongside it for simultaneous activity in both browsers.
+Use XOD_TEST_EDGE_ACTIVITY=1 alongside it for simultaneous activity in both headless browsers.
+For visible Windows tests combine XOD_TEST_BACKGROUND_WORK=1 and XOD_TEST_WINDOWS_FOCUS=1.
+Add XOD_TEST_OTHER_TAB=1 to select an unsaved Chrome note before the Edge editor takes focus.
 Set XOD_TEST_MULTI_READ=1 to request three different fields from that tab.
 With the accounts pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
@@ -98,6 +100,9 @@ if any(c.startswith("attach_") for c in sys.argv[2:-1]):
     goal = f'Attach "{b}" as my resume and "{a}" as my cover letter. Leave the form open without submitting.'
     _, form, want = ab.tasks["attach_cv"]
     ab.tasks["attach_pair"] = goal, form, want
+    ab.tasks["attach_second_invalid"] = goal, form.replace("report('selected')", """report('selected')
+                if ([...el.form.querySelectorAll('input[type=file]')].every(x=>x.files.length))
+                    setTimeout(()=>{el.setCustomValidity('Rejected'); report('invalid')}, 1100)"""), want
     ab.tasks["attach_changed"] = goal, form, want
     ab.tasks["attach_field_changed"] = goal, form, want
     ab.tasks["attach_cv_changed"] = ab.tasks["attach_cv"]
@@ -160,11 +165,13 @@ async def run():
         restart = os.environ.get("XOD_TEST_RESTART")=="1"
         workers = []
         restart_evidence = []
-        def observe_typing(case):
-            return not visible and (case == "reports_called" or (
+        def background_work(case):
+            if profiles:
+                return False
+            return case == "reports_called" or (
                 os.getenv("XOD_TEST_BACKGROUND_WORK") == "1" and
                 (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft",
-                                                                "embedded_draft","scaled_lookup","scaled_draft"})))
+                                                                "embedded_draft","scaled_lookup","scaled_draft"}))
 
         def call(endpoint,body=None):
             if restart and endpoint=="chat":
@@ -198,14 +205,15 @@ async def run():
             def request():
                 req=client.post("/api/"+endpoint,json=body) if body is not None else client.get("/api/"+endpoint)
                 return asyncio.run_coroutine_threadsafe(req,loop).result(timeout=210)
-            if endpoint == "chat" and observe_typing(case):
-                from visible_profiles import Profile
+            if endpoint == "chat" and background_work(case):
+                from visible_profiles import Profile, prepare_note
                 from account_pages import foreground_activity
                 profile = Profile(chrome.proc, port)
                 pages = profile.tabs()
                 scratch_path = "/notes" if case == "reports_called" else "/"
                 notes, = [t["id"] for t in pages if t["url"] == ab.p.origin + scratch_path]
                 board, = [t["id"] for t in pages if t["url"] == ab.p.origin + ab.p.path]
+            if endpoint == "chat" and not visible and background_work(case):
                 responses = []
                 def exercise():
                     if os.getenv("XOD_TEST_SWITCH_TABS") == "1":
@@ -233,8 +241,22 @@ async def run():
                     resp=timed_request()
                 else:
                     observation={}
+                    other_tab = background_work(case) and os.getenv("XOD_TEST_OTHER_TAB") == "1"
+                    if other_tab:
+                        check_note = prepare_note(profile, notes, board)
                     with editor(observation,chrome.proc.pid):
-                        resp=timed_request()
+                        if background_work(case):
+                            with profile.watch_pages() as changes:
+                                resp=timed_request()
+                            observation["page_changes"] = changes
+                            if other_tab:
+                                observation["note"] = check_note()
+                        else:
+                            resp=timed_request()
+                    if observation.get("page_changes"):
+                        observation["ok"] &= not any(observation["page_changes"].values())
+                    if other_tab:
+                        observation["ok"] &= all(observation["note"].values())
                     stats["observations"].append(observation)
             else:
                 resp=request()
@@ -704,7 +726,7 @@ async def run():
                         # The loopback tab is gone. Drop its test-only paused claim.
                         from app.services import resources
                         resources.release_holder("chat:"+row["session"])
-                        if observe_typing(case):
+                        if not visible and background_work(case):
                             from account_pages import uninterrupted
                             row["typing"] = stats.get("typing")
                             row["page_changes"] = stats["page_changes"]

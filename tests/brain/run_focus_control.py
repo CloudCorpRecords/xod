@@ -4,7 +4,7 @@ import socket
 import time
 
 from account_pages import foreground_activity, uninterrupted
-from visible_profiles import profile
+from visible_profiles import prepare_note, profile
 
 
 def main():
@@ -29,6 +29,21 @@ def main():
         print(result)
         assert result["hidden"] and result["focused"] and result["preserved"] and result["typed"] >= 2
         assert result["losses"] and result["gains"] and not uninterrupted(result)
+
+        check = prepare_note(browser, parent, editor)
+        assert all(check().values())
+        switch_and_return()
+        state = check()
+        assert state["draft_intact"] and not state["note_selected"] and not state["work_hidden"]
+        with browser.watch_pages() as changes:
+            other = browser.call("Target.createTarget", target=parent, url="about:blank", background=True)["targetId"]
+            browser.call("Target.closeTarget", target=parent, targetId=other)
+            for _ in range(40):
+                if len(browser.tabs()) == 2:
+                    break
+                time.sleep(.05)
+        assert changes == {"opened": 1, "closed": 1}, changes
+        print("PASS temporary tab switch, open and close detected")
 
 
 if __name__ == "__main__":
