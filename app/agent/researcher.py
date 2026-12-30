@@ -2935,6 +2935,15 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             pending = None
         if pending and time.time() - pending.get("created_at", 0) > 3600:
             sandbox.pending_submit = pending = None
+        # A short reply can recover an interrupted draft after the in-memory
+        # mission is gone. Never use it to authorize submission or file export.
+        from app.services import desktop_resume
+        if (not pending and not getattr(self, "desktop_resume", None)
+                and desktop_resume.command(query)):
+            saved = browser_draft.immediate_resume()
+            if saved and not browser_export.split(saved["goal"]):
+                return {"goal": saved["goal"], "draft_turn": saved["turn"], "start_url": "current",
+                        "allow_submit": False, "max_steps": 12, "resuming": True}
         if pending and self._CONFIRM_RE.search(query) and len(query) < 120:
             return {
                 "goal": f"{pending['goal']}\nThe user approved pressing \"{pending['label']}\" on this page. Press it now, "

@@ -96,7 +96,9 @@ async def main():
             assert "verify a saved draft" in replay.text and not (folder / "again.csv").exists()
             print("PASS consumed receipt cannot be replayed", flush=True)
         else:
-            response = await send("continue my draft")
+            query = "continue" if payload.get("bare") else "continue my draft"
+            print("Sending recovery request", query, flush=True)
+            response = await send(query)
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
     answer = "".join(e["content"] for e in events if e["type"] == "content")
     rec = sb.latest_mission or {}

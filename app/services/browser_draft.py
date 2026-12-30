@@ -40,6 +40,22 @@ def load():
         return None
 
 
+def immediate_resume():
+    """Only the next user turn in this chat can implicitly select a draft."""
+    from app.services import browser_choice, desktop_resume
+    saved = load()
+    current = activity.chat_turn.get()
+    if not saved or not current:
+        return None
+    try:
+        message = storage.get_message(current)
+        if (message and desktop_resume.command(message["content"])
+                and browser_choice.next_chat_turn(owner(), saved["turn"], current)):
+            return saved
+    except Exception:
+        return None
+
+
 def forget(tab=None):
     if not owner():
         return

@@ -1067,14 +1067,16 @@ async def run():
             sid = storage.create_session()["id"]
             resume_file = "--resume-file" in sys.argv
             original_file = "--original-file" in sys.argv
+            bare = "--bare" in sys.argv
+            chat_start = resume_file or bare
             if original_file:
                 goal += " Save the filled fields as original.json."
-            if resume_file:
+            if chat_start:
                 assert "--fresh" in sys.argv
                 (Path(tmp.name) / "project").mkdir()
                 goal = f"Open {base}/ in the browser. {goal}"
             activity.origin.set("chat:" + sid)
-            if not resume_file:
+            if not chat_start:
                 turn = storage.add_message(sid, "user", goal)["id"]
                 activity.chat_turn.set(turn)
             from app.services import resources
@@ -1091,7 +1093,7 @@ async def run():
                 return item
 
             async def consume():
-                if resume_file:
+                if chat_start:
                     import httpx
                     from app import main
                     from app.services import run_mode
@@ -1132,7 +1134,7 @@ async def run():
             assert reader.cancelled() and not sb.mission_busy
             assert sb.latest_mission["status"] == "cancelled"
             assert sb.claimed_tab_id is None and browser_draft.load()
-            if resume_file:
+            if chat_start:
                 turn = browser_draft.load()["turn"]
                 assert storage.get_message(turn)["content"] == goal
                 assert not list((Path(tmp.name) / "project").iterdir())
@@ -1192,10 +1194,15 @@ async def run():
                 decoy_tab=sb.active_tab_id
                 assert decoy_tab!=original_tab
             agent = AgenticResearcher()
-            activity.chat_turn.set(storage.add_message(sid, "user", "continue my draft")["id"])
-            job = agent._mission_request("continue my draft", {})
-            assert job.pop("resuming") and job["draft_turn"] == turn and not job["allow_submit"]
-            if "--different-form" in sys.argv or (restart and any(flag in sys.argv for flag in ("--manual-edit","--lost-first"))):
+            changed = any(flag in sys.argv for flag in ("--manual-edit", "--lost-first", "--different-form"))
+            if bare:
+                assert restart and "--fresh" in sys.argv and not resume_file
+            if not bare or changed:
+                command = "continue" if bare else "continue my draft"
+                activity.chat_turn.set(storage.add_message(sid, "user", command)["id"])
+                job = agent._mission_request(command, {})
+                assert job.pop("resuming") and job["draft_turn"] == turn and not job["allow_submit"]
+            if "--different-form" in sys.argv or (restart and changed):
                 refused = await sb.run_browser_mission(**job)
                 assert refused["status"]=="needs_input" and not refused["steps"] and not sb.claimed_tab_id
                 for test_id in (original_tab,decoy_tab):
@@ -1239,7 +1246,7 @@ async def run():
                     print("PASS closed target refused without driving the other tab")
                     return
             if "--fresh" in sys.argv:
-                payload = {"sid": sid, "port": port, "decoy": sb.active_tab_id, "restart":restart,
+                payload = {"sid": sid, "port": port, "decoy": sb.active_tab_id, "restart":restart,"bare":bare,
                            "calculation": f"{FARE}.50 + 8.25 - 4.00 = {TOTAL}",
                            "provider": "underkeel" if LOCAL else "fireworks" if LIVE else "offline",
                            "model": settings.llm_model, "resume_file": resume_file, "original_file": original_file}
