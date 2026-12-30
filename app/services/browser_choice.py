@@ -1622,6 +1622,7 @@ class WriteRequestWatch(_ClaimedPage):
     def __init__(self, browser):
         super().__init__(browser)
         self.json_writes = {}
+        self.tracked_writes = set()
 
     QUEUED = "accepted but unverified"
     REPEATED = "possible duplicate submission"
@@ -1661,6 +1662,7 @@ class WriteRequestWatch(_ClaimedPage):
         self.finished_targets = set()
         self.ack_candidates = {}
         self.json_writes.clear()
+        self.tracked_writes.clear()
         self.buffered_ack = None
         self.accepted_jobs = set()
         self.polls = {}
@@ -1781,7 +1783,7 @@ class WriteRequestWatch(_ClaimedPage):
         except (ValueError, TypeError):
             return
 
-    def read_status(self, job, result):
+    def read_status(self, job, result, *, tracked=False):
         body = result.get("body", "")
         if result.get("base64Encoded") or len(body) > 16384:
             return
@@ -1800,15 +1802,20 @@ class WriteRequestWatch(_ClaimedPage):
             return
         state = str(data.get("status", "")).strip().lower()
         failed = state in ("failed", "rejected", "cancelled", "canceled", "error") or data.get("error") or data.get("errors")
+        failed = failed or data.get("success") is False or data.get("ok") is False
         if job is None:
             # Direct mutation replies can veto an optimistic UI. Never accept
             # a response body as proof, or include its contents in a report.
-            if failed or data.get("success") is False or data.get("ok") is False:
+            if failed:
                 self.failure = self.failure or "a server-reported write failure"
+            elif not tracked and state in ("queued", "pending", "accepted", "processing", "running",
+                                            "in_progress", "in progress", "in-progress"):
+                self.failure = self.failure or self.QUEUED
             return
         if failed:
-            self.failure = "a failed background job"
-        elif state in ("completed", "succeeded") and data.get("success", True) is True:
+            self.failure = self.failure or "a failed background job"
+        elif (state in ("completed", "succeeded") and data.get("success", True) is True
+              and data.get("ok", True) is True):
             self.jobs.discard(job)
 
     def observe(self, event):
@@ -1860,8 +1867,12 @@ class WriteRequestWatch(_ClaimedPage):
                     if (status == 200 and r.get("mimeType") == "text/plain"
                             and not r.get("fromDiskCache") and not r.get("fromServiceWorker")):
                         self.buffer_limit(key, r)
-                if status == 202:
+                # Some APIs use 200/201 with an explicit operation URL. A
+                # plain Location on 201 usually names the created resource.
+                if status == 202 or (status in (200, 201) and any(
+                        h.lower() == "operation-location" for h in data["response"].get("headers", {}))):
                     self.accepted(data)
+                    self.tracked_writes.add(key)
                 elif status >= 400:
                     self.failure = f"HTTP {int(status)}"
             elif method == "Network.dataReceived":
@@ -1922,12 +1933,13 @@ class WriteRequestWatch(_ClaimedPage):
                     elif command in buffers:
                         self.read_buffer(*buffers.pop(command), event.get("result", {}))
                     elif command in checks:
-                        self.read_status(checks.pop(command), event.get("result", {}))
+                        job, tracked = checks.pop(command)
+                        self.read_status(job, event.get("result", {}), tracked=tracked)
                     poll = self.observe(event)
                     if poll:
                         key, job = poll
                         self.sequence += 1
-                        checks[self.sequence] = job
+                        checks[self.sequence] = job, key in self.tracked_writes
                         await self.ws.send(json.dumps(dict(id=self.sequence, method="Network.getResponseBody",
                                                            params={"requestId": key})))
                     if self.failure == self.REPEATED:

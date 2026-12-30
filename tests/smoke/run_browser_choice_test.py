@@ -4547,6 +4547,19 @@ def direct_write_replies():
     w.read_status(None, {"body":'{"ok":false}'})
     assert w.failure==w.REPEATED
     print("PASS direct JSON write failures veto success without overriding duplicate detection")
+    for status in ("queued","Accepted","running","processing","PENDING","in_progress"):
+        w.failure=None
+        reply={"body":json.dumps({"status":status,"success":True})}
+        w.read_status(None,reply,tracked=True)
+        assert w.failure is None
+        w.read_status(None,reply)
+        assert w.failure==w.QUEUED
+    for flag in ("ok","success"):
+        w.jobs={"job"}
+        w.failure=None
+        w.read_status("job",{"body":json.dumps({"status":"completed",flag:False})})
+        assert w.jobs and w.failure=="a failed background job"
+    print("PASS incomplete write responses need a matching poll and contradictory completion flags veto success")
 
 
 def buffered_acknowledgement():

@@ -128,7 +128,11 @@ async def run(model, seed):
     html, goal, expected = workspace(seed)
     remote = seed.startswith("session")
     rejected = seed.startswith("sessionRejected")
-    conflict = seed.startswith("sessionConflict") or rejected
+    queued = seed.startswith("sessionQueue")
+    pending = seed.startswith("sessionQueuePending")
+    job_failed = seed.startswith("sessionQueueFailed")
+    polls = []
+    conflict = seed.startswith("sessionConflict") or rejected or pending or job_failed
     session = "desk=" + secrets.token_hex(20)
     attempts, stored, reads = [], [], []
     if remote:
@@ -141,6 +145,14 @@ async def run(model, seed):
         fetch('/dispatch',{method:'POST',body:data}).then(async response=>{
             out.textContent=response.ok?'Changes saved '+await response.text():'Save failed: record conflict';
         });"""+html[end:]
+    if queued:
+        html=html.replace(b"out.textContent=response.ok?'Changes saved '+await response.text():'Save failed: record conflict';",
+                          b"""const url=response.headers.get('Operation-Location');
+                          if(url) {
+                            await fetch(url);
+                            await new Promise(resolve=>setTimeout(resolve,2900));
+                            await fetch(url);
+                          }""")
     if rejected:
         html=html.replace(b"'Changes saved '+await response.text()", b"'Changes saved'")
     class Page(BaseHTTPRequestHandler):
@@ -160,6 +172,14 @@ async def run(model, seed):
                 return self.send_error(403)
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             attempts.append(data)
+            if queued:
+                self.send_response(200)
+                self.send_header("Content-Type","application/json")
+                if not pending:
+                    self.send_header("Operation-Location","/jobs/current")
+                self.end_headers()
+                self.wfile.write(b'{"success":true,"status":"queued"}')
+                return
             time.sleep(3)
             if rejected:
                 self.send_response(200)
@@ -175,6 +195,19 @@ async def run(model, seed):
             self.end_headers()
             self.wfile.write(json.dumps(data).encode())
         def do_GET(self):
+            if queued and self.path=="/jobs/current" and self.authorized():
+                polls.append(time.monotonic())
+                reply={"status":"running"}
+                if len(polls)==2:
+                    reply={"status":"completed","ok":not job_failed}
+                    if not job_failed:
+                        stored.append(attempts[-1])
+                self.send_response(200)
+                self.send_header("Content-Type","application/json")
+                self.send_header("Cache-Control","no-store")
+                self.end_headers()
+                self.wfile.write(json.dumps(reply).encode())
+                return
             if remote:
                 if self.path!="/":
                     return self.send_error(404)
@@ -226,6 +259,13 @@ async def run(model, seed):
                 return await sb._send_cdp(ws,method,kwargs)
             if remote:
                 print("mission ended",len(attempts),"attempts",len(stored),"commits",flush=True)
+                if queued:
+                    print("polls at finish",len(polls),"issue",result.get("write_issue"),flush=True)
+                    assert len(polls)==(0 if pending else 2)
+                    if pending:
+                        assert result.get("write_issue")=="queued"
+                    if job_failed:
+                        assert result.get("write_issue")=="failed"
                 assert len(attempts)==1 and len(stored)==int(not conflict)
                 await asyncio.sleep(3.3)
             await send("Page.reload",ignoreCache=True)
