@@ -68,14 +68,22 @@ def _consume(saved):
     """A surviving process and a replacement cannot both resume the same handoff."""
     if not saved.get("token"):
         return True
-    from app.services import storage
+    from app.services import activity, browser_draft, storage
+    turn = activity.chat_turn.get()
+    if not turn or browser_draft.owner()!=saved["owner"]:
+        return False
+    # A newer user message can arrive while Chrome is claiming the old tab.
+    # Check the turn and consume the token in the same write.
     with closing(storage.get_db_connection()) as db, db:
-        return db.execute("DELETE FROM chat_signin_wait WHERE session_id=? AND token=? AND expires>?",
-                          (saved["owner"],saved["token"],time.time())).rowcount==1
+        return db.execute("""DELETE FROM chat_signin_wait
+                            WHERE session_id=? AND token=? AND expires>?
+                            AND ?=(SELECT id FROM messages WHERE session_id=? AND role='user'
+                                   ORDER BY rowid DESC LIMIT 1)""",
+                          (saved["owner"],saved["token"],time.time(),turn,saved["owner"])).rowcount==1
 
 
 def waiting():
-    """Only the next user turn can resume a saved request after a restart."""
+    """Recover a sign-in request across only verified, unsuccessful retries."""
     from app.services import activity, browser_draft, storage
     owner, turn = browser_draft.owner(), activity.chat_turn.get()
     if not owner or not turn:
@@ -86,13 +94,44 @@ def waiting():
         item = db.execute("SELECT * FROM chat_signin_wait WHERE session_id=?", (owner,)).fetchone()
         if not item:
             return
-        rows = db.execute("SELECT id,role,content FROM messages WHERE session_id=? "
-                          "ORDER BY rowid DESC LIMIT 3", (owner,)).fetchall()
-    if (len(rows)==3 and rows[0]["id"]==turn and rows[0]["role"]=="user"
-            and confirmation(rows[0]["content"]) and rows[1]["role"]=="assistant"
-            and "same tab and say Continue within 15 minutes" in rows[1]["content"]
-            and rows[2]["role"]=="user" and rows[2]["id"]==item["turn"]):
-        return dict(item, goal=rows[2]["content"].strip())
+        # Keep screenshots out of memory. The turn ID in the checkpoint is
+        # the lower bound, never a prompt matching an older conversation.
+        rows = db.execute("""SELECT id,role,content,
+                CASE WHEN role='assistant' AND json_valid(tool_events) THEN
+                    (SELECT json_group_array(json_object(
+                        'name',json_extract(value,'$.name'),
+                        'status',json_extract(value,'$.data.status'),
+                        'owner',json_extract(value,'$.data.chat_owner'),
+                        'goal',json_extract(value,'$.data.goal'),
+                        'return',json_extract(value,'$.data.signin_return'),
+                        'answer',json_extract(value,'$.data.final_answer'),
+                        'steps',json_extract(value,'$.data.step_count')))
+                     FROM json_each(tool_events) WHERE json_extract(value,'$.type')='tool_result')
+                END AS results
+                FROM messages WHERE session_id=? AND rowid >=
+                    (SELECT rowid FROM messages WHERE session_id=? AND id=?)
+                ORDER BY rowid DESC LIMIT 11""", (owner,owner,item["turn"])).fetchall()
+    if (len(rows)<3 or len(rows)%2==0 or rows[0]["id"]!=turn
+            or rows[-1]["id"]!=item["turn"] or rows[-1]["role"]!="user"):
+        return
+    goal = rows[-1]["content"].strip()
+    for request, reply in zip(rows[::2], rows[1::2]):
+        if (request["role"]!="user" or not confirmation(request["content"])
+                or reply["role"]!="assistant"):
+            return
+        results = json.loads(reply["results"] or "[]")
+        if len(results)!=1:
+            return
+        pause = results[0]
+        if (pause["name"]!="browser_run_mission" or pause["status"]!="needs_input"
+                or not pause["return"] or pause["owner"]!=owner or pause["goal"]!=goal):
+            return
+        if reply["id"]==rows[-2]["id"]:
+            if "same tab and say Continue within 15 minutes" not in reply["content"]:
+                return
+        elif pause["steps"]!=0 or pause["answer"]!=STOP or STOP not in reply["content"]:
+            return
+    return dict(item, goal=goal)
 
 
 async def reconnect(browser, token, goal):

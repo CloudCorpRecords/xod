@@ -1,15 +1,76 @@
 """No browser, accounts or model. Fail closed if a sign-in handoff changes."""
 import asyncio
+import json
+import os
+import sqlite3
+import tempfile
+import time
+from contextlib import closing
+from unittest.mock import patch
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0,os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
 from app.services import browser_signin as S
 
 
+def retry_history():
+    from app.services import activity, storage
+    with tempfile.TemporaryDirectory() as temp:
+        def connect():
+            db=sqlite3.connect(Path(temp)/"test.db")
+            db.row_factory=sqlite3.Row
+            return db
+        goal="Read the heading"
+        def reply(answer, **extra):
+            data=dict(status="needs_input", chat_owner="one", goal=goal, signin_return=True,
+                      final_answer=answer, step_count=0)
+            data.update(extra)
+            return json.dumps([dict(type="tool_result",name="browser_run_mission",data=data)])
+        start="Return to the requested page in the same tab and say Continue within 15 minutes."
+        with closing(connect()) as db, db:
+            db.executescript("""CREATE TABLE messages (session_id,id,role,content,tool_events);
+                              CREATE TABLE chat_signin_wait (session_id,turn,token,expires);""")
+            db.execute("INSERT INTO chat_signin_wait VALUES('one','0','test',?)",(time.time()+600,))
+            db.executemany("INSERT INTO messages VALUES('one',?,?,?,?)",[
+                ("0","user",goal,None),("1","assistant",start,reply(start)),
+                ("2","user","continue",None),("3","assistant",S.STOP,reply(S.STOP)),
+                ("4","user","please resume",None),("5","assistant",S.STOP,reply(S.STOP)),
+                ("6","user","I'm signed in now, continue",None)])
+        origin=activity.origin.set("chat:one")
+        turn=activity.chat_turn.set("6")
+        try:
+            with patch.object(storage,"get_db_connection",connect), closing(connect()) as db:
+                assert S.waiting()["goal"]==goal
+                for change in [dict(chat_owner="another"),dict(goal="different"),dict(status="completed"),
+                               dict(step_count=1),dict(signin_return=False),dict(final_answer="unrelated")]:
+                    db.execute("UPDATE messages SET tool_events=? WHERE id='3'",(reply(S.STOP,**change),))
+                    db.commit()
+                    assert not S.waiting(), change
+                db.execute("UPDATE messages SET tool_events=? WHERE id='3'",(reply(S.STOP),))
+                db.execute("UPDATE messages SET content='cancel this' WHERE id='2'")
+                db.commit()
+                assert not S.waiting()
+                db.execute("UPDATE messages SET content='continue' WHERE id='2'")
+                db.commit()
+                saved=dict(owner="one",token="test")
+                assert S.waiting()["goal"]==goal
+                db.execute("INSERT INTO messages VALUES('one','7','user','stop',NULL)")
+                db.commit()
+                assert not S.waiting() and not S._consume(saved)
+                db.execute("DELETE FROM messages WHERE id='7'")
+                db.commit()
+                assert S._consume(saved) and not S._consume(saved)
+                print("PASS early retries, unrelated messages, stale turns, changed evidence and one-time consumption")
+        finally:
+            activity.chat_turn.reset(turn)
+            activity.origin.reset(origin)
+
+
 async def run():
+    retry_history()
     from app.services import browser_labels
     for text in ["Continue", "I'm signed in now, continue", "Logged in. Please resume!", "keep going"]:
         assert S.confirmation(text)

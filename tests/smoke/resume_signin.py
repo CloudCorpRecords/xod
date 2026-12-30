@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 import httpx
 
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]))
+sys.path.insert(0,os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
 
 
 async def exercise():
@@ -15,6 +15,8 @@ async def exercise():
     assert os.environ["XOD_DATA_DIR"]==msg["root"]
     from app import main
     from app.services import browser_sandbox as bs,storage,run_mode,llm
+    assert Path(bs.__file__).resolve().parents[2]==Path(sys.path[0]).resolve()
+    print("Replacement backend",bs.__file__,flush=True)
     run_mode.desktop_state(True)
     storage.init_db()
     sb=bs.BrowserSandboxService(port=msg["port"],data_dir=msg["folder"])

@@ -55,8 +55,9 @@ async def exercise(app):
                     with closing(storage.get_db_connection()) as db:
                         saved = db.execute("SELECT * FROM chat_signin_wait WHERE session_id=?", (sid,)).fetchone()
                         assert saved and saved["tab"]==tab and "https" not in str(dict(saved))
-                else:
+                if not restart or "--early" in sys.argv:
                     assert "original tab" in await send("Continue")
+                    print("PASS premature continuation stayed at login",flush=True)
                 assert not attempts
                 await fill_demo(sb)
                 step=await run_browser_steps(sb,[dict(action="click",target="button[type=submit]",once=True,
