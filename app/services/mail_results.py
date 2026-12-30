@@ -153,12 +153,12 @@ def draft_values(goal, request):
         return None
     edits = {}
     for clause in clauses:
-        verb = re.match(r"(?:then )?(?:please )?(?:fill in|enter|put|type) ", clause, re.I)
+        verb = re.match(r"(?:then )?(?:please )?(?:fill in|enter|put|type|select|choose|pick) ", clause, re.I)
         if not verb and not edits:
             return None
         pair = re.fullmatch(r"(@\d+|[\w.-]+(?: [\w.-]+){0,4}?) (?:for|in|into) (?:the )?([\w-]+(?: [\w-]+){0,4})",
                             clause[verb.end():] if verb else clause, re.I)
-        if not pair or re.search(r"\b(?:and|or|then|not|but|for|in|into|enter|put|type|fill|submit)\b",
+        if not pair or re.search(r"\b(?:and|or|then|not|but|for|in|into|enter|put|type|fill|select|choose|pick|submit)\b",
                                  " ".join(pair.groups()), re.I):
             return None
         label = pair[2].casefold()

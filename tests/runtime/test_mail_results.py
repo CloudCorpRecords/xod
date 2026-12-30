@@ -72,6 +72,29 @@ class Mail(unittest.TestCase):
             edits = "Enter Cedar for Neighborhood, " + invalid + ". Enter East for Zone"
             self.assertIsNone(resolve(edits), edits)
 
+    def test_dropdown_uses_displayed_option_and_verifies_its_code(self):
+        from app.services.browser_draft import linked_fields
+        goal=GOAL+" Follow the survey link. Choose North End for District. Leave it as a draft."
+        edits={"district":"North End"}
+        for verb in ("Choose", "Select", "Pick"):
+            query=goal.replace("Choose",verb)
+            self.assertEqual(mail.draft_values(query,mail.intent(query)), edits)
+        menu=[URL,"1","district","","select-one","",False,False,None,None,None,None,"",["District"],None]
+        target=["North End","N",False]
+        def resolve(*options, current="", written=None):
+            field=menu+[list(options)]
+            field[5]=current
+            return linked_fields([URL,"",[field]], edits, written or {})
+        self.assertEqual(resolve(target), {"district":1})
+        self.assertEqual(resolve(target,current="N",written=edits), {"district":1})
+        self.assertIsNone(resolve(target,current="N"))
+        self.assertIsNone(resolve(target,current="S",written=edits))
+        self.assertIsNone(resolve(["North End","N",True]))
+        self.assertIsNone(resolve(["North End East","N",False]))
+        self.assertIsNone(resolve(["Other","North End",False]))
+        self.assertIsNone(resolve(target,["North End","N2",False]))
+        self.assertIsNone(resolve(target,["Other","N",False]))
+
     def test_linked_inventory(self):
         from app.services.browser_draft import linked_fields
         edits = {"area": "North End", "route": "12"}

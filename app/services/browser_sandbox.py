@@ -1357,8 +1357,9 @@ const invalid = {found:false,blocked:true,error:'Expected one enabled matching o
 if (el.tagName!=='SELECT' || el.multiple || el.matches(':disabled,[aria-disabled=true]') || !val.trim()) return invalid;
 const norm = v=>v.trim().replace(/\s+/g,' ').toLowerCase();
 const options=Array.from(el.options), wanted=norm(val);
-let hits=options.filter(o=>norm(o.text)===wanted || norm(o.value)===wanted);
-if (!hits.length) hits=options.filter(o=>norm(o.text).includes(wanted));
+let hits=exactDraft ? options.filter(o=>o.label===val) :
+    options.filter(o=>norm(o.text)===wanted || norm(o.value)===wanted);
+if (!exactDraft && !hits.length) hits=options.filter(o=>norm(o.text).includes(wanted));
 if (hits.length!==1 || hits[0].matches(':disabled,[hidden],[aria-disabled=true]')) return invalid;
 const index=hits[0].index, root=el.getRootNode(), url=location.href;
 const identity=node=>[node.id,node.name,node.getAttribute('data-test'),node.getAttribute('data-testid'),
@@ -1380,6 +1381,7 @@ check=(mode,...args)=>{
         signature(node)===before && node.selectedIndex===index;
 };
 el.selectedIndex=index;
+if (exactDraft) el.dispatchEvent(new Event('input',{bubbles:true}));
 el.dispatchEvent(new Event('change',{bubbles:true}));
 """
 
@@ -3882,7 +3884,8 @@ class BrowserSandboxService:
             if draft_guard is not None:
                 from app.services.browser_draft import DOM_STATE
                 draft_guard.clear()
-                scan_result = "[results, (" + DOM_STATE + ")()]"
+                draft_guard["linked"] = bool(kwargs.get("linked_draft"))
+                scan_result = "[results, (" + DOM_STATE + ")(" + json.dumps(draft_guard["linked"]) + ")]"
             scan_script = f"""
             (() => {{
                 const filter = {json.dumps(filt)}.toLowerCase();
@@ -4007,7 +4010,8 @@ class BrowserSandboxService:
                         label: label,
                         value: value,
                         // Reading validity has no side effects. checkValidity() fires invalid events.
-                        is_invalid: (tag === 'input' || tag === 'textarea') && (
+                        ...(tag === 'select' ? {{selected_label: el.selectedOptions[0]?.label}} : {{}}),
+                        is_invalid: (tag === 'input' || tag === 'textarea' || tag === 'select') && (
                             (el.willValidate && !el.validity.valid) ||
                             !['', 'false'].includes((el.getAttribute('aria-invalid') || '').trim().toLowerCase())),
                         href: href,
@@ -4221,7 +4225,8 @@ class BrowserSandboxService:
             focus = "el.focus(); if (!check('focus')) return {found:false, blocked:true, error:'Field lost focus'};"
             if draft_guard is not None:
                 from app.services.browser_draft import guard_script
-                if (not draft_guard.get("state") or not idx_str or act_str != "type" or press_enter
+                if (not draft_guard.get("state") or not idx_str or press_enter
+                        or not (act_str=="type" or (act_str=="select" and draft_guard.get("linked")))
                         or not self.claimed_tab_id or self.claimed_tab_id != self.active_tab_id
                         or draft_guard.get("tab") != self.active_tab_id):
                     return {"success": False, "error": "Draft target changed."}
@@ -4341,6 +4346,8 @@ class BrowserSandboxService:
 
                     // Enter is sent once, as a real key press from Python (CDP).
                 }} else if (act === 'select') {{
+                    {focus if draft_guard is not None else ""}
+                    const exactDraft = {json.dumps(draft_guard is not None)};
                     {_JS_SELECT_BOUND}
                 }}
 
@@ -7093,7 +7100,7 @@ class BrowserSandboxService:
         def linked_indices(guard):
             nonlocal linked_layout
             state = (guard or {}).get("state")
-            indices = browser_draft.linked_fields(state, linked_edit, linked_written)
+            indices = browser_draft.linked_fields(state, linked_edit, linked_written, diagnostic=guard)
             if (not indices or not account_target or guard.get("tab") != account_target[1]
                     or state[0] != selected_link or self.active_tab_id != account_target[1]):
                 return None
@@ -7123,7 +7130,7 @@ class BrowserSandboxService:
                     or self.claimed_tab_id != self.active_tab_id or not await same_account()):
                 return None
             guard = {}
-            current = (await self.observe(max_results=70, draft_guard=guard)).get("elements") or []
+            current = (await self.observe(max_results=70, draft_guard=guard, linked_draft=True)).get("elements") or []
             indices = linked_indices(guard)
             if not indices or not linked_validation(current, indices):
                 return None
@@ -8002,6 +8009,8 @@ class BrowserSandboxService:
                 if not allow_submit and re.search(r"\bdraft\b", goal, re.I):
                     observed_guard = {}
                 scan_options = {"draft_guard": observed_guard} if observed_guard is not None else {}
+                if linked_edit:
+                    scan_options["linked_draft"] = True
                 if cart_edit:
                     scan_options["cart_controls"] = True
                 obs_res = await self._page_read(self.observe, max_results=70, **scan_options)
@@ -8396,13 +8405,16 @@ class BrowserSandboxService:
                         or self.claimed_tab_id != self.active_tab_id or not await same_account()):
                     partial = ("I previously read back " + ", ".join(f"{k} = {v}" for k, v in linked_written.items())
                                + ". ") if linked_written else ""
-                    return await finish("needs_input", partial + "I couldn't verify all the draft fields. I stopped without submitting.")
+                    issue = (observed_guard or {}).get("menu_issue") or "I couldn't verify all the draft fields."
+                    return await finish("needs_input", partial + issue + " I stopped without submitting.")
                 if not linked_validation(elements, indices):
                     return await finish("needs_input", invalid_draft)
                 next_label = next((k for k in linked_edit if k not in linked_written), None)
                 if not next_label:
                     return await finish("needs_input", "I couldn't confirm the final draft. I left it open without submitting.")
-                plan = dict(action="type", index=indices[next_label], text=linked_edit[next_label])
+                field = next(f for f in observed_guard["state"][2] if int(f[1])==indices[next_label])
+                linked_action = "select" if field[4]=="select-one" else "type"
+                plan = dict(action=linked_action, index=indices[next_label], text=linked_edit[next_label])
             if mail_step:
                 if page_traps or walled or plan or self.pending_submit or self._mission_steers or mission_record["steers"]:
                     return await finish("needs_input", changed)
@@ -8974,8 +8986,8 @@ class BrowserSandboxService:
             element = self._element_by_index(index)
             label = (element or {}).get("text", "") if element else ""
             if linked_edit:
-                if (action != "type" or index != indices[next_label] or self.current_url != selected_link
-                        or not element or element.get("tag") not in ("input", "textarea")
+                if (action != linked_action or index != indices[next_label] or self.current_url != selected_link
+                        or not element or element.get("tag") not in (("select",) if action=="select" else ("input", "textarea"))
                         or element.get("type") not in ("", None, "text", "number", "textarea")
                         or (element.get("label") or label).strip().casefold() != next_label
                         or element.get("value") or plan.get("text") != linked_edit[next_label]
@@ -9304,6 +9316,10 @@ class BrowserSandboxService:
                 if mail_request and not mail_phase and action not in ("click", "press_key"):
                     form_started = True
             draft_guard = {} if batch or draft_turn or recovery.endpoint else None
+            if linked_edit and action=="select" and observed_guard and element and element.get("tag")=="select":
+                draft_guard = observed_guard
+                if not draft_guard.get("state") or draft_guard["state"][:2] != [url_before, text_before]:
+                    return await finish("needs_input", batch_stop)
             if (draft_guard is None and observed_guard is not None and action == "type"
                     and element and (element.get("tag") == "input" or (linked_edit and element.get("tag") == "textarea"))
                     and not _looks_like_search_box(element)
@@ -9463,7 +9479,8 @@ class BrowserSandboxService:
                             **({"draft_guard": draft_guard} if draft_guard is not None else {}),
                         )
                 elif action == "select":
-                    step_res = await self.interact_by_index(index=index, action="select", text=str(plan.get("text", "")))
+                    step_res = await self.interact_by_index(index=index, action="select", text=str(plan.get("text", "")),
+                        **({"draft_guard": draft_guard} if linked_edit else {}))
                 elif action == "choose":
                     step_res = await self._choose_custom_option(index, str(plan.get("text", "")))
                 elif action in ("check", "uncheck", "hover"):
@@ -9860,7 +9877,7 @@ class BrowserSandboxService:
                 if recovered_step:
                     _audited["recovered"] = True
 
-            if linked_edit and action == "type":
+            if linked_edit and action in ("type", "select"):
                 if not ok or landing_kind != "read-back":
                     return await finish("needs_input", "I couldn't verify the last entry. I stopped without submitting.")
                 linked_written[next_label] = linked_edit[next_label]
@@ -9955,7 +9972,8 @@ class BrowserSandboxService:
                     held = await self._field_state(index)
                     if held:
                         effect = held if effect == "no visible change" else f"{held}; {effect}"
-                        if (action == "type" and not batch and not allow_submit and not queued and not done_gated
+                        if ((action == "type" or (linked_edit and action=="select"))
+                                and not batch and not allow_submit and not queued and not done_gated
                                 and not _looks_like_search_box(element) and not _is_password_field(element)
                                 and landing_kind == "read-back" and not plan.get("press_enter")
                                 and re.search(r"\bdraft\b|\bsubmit(?:ting)?\b|\bstop before sending\b", goal, re.I)

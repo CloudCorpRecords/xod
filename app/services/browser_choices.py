@@ -162,7 +162,8 @@ def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
         return None
     if re.search(r"\b(?:save|attach|download|email me|send me|report|screenshot|export|upload|password)\b", goal, re.I):
         return None
-    written = {s.get("target") for s in steps if s.get("url") == url and s.get("action") == "type"
+    actions = ("type","select") if linked else ("type",)
+    written = {s.get("target") for s in steps if s.get("url") == url and s.get("action") in actions
                and s.get("verified") == "read-back" and s.get("status") == "success"}
     value_pattern = r"[\w.,!? '’-]{1,150}" if linked else r"[\w.-]{1,60}"
     fields = {}
@@ -171,12 +172,17 @@ def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
             continue
         if linked and (el.get("label") or el.get("text") or "").casefold() not in linked:
             continue
-        if not (linked and el.get("tag") == "textarea") and (
+        menu = linked and el.get("tag") == "select"
+        if not (linked and el.get("tag") in ("textarea","select")) and (
                 el.get("tag") != "input" or el.get("type") not in (None, "", "text", "number")):
             return None
         if el.get("is_invalid"):
             return None
         label, value = el.get("label") or el.get("text"), el.get("value")
+        if menu:
+            value = el.get("selected_label")
+            if not label or linked.get(label.casefold()) != value:
+                return None
         if (not label or label in fields or not re.fullmatch(r"[\w -]{2,50}", label)
                 or not re.search(r"\b" + re.escape(label) + r"\b", goal, re.I)
                 or not re.fullmatch(value_pattern, value or "")):
@@ -187,10 +193,12 @@ def draft_receipt(goal, steps, elements, url, *, linked=None, prior=None):
                 return None
             fields[label] = value
             continue
-        event = next((s for s in reversed(steps) if s.get("url") == url and s.get("action") == "type"
+        event = next((s for s in reversed(steps) if s.get("url") == url and s.get("action") in actions
                       and s.get("target") == el.get("index")), None)
+        landing = ("Confirmed selected option on the bound control" if menu else
+                   f'field read back: "{label}" now = "{value[:60]}"')
         if (not event or event.get("status") != "success" or event.get("verified") != "read-back"
-                or event.get("landing") != f'field read back: "{label}" now = "{value[:60]}"'):
+                or event.get("action") != ("select" if menu else "type") or event.get("landing") != landing):
             return None
         fields[label] = value
     if prior and not prior.keys() <= {name.casefold() for name in fields}:

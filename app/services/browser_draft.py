@@ -116,19 +116,29 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=Fals
 
 # Same synchronous DOM check at observation, before focus, and after focus.
 # This transient state stays out of the mission history and model messages.
-DOM_STATE = r"""() => {
-    const inputs = __xodCollect('input:not([type=hidden]),textarea').map(hit => hit.el);
+DOM_STATE = r"""(linked=false) => {
+    const inputs = __xodCollect('input:not([type=hidden]),textarea' + (linked ? ',select' : '')).map(hit => hit.el);
+    const menu = e => e.tagName === 'SELECT';
+    if (inputs.some(e => menu(e) && (e.multiple || e.options.length > 300))) return null;
+    const label = (e,l) => {
+        if (!menu(e)) return l.innerText;
+        const copy = l.cloneNode(true);
+        copy.querySelectorAll('select').forEach(node => node.remove());
+        return copy.textContent.trim();
+    };
     if (inputs.length > 16 || inputs.some(e => e.type === 'password')) return null;
     return [location.href, __xodPageText(), inputs.map(e => [
-        e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name, e.type, e.value, e.disabled, e.readOnly,
+        e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name, e.type, e.value, e.disabled, !!e.readOnly,
         e.getAttribute('aria-disabled'), e.getAttribute('aria-label'), e.getAttribute('aria-labelledby'),
-        e.placeholder, e.title, Array.from(e.labels || [], l => l.innerText),
-        e.form && [e.form.id, e.form.name, e.form.action, e.form.method]
+        e.placeholder, e.title, Array.from(e.labels || [], l => label(e,l)),
+        e.form && [e.form.id, e.form.name, e.form.action, e.form.method],
+        ...(menu(e) ? [Array.from(e.options,o=>[o.label,o.value,
+            o.matches(':disabled') || !!o.closest('[hidden],[aria-disabled=true]')])] : [])
     ])];
 }"""
 
 
-def linked_fields(state, edits, written):
+def linked_fields(state, edits, written, *, diagnostic=None):
     """Bind every requested linked-draft field to the current DOM_STATE inventory."""
     if (not isinstance(state, list) or len(state) != 3 or not isinstance(state[2], list)
             or not isinstance(edits, dict) or not isinstance(written, dict)
@@ -136,7 +146,9 @@ def linked_fields(state, edits, written):
         return None
     result = {}
     for field in state[2]:
-        if (not isinstance(field, list) or len(field) != 15 or field[4] not in ("text", "number", "textarea")
+        if (not isinstance(field, list) or len(field) < 15
+                or len(field) != (16 if field[4]=="select-one" else 15)
+                or field[4] not in ("text", "number", "textarea", "select-one")
                 or field[6] is not False or field[7] is not False or field[8] not in (None, "false")
                 or field[10] or not isinstance(field[13], list)):
             return None
@@ -162,10 +174,36 @@ def linked_fields(state, edits, written):
         if name not in edits:
             continue
         value = edits[name]
+        expected = written.get(name, "")
+        if field[4] == "select-one":
+            # Match the displayed option, never an internal code or substring.
+            # Do this for every requested menu before the first draft edit.
+            options = field[15]
+            if not isinstance(options, list) or not isinstance(value, str) or any(
+                    not isinstance(o,list) or len(o)!=3 or not isinstance(o[0],str)
+                    or not isinstance(o[1],str) or type(o[2]) is not bool for o in options):
+                return None
+            hits = [o for o in options if o[0].casefold()==value.casefold()]
+            problem = None
+            if len(hits)>1:
+                problem = "has multiple options with the requested name"
+            elif not hits or hits[0][0]!=value:
+                problem = "has no exact match for the requested option"
+            elif hits[0][2]:
+                problem = "has the requested option disabled or hidden"
+            elif not hits[0][1].strip() or sum(o[1]==hits[0][1] for o in options)!=1:
+                problem = "doesn't provide a unique value for that option"
+            elif name not in written and field[5]:
+                problem = "already has a selection"
+            if problem:
+                if diagnostic is not None:
+                    diagnostic["menu_issue"] = f"The {name} dropdown {problem}."
+                return None
+            expected = hits[0][1] if name in written else ""
         if (not isinstance(value, str) or not value.strip()
                 or (field[4] == "number" and not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value))
                 or (name in written and written[name] != value)
-                or field[5] != written.get(name, "")):
+                or field[5] != expected):
             return None
     return result if edits.keys() <= result.keys() else None
 
@@ -201,12 +239,14 @@ def guard_script(guard):
         const expected = """ + json.dumps(guard["state"]) + r""";
         const replacement = """ + json.dumps(guard.get("replace")) + r""";
         const snapshot = """ + DOM_STATE + r""";
+        const linked = """ + json.dumps(bool(guard.get("linked"))) + r""";
         const safe = () => {
-            if (__xodIndex(targetIdx)?.el !== el || !el.matches('input,textarea')
-                || !['text','number','textarea'].includes(el.type) || el.matches(':disabled')
+            const validType = act === 'select' ? linked && el.type === 'select-one'
+                : el.matches('input,textarea') && ['text','number','textarea'].includes(el.type);
+            if (__xodIndex(targetIdx)?.el !== el || !validType || el.matches(':disabled')
                 || (el.value !== '' && !(clear && replacement?.[0]===targetIdx && replacement[1]===val))
                 || el.readOnly || el.getAttribute('aria-disabled') === 'true'
-                || JSON.stringify(snapshot()) !== JSON.stringify(expected)) return false;
+                || JSON.stringify(snapshot(linked)) !== JSON.stringify(expected)) return false;
             const r = viewportRect(hit.frames, el.getBoundingClientRect());
             return r && r.width > 3 && r.height > 3 && check('click',
                 r.left + r.width / 2, r.top + r.height / 2);
