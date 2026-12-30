@@ -27,7 +27,7 @@ async def run(root):
     async def serve(reader,writer):
         try:
             request=await reader.readuntil(b"\r\n\r\n")
-        except asyncio.IncompleteReadError:  # Chrome can discard speculative connections.
+        except (asyncio.IncompleteReadError, ConnectionResetError):  # Chrome can discard speculative connections.
             writer.close()
             return
         if request.startswith(b"GET /destination "):
@@ -152,10 +152,56 @@ async def run(root):
             assert not result["success"] and result.get("retryable") is False
             assert await target_ids()==before
             print("PASS missing source opened nothing")
+            # Identical link in two profiles. Neither tab exposes an opener.
+            sb.active_tab_id=sb.claimed_tab_id=secondary
+            before=await target_ids()
+            async def opened(**opts):
+                new=(await call("createTarget",url=url,background=True,**opts))["targetId"]
+                for _ in range(60):
+                    info=(await call("getTargetInfo",targetId=new))["targetInfo"]
+                    if info.get("url")==url:
+                        assert not info.get("openerId")
+                        return new
+                    await asyncio.sleep(.05)
+                raise AssertionError("Destination never loaded")
+            unrelated=await opened()
+            assert await context(unrelated)!=isolated
+            wrong=await sb._popup_candidates(before,secondary,url)
+            assert wrong==[], "A link in a different storage context matched the mission"
+            current=await opened(browserContextId=isolated)
+            matches=await sb._popup_candidates(before,secondary,url)
+            assert [t["id"] for t in matches]==[current]
+            assert sb.active_tab_id==sb.claimed_tab_id==secondary
+            print("PASS popup matching ignores identical URLs in another profile")
+            async def no_context(ws,method,params=None,**kwargs):
+                response=await send(ws,method,params,**kwargs)
+                if method=="Target.getTargets":
+                    for target in response["targetInfos"]:
+                        if target["targetId"]==secondary:
+                            target.pop("browserContextId",None)
+                return response
+            with patch.object(sb,"_send_cdp",no_context):
+                assert await sb._popup_candidates(before,secondary,url) is None
+            print("PASS missing source context stops popup selection")
+            duplicate=await opened(browserContextId=isolated)
+            matches=await sb._popup_candidates(before,secondary,url)
+            assert {t["id"] for t in matches}=={current,duplicate}
+            print("PASS two matching tabs in the original profile remain ambiguous")
+            ids=await target_ids()
+            for action in ("switch","close"):
+                denied=await sb.manage_tabs(action,target_id=unrelated)
+                assert not denied["success"] and not denied["retryable"],denied
+                assert sb.active_tab_id==sb.claimed_tab_id==secondary
+                assert await target_ids()==ids
+            assert (await sb.manage_tabs("switch",target_id=current))["success"]
+            assert sb.active_tab_id==sb.claimed_tab_id==current
+            print("PASS background switch and close respect the claimed profile")
     finally:
         server.close()
-        await server.wait_closed()
+        # A speculative connection can wait indefinitely for the next request.
+        # Close the disposable browser before waiting for client sockets to drain.
         sb.close()
+        await asyncio.wait_for(server.wait_closed(),5)
         bs.background_chrome.reset(token)
 
 
