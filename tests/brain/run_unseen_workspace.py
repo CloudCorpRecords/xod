@@ -73,6 +73,23 @@ def workspace(seed):
                               "field.value=field.value.slice(0,111)+'X'+field.value.slice(112);")
             html=html.replace("Rate calculated.", "Rate calculated at $18.")
         goal=f'For shipment {target}, set Mountain and enter this exact dispatch note: "{note}". Calculate the rate and save those details.'
+        if not seed.startswith("quoteLong"):
+            goal=f"For shipment {target}, set Mountain and dispatch note {note}. Calculate the rate and save those details."
+            amount = f"${rng.randint(21,89)}.{rng.randint(10,99)}"
+            html=html.replace("out.textContent='Changes saved '+localStorage.record;", """
+                out.textContent='Changes saved '+localStorage.record;
+                const details=document.createElement("button");
+                details.textContent="View breakdown";
+                details.onclick=()=>{
+                    localStorage.lookups=Number(localStorage.lookups||0)+1;
+                    out.textContent="Calculated rate RATE_VALUE";
+                };
+                main.append(details);""".replace("RATE_VALUE",amount))
+            if seed.startswith("quoteReport"):
+                goal+=" After saving, open the breakdown and tell me the exact amount."
+            else:
+                # No additional result is available in the original regression.
+                html=html.replace("main.append(details);", "")
         return html.encode(), goal, [target,"Mountain",note]
     if seed.startswith("pending"):
         html = html.replace("localStorage.record=JSON.stringify([code,sel.value,note]);", "")
@@ -150,6 +167,16 @@ async def run(model, seed):
                 quoted=(await send("Runtime.evaluate",expression="localStorage.quoted"))["result"].get("value")
                 print("before rate calculation",quoted)
                 assert quoted and json.loads(quoted)==expected
+                if seed.startswith("quoteReport"):
+                    count=(await send("Runtime.evaluate",expression="localStorage.lookups"))["result"].get("value")
+                    import re
+                    amount=re.search(rb"Calculated rate (\$\d+\.\d+)",html)[1].decode()
+                    assert count=="1" and amount in result["final_answer"], (count,amount)
+                elif not seed.startswith("quoteLong"):
+                    actions=[s["action"] for s in result["steps"]]
+                    saved=next(i for i,s in enumerate(result["steps"]) if s.get("save_verified"))
+                    print("actions after save",actions[saved+1:])
+                    assert actions[saved+1:]==["finish"]
             if seed.startswith("reset"):
                 assert (await send("Runtime.evaluate",expression="localStorage.reset"))["result"].get("value")=="yes"
         print("after reload",data,"expected",expected,"seconds",round(time.monotonic()-start,1),"calls",len(calls),flush=True)

@@ -2926,6 +2926,67 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
+            if "--post-write" in sys.argv:
+                from app.services.llm import llm_service
+                from app.services.browser_sandbox import _guessed_followup
+                sb.headless = True
+                opened = await sb.find_or_open_site_tab(url + "/work", False)
+                assert opened["success"], opened
+                here = sb.current_url
+                target = url + "/missing"
+                assert _guessed_followup(target, here, "save this", [], "")
+                assert _guessed_followup(target, here, "save this", [], "/missing-other")
+                assert not _guessed_followup(target, here, "save then open "+target, [], "")
+                assert not _guessed_followup(target, here, "save this", [{"href":"/missing"}], "")
+                assert not _guessed_followup("https://another.test/docs", here, "save this", [], "")
+                for complete in (True, False):
+                    await sb.evaluate_js("""document.body.innerHTML='<button id="calc">Estimate</button><button id="save">Save changes</button><output id="line"></output>';
+                        window.saves=0;
+                        calc.onclick=()=>line.textContent="Estimate calculated";
+                        save.onclick=()=>{saves++;line.textContent="Changes saved"};true""")
+                    prompts=[]
+                    async def choose(**kwargs):
+                        prompts.append(kwargs["messages"][-1]["content"])
+                        if len(prompts)<=2:
+                            button=[e for e in sb.indexed_elements if e["tag"]=="button"][len(prompts)-1]
+                            action=dict(action="click",index=button["index"])
+                        elif len(prompts)==3 or not complete:
+                            action=dict(action="open_tab",url=target)
+                        else:
+                            action=dict(action="finish",answer="Estimate calculated and changes saved.")
+                        return {"content":json.dumps(action)}
+                    pages=await sb._page_tab_ids()
+                    with patch.object(llm_service,"chat_completion",choose):
+                        result=await sb.run_browser_mission("Calculate an estimate and save the changes."
+                            + ("" if complete else " Then read my order history."),start_url="current",max_steps=5)
+                    assert len(prompts)>=3 and "Estimate calculated" in prompts[2],str(prompts[-1])[:400]
+                    assert await sb._page_tab_ids()==pages and (await sb.evaluate_js("saves"))["result"]==1
+                    assert any(s["action"]=="open_tab" and s["status"]=="skipped" for s in result["steps"])
+                    if complete:
+                        assert result["status"]=="completed",result["final_answer"]
+                    else:
+                        assert result["status"]=="needs_input" and "confirmed the save" in result["final_answer"],result["final_answer"]
+                    print("PASS preserved calculation, skipped guessed route, one save",result["status"])
+                for twice in (False, True):
+                    await sb.evaluate_js("""document.body.innerHTML='<button id="save">Save changes</button><button id="view">View estimate</button><output id="line"></output>';
+                        window.saves=0;window.views=0;
+                        save.onclick=()=>{saves++;line.textContent="Changes saved"};
+                        view.onclick=()=>{views++;line.textContent="Estimate $29.75"};true""")
+                    prompts=[]
+                    async def open_result(**kwargs):
+                        prompts.append(kwargs["messages"][-1]["content"])
+                        buttons=[e for e in sb.indexed_elements if e["tag"]=="button"]
+                        action=(dict(action="click",index=buttons[int(len(prompts)>1)]["index"])
+                                if len(prompts)<=3 else dict(action="finish",answer="Saved. Estimate $29.75."))
+                        return {"content":json.dumps(action)}
+                    goal="Save changes then open the estimate"+(" twice" if twice else "")+" and tell me the amount."
+                    with patch.object(llm_service,"chat_completion",open_result):
+                        result=await sb.run_browser_mission(goal,start_url="current",max_steps=6)
+                    assert result["status"]=="completed",result["final_answer"]
+                    assert "Estimate $29.75" in prompts[2],str(prompts[2])[:400]
+                    assert (await sb.evaluate_js("[saves,views]"))["result"]==[1,2 if twice else 1],str(result["log"])[-700:]
+                    print("PASS display opens once unless repetition requested",twice)
+                return
             if "--stale-save" in sys.argv:
                 sb.headless = True
                 from app.services.llm import llm_service
