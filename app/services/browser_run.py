@@ -78,17 +78,14 @@ async def page_state(sb) -> Dict[str, Any]:
     }
 
 
-async def _field_value(sb, selector: str) -> Optional[str]:
-    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS
+async def _field_matches(sb, selector: str, expected) -> bool:
+    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS, _JS_FIELD_VALUE
     res = await sb.evaluate_js(
-        f"(() => {{ {_JS_DEEP_QUERY_HELPERS} "
-        f"const hit = __xodQuerySelector({json.dumps(selector)}); "
-        f"const el = hit && hit.el; "
-        f"return el ? (el.value !== undefined ? el.value : (el.isContentEditable ? el.innerText : el.textContent)) : null; }})()"
+        f"(() => {{ {_JS_DEEP_QUERY_HELPERS} {_JS_FIELD_VALUE} "
+        f"const el = __xodQuerySelector({json.dumps(selector)})?.el; "
+        f"return !!el && (inputValue(el) ?? el.textContent) === expectedInput(el, {json.dumps(expected)}); }})()"
     )
-    if isinstance(res, dict) and res.get("success"):
-        return res.get("result")
-    return None
+    return isinstance(res, dict) and bool(res.get("success")) and res.get("result") is True
 
 
 async def page_text(sb) -> str:
@@ -145,9 +142,8 @@ async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any], *, vis
             return False, f"selector {expect['selector']!r} not {'visible' if visible else 'present'}"
     if "value_equals" in expect:
         ve = expect["value_equals"] or {}
-        val = await _field_value(sb, ve.get("selector", ""))
-        if val != ve.get("value"):
-            return False, f"field {ve.get('selector')!r} holds {val!r}, want {ve.get('value')!r}"
+        if not await _field_matches(sb, ve["selector"], ve["value"]):
+            return False, f"field {ve['selector']!r} did not match the expected value"
     return True, "expectation met"
 
 
@@ -190,9 +186,8 @@ async def _default_check(sb, step: Dict[str, Any], before: Dict[str, Any],
             return False, "The requested tab is not active."
         return True, "target tab active"
     if action == "type":
-        val = await _field_value(sb, step.get("selector", ""))
-        if val != step.get("text"):
-            return False, f"field holds {val!r}, typed {step.get('text')!r}"
+        if not await _field_matches(sb, step.get("selector", ""), step.get("text")):
+            return False, "field did not retain the typed text"
         return True, "field value read back"
     if action == "fill":
         if step.get("submit_index") is not None:
@@ -201,9 +196,8 @@ async def _default_check(sb, step: Dict[str, Any], before: Dict[str, Any],
             return True, "all field values verified together"
         for f in step.get("fields", []):
             if f.get("selector") and "value" in f:
-                val = await _field_value(sb, f["selector"])
-                if val != f["value"]:
-                    return False, f"field {f['selector']!r} holds {val!r}, want {f['value']!r}"
+                if not await _field_matches(sb, f["selector"], f["value"]):
+                    return False, f"field {f['selector']!r} did not retain its value"
         return True, "all field values read back"
     if action == "extract":
         # An extract taken while the page is still loading captures an empty
@@ -380,8 +374,8 @@ async def _recheck(sb, step: Dict[str, Any], before: Dict[str, Any],
 
 
 def _receipt_expression(expect):
-    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS, _JS_FORM_RECEIPT
-    return ("(() => {" + _JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT
+    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS, _JS_FIELD_VALUE, _JS_FORM_RECEIPT
+    return ("(() => {" + _JS_DEEP_QUERY_HELPERS + _JS_FIELD_VALUE + _JS_FORM_RECEIPT
             + "return __xodReceipt(" + json.dumps(expect) + ");})()")
 
 

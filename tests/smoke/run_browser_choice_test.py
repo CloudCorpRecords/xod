@@ -2493,7 +2493,71 @@ async def live():
                                 print("FAIL draft",mode,case,ascii(actual),ascii(visible),keys,linked,result.get("error"))
                             else:
                                 print("PASS draft",mode,case)
+                    from app.services import browser_run as br
+                    for method in ("step","batch"):
+                        await js("""document.body.innerHTML='<input id=title><div id=compose></div>';
+                            window.editor=new Quill('#compose',{modules:{toolbar:false}});
+                            editor.setText("Old draft");true""")
+                        await sb.observe()
+                        idx=await js("editor.root.getAttribute('data-xod-idx')")
+                        body="First paragraph\r\n\r\nFinal paragraph"
+                        expected=body.replace("\r\n","\n")
+                        field={"selector":".ql-editor","value":body}
+                        if method=="batch":
+                            result=await sb.fill_form([field,{"selector":"#title","value":"Weekly report"}])
+                        else:
+                            result=await sb.interact_by_index(index=idx,action="type",text=body,clear_first=True)
+                        await sb.observe()
+                        idx=await js("editor.root.getAttribute('data-xod-idx')")
+                        async def verify_body():
+                            expect={"value_equals":field}
+                            return [bool(await sb._field_state(idx,expected=body)),
+                                    (await br.check_expect(sb,expect,{}))[0],
+                                    await js(br._receipt_expression(expect))]
+                        checks=await verify_body()
+                        stored=await js("editor.getText()")
+                        if not result["success"] or stored!=expected+"\n" or not all(checks):
+                            print("FAIL workflow",method,result["success"],ascii(stored),checks,result.get("error"))
+                            failures.append(method)
+                        else:
+                            print("PASS workflow",method,"field, expectation and receipt")
+                        await js("editor.deleteText(15,1);true")
+                        assert not any(await verify_body())
+                        print("PASS workflow",method,"rejects missing blank line")
                     assert not failures, failures
+                    for method in ("index","selector"):
+                        await js("document.body.innerHTML='<textarea id=memo></textarea><input id=single>';true")
+                        for selector in ("#memo","#single"):
+                            await sb.observe()
+                            idx=await js(f"document.querySelector('{selector}').getAttribute('data-xod-idx')")
+                            if method=="index":
+                                result=await sb.interact_by_index(index=idx,action="type",text=body,clear_first=True)
+                            else:
+                                result=await sb.type_text(selector,body,clear_first=True)
+                            assert result["success"]==(selector=="#memo"),(method,selector,result)
+                            if selector=="#memo":
+                                assert await js("document.querySelector('#memo').value")==expected
+                                assert await sb._field_state(idx,expected=body)
+                        print("PASS Windows newlines",method,"textarea retained, single-line truncation rejected")
+                    for case in ("save","premature","reset"):
+                        await js("""document.body.innerHTML='<form><input id=title><div id=compose></div><button id=save type=button>Save</button></form><textarea id=copy></textarea>';
+                            window.editor=new Quill('#compose',{modules:{toolbar:false}});
+                            editor.setText('Old draft');window.writes=[];
+                            document.querySelector('#save').onclick=()=>{
+                                const saved=editor.getText().slice(0,-1);
+                                writes.push([document.querySelector('#title').value,saved]);
+                                document.querySelector('#copy').value=saved;
+                            };true""")
+                        if case=="reset":
+                            await js("document.querySelector('#title').oninput=()=>editor.deleteText(15,1);true")
+                        await sb.observe()
+                        record=await br._run_step(sb,{"action":"fill","fields":[field,{"selector":"#title","value":"Weekly report"}],
+                            "submit_index":"#save","expect":{"value_equals":{
+                                "selector":".ql-editor" if case=="premature" else "#copy","value":body}}},{},2)
+                        writes=await js("writes")
+                        assert writes==([["Weekly report",expected]] if case=="save" else []),(case,writes,record)
+                        assert (record["status"]=="landed")==(case=="save"),(case,record)
+                        print("PASS rich form",case,"writes",len(writes),record["status"])
                 finally:
                     sb.release_tab_claim()
                     bc.background.reset(token)

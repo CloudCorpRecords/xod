@@ -221,6 +221,12 @@ class FakeRun:
             expect = json.JSONDecoder().raw_decode(expression.rsplit("return __xodReceipt(", 1)[1])[0]
             body = (await self.extract_content())["content"]
             return {"success": True, "result": expect["text_contains"] in body}
+        if "=== expectedInput(el, " in expression:
+            decode = json.JSONDecoder().raw_decode
+            selector = decode(expression.rsplit("const el = __xodQuerySelector(", 1)[1])[0]
+            expected = decode(expression.rsplit("=== expectedInput(el, ", 1)[1])[0]
+            fields = self.fields[self.active_tab_id]
+            return {"success": True, "result": selector in fields and fields[selector] == expected}
         if "querySelector" in expression and "!!" in expression:
             return {"success": True, "result": True}
         for sel, val in self.fields[self.active_tab_id].items():

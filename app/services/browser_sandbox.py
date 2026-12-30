@@ -2184,8 +2184,11 @@ if (!recordStable()) return afterEdit;
 """
 
 
-_INPUT_BINDING = _JS_FRAME_GEOMETRY + _JS_BROWSING_TARGET + r"""
-let check, expectedValue, receipt;
+_JS_FIELD_VALUE = r"""
+function expectedInput(el, text) {
+    return typeof text === 'string' && (el.isContentEditable || el.tagName === 'TEXTAREA')
+        ? text.replace(/\r\n?/g, '\n') : text;
+}
 // innerText adds layout spacing around paragraphs and counts a placeholder
 // <br> as content. Read flat line-based editors one block at a time.
 function inputValue(el) {
@@ -2197,6 +2200,10 @@ function inputValue(el) {
     return lines.map(n => n.childNodes.length === 1 && n.firstChild.nodeName === 'BR'
         ? '' : n.innerText).join('\n');
 }
+"""
+
+_INPUT_BINDING = _JS_FRAME_GEOMETRY + _JS_BROWSING_TARGET + _JS_FIELD_VALUE + r"""
+let check, expectedValue, receipt;
 // A wrapped inline link's bounding box can include unrelated controls or
 // empty space. Use a visible fragment and recheck its hit before dispatch.
 function clickRect(el) {
@@ -2475,7 +2482,7 @@ const __xodReceipt = (expect) => {
     const value = expect.value_equals;
     const field = value ? visible(value.selector) : null;
     return Boolean((!expect.selector || target)
-        && (!value || (field && (field.value ?? field.innerText) === value.value))
+        && (!value || (field && (inputValue(field) ?? field.innerText) === expectedInput(field, value.value)))
         && (!expect.url_contains || location.href.includes(expect.url_contains))
         && (!expect.title_contains || document.title.includes(expect.title_contains))
         && (!expect.text_contains || document.body.innerText.includes(expect.text_contains)));
@@ -2616,7 +2623,7 @@ _JS_RICH_INSERT = r"""
 // Input.insertText targets the focused editor, which can change after our
 // last CDP check. Validate the actual beforeinput path and selection.
 function prepareRich(el, clear, text, stable) {
-    text = text.replace(/\r\n?/g, '\n');
+    text = expectedInput(el, text);
     expectedValue = clear ? text : inputValue(el) + text;
     const selection = el.ownerDocument.defaultView.getSelection();
     const range = el.ownerDocument.createRange();
@@ -5775,7 +5782,7 @@ class BrowserSandboxService:
                     if (isInput || isTextarea) {{
                         const proto = isInput ? ownerWin.HTMLInputElement.prototype : ownerWin.HTMLTextAreaElement.prototype;
                         const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-                        const next = clear ? val : el.value + val;
+                        const next = expectedInput(el, clear ? val : el.value + val);
                         expectedValue = next;
                         if (setter) setter.call(el, next);
                         else el.value = next;
@@ -5963,7 +5970,7 @@ class BrowserSandboxService:
                 "scanToken": self._scan_token(),
                 "receipt": receipt,
             }
-            fill_script = "(async (params) => {" + _JS_OBSERVED_FIELDS + (_JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT if receipt else "") + """
+            fill_script = "(async (params) => {" + _JS_FIELD_VALUE + _JS_OBSERVED_FIELDS + (_JS_DEEP_QUERY_HELPERS + _JS_FORM_RECEIPT if receipt else "") + """
                 if (params.receipt && __xodReceipt(params.receipt))
                     return {verified:false, submitted:false, reason:'Receipt already present before filling'};
                 const fields = params.fields || [];
@@ -6097,11 +6104,11 @@ class BrowserSandboxService:
                     el.scrollIntoView({ behavior: 'instant', block: 'center' });
                     el.focus();
                     if (!current() || el.getRootNode().activeElement !== el || !intact() || !buttonMatches()) return changed();
-                    const valStr = String(f.value !== undefined ? f.value : '');
+                    const valStr = expectedInput(el, String(f.value !== undefined ? f.value : ''));
                     const role = (el.getAttribute && (el.getAttribute('role') || '')).toLowerCase();
                     const isCE = Boolean(el.isContentEditable || (el.getAttribute && (el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '')));
                     const isCombobox = role === 'combobox' || (el.getAttribute && el.getAttribute('aria-haspopup') === 'listbox');
-                    let read = () => (isCE ? el.innerText : (el.value ?? el.innerText)) === valStr;
+                    let read = () => (inputValue(el) ?? el.innerText) === valStr;
                     if (el.tagName === 'SELECT') {
                         const opt = selectOption(el, valStr);
                         if (!opt) return changed();
@@ -6706,13 +6713,13 @@ class BrowserSandboxService:
                 const isInput = el.tagName === 'INPUT';
                 const isTextarea = el.tagName === 'TEXTAREA';
                 const isCE = Boolean(el.isContentEditable || el.getAttribute('contenteditable') === 'true' || el.getAttribute('contenteditable') === '');
-                const nextVal = clear ? val : ((isCE ? (el.innerText || '') : (el.value || '')) + val);
                 if (isCE) {{
                     prepareRich(el, clear, val, recordStable);
                     return {{found:true, strategy, tagName:el.tagName, isContentEditable:true,
                             needsCdpInsert:true, valueLength:val.length, entered:enter}};
                 }}
 
+                const nextVal = expectedInput(el, clear ? val : (el.value || '') + val);
                 expectedValue = nextVal;
                 // React 16+ prototype setter bypass (using the element's own window so iframes work too)
                 if (isInput || isTextarea) {{
@@ -13042,11 +13049,12 @@ class BrowserSandboxService:
         try:
             res = await self.evaluate_js(f"""(() => {{
                 {_JS_DEEP_QUERY_HELPERS}
+                {_JS_FIELD_VALUE}
                 const el = __xodIndex({int(index)})?.el;
                 if (!el) return null;
                 const lab = __xodLabelText(el, el.getRootNode()) || el.getAttribute('aria-label') || el.placeholder || el.name || '';
                 if (el.type === 'checkbox' || el.type === 'radio') return {{lab, checked: el.checked}};
-                let v = el.tagName === 'SELECT' ? (el.selectedOptions[0] ? el.selectedOptions[0].text : '') : (el.value ?? el.innerText ?? '');
+                let v = el.tagName === 'SELECT' ? (el.selectedOptions[0] ? el.selectedOptions[0].text : '') : (inputValue(el) ?? el.innerText ?? '');
                 if (el.type === 'password') v = v ? '[password entered]' : '';
                 const expected = {json.dumps(expected)};
                 if (Array.isArray(expected)) {{
@@ -13054,7 +13062,7 @@ class BrowserSandboxService:
                     const labels = Array.from(el.selectedOptions,o=>o.label);
                     if (labels.length!==expected.length || !expected.every(name=>labels.includes(name))) return null;
                     v = expected.join(', ');
-                }} else if (expected !== null && String(v) !== expected) return null;
+                }} else if (expected !== null && String(v) !== expectedInput(el, expected)) return null;
                 return {{lab, v: Array.from(String(v).slice(0, 120)).slice(0, 60).join("")}};
             }})()""")
         except Exception:
