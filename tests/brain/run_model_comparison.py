@@ -114,6 +114,9 @@ def run(case,model):
     plain=case in ("plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
         def do_GET(self):
+            if case in CONTINUATIONS and self.path=="/inventory":
+                return self.reply('<title>Warehouse inventory</title><p>Bin number: '+p.bin_number+
+                                  '</p><input value=unsaved>',"text/html")
             if case.startswith("reports_") and self.path=="/notes":
                 other = "Personal dashboard" if case in ("reports_tie","reports_clarify","reports_retry","reports_cancel") else "Notes"
                 return self.reply(f'<title>{other}</title><input autofocus value="unsaved">',"text/html")

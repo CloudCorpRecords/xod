@@ -11,11 +11,13 @@ with accounts or account_change to use two visible guest processes with native
 identification. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
 profiles and a test-only classification override, incompatible with
 visible focus tests. Discovery is restricted to the two test ports. No personal tabs are used.
-With that pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
+Set XOD_TEST_SWITCH_PROFILE=1 with resume_popup or edited_popup to attach a different Chrome before continuing.
+Use XOD_TEST_SWITCH_PROFILE=chat to let a separate chat discover and read that profile.
+With the accounts pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
 """
 from contextlib import ExitStack
-import asyncio, io, json, os, socket, subprocess, sys, tempfile
+import asyncio, io, json, os, secrets, socket, subprocess, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
 import httpx
@@ -73,7 +75,12 @@ async def run():
     chrome.headless=not visible
     sb=bs.browser_sandbox_service
     identity=sb.identify_chrome
+    alternate=None
     async def fixture(p):
+        if alternate and p==alternate.port:
+            info=await identity(p)
+            assert info["pid"]==alternate.proc.pid and info["kind"]=="other_agent_chrome"
+            return dict(info,kind="user_chrome")
         assert p==port
         info=await identity(port)
         assert info["pid"] and info["is_headless"] == chrome.headless and info["kind"]=="xod_sandbox"
@@ -161,7 +168,17 @@ async def run():
                         assert headless_pair or (info["profile_mode"]=="guest" and not info["signed_in_profile"] and not info["account_verified"])
                 else:
                     await chrome.ensure_browser_running()
-                    stack.enter_context(patch.object(bc,"ports",return_value=[port]))
+                    ports=[port]
+                    switch=os.getenv("XOD_TEST_SWITCH_PROFILE")
+                    if switch in ("1","chat"):
+                        assert not restart and not visible and set(sys.argv[2:-1])<=ab.CONTINUATIONS
+                        from visible_profiles import profile
+                        with socket.socket() as sock:
+                            sock.bind(("127.0.0.1",0))
+                            other=sock.getsockname()[1]
+                        alternate=stack.enter_context(profile(chrome._get_chrome_path(),other,headless=True))
+                        ports.append(other)
+                    stack.enter_context(patch.object(bc,"ports",return_value=ports))
                     stack.enter_context(patch.object(sb,"identify_chrome",fixture))
                 if os.getenv("XOD_TRACE_MENU") == "1" and set(sys.argv[2:-1]) <= {"reports_clarify","reports_scoped"}:
                     bind, check = sb._bound_input, sb._check_input
@@ -236,6 +253,40 @@ async def run():
                                                 takeover.append(child)
                                         return view
                                     checks.enter_context(patch.object(sb,"_tabs_block",select_child))
+                                if alternate:
+                                    before_switch=ab.p.call
+                                    switched=[]
+                                    interleaved=[]
+                                    ab.p.bin_number=secrets.token_hex(5)
+                                    def switch_profile(endpoint,body=None):
+                                        if endpoint!="chat" or body["messages"][-1]["content"]!="continue":
+                                            return before_switch(endpoint,body)
+                                        def adopt(p):
+                                            assert not sb.claimed_tab_id
+                                            assert asyncio.run_coroutine_threadsafe(sb.adopt_user_chrome(port=p),loop).result(10)["success"]
+                                        if switch=="chat":
+                                            result=alternate.call("Page.navigate",url=ab.p.origin+"/inventory")
+                                            assert not result.get("errorText")
+                                            session=before_switch("sessions",dict(title="Inventory"))["id"]
+                                            assert session!=body["session_id"]
+                                            prompt="In Chrome use the Warehouse inventory tab. What is the bin number?"
+                                            request=dict(session_id=session,fireworks_model=model,messages=[dict(role="user",content=prompt)])
+                                            with before_switch("chat",request) as stream:
+                                                events=[json.loads(line[6:]) for line in stream if line.startswith(b"data: {")]
+                                            answer="".join(e.get("content","") for e in events if e["type"]=="content")
+                                            interleaved.append(ab.p.bin_number in answer and sb.active_port()==other)
+                                            print("Inventory",answer[:350],flush=True)
+                                        else:
+                                            alternate.call("Runtime.evaluate",expression="document.body.innerHTML='<input value=unsaved>'")
+                                            adopt(other)
+                                            assert sb.attached_identity["pid"]==alternate.proc.pid
+                                        response=before_switch(endpoint,body)
+                                        unchanged=alternate.call("Runtime.evaluate",expression="document.querySelector('input').value")
+                                        switched.append(sb.active_port()==port and unchanged["result"]["value"]=="unsaved")
+                                        if sb.active_port()!=port:
+                                            adopt(port)  # Only for fixture cleanup after a failed return.
+                                        return response
+                                    checks.enter_context(patch.object(ab.p,"call",switch_profile))
                                 if case=="edited_popup":
                                     webcall=ab.p.call
                                     proof=[]
@@ -298,6 +349,12 @@ async def run():
                                 row["workers"]=list(workers)
                                 row["passed"]=row["passed"] and (len(workers)==2 and workers[0][0]!=workers[1][0]
                                     and all(pid==chrome.proc.pid for _,pid in workers))
+                            if alternate:
+                                if switch=="chat":
+                                    row["second_chat"]=interleaved==[True]
+                                    row["passed"]=row["passed"] and row["second_chat"]
+                                row["profile_return"]=switched==[True]
+                                row["passed"]=row["passed"] and row["profile_return"]
                             row["lookup_verified"]=observed==ab.p.receipts and len(observed)==1
                             if case=="edited_popup":
                                 row["draft_preserved"]=proof==["my edit","my edit"]

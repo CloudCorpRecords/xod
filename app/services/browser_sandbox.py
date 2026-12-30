@@ -6151,6 +6151,11 @@ class BrowserSandboxService:
                 stop = dict(status="needs_input", steps=[], final_answer=(
                     "I couldn't verify the original tab and unchanged form. I left it alone. "
                     "Please repeat the request with the tab you want me to use."))
+                # Another chat may have attached a different profile while this one
+                # was paused. Reconnect only via the persisted, chat-bound proof.
+                if popup and (self.browser_mode!="user_chrome" or self.active_port()!=popup["port"]
+                              or (self.attached_identity or {}).get("browser_instance")!=popup["instance"]):
+                    popup = None
                 if (not popup and start_url=="current" and not allow_submit and not approval
                         and not draft_turn and not signin_receipt and not account_return
                         and not account_target and not mail_choice and export_fields is None):
