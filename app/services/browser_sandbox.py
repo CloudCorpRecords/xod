@@ -1589,8 +1589,8 @@ function armDelayedLink(trigger, x, y) {
 function bindTarget(el, frames = [], draftStable = () => true) {
     // The button may disappear or change labels in the handler. Retain
     // only whether a trusted click reached it, independent of its new state.
-    receipt = () => {
-        let seen = false, blocked = false, press, activation;
+    receipt = (quiet = false) => {
+        let seen = false, blocked = false, press, activation, deferred = false;
         const view = el.ownerDocument.defaultView;
         const action = el.closest('button,input[type=submit],input[type=image]');
         const destination = () => [
@@ -1627,7 +1627,14 @@ function bindTarget(el, frames = [], draftStable = () => true) {
         // Preserve handled SPA routes. Recheck the native default action after
         // target and delegated handlers, without requiring labels to stay fixed.
         const guard = event => {
-            if (event === activation && !event.defaultPrevented && redirected()) cancel(event);
+            if (event !== activation || event.defaultPrevented) return;
+            if (redirected()) return cancel(event);
+            // Only replace Chrome's default after the site's own handlers.
+            if (quiet && event.currentTarget === view && press && event.pointerId === press.pointerId &&
+                event.ctrlKey && event.cancelable && quietLink()) {
+                event.preventDefault();
+                deferred = event.defaultPrevented;
+            }
         };
         const clear = () => {
             view.removeEventListener('pointerdown',down,true);
@@ -1640,10 +1647,17 @@ function bindTarget(el, frames = [], draftStable = () => true) {
         view.addEventListener('click',guard);
         el.addEventListener('click',guard);
         const timer = setTimeout(clear,5000);
-        return () => { clearTimeout(timer); clear(); return blocked ? 'retargeted' : seen; };
+        return () => { clearTimeout(timer); clear(); return blocked ? 'retargeted' : deferred ? 'deferred' : seen; };
     };
     const link = el.closest('a[href]');
     const linkAddress = link?.href;
+    const quietLink = () => link instanceof HTMLAnchorElement && !frames.length &&
+        window === top && window.origin === location.origin && location.href === url &&
+        link.isConnected && link.href === linkAddress && link.origin === location.origin &&
+        ['http:', 'https:'].includes(link.protocol) && !link.username && !link.password &&
+        link.target.toLowerCase() === '_blank' && link.relList.contains('noreferrer') &&
+        !link.relList.contains('opener') && !link.matches('[ping],[download],[attributionsrc]') &&
+        !link.onclick;
     const trigger = link || el.closest('button[type=button]');
     let disarm;
     const handlerForPress = () => disarm ? disarm.boundHandler() : trigger?.onclick;
@@ -1655,6 +1669,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
     check = (mode, x, y) => {
         if (mode === 'reservation') return disarm?.reservation ? disarm.reservation() : true;
         if (mode === 'linkAddress') return link?.href === linkAddress ? linkAddress : false;
+        if (mode === 'quietLink') return quietLink();
         if (mode === 'disarm') { disarm?.(); return true; }
         const arm = mode === 'arm';
         if (arm) mode = 'click';
@@ -4294,6 +4309,19 @@ class BrowserSandboxService:
         except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
             return False  # navigation can destroy the original execution context
 
+    async def _quiet_context(self, page, origin):
+        """Guest profiles cannot create background targets via the browser socket."""
+        try:
+            source = (await self._send_cdp(page, "Target.getTargetInfo", timeout=2))["targetInfo"]
+            if source["targetId"] != origin or not source.get("browserContextId"):
+                return False
+            version = json.loads(await self._devtools(f"http://127.0.0.1:{self.active_port()}/json/version", 2))
+            async with websockets.connect(version["webSocketDebuggerUrl"], open_timeout=2) as ws:
+                contexts = await self._send_cdp(ws, "Target.getBrowserContexts", timeout=2)
+                return source["browserContextId"] == contexts.get("defaultBrowserContextId")
+        except (RuntimeError, TimeoutError, OSError, KeyError, ValueError, websockets.exceptions.WebSocketException):
+            return False
+
     async def _press_bound_control(self, ws, ref, x, y):
         async def document():
             tree = await self._send_cdp(ws, "Page.getFrameTree", timeout=3)
@@ -4320,9 +4348,17 @@ class BrowserSandboxService:
         if arm and await self._check_input(ws, ref, "arm", x, y) != hit:
             return False
         try:
+            route = self._popup_route.get()
+            scope = self._dialog_scope()
+            quiet = bool(sys.platform == "win32" and hit == "new-tab-link" and "modifiers" in params
+                         and route and route["origin"] == self.active_tab_id == self.claimed_tab_id
+                         and await self._check_input(ws, ref, "quietLink") is True
+                         and await self._quiet_context(ws, route["origin"]))
+            if scope != self._dialog_scope():
+                return False
             armed = await self._send_cdp(ws, "Runtime.callFunctionOn", {
-                "objectId": ref, "returnByValue": True,
-                "functionDeclaration": "function(){this.received=this.receipt();return typeof this.received==='function'}"})
+                "objectId": ref, "returnByValue": True, "arguments": [{"value": quiet}],
+                "functionDeclaration": "function(q){this.received=this.receipt(q);return typeof this.received==='function'}"})
             if armed.get("exceptionDetails") or armed.get("result", {}).get("value") is not True:
                 return False
             # Installing the receipt crosses a CDP round trip. A late
@@ -4337,7 +4373,6 @@ class BrowserSandboxService:
                 if await self._check_input(ws, ref, "click", x, y) != hit:
                     return False
                 params.update(x=x, y=y)
-            route = self._popup_route.get()
             if route and hit in ("new-tab-form", "new-tab-link"):
                 if hit == "new-tab-link":
                     route["href"] = await self._check_input(ws, ref, "linkAddress")
@@ -4353,6 +4388,18 @@ class BrowserSandboxService:
             except RuntimeError:
                 proof = {}
             delivered = proof.get("result", {}).get("value")
+            if delivered == "deferred" and quiet:
+                from app.services.surface_policy import check_browser_allowed
+                if (route["urls"] or check_browser_allowed(route["href"], self.browser_mode)
+                        or (await document()).get("loaderId") != before.get("loaderId")
+                        or await self._check_input(ws, ref, "quietLink") is not True
+                        or scope != self._dialog_scope()):
+                    raise _RetargetedPress()
+                opened = await self._background_tab(f"http://127.0.0.1:{self.active_port()}/json", route["href"])
+                if not opened["success"] or scope != self._dialog_scope():
+                    raise RuntimeError("Could not confirm background link.")
+                route["child"] = opened["tab"]["id"]
+                return hit
             if delivered == "retargeted":
                 raise _RetargetedPress()
             if delivered is False:
@@ -6402,7 +6449,7 @@ class BrowserSandboxService:
             # Leave current_url unchanged so the destination check pauses.
             return
 
-    async def _native_popup_candidates(self, port, pages, before, origin, submitted):
+    async def _native_popup_candidates(self, port, pages, before, origin, submitted, created=None):
         """Match native tabs even when Chrome omits openerId after a redirect."""
         context = next((p.get("browserContextId") for p in pages if p["id"] == origin), None)
         if not context or origin not in before:
@@ -6432,12 +6479,15 @@ class BrowserSandboxService:
                     or info["url"] != url or port != self.active_port()):
                 return None
             entries = history.get("entries", [])
-            if (history.get("currentIndex") == 0 and len(entries) == 1
-                    and entries[0].get("url") == url and entries[0].get("userTypedURL") == submitted):
+            # Only the verified blank we created may precede the link.
+            offset = int(tab == created and len(entries) == 2 and
+                         entries[0].get("url") == entries[0].get("userTypedURL") == "about:blank")
+            if (history.get("currentIndex") == offset and len(entries) == offset + 1
+                    and entries[offset].get("url") == url and entries[offset].get("userTypedURL") == submitted):
                 matches.append(page)
         return matches
 
-    async def _popup_candidates(self, before, origin, link, *, native_route=False):
+    async def _popup_candidates(self, before, origin, link, *, native_route=False, created=None):
         """Use Chrome target metadata when /json omits the opener. Never activate a candidate."""
         from app.services.browser_choice import popup_matches
         listed = await self.manage_tabs("list")
@@ -6458,7 +6508,7 @@ class BrowserSandboxService:
                         if self.active_port() != port or not any(t["id"] == origin for t in pages):
                             return None
                         if native_route:
-                            return await self._native_popup_candidates(port, pages, before, origin, link)
+                            return await self._native_popup_candidates(port, pages, before, origin, link, created)
                         matches = popup_matches(pages, before, origin, link)
                         if pending and not any(t["id"] == pending for t in matches):
                             return None
@@ -10421,8 +10471,10 @@ class BrowserSandboxService:
                 popup_hint = "" if step_res.get("script_popup") else link
                 if route_armed and not form_armed:
                     # A cancelled link can still launch an unrelated window.
-                    # Only Chrome's own matching anchor navigation is evidence.
-                    if popup_route["urls"] != [popup_route["href"]]:
+                    # Require Chrome's matching anchor navigation or the exact
+                    # target created after a trusted, uncancelled link gesture.
+                    expected_urls = [] if popup_route.get("child") else [popup_route["href"]]
+                    if popup_route["urls"] != expected_urls:
                         detail = "I couldn't verify the link opened a new tab. I stopped without retrying."
                         record(action, False, detail, index)
                         return await finish("needs_input", detail)
@@ -10436,7 +10488,11 @@ class BrowserSandboxService:
                         record(action, False, detail, index)
                         return await finish("needs_input", detail)
                     popup_hint = urls[0]
-                matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint, native_route=route_armed)
+                async def popup_candidates():
+                    return await self._popup_candidates(tabs_before, origin_tab, popup_hint,
+                                                        native_route=route_armed, created=popup_route.get("child"))
+
+                matches = await popup_candidates()
                 # Some launchers create their child only after an async request.
                 # Wait only for controls identified at dispatch, never resend the click.
                 if matches == [] and step_res.get("popup_expected") and self.current_url == url_before:
@@ -10446,7 +10502,7 @@ class BrowserSandboxService:
                         if self.active_tab_id != origin_tab or (mission_claimed and self.claimed_tab_id != origin_tab):
                             matches = None
                             break
-                        matches = await self._popup_candidates(tabs_before, origin_tab, popup_hint, native_route=route_armed)
+                        matches = await popup_candidates()
                     if matches == []:
                         detail = ("I submitted once but couldn't verify which results tab belongs to this form. "
                                   "Check for a redirect or a blocked popup before retrying." if form_armed else
@@ -10503,6 +10559,7 @@ class BrowserSandboxService:
                 if matches:
                     popup = matches[0]
                     if (self.active_tab_id != origin_tab or not popup.get("url")
+                            or (popup_route.get("child") and popup["id"] != popup_route["child"])
                             or (step_res.get("reserved_url") and popup["url"] != step_res["reserved_url"])):
                         record(action, False, changed_tab, index)
                         return await finish("needs_input", changed_tab)
@@ -10521,7 +10578,7 @@ class BrowserSandboxService:
                     await self._wait_for_page_ready()
                     # A second popup or a target replacement can arrive while
                     # the first tab is loading. Check live browser metadata again.
-                    current = await self._popup_candidates(tabs_before, origin_tab, popup_hint, native_route=route_armed) or []
+                    current = await popup_candidates() or []
                     if (len(current) != 1 or current[0]["id"] != popup["id"]
                             or self.active_tab_id != popup["id"]
                             or (mission_claimed and self.claimed_tab_id != popup["id"])
@@ -10553,7 +10610,11 @@ class BrowserSandboxService:
                                 new_binding = await cross_site_binding(current[0], link, url_before)
                             elif self.active_port() == port and await account_matches(
                                     self, port, current[0], address,
-                                    referrer=None if current[0].get("openerId") else url_before.split("#", 1)[0]):
+                                    # A noreferrer link has no opener or referrer. Only the exact
+                                    # child created and rechecked above proves this association.
+                                    referrer=None if (current[0].get("openerId") or
+                                                       popup_route.get("child") == expected_tab == current[0]["id"])
+                                    else url_before.split("#", 1)[0]):
                                 new_binding = (port, expected_tab, origin, address)
                         if not new_binding:
                             record(action, False, ACCOUNT_STOP, index)

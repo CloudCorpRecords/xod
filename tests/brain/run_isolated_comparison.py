@@ -303,7 +303,7 @@ async def run():
                         assert visible and not restart and set(sys.argv[2:-1])<=shop_cases
                     docs = "docs_pair" in sys.argv[2:-1]
                     assert not docs or sys.argv[2:-1] == ["docs_pair"]
-                    assert set(sys.argv[2:-1]) <= shop_cases | {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_wrong","account_popup_change"}
+                    assert set(sys.argv[2:-1]) <= shop_cases | {"docs_pair"} | CROSS_SITE | MAIL_CASES | {"accounts","account_change","account_popup","account_popup_quiet","account_popup_quiet_wrong","account_popup_wrong","account_popup_change"}
                     headless_pair = os.environ.get("XOD_TEST_HEADLESS_PAIR") == "1"
                     assert not (RESUME_CASES | LATE_CASES | {"mail_takeover"}).intersection(sys.argv[2:-1]) or headless_pair
                     assert not headless_pair or not visible
@@ -434,7 +434,9 @@ async def run():
                                 row["workers"]=list(workers)
                                 row["turn_seconds"]=list(turn_durations)
                                 target=row.get("initial_pid",expected.proc.pid)
-                                expected_ids=([target]*3 if case in RESUME_CASES | LATE_RESUME | COMBO_RESUME else
+                                # Same-site popup tests issue one chat, including account mismatch.
+                                expected_ids=([target] if case.startswith("account_popup") else
+                                              [target]*3 if case in RESUME_CASES | LATE_RESUME | COMBO_RESUME else
                                               [target,None,target] if case in {"mail_continue","mail_ambiguous"} else
                                               [target,None] if case in {"mail_switched","mail_late"} else
                                               [profiles["red"].proc.pid,profiles["blue"].proc.pid]*2 if case=="site_pair" else

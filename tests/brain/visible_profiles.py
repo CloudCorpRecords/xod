@@ -143,10 +143,10 @@ def prepare_note(profile, notes, board):
 
 
 @contextmanager
-def profile(exe, port, *, downloads=None, headless=False, docs=False, shop=False):
+def profile(exe, port, *, downloads=None, headless=False, docs=False, shop=False, regular=False):
     with tempfile.TemporaryDirectory(prefix="XodBrowserTest-",dir=os.environ["LOCALAPPDATA"],
                                      ignore_cleanup_errors=True) as root:
-        flags = ["--headless=new"] if headless else ["--guest"]
+        flags = ["--headless=new"] if headless else ([] if regular else ["--guest"])
         if downloads is not None:
             # Guest mode ignores persistent download preferences. This regular
             # profile is still disposable and has no external network access.

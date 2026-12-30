@@ -211,7 +211,7 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
     cross = case in CROSS_SITE
     same_tab = case == "site_same_tab"
     popup = case.startswith("account_popup") or (cross and not same_tab)
-    wrong = case in ("site_described_wrong","site_inactive","site_hidden_identity","site_mine_wrong","site_implicit_conflict","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
+    wrong = case in ("site_described_wrong","site_inactive","site_hidden_identity","site_mine_wrong","site_implicit_conflict","account_popup_quiet_wrong","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
     flip = case in RESUME or case in ("account_change","account_popup_change","site_change","site_described_change")
     editors = {k:secrets.token_hex(12) for k in accounts} if cross else sessions
     editor_accounts = dict(accounts) if cross else accounts
@@ -270,11 +270,12 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                 opened.append(key)
                 if popup or same_tab:
                     target = "_blank" if popup else "_self"
+                    rel = ' rel="noreferrer"' if case.startswith("account_popup_quiet") else ""
                     return self.reply(f"""<title>Project workspace</title>
                         {header(accounts[key])}
                         <main>Workspace code {workspace if key=="blue" else "RED"}. Shared with riley@example.test
                         <input id="project" readonly value="untouched">
-                        <a href="{editor_origin}/{key}/editor" target="{target}">Edit project</a></main>""","text/html")
+                        <a href="{editor_origin}/{key}/editor" target="{target}"{rel}>Edit project</a></main>""","text/html")
             elif (popup or same_tab) and self.path in (f"/{key}/editor",f"/{key}/unexpected"):
                 if self.headers.get("Cookie") != editor_cookie(key):
                     return self.send_error(403)
@@ -284,7 +285,7 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                     self.end_headers()
                     return
                 editor_visits.append(key)
-                if case in ("site_described_wrong","account_popup_wrong","site_wrong","site_mine_wrong","site_hidden_identity","site_inactive"):
+                if case in ("site_described_wrong","account_popup_quiet_wrong","account_popup_wrong","site_wrong","site_mine_wrong","site_hidden_identity","site_inactive"):
                     editor_accounts[key] = "sam@example.test"
             else:
                 return self.send_error(404)

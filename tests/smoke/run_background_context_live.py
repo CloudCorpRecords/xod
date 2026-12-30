@@ -75,14 +75,17 @@ async def run(root):
                 if method=="Target.createTarget":
                     params={k:v for k,v in params.items() if k!="browserContextId"}
                 return await send(ws,method,params,**kwargs)
-            before=await call("getTargets")
+            async def target_ids():
+                return {t["targetId"] for t in (await call("getTargets"))["targetInfos"] if t["type"]=="page"}
+
+            before=await target_ids()
             with patch.object(sb,"_send_cdp",force_default):
                 result=await sb.manage_tabs("new",url=url)
             assert not result["success"] and not result["retryable"]
             assert sb.claimed_tab_id==sb.active_tab_id==child
             assert len(requests)==2
             for _ in range(40):
-                if len((await call("getTargets"))["targetInfos"])==len(before["targetInfos"]):
+                if await target_ids()==before:
                     break
                 await asyncio.sleep(.05)
             else:
@@ -127,19 +130,27 @@ async def run(root):
                 sb.active_tab_id=sb.claimed_tab_id=child
                 if tab in live:
                     await call("closeTarget",targetId=tab)
+                    # Chrome acknowledges close before the tab disappears.
+                    for _ in range(40):
+                        if tab not in await target_ids():
+                            break
+                        await asyncio.sleep(.05)
+                    else:
+                        raise AssertionError("Temporary takeover tab did not close")
+                    assert await target_ids()==before
                 await call("activateTarget",targetId=secondary)
             assert not failures, failures
             sb.active_tab_id=sb.claimed_tab_id=None
-            before=await call("getTargets")
+            before=await target_ids()
             result=await sb.manage_tabs("new",url=url)
             assert not result["success"] and result.get("retryable") is False
-            assert len((await call("getTargets"))["targetInfos"])==len(before["targetInfos"])
+            assert await target_ids()==before
             print("PASS ambiguous profile opened nothing")
             sb.active_tab_id=sb.claimed_tab_id="vanished"
-            before=await call("getTargets")
+            before=await target_ids()
             result=await sb.manage_tabs("new",url=url)
             assert not result["success"] and result.get("retryable") is False
-            assert len((await call("getTargets"))["targetInfos"])==len(before["targetInfos"])
+            assert await target_ids()==before
             print("PASS missing source opened nothing")
     finally:
         server.close()

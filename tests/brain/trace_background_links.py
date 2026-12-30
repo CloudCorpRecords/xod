@@ -104,10 +104,98 @@ def trace(root, first):
     return stats
 
 
+def trace_quiet(root):
+    """Real Chrome input, local HTTP, and a separate Edge foreground editor."""
+    import asyncio
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+    from app.services.browser_sandbox import BrowserSandboxService, background_chrome
+    hits = []
+
+    class Site(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            if self.path.startswith("/next"):
+                hits.append((self.path, self.headers.get("Referer"), self.headers.get("Cookie")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/":
+                self.send_header("Set-Cookie", "trial=blue; Path=/")
+            self.end_headers()
+            self.wfile.write(b"""<title>Links</title><a href="/next" rel="noreferrer" target="_blank">Read</a>
+                <script>window.seen=0;document.addEventListener('click',e=>{
+                    if(e.isTrusted && e.ctrlKey) seen++;
+                    if(window.mode==='cancel') e.preventDefault();
+                    if(window.mode==='change') e.target.href='/next-other';
+                })</script>""" if self.path == "/" else b"<title>Result</title><p>Ready</p>")
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        port=sock.getsockname()[1]
+    chrome=Path(os.environ["ProgramFiles"])/"Google/Chrome/Application/chrome.exe"
+    stats={}
+    with ThreadingHTTPServer(("127.0.0.1",0),Site) as server, profile(str(chrome),port,regular=True) as browser:
+        threading.Thread(target=server.serve_forever,daemon=True).start()
+        url=f"http://127.0.0.1:{server.server_port}/"
+        sb=BrowserSandboxService(port=port,data_dir=str(root/"test"))
+        source,=browser.tabs()
+        tab=source["id"]
+        sb.active_tab_id=sb.claimed_tab_id=tab
+        sb.claim_owner="fixture"
+        sb.current_url=url
+        browser.call("Page.navigate",target=tab,url=url)
+
+        def read(script, target=tab):
+            return browser.call("Runtime.evaluate",target=target,expression=script,returnByValue=True)["result"].get("value")
+
+        async def exercise():
+            token=background_chrome.set("quiet links")
+            try:
+                for i,mode in enumerate(("cancel","change","open"),1):
+                    read(f"document.querySelector('a').href='/next';window.mode='{mode}'")
+                    scan=await sb.observe()
+                    link=next(e for e in scan["elements"] if e["tag"]=="a")
+                    route={"origin":tab,"urls":[]}
+                    handle=sb._popup_route.set(route)
+                    try:
+                        result=await sb.interact_by_index(link["index"])
+                    finally:
+                        sb._popup_route.reset(handle)
+                    await asyncio.sleep(.6)
+                    print(mode,result.get("success"),route.get("child"),hits,flush=True)
+                    assert read("seen")==i
+                    if mode!="open":
+                        assert not hits and len(browser.tabs())==1 and not route["urls"]
+                        continue
+                    assert result["success"] and hits==[("/next",None,"trial=blue")]
+                    assert route.get("href")==url+"next"
+                    assert route.get("child") and not route["urls"]
+                    assert not await sb._popup_candidates({tab},tab,url+"next",native_route=True,created="unrelated")
+                    matches=await sb._popup_candidates({tab},tab,url+"next",native_route=True,created=route["child"])
+                    assert matches and len(matches)==1,matches
+                    assert read("document.hidden && document.title==='Result'",matches[0]["id"])
+                    await asyncio.sleep(1.2)
+            finally:
+                background_chrome.reset(token)
+
+        try:
+            with editor(stats,browser.proc.pid):
+                asyncio.run(exercise())
+        finally:
+            server.shutdown()
+    print(json.dumps(stats),flush=True)
+    assert stats["ok"],stats
+
+
 if __name__ == "__main__":
     sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         os.environ.update(XOD_DATA_DIR=tmp, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
+        if "--quiet" in sys.argv:
+            trace_quiet(Path(tmp))
+            raise SystemExit(0)
         if "--explicit" in sys.argv:
             trace_new_tabs(Path(tmp))
             raise SystemExit(0)

@@ -2761,7 +2761,7 @@ async def live():
                 token = bc.background.set("Review in background")
                 failures = []
                 try:
-                    for mode in ("enter", "pointer", "long", "cancelled", "cross"):
+                    for mode in ("enter", "pointer", "quiet", "long", "cancelled", "quiet-cancel", "cross"):
                         assert (await sb.claim_tab(source["tab_id"]))["success"]
                         assert await js("""document.body.innerHTML='<a id="review" href="/find?q=atlas" target="_blank">Review project</a>';
                             window.clicks=0; review.addEventListener('click',e=>{if(e.isTrusted) clicks++});
@@ -2770,7 +2770,9 @@ async def live():
                             await js("review.href='/find?q='+'x'.repeat(140)")
                         if mode=="cross":
                             await js("review.href='/leave?q=atlas'")
-                        if mode=="cancelled":
+                        if mode.startswith("quiet"):
+                            await js("review.rel='noreferrer'")
+                        if mode in ("cancelled", "quiet-cancel"):
                             await js("""review.href='/review';review.addEventListener('click',e=>{
                                 e.preventDefault(); window.open('/review','_blank','noopener');
                             });true""")
@@ -2781,18 +2783,19 @@ async def live():
                             visited.append(sb.current_url)
                             if len(visited)>1:
                                 action = {"action":"finish","answer":"Opened the project review."}
-                            elif mode in ("pointer", "long"):
+                            elif mode in ("pointer", "quiet", "quiet-cancel", "long"):
                                 idx = next(e["index"] for e in sb.indexed_elements if e["tag"]=="a")
                                 action = {"action":"click","index":idx}
                             else:
                                 action = {"action":"press_key","key":"Enter"}
                             return {"content":json.dumps(action)}
-                        with patch.object(llm_service,"chat_completion",choose):
+                        with (patch.object(llm_service,"chat_completion",choose),
+                              patch.object(sb,"_background_tab",wraps=sb._background_tab) as create):
                             result = await sb.run_browser_mission("Open the project review link.",
                                                                   start_url="current",max_steps=4)
                         pages = [t for t in (await sb.manage_tabs("list"))["tabs"]
                                  if t["type"]=="page" and t["id"] not in before]
-                        if mode in ("cancelled","cross"):
+                        if mode in ("cancelled","quiet-cancel","cross"):
                             ok = (len(pages)==1 and result["status"]=="needs_input" and len(visited)==1
                                   and sb.active_tab_id==source["tab_id"])
                         else:
@@ -2801,13 +2804,13 @@ async def live():
                                   and result["status"]=="completed" and set(visited[1:])=={dest})
                         assert (await sb.claim_tab(source["tab_id"]))["success"]
                         count = await js("clicks")
-                        ok = ok and count==1
+                        ok = ok and count==1 and create.await_count == int(mode=="quiet" and sys.platform=="win32")
                         print("PASS" if ok else "FAIL",mode,count,result["status"],visited,
                               [t["url"] for t in pages],result["final_answer"][:100],flush=True)
                         if not ok:
                             failures.append(mode)
                     assert not failures, failures
-                    assert redirect_requests==[("GET","/find?q=atlas")]*2+[("GET","/find?q="+"x"*140),("GET","/leave?q=atlas")]
+                    assert redirect_requests==[("GET","/find?q=atlas")]*3+[("GET","/find?q="+"x"*140),("GET","/leave?q=atlas")]
                 finally:
                     sb.release_tab_claim()
                     bc.background.reset(token)
