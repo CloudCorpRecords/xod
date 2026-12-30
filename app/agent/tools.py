@@ -1818,14 +1818,15 @@ TOOL_DEFINITIONS = [
         "type": "function",
         "function": {
             "name": "browser_hover",
-            "description": "Hovers over an element on the page by selector or text content to trigger tooltips, dropdown menus, or hover effects.",
+            "description": "Hover over an element by selector or text. For menus, supply expect_selector to verify the item is visible. Otherwise observe before claiming the menu opened.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "target": {
                         "type": "string",
                         "description": "CSS selector or text content of the element to hover over."
-                    }
+                    },
+                    "expect_selector": {"type": "string", "description": "CSS selector of the expected visible item."}
                 },
                 "required": ["target"]
             }
@@ -5304,7 +5305,7 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return await browser_sandbox_service.press_key(arguments["key"])
 
         elif name == "browser_hover":
-            return await browser_sandbox_service.hover(arguments["target"])
+            return await browser_sandbox_service.hover(arguments["target"], expect_selector=arguments.get("expect_selector"))
 
         elif name == "browser_set_visibility":
             # visible=True means headless=False

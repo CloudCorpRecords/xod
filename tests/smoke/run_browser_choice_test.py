@@ -432,6 +432,54 @@ async def live():
               patch("app.services.browser_sandbox.browser_sandbox_service", sb)):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--menus" in sys.argv:
+                from app.services.browser_run import run_browser_steps
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                spare = await sb.find_or_open_site_tab(url + "/keep", False)
+                menu = await sb.find_or_open_site_tab(url + "/work", False)
+                await js("""document.body.innerHTML='<style>#options{display:none}nav:hover #options{display:block}</style>'
+                    +'<nav><button id=reports>Reports</button><div id=options><button id=export>Export CSV</button></div></nav>'
+                    +'<output>Waiting</output><button hidden id=never>Never</button>';
+                    window.sent=[];document.querySelector('#export').onclick=e=>{
+                        sent.push(e.isTrusted);document.querySelector('output').textContent='File exported'};
+                    true""")
+                assert (await sb.manage_tabs("switch",target_id=spare["tab_id"]))["success"]
+                await js("item.focus();item.value='unsaved';true")
+                token = bc.background.set("Review reports")
+                try:
+                    assert (await sb.manage_tabs("switch",target_id=menu["tab_id"]))["success"]
+                    assert await js("document.visibilityState") == "hidden"
+                    async def leave_menu():
+                        import websockets
+                        async with websockets.connect(await sb._get_active_tab_ws_url()) as ws:
+                            await sb._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved","x":300,"y":280})
+                        assert await js("options.offsetWidth") == 0
+                    assert await js("options.offsetWidth") == 0
+                    for selector, visible in (("#never",False),("#export",True)):
+                        direct = await tools._execute_tool("browser_hover",{"target":"Reports","expect_selector":selector})
+                        assert direct["success"] is visible, direct.get("error")
+                        assert direct.get("visible_selector") == (selector if visible else None)
+                        await leave_menu()
+                    print("PASS agent hover tool distinguishes hidden and rendered menu items")
+                    hover = {"action":"hover","target":"Reports","expect":{"selector":"#export"}}
+                    wrong = await run_browser_steps(sb,[{**hover,"expect":{"selector":"#never"}}],max_recoveries=0)
+                    assert wrong["status"] == "incomplete", "invisible menu reported open"
+                    await leave_menu()
+                    print("PASS hidden selector fails hover verification")
+                    result = await run_browser_steps(sb,[hover,{"action":"click","target":"Export CSV",
+                        "expect":{"text_contains":"File exported"}}])
+                    assert result["status"] == "completed", str(result["steps"])[:900]
+                    await leave_menu()
+                    assert await js("[sent,options.offsetWidth,document.visibilityState]") == [[True],0,"hidden"]
+                    print("PASS CSS menu opens in background with one trusted click, receipt and cleanup")
+                    assert (await sb.manage_tabs("switch",target_id=spare["tab_id"]))["success"]
+                    assert await js("[document.visibilityState,document.activeElement.id,item.value]") == ["visible","item","unsaved"]
+                    print("PASS background menu preserves other tab focus and text")
+                finally:
+                    bc.background.reset(token)
+                return
+
             if "--geometry" in sys.argv:
                 page = await sb.find_or_open_site_tab(url + "/work", False)
                 assert page["success"] and (await sb.claim_tab(page["tab_id"]))["success"]

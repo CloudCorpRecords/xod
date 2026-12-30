@@ -1432,6 +1432,13 @@ function resolveAction(query, typing, textOnly = false, hovering = false) {
 
 
 
+def _visible_selector_js(selector: str) -> str:
+    """Require a rendered match and rendered frame ancestors, including opacity."""
+    return f"""__xodCollect({json.dumps(selector)}).some(hit =>
+        [...hit.frames,hit.el].every(el => __xodIsVisible(el,el.ownerDocument.defaultView)
+            && (!el.checkVisibility || el.checkVisibility({{opacityProperty:true,visibilityProperty:true}}))))"""
+
+
 def evaluate_mission_verdict(
     mission_record: Dict[str, Any],
     current_url: str = "",
@@ -3583,6 +3590,7 @@ class BrowserSandboxService:
         text_target: Optional[str] = None,
         mail_state: Optional[Dict[str, Any]] = None,
         draft_guard: Optional[Dict[str, Any]] = None,
+        hover_expect: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Executes deterministic action directly by element numeric index (Set-of-Marks grounding),
@@ -3663,8 +3671,9 @@ class BrowserSandboxService:
                     check = (mode, x, y) => {{
                         if (mode === 'hover') {{
                             detach();
-                            return delivered && verify('click', x, y)
-                                ? {{cssHover: el.matches(':hover')}} : false;
+                            if (!delivered || !verify('click', x, y)) return false;
+                            return {{cssHover: el.matches(':hover'),
+                                visible: {_visible_selector_js(hover_expect) if hover_expect else 'null'}}};
                         }}
                         if (!verify('click', x, y)) return false;
                         el.addEventListener('mousemove', capture, true);
@@ -3752,8 +3761,6 @@ class BrowserSandboxService:
                     if act_str != "click" or not idx_str or self.active_tab_id != self.claimed_tab_id:
                         return {"success": False, "error": "Mailbox target changed."}
                     script = mail_results.click_script(mail_state, idx_str)
-                snap_before = await self._snapshot_page(ws)
-
                 if mail_state is not None:
                     # Mail dispatch and validation already happen atomically and may navigate immediately.
                     res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": script, "returnByValue": True})
@@ -3809,6 +3816,9 @@ class BrowserSandboxService:
                         return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                                 "error": "Could not verify the hovered control. Inspect the page again."}
                     val["css_hover"] = confirmation["cssHover"]
+                    if hover_expect and not confirmation.get("visible"):
+                        return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                                "error": "Pointer delivered but the expected menu item is not visible. Observe again."}
                 else:
                     await asyncio.sleep(0.2 if act_str == "type" and not press_enter else 1.2)
                 if act_str == "type" and not press_enter and not await self._check_input(ws, ref, "retained"):
@@ -4737,11 +4747,16 @@ class BrowserSandboxService:
                     "screenshot_uri": self.latest_screenshot_uri
                 }
 
-    async def hover(self, selector_or_text: str) -> Dict[str, Any]:
+    async def hover(self, selector_or_text: str, *, expect_selector=None) -> Dict[str, Any]:
         """Use the same target binding and hit checks as numbered hover."""
-        result = await self.interact_by_index(action="hover", selector=selector_or_text)
+        if expect_selector is not None and (not isinstance(expect_selector, str) or not expect_selector.strip()):
+            return {"success": False, "error": "Expected menu selector must be a non-empty string."}
+        result = await self.interact_by_index(action="hover", selector=selector_or_text,
+                                              hover_expect=expect_selector)
         if result.get("success"):
             hit = result.pop("interacted")
+            if expect_selector:
+                result["visible_selector"] = expect_selector
             result["hovered"] = {"found": True, "tagName": hit["tag"], "x": hit["x"], "y": hit["y"],
                                  "css_hover": hit["css_hover"]}
         return result

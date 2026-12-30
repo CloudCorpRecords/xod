@@ -23,7 +23,7 @@ A run is a list of step dicts:
   {"action": "extract", "name": "headline"}       page text stored under this name in the run record
   {"action": "assert", "expect": {...}}          verification only, no action
 
-expect keys: url_contains, title_contains, text_contains, selector (must exist),
+expect keys: url_contains, title_contains, text_contains, selector (must be visible for hover, otherwise must exist),
 value_equals {"selector": ..., "value": ...}. A step without an explicit expect
 gets the default landing check for its action (a typed field is read back, a tab
 switch must show the resolved tab active, a navigation must land on its URL).
@@ -119,7 +119,7 @@ def _expect_error(expect) -> str:
     return ""
 
 
-async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bool, str):
+async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any], *, visible=False) -> (bool, str):
     """Verify an expect dict against live state. Returns (landed, detail)."""
     error = _expect_error(expect)
     if error:
@@ -134,10 +134,15 @@ async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bo
             return False, f"page text does not contain {expect['text_contains']!r}"
     if "selector" in expect:
         from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS
-        present = await sb.evaluate_js(
-            f"(() => {{ {_JS_DEEP_QUERY_HELPERS} return !!__xodQuerySelector({json.dumps(expect['selector'])}); }})()")
+        selector = json.dumps(expect["selector"])
+        # Hover menus are often already in the DOM, collapsed until opened.
+        query = f"!!__xodQuerySelector({selector})"
+        if visible:
+            from app.services.browser_sandbox import _visible_selector_js
+            query = _visible_selector_js(expect["selector"])
+        present = await sb.evaluate_js(f"(() => {{ {_JS_DEEP_QUERY_HELPERS} return {query}; }})()")
         if not (isinstance(present, dict) and present.get("result") is True):
-            return False, f"selector {expect['selector']!r} not present"
+            return False, f"selector {expect['selector']!r} not {'visible' if visible else 'present'}"
     if "value_equals" in expect:
         ve = expect["value_equals"] or {}
         val = await _field_value(sb, ve.get("selector", ""))
@@ -341,7 +346,7 @@ async def _verify(sb, step: Dict[str, Any], before: Dict[str, Any],
             if not ok or not step.get("expect"):
                 return ok, detail, state
         if step.get("expect"):
-            ok, detail = await check_expect(sb, step["expect"], state)
+            ok, detail = await check_expect(sb, step["expect"], state, visible=step["action"] == "hover")
         else:
             ok, detail = await _default_check(sb, step, before, state, result)
     except Exception as e:
@@ -359,7 +364,7 @@ async def _recheck(sb, step: Dict[str, Any], before: Dict[str, Any],
             if not ok or not step.get("expect"):
                 return ok, detail
         if step.get("expect"):
-            return await check_expect(sb, step["expect"], state)
+            return await check_expect(sb, step["expect"], state, visible=step["action"] == "hover")
         # A readable tab alone cannot prove a failed primitive succeeded.
         if step["action"] == "wait" and step.get("target"):
             return await check_expect(sb, {"selector": step["target"]}, state)
