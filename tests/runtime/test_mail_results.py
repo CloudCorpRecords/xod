@@ -22,7 +22,7 @@ class Mail(unittest.TestCase):
         anchor=link("Open survey",href="https://transit.example.test/feedback")
         def resolve(text, elements=None):
             return mail.linked_draft(text,mail.intent(text),elements or [anchor],1)
-        self.assertEqual(resolve(goal),(anchor["href"],"Neighborhood","Cedar"))
+        self.assertEqual(resolve(goal),(anchor["href"],{"neighborhood":"Cedar"}))
         self.assertIsNone(resolve(goal,[anchor,dict(anchor,index=2)]))
         self.assertIsNone(resolve(goal,[dict(anchor,index=2)]))
         self.assertIsNone(resolve(goal,[dict(anchor,text="Submit survey")]))
@@ -31,6 +31,45 @@ class Mail(unittest.TestCase):
             self.assertIsNone(resolve(goal.replace("Follow the survey link",change)))
         self.assertIsNone(resolve(goal.replace("Cedar","Cedar or Pine")))
         self.assertIsNone(resolve(goal.replace("Neighborhood","Password")))
+
+    def test_survey_edit_list(self):
+        anchor = link("Open survey", href="https://transit.example.test/feedback")
+        def resolve(edits):
+            goal = GOAL + " Follow the survey link. " + edits + " and leave it as a draft. Don't submit."
+            return mail.linked_draft(goal, mail.intent(goal), [anchor], 1)
+        expected = {"neighborhood": "Cedar", "route": "12", "district": "North"}
+        for edits in ("Enter Cedar for Neighborhood. Enter 12 for Route. Enter North for District",
+                      "Enter Cedar for Neighborhood, enter 12 for Route, and enter North for District",
+                      "Enter Cedar for Neighborhood and 12 for Route and North for District",
+                      "Fill in Cedar for Neighborhood, 12 for ROUTE, and North for District"):
+            self.assertEqual(resolve(edits), (anchor["href"], expected), edits)
+        self.assertEqual(resolve("Type Cedar Grove into the Neighborhood Name and 012 for Route"),
+                         (anchor["href"], {"neighborhood name": "Cedar Grove", "route": "012"}))
+        for invalid in ("12 for ROUTE and 13 for Route", "12 for Route or District", "12 or 13 for Route",
+                        "enter 12", "don't enter 12 for Route", "12 for Route for District",
+                        "12 for Password", "12 for Route, submit it", "12 for Route and North"):
+            edits = "Enter Cedar for Neighborhood, " + invalid + ". Enter East for Zone"
+            self.assertIsNone(resolve(edits), edits)
+
+    def test_linked_inventory(self):
+        from app.services.browser_draft import linked_fields
+        edits = {"area": "North End", "route": "12"}
+        area = [URL, "1", "area", "", "text", "", False, False, None, None, None, "", "", ["Area"], None]
+        route = [URL, "2", "route", "", "number", "", False, False, None, None, None, "", "", ["Route"], None]
+        state = [URL, "", [area, route]]
+        indices = {"area": 1, "route": 2}
+        self.assertEqual(linked_fields(state, edits, {}), indices)
+        area[5] = "North End"
+        self.assertIsNone(linked_fields(state, edits, {}))
+        prior = {"area": "North End"}
+        self.assertEqual(linked_fields(state, edits, prior), indices)
+        for pos, value in ((1, "1"), (1, "02"), (5, "12"), (6, True), (7, True),
+                           (8, "true"), (9, "Area"), (10, "other"), (13, ["Area"])):
+            changed = route.copy()
+            changed[pos] = value
+            self.assertIsNone(linked_fields([URL, "", [area, changed]], edits, prior))
+        area[5] = "South"
+        self.assertIsNone(linked_fields(state, edits, prior))
 
     def test_clues(self):
         self.assertEqual(mail.intent(GOAL), ("survey", {"night", "bus"}, False))

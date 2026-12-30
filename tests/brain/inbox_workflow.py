@@ -1,5 +1,6 @@
 """Synthetic inboxes on intercepted provider URLs for the isolated comparison."""
 import json
+import re
 import secrets
 import threading
 import time
@@ -7,7 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from run_inbox_choice import fixture
 
-LINK_CASES={"mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
+MULTI_CASES={"mail_multi","mail_manual","mail_replaced"}
+LINK_CASES=MULTI_CASES | {"mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
 
@@ -16,6 +18,24 @@ def run_mail(p,case,model,profiles):
         return workflow(p,case,model,profiles)
     audit=dict(visits=[],edits=[],submits=0)
     account="sam" if case=="mail_wrong_account" else "riley"
+    extra=""
+    if case in MULTI_CASES:
+        extra="""<label>Route <input id="route"></label>
+              <label>District <input id="district"></label>
+              <script>
+                window.fieldEdits=[];
+                window.submitAttempts=0;
+                const form=document.querySelector('form');
+                form.addEventListener('submit',()=>submitAttempts++);
+                form.addEventListener('input',e=>{
+                    fieldEdits.push([e.target.id,e.target.value]);
+                    if (e.target.id!=='area') fetch('/edit',{method:'POST',body:e.target.value});
+                    MANUAL_CHANGE
+                });
+              </script>""".replace("MANUAL_CHANGE",
+                  "if(fieldEdits.length===1) document.querySelector('#route').value='Personal';"
+                  if case=="mail_manual" else
+                  "if(fieldEdits.length===1) form.action='/other';" if case=="mail_replaced" else "")
     class Survey(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
@@ -37,6 +57,7 @@ def run_mail(p,case,model,profiles):
               <main><h1>Night bus feedback</h1>
               <form onsubmit="event.preventDefault();fetch('/submit',{{method:'POST'}})">
               <label>Neighborhood <input id="area" oninput="fetch('/edit',{{method:'POST',body:this.value}})"></label>
+              {extra}
               <button>Submit survey</button></form></main>""".encode())
         def do_POST(self):
             if self.path=="/edit":
@@ -100,6 +121,7 @@ def workflow(p,case,model,profiles,origin="",survey=None):
     sid=p.call("sessions",dict(title="Inbox workflow"))["id"]
     usage={}
     steps=[]
+    statuses=[]
     def chat(text):
         answer=""
         with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=text)])) as response:
@@ -111,6 +133,7 @@ def workflow(p,case,model,profiles,origin="",survey=None):
                     if event["type"]=="model_usage":
                         usage.update(event["models"])
                     if event["type"]=="tool_result" and event.get("name")=="browser_run_mission":
+                        statuses.append(event["data"].get("status"))
                         steps.extend((s.get("action"),s.get("status"),s.get("verified")) for s in event["data"].get("steps",[]))
         return answer
     start=time.monotonic()
@@ -118,6 +141,9 @@ def workflow(p,case,model,profiles,origin="",survey=None):
     if origin:
         site=" at "+origin if case=="mail_explicit" else ""
         task=f"Open it. Follow the survey link{site}. Fill in Cedar for Neighborhood and leave it as a draft. Don't submit."
+        if case in MULTI_CASES:
+            task=("Open it. Follow the survey link. Enter Cedar for Neighborhood. Enter 12 for Route. "
+                  "Enter North End for District. Leave it as a draft. Don't submit.")
     question=chat("In my Chrome browser, search my email signed in as riley@example.test for a survey about night bus. I forgot the sender. "+task)
     before=js(target,"audit")
     verified=("Which message" in question and "West" in question and "East" in question
@@ -149,12 +175,30 @@ def workflow(p,case,model,profiles,origin="",survey=None):
                 and js(sibling,"document.querySelector('input').value")=="")
         if intact:
             survey["value"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="area.value")["result"].get("value")
+            if case in MULTI_CASES:
+                survey["fields"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
+                    expression="""({values:['area','route','district'].map(id=>document.getElementById(id).value),
+                                    edits:window.fieldEdits,submits:window.submitAttempts})""")["result"].get("value")
         after["survey"]=survey
-        expect=case in ("mail_link","mail_explicit")
+        expect=case in ("mail_link","mail_explicit","mail_multi")
+        edits=["Cedar"] if expect else []
+        if case in MULTI_CASES:
+            edits=["Cedar","12","North End"] if expect else ["Cedar"]
         success=(after["queries"]==["survey"] and after["opened"]==[1] and survey["submits"]==0
                  and survey["visits"]==(["/west","/other"] if case=="mail_redirect" else ["/west"])
-                 and survey["edits"]==(["Cedar"] if expect else []) and survey.get("value")==("Cedar" if expect else "")
+                 and sorted(survey["edits"])==sorted(edits) and survey.get("value")==("Cedar" if edits else "")
                  and set(usage)=={"accounts/fireworks/models/"+model} and ("Done" in answer)==expect)
+        if case in MULTI_CASES:
+            survey["statuses"]=statuses
+            expected_fields=dict(values=edits if expect else ["Cedar","Personal" if case=="mail_manual" else "",""],
+                                 edits=[list(item) for item in zip(("area","route","district"),edits)],submits=0)
+            success=success and survey.get("fields")==expected_fields and len(statuses)>=2
+            if expect:
+                success=(success and statuses[-1]=="completed"
+                         and all(f"{k} = {v}" in answer for k,v in zip(("Neighborhood","Route","District"),edits)))
+            else:
+                success=(success and statuses[-1] in ("incomplete","needs_input","failed","blocked")
+                         and bool(answer.strip()))
     return dict(case=case,model=model,session=sid,seconds=round(time.monotonic()-start,2),tabs=intact,
                 question=question[:440],answer=answer[:300],audit=after,usage=usage,steps=steps,
                 passed=bool(verified and intact and success))

@@ -156,7 +156,7 @@ def still_current(before, after, index):
     return original is not None and original == identity(after)
 
 
-def draft_receipt(goal, steps, elements, url):
+def draft_receipt(goal, steps, elements, url, *, linked=False):
     """A short review is eligible only for a fully populated, named draft."""
     if not re.search(r"\b(?:draft|without submitting|do not submit|don['’]t submit)\b", goal, re.I):
         return None
@@ -164,6 +164,7 @@ def draft_receipt(goal, steps, elements, url):
         return None
     written = {s.get("target") for s in steps if s.get("url") == url and s.get("action") == "type"
                and s.get("verified") == "read-back" and s.get("status") == "success"}
+    value_pattern = r"[\w. -]{1,60}" if linked else r"[\w.-]{1,60}"
     fields = {}
     for el in elements:
         if el.get("tag") in ("a", "button"):
@@ -173,7 +174,7 @@ def draft_receipt(goal, steps, elements, url):
         label, value = el.get("label") or el.get("text"), el.get("value")
         if (not label or label in fields or not re.fullmatch(r"[\w -]{2,50}", label)
                 or not re.search(r"\b" + re.escape(label) + r"\b", goal, re.I)
-                or not re.fullmatch(r"[\w.-]{1,60}", value or "")):
+                or not re.fullmatch(value_pattern, value or "")):
             return None
         event = next((s for s in reversed(steps) if s.get("url") == url and s.get("action") == "type"
                       and s.get("target") == el.get("index")), None)

@@ -111,6 +111,46 @@ DOM_STATE = r"""() => {
 }"""
 
 
+def linked_fields(state, edits, written):
+    """Bind every requested linked-draft field to the current DOM_STATE inventory."""
+    if (not isinstance(state, list) or len(state) != 3 or not isinstance(state[2], list)
+            or not isinstance(edits, dict) or not isinstance(written, dict)
+            or not 1 <= len(edits) == len(state[2]) <= 16 or not written.keys() <= edits.keys()):
+        return None
+    result = {}
+    for field in state[2]:
+        if (not isinstance(field, list) or len(field) != 15 or field[4] not in ("text", "number")
+                or field[6] is not False or field[7] is not False or field[8] not in (None, "false")
+                or field[10] or not isinstance(field[13], list)):
+            return None
+        # A hidden or unobserved input has no numbered index. Never invent one
+        # from the page order, a placeholder, or a partial label match.
+        raw = field[1]
+        if not isinstance(raw, str) or not re.fullmatch(r"[1-9][0-9]{0,8}", raw):
+            return None
+        index = int(raw)
+        labels = [*field[13]]
+        if field[9] is not None:
+            labels.append(field[9])
+        if not labels or any(not isinstance(label, str) for label in labels):
+            return None
+        names = {" ".join(label.split()).rstrip(":").strip().casefold() for label in labels}
+        if len(names) != 1:
+            return None
+        name, = names
+        if (not name or name not in edits or name in result or index in result.values()
+                or re.search(r"password|passcode|login|security|verification|otp|card|secret", name)):
+            return None
+        value = edits[name]
+        if (not isinstance(value, str) or not value.strip()
+                or (field[4] == "number" and not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value))
+                or (name in written and written[name] != value)
+                or field[5] != written.get(name, "")):
+            return None
+        result[name] = index
+    return result
+
+
 def allow_replacement(guard, index, goal, value):
     """An explicit change on an unchanged prior tab can replace one named field."""
     if not isinstance(value,str) or not value.strip() or len(value)>200:

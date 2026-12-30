@@ -109,29 +109,49 @@ def intent(goal):
 
 
 def linked_draft(goal, request, elements, index):
-    """Bind an explicit survey-link instruction to one visible anchor and one literal edit."""
+    """Bind an explicit survey link and every requested edit, or decline the entire draft."""
     if (not request or request[0] not in ("survey","questionnaire")
             or not re.search(r"\bdraft\b",goal,re.I)
             or re.search(r"https?://|(?<![@\w.-])[\w-]+\.[a-z]{2,}\b|"
                          r"\b(?:unless|except|avoid|instead|if|skip|never|password|passcode|otp|payment)\b",goal,re.I)):
         return None
     kind=request[0]
-    if not re.search(rf"(?:^|[.!?]\s+|\bthen\s+)(?:please\s+)?(?:open|follow|click)\s+(?:the |its |that )?{kind} link(?=[.!?,]|$)",goal,re.I):
+    follow = re.search(rf"(?:^|[.!?]\s+|\bthen\s+)(?:please\s+)?(?:open|follow|click)\s+"
+                       rf"(?:the |its |that )?{kind} link(?:[.!?,]\s+| and )", goal, re.I)
+    if not follow:
         return None
-    edits=re.findall(r"(?:^|[.!?,]\s+|\bthen\s+)(?:please )?(?:fill in|enter|put|type) "
-                     r"([\w.-]+(?: [\w.-]+){0,4}?) (?:for|in|into) (?:the )?([\w-]+(?: [\w-]+){0,4}?)"
-                     r"(?= and (?:leave|keep|stop)\b|[.!?,]|$)",goal,re.I)
-    if len(edits)!=1:
+    # Consume the whole suffix. Searching for individual matches would silently
+    # skip malformed instructions between two otherwise valid fields.
+    tail = " ".join(goal[follow.end():].split()).rstrip(".!")
+    clauses = re.split(r"(?:[.!?,] +(?:and )?| and | then )", tail, flags=re.I)
+    if re.fullmatch(r"(?:please )?(?:do not|don['’]t) submit(?: it)?", clauses[-1], re.I):
+        clauses.pop()
+    if not clauses or not re.fullmatch(
+            r"(?:please )?(?:leave|keep|stop)(?: it| the form| the survey)?(?: as| at| in)?(?: a| the)? draft(?: mode)?",
+            clauses.pop(), re.I):
+        return None
+    edits = {}
+    for clause in clauses:
+        verb = re.match(r"(?:then )?(?:please )?(?:fill in|enter|put|type) ", clause, re.I)
+        if not verb and not edits:
+            return None
+        pair = re.fullmatch(r"([\w.-]+(?: [\w.-]+){0,4}?) (?:for|in|into) (?:the )?([\w-]+(?: [\w-]+){0,4})",
+                            clause[verb.end():] if verb else clause, re.I)
+        if not pair or re.search(r"\b(?:and|or|then|not|but|for|in|into|enter|put|type|fill|submit)\b",
+                                 " ".join(pair.groups()), re.I):
+            return None
+        label = pair[2].casefold()
+        if label in edits or len(pair[1]) > 60 or not 2 <= len(pair[2]) <= 50:
+            return None
+        edits[label] = pair[1]
+    if not edits:
         return None
     links=[el for el in elements if el.get("tag")=="a" and el.get("href")
            and re.search(rf"\b{kind}\b",el.get("text") or "",re.I)]
     if len(links)!=1 or links[0].get("index")!=index or not re.fullmatch(
             rf"(?:open |start |take |view |go to )?(?:the )?{kind}",links[0]["text"].strip(),re.I):
         return None
-    value,label=edits[0]
-    if re.search(r"\b(?:and|or|then|not|but|unless)\b",value+" "+label,re.I):
-        return None
-    return links[0]["href"],label,value
+    return links[0]["href"], edits
 
 
 def search(elements, request):
