@@ -28,6 +28,7 @@ import asyncio
 from contextvars import ContextVar
 import base64
 import io
+import itertools
 import json
 import logging
 import math
@@ -1547,6 +1548,84 @@ def element_lines(els: List[Dict[str, Any]], scale: float) -> str:
 _edit_observer = ContextVar("desktop_edit_observer", default=None)
 
 
+# Background button numbers are disjoint from screenshot indices. Do not
+# retain window text, screenshots or live COM objects between tool calls.
+_window_views = {}
+_window_numbers = itertools.count(1001)
+_window_lock = threading.Lock()
+
+
+def _window_owner():
+    from app.services.activity import origin
+    return origin.get()
+
+
+def _lookup_window(title, app_name):
+    matches = [w for w in _win_windows_raw()
+               if w["title"].casefold() == title.casefold() and
+               (not app_name or app_name.casefold() in (w["app"].casefold(), w["_bundle"].casefold()))]
+    if len(matches) != 1:
+        raise DesktopError("Expected one window with that title. Check the window list and specify the app.")
+    item = matches[0]
+    app = _win_app_of_pid(item["_pid"])
+    if not app or not app.get("bundle") or app["bundle"] != item["_bundle"]:
+        raise DesktopError("Stopped: the window's application changed.")
+    return dict(app, hwnd=item["_hwnd"], observed_title=item["title"])
+
+
+def _window_still_matches(app):
+    api = _win_api()["user32"]
+    hwnd = _win_hwnd_for_app(app)
+    if not hwnd or not api.IsWindowVisible(hwnd) or api.IsIconic(hwnd) or not api.IsWindowEnabled(hwnd):
+        return False
+    title = ctypes.create_unicode_buffer(256)
+    return bool(api.GetWindowTextW(hwnd, title, len(title)) and title.value == app["observed_title"])
+
+
+async def look_window(title, app_name=None):
+    """Inspect one Windows UIA tree without focusing it or capturing the user's desktop."""
+    _ready()
+    if not WIN or not isinstance(title, str) or not title.strip() or (app_name is not None and not isinstance(app_name, str)):
+        raise DesktopError("Supply the exact title of a Windows window.")
+    owner = _window_owner()
+    with _window_lock:
+        _window_views.pop(owner, None)
+    app = await asyncio.to_thread(_lookup_window, title, app_name)
+    held = _gate(app)
+    if held:
+        return held
+    if not _window_still_matches(app):
+        raise DesktopError("The window changed, is minimized or cannot be inspected.")
+    rows, texts = await asyncio.to_thread(_win_elements, app)
+    if not _window_still_matches(app):
+        raise DesktopError("The window changed while reading its controls.")
+    buttons = [dict(e, n=next(_window_numbers), _window=(app["pid"],app["hwnd"]))
+               for e in rows if e["role"] == "Button" and e.get("_runtime_id") and
+               e.get("label") and not e.get("password") and e.get("enabled")]
+    now = time.monotonic()
+    with _window_lock:
+        for key in list(_window_views):
+            if _window_views[key]["expires"] <= now:
+                del _window_views[key]
+        if len(_window_views) >= 16:
+            del _window_views[next(iter(_window_views))]
+        _window_views[owner] = dict(app=app, elements=buttons, expires=now+90)
+    return {"success": True, "app": app["name"], "window_title": app["observed_title"],
+            "controls": [{"element": e["n"], "label": e["label"]} for e in buttons],
+            "text": " | ".join(texts)[:700], "background": True,
+            "note": "Use desktop_click with background=true and one element number. Refresh after acting."}
+
+
+def _background_view(number):
+    with _window_lock:
+        view = _window_views.get(_window_owner())
+        if view and time.monotonic() < view["expires"]:
+            for button in view["elements"]:
+                if button["n"] == number:
+                    return view, button
+    raise DesktopError("Stopped: refresh the named window in this chat before using this button.")
+
+
 async def task_look():
     # Keep the comparison private to this planning step, outside the API response.
     observation = {}
@@ -2062,9 +2141,14 @@ def _win_invoke_button(app, element, expect=None):
     attempted = False
     accepted = False
 
+    if "observed_title" in app and not _window_still_matches(app):
+        raise DesktopError("Stopped: the observed window changed. Refresh its controls.")
+
     def confirmation_count():
         probe = {}
         _, texts = _win_elements(app, budget=.8, text_probe=probe)
+        if "observed_title" in app and not _window_still_matches(app):
+            return None
         return texts.count(expect) if probe.get("complete") else None
 
     if expect and confirmation_count() != 0:
@@ -2086,6 +2170,7 @@ def _win_invoke_button(app, element, expect=None):
                     or _win_uia_prop(node, 30003) != 50000 or _win_uia_prop(node, 30010) is not True
                     or _win_uia_prop(node, 30019) is not False or _win_uia_prop(node, 30022) is not False
                     or " ".join(str(_win_uia_prop(node, 30005) or "").split()) != row["label"]
+                    or ("observed_title" in app and not _window_still_matches(app))
                     or _win_hwnd_for_app(app) != app["hwnd"] or not api.IsWindowEnabled(app["hwnd"])
                     or not api.IsWindowVisible(app["hwnd"]) or api.IsIconic(app["hwnd"])):
                 return
@@ -2133,18 +2218,27 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
         if not WIN or element in (None, "") or button != "left" or clicks != 1 or x is not None or y is not None:
             raise DesktopError("Background clicks require a single numbered Windows button.")
         _check_motion()
-        observed = _pointer_view()["elements"]
-        _, _, entry = _target(element)
+        if not str(element).isascii() or not str(element).isdigit() or len(str(element)) > 12:
+            raise DesktopError("Use a numbered button from desktop_look.")
+        number = int(element)
+        named = number > MAX_ELEMENTS
+        if named:
+            view, entry = _background_view(number)
+        else:
+            view = _pointer_view()
+            _, _, entry = _target(number)
+        observed = view["elements"]
         pid, hwnd = entry["_window"]
         app = _win_app_of_pid(pid) if pid and hwnd else None
-        if not app or not app.get("bundle") or app["bundle"] != _pointer_view()["app"].get("bundle"):
+        if not app or not app.get("bundle") or app["bundle"] != view["app"].get("bundle"):
             raise DesktopError("Stopped: the observed Windows application changed.")
-        app = dict(app, hwnd=hwnd)
+        app = view["app"] if named else dict(app, hwnd=hwnd)
         held = _gate(app)
         if held:
             return held
         def invoke():
-            if _pointer_view()["elements"] is not observed or any(e.get("_invoked") for e in observed):
+            current = _background_view(number)[0] if named else _pointer_view()
+            if current["elements"] is not observed or any(e.get("_invoked") for e in observed):
                 raise DesktopError("Stopped: look again before requesting another background button press.")
             # Consume this observation under the input lock, even on an uncertain COM result.
             next(e for e in observed if e["n"] == entry["n"])["_invoked"] = True

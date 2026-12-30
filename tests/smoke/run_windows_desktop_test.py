@@ -140,6 +140,9 @@ async def main() -> None:
     definitions = {t["function"]["name"]:t["function"] for t in tools.TOOL_DEFINITIONS}
     check("desktop tools describe Windows", all("Windows" in definitions[k]["description"]
           for k in ("desktop_task","desktop_look","desktop_click","desktop_open_app","terminal_list","terminal_send")))
+    check("Windows background controls available to the model",
+          {"windows_only","window_title","window_app"} <= definitions["desktop_look"]["parameters"]["properties"].keys()
+          and {"background","expect"} <= definitions["desktop_click"]["parameters"]["properties"].keys())
     check("Windows schemas omit Mac-only options", "prefer_ax" not in definitions["desktop_click"]["parameters"]["properties"]
           and "app" not in definitions["terminal_send"]["parameters"]["properties"])
     print("W1 off until its add-on is on; the setup card speaks Windows")

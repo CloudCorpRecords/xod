@@ -35,9 +35,9 @@ def fixture():
         return controls.DefSubclassProc(hwnd,msg,wp,lp)
     for n in range(2):
         # WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WS_POPUP
-        window = api.CreateWindowExW(0x08000080, "STATIC", "", 0x80000000, 24, 24+n*60, 150, 50,
+        window = api.CreateWindowExW(0x08000080, "STATIC", f"XOD test {os.getpid()} {n}", 0x80000000, 24, 24+n*60, 150, 50,
                                      None, None, None, None)
-        button = api.CreateWindowExW(0, "BUTTON", "Review", 0x50000000, 4, 2, 130, 22, window, None, None, None)
+        button = api.CreateWindowExW(0, "BUTTON", f"Review {os.getpid()}", 0x50000000, 4, 2, 130, 22, window, None, None, None)
         status = api.CreateWindowExW(0, "STATIC", "Pending", 0x50000000, 4, 25, 130, 20, window,None,None,None)
         assert status
         assert window and button and api.SetWindowPos(window,1,0,0,0,0,0x53)
@@ -46,6 +46,10 @@ def fixture():
     print(json.dumps(windows),flush=True)
     msg = wt.MSG()
     while api.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message in (0x8003,0x8004):
+            api.SetWindowTextW(wt.HWND(windows[1][0]), f"XOD test {os.getpid()} {int(msg.message==0x8004)}")
+            print("changed",flush=True)
+            continue
         if msg.message == 0x8002:
             print(json.dumps(hits),flush=True)
             continue
@@ -72,7 +76,7 @@ def run(d):
             assert not d._win_hwnd_for_app(dict(pid=os.getpid(),hwnd=a))
             def button(app):
                 rows,_ = d._win_elements(app)
-                hits = [row for row in rows if row["label"]=="Review"]
+                hits = [row for row in rows if row["label"]==f"Review {child.pid}"]
                 assert len(hits)==1, rows
                 return dict(hits[0],_window=(app["pid"],app["hwnd"]))
             x, y = button(first),button(second)
@@ -87,23 +91,54 @@ def run(d):
             def forbidden(*args,**kwargs):
                 raise AssertionError("Unexpected pointer or keyboard input")
             actual = dict(d._win_app_of_pid(child.pid),hwnd=a)
-            d._state.update(app=actual,elements=[x],scale=1)
+            from app.services import activity
             from app.services import packs,storage,sentinel
             from app.agent import tools
             storage.init_db()
             packs.set_enabled("desktop-control",True)
-            with patch.object(d,"_post_mouse",forbidden), patch.object(d,"_press",forbidden):
-                request = dict(element=x["n"], background=True, expect="Reviewed")
+            title_a,title_b = [f"XOD test {child.pid} {i}" for i in range(2)]
+            def inspect(title):
+                return asyncio.run(tools._desktop("desktop_look",dict(window_title=title)))
+            def request_for(title):
+                view = inspect(title)
+                assert view.get("success") and view["background"],view
+                button, = [c for c in view["controls"] if c["label"]==f"Review {child.pid}"]
+                return dict(element=button["element"],background=True,expect="Reviewed")
+            def reject(req):
+                assert not asyncio.run(tools._desktop("desktop_click",dict(req)))["success"]
+                assert counts()==[0,0]
+            with patch.object(d,"_post_mouse",forbidden), patch.object(d,"_press",forbidden), patch.object(d,"_screenshot",forbidden):
+                inventory=asyncio.run(tools._desktop("desktop_look",dict(windows_only=True)))
+                assert {title_a,title_b} <= {w["title"] for w in inventory["windows"]}
                 with patch.object(d,"allowed_apps",return_value=[]),patch.object(sentinel,"permissionless_mode",return_value=False):
-                    held = asyncio.run(d.click(**request))
-                    assert held.get("needs_app_ok") and counts()==[0,0]
-                    result = asyncio.run(tools._desktop("desktop_click",dict(request,_grant=held["grant"])))
-                    assert not result["success"] and counts()==[0,0]
-                    print("PASS first-use approval never replays a stale observation")
-                d._state.update(elements=[dict(x)])
+                    held = asyncio.run(d.look_window(title_a))
+                    assert held.get("needs_app_ok") and "controls" not in held and counts()==[0,0]
+                approved=asyncio.run(tools._desktop("desktop_look",dict(window_title=title_a,_grant=held["grant"])))
+                assert approved["success"],approved
+                print("PASS window discovery and approval without screenshots")
+                stale=request_for(title_b)
+                request=request_for(title_a)
+                reject(stale)
+                token=activity.origin.set("chat:other")
+                try:
+                    reject(request)
+                finally:
+                    activity.origin.reset(token)
+                d._window_views[d._window_owner()]["expires"]=0
+                reject(request)
+                print("PASS refreshed, cross-chat and expired references rejected")
+                stale=request_for(title_b)
+                assert api.PostThreadMessageW(thread,0x8003,0,0)
+                assert child.stdout.readline().strip()=="changed"
+                reject(stale)
+                assert not inspect(title_a)["success"]
+                assert api.PostThreadMessageW(thread,0x8004,0,0)
+                assert child.stdout.readline().strip()=="changed"
+                print("PASS renamed and duplicate windows rejected")
+                request=request_for(title_a)
                 existing = asyncio.run(tools._desktop("desktop_click",dict(request,expect="Pending")))
                 assert not existing["success"] and counts()==[0,0],existing
-                d._state.update(elements=[dict(x)])
+                request=request_for(title_a)
                 receipt = asyncio.run(tools._desktop("desktop_click",dict(request)))
                 assert receipt.get("method")=="uia_invoke" and receipt["outcome_verified"],receipt
                 print("PASS fresh status verified twice, pre-existing status blocked before pressing")
@@ -118,7 +153,7 @@ def run(d):
                     assert not result["success"], result
                 assert counts()==[1,0]
                 print("PASS stale and unsupported calls never dispatch pointer input")
-                d._state.update(elements=[dict(x)])
+                request=request_for(title_a)
             for case, app in (("sibling",second),("rename",first)):
                 if case=="rename":
                     assert api.PostThreadMessageW(thread,0x8001,0,0)
@@ -132,16 +167,17 @@ def run(d):
             d._check_numbered_control(second,y)
             with patch.object(d,"allowed_apps",return_value=[actual["bundle"]]),patch.object(d,"_post_mouse",forbidden):
                 try:
-                    asyncio.run(d.click(element=x["n"],background=True))
+                    asyncio.run(d.click(**request))
                 except d.DesktopError:
                     pass
                 else:
                     raise AssertionError("renamed button invoked")
             assert counts()==[1,0], counts()
             # A successful invocation alone must never verify a missing result.
-            d._state.update(app=dict(actual,hwnd=b),elements=[dict(y)])
+            assert "Reviewed" in inspect(title_a)["text"] and "Pending" in inspect(title_b)["text"]
+            request=request_for(title_b)
             with patch.object(d,"_post_mouse",forbidden),patch.object(d,"_press",forbidden):
-                wrong=asyncio.run(tools._desktop("desktop_click",dict(element=y["n"],background=True,
+                wrong=asyncio.run(tools._desktop("desktop_click",dict(request,
                                                                     expect="Unexpected approval")))
             assert not wrong["success"] and not wrong["outcome_verified"] and not wrong["retryable"],wrong
             assert counts()==[1,1]
