@@ -7300,10 +7300,30 @@ class BrowserSandboxService:
             except verification_backup.RecoveryDisabled:
                 return await finish("needs_input", draft_stop)
             except BrowserPlanExpired:
+                queued_before_timeout = bool(queued)
                 expired_plans += 1
                 mission_record["expired_plans"] = mission_record.get("expired_plans", 0) + 1
                 queued.clear()
                 logger.warning("Browser planning deadline reached (%d). No action dispatched.", expired_plans)
+                # A planner timeout cannot undo an observed write. Never invite
+                # a replay. Only close a terminal, freshly verified receipt step.
+                if saved_receipts or verified_saves:
+                    proof = ("The page confirmed receipt " + ", ".join(saved_receipts.values()) + "."
+                             if saved_receipts else "The page confirmed the save.")
+                    last = mission_record["steps"][-1] if mission_record["steps"] else {}
+                    terminal = re.search(
+                        r"(?i)\bsave\s+(?:(?:the|my|this|a)\s+)?draft\s*,?\s+(?:and\s+)?(?:then\s+)?"
+                        r"(?:tell me|give me|show me|report|return)\s+(?:the\s+)?receipt"
+                        r"(?:\s+(?:number|code|id))?[.!?]?\s*$", mission_record["goal"])
+                    if (terminal and len(saved_receipts) == 1 and not verified_saves
+                            and last.get("draft_save") and last.get("status") == "success"
+                            and last.get("new_receipt") in saved_receipts.values()
+                            and not (self._mission_steers or mission_record["steers"] or queued_before_timeout)
+                            and not export_fields and (not account_target or await same_account())):
+                        record("finish", True, "Reported the verified draft receipt after planning timed out.")
+                        return await finish("completed", "Draft saved. " + proof)
+                    return await finish("needs_input", proof + " Planning timed out. I stopped before verifying "
+                                        "the remaining work. Please specify only the remaining steps.")
                 if expired_plans >= 2:
                     return await finish("needs_input", "Fireworks timed out twice while choosing the next step. "
                                         "I stopped without executing either delayed plan. Say continue to retry.")

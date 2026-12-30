@@ -1568,6 +1568,21 @@ async def live():
                 assert (await sb.evaluate_js("window.saves"))["result"] == 1
                 assert len(decisions)==4 and sum(s["status"]=="skipped" for s in result["steps"])==2
                 print("PASS verified receipt survives attempted reload and repeated click, then finishes once")
+                from app.services.llm import BrowserPlanExpired
+                for suffix, expected in ((".", "completed"), (" and check the inbox.", "needs_input")):
+                    await sb.evaluate_js("window.saves=0; document.querySelector('output').innerText=''")
+                    async def delayed_report(**kwargs):
+                        if (await sb.evaluate_js("window.saves"))["result"]:
+                            raise BrowserPlanExpired("delayed response")
+                        button = next(e for e in sb.indexed_elements if "Save draft" in e.get("text",""))
+                        return {"content":json.dumps({"action":"click","index":button["index"]})}
+                    with patch.object(llm_service, "chat_completion", delayed_report):
+                        result = await sb.run_browser_mission("Save the draft and give me the receipt number"+suffix,
+                                                              start_url="current", max_steps=5)
+                    assert (await sb.evaluate_js("window.saves"))["result"] == 1
+                    assert result["status"]==expected and "R-777" in result["final_answer"], result["final_answer"]
+                    assert "retry" not in result["final_answer"].lower()
+                print("PASS planner timeout preserves the receipt without claiming unfinished work or suggesting a replay")
                 await sb.evaluate_js("""(() => {
                     document.body.innerHTML = '<label>Order<input value="PINE-47"></label><button>Look up</button><output></output>';
                     window.lookups=0;
