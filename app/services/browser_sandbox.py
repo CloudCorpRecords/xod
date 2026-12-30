@@ -15,7 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, List, Optional, Tuple, NamedTuple
 import websockets
 from app.services.browser_choice import background as background_chrome
 from app.services import credential_vault
@@ -981,15 +981,53 @@ _DOCUMENT_FIELDS = r"""(() => {
         if (/\bcover[ -]+letter\b/.test(text)) groups.letter.push(el);
     }
     const a = groups.resume[0], b = groups.letter[0];
-    if (groups.resume.length !== 1 || groups.letter.length !== 1 || a === b || a.form !== b.form ||
+    if (groups.resume.length !== 1 || groups.letter.length !== 1 || a === b || !a.form || a.form !== b.form ||
         !a.matches(':enabled') || !b.matches(':enabled')) return null;
     return {resume:a, letter:b};
 })()"""
+# Transient comparison only. Never persist an action URL or its query string.
+_FORM_DESTINATION = """(el => {
+    if (!el?.isConnected) return null;
+    const form = el.form;
+    if (!form) return [location.href, null];
+    const routes = [...el.getRootNode().querySelectorAll('button,input[type=submit],input[type=image]')]
+        .filter(b => b.form === form && (b.type === 'submit' || b.type === 'image'))
+        .map(b => ['formAction','formMethod','formTarget','formEnctype'].map(
+            key => b.hasAttribute(key) ? b[key] : null))
+        .filter(route => route.some(value => value !== null));
+    // A named control can mask form.action or form.elements.
+    const base = ['action','method','target','enctype'].map(
+        key => Reflect.get(HTMLFormElement.prototype, key, form));
+    return [location.href, ...base, routes];
+})"""
+
+
+class _Attachment(NamedTuple):
+    tab: str
+    url: str
+    node: int
+    expected: list
+    settle_until: float
+    role: Optional[str]
+    destination: list
+
+
+def _destination_warning(files, pair=False):
+    selected = ", ".join(name for name, _ in files)
+    if not selected:
+        return "The form destination changed before attachment. I left the files untouched."
+    stopped = ("I stopped before selecting the second file." if pair and len(files)==1
+               else "I stopped without submitting the form.")
+    noun = "file" if len(files) == 1 else "files"
+    return (f"The form destination changed after I selected {selected}. {stopped} "
+            f"The site may already have received the selected {noun}. Check the form before continuing.")
+
+
 _DOCUMENT_STATE = """(() => {
     const fields = """ + _DOCUMENT_FIELDS + """;
     if (!fields || fields.letter.files.length || fields.resume.files.length) return null;
-    return [location.href, ...Object.values(fields).map(el=>[
-        el.form?.action,el.form?.method,el.id,el.name,el.accept,el.multiple,el.getAttribute('data-xod-idx')
+    return [(""" + _FORM_DESTINATION + """)(fields.resume), ...Object.values(fields).map(el=>[
+        el.id,el.name,el.accept,el.multiple,el.getAttribute('data-xod-idx')
     ])];
 })()"""
 _DOCUMENT_STOP = ("I couldn't verify separate resume and cover letter fields and their files. "
@@ -6279,42 +6317,47 @@ class BrowserSandboxService:
                     "title": self.current_title
                 }
 
-    async def _attachment_matches(self, ws, obj_id, expected, role=None):
+    async def _attachment_issue(self, ws, obj_id, receipt):
         result = await self._send_cdp(ws, "Runtime.callFunctionOn", {
             "objectId": obj_id, "returnByValue": True,
-            "arguments": [{"value":role}],
+            "arguments": [{"value":receipt.role}],
             "functionDeclaration": """function(role) {
-                if (role && (""" + _DOCUMENT_FIELDS + """)?.[role] !== this) return false;
-                return this.isConnected && this.matches('input[type=file]') &&
-                    this.validity.valid && this.getAttribute('aria-invalid') !== 'true' &&
-                    Array.from(this.files, f => [f.name, f.size]);
+                const destination = """ + _FORM_DESTINATION + """;
+                const ok = (!role || (""" + _DOCUMENT_FIELDS + """)?.[role] === this) &&
+                    this.isConnected && this.matches('input[type=file]') &&
+                    this.validity.valid && this.getAttribute('aria-invalid') !== 'true';
+                return [destination(this), ok && Array.from(this.files, f => [f.name, f.size])];
             }"""})
-        return result.get("result", {}).get("value") == expected
+        value = result.get("result", {}).get("value")
+        if not value or not value[0]:
+            return "field"
+        if value[0] != receipt.destination:
+            return "destination"
+        return None if value[1] == receipt.expected else "field"
 
-    async def _attachments_present(self, receipts):
-        """Recheck the original file inputs, even if the planner renumbered them."""
-        # Background Chrome throttles validation timers. Overlap this settling
-        # window with planning and never hold the browser lock while waiting.
-        await asyncio.sleep(max(0, receipts[-1][4] - time.monotonic()))
+    async def _attachment_problem(self, receipts):
+        """Recheck the original controls and their destinations before proceeding."""
+        await asyncio.sleep(max(0, receipts[-1].settle_until - time.monotonic()))
         try:
             async with self._lock, asyncio.timeout(4):
                 ws_url = await self._get_active_tab_ws_url()
                 async with websockets.connect(ws_url, close_timeout=.2) as ws:
                     await self._send_cdp(ws, "DOM.enable")
-                    for tab, url, node, expected, _, role in receipts:
-                        if tab != self.claimed_tab_id or tab != self.active_tab_id or url != self.current_url:
-                            return False
-                        obj = await self._send_cdp(ws, "DOM.resolveNode", {"backendNodeId":node})
-                        if not await self._attachment_matches(ws, obj["object"]["objectId"], expected, role):
-                            return False
-                    return True
+                    for receipt in receipts:
+                        if (receipt.tab != self.claimed_tab_id or receipt.tab != self.active_tab_id
+                                or receipt.url != self.current_url):
+                            return "tab"
+                        obj = await self._send_cdp(ws, "DOM.resolveNode", {"backendNodeId":receipt.node})
+                        issue = await self._attachment_issue(ws, obj["object"]["objectId"], receipt)
+                        if issue:
+                            return issue
         except Exception:
-            return False
+            return "field"
 
     async def upload_file(
         self,
         file_paths: List[str],
-        selector_or_index: Optional[Any] = None, *, receipts=None, role=None
+        selector_or_index: Optional[Any] = None, *, receipts=None, role=None, destination=None, pair=False
     ) -> Dict[str, Any]:
         """
         Attaches local files to an <input type="file"> DOM element via CDP DOM.setFileInputFiles,
@@ -6372,24 +6415,44 @@ class BrowserSandboxService:
                         return {"success":False, "retryable":False, "error":_DOCUMENT_STOP}
                     return {"success": False, "error": "Could not find file input element on page"}
 
+                node = 0
                 if receipts is not None:
                     node = (await self._send_cdp(ws, "DOM.describeNode", {"objectId":obj_id}))["node"]["backendNodeId"]
                     if not self.claimed_tab_id or self.claimed_tab_id != self.active_tab_id:
                         return {"success":False, "retryable":False, "error":"The attachment tab changed."}
-                    if any(saved[2] == node or saved[3] == expected for saved in receipts):
+                    if any(saved.node == node or saved.expected == expected for saved in receipts):
                         return {"success":False, "retryable":False,
                                 "error":"I already attached this file or used this field. I stopped before a second upload."}
-                # Chrome fires input/change itself. Dispatch once and read the
-                # FileList from the very same node, even if the page re-rendered.
+                prior_files = [item for r in receipts or [] for item in r.expected]
+                if role and receipts:
+                    destination = receipts[0].destination
+                snapshot = await self._send_cdp(ws, "Runtime.callFunctionOn", {
+                    "objectId":obj_id, "returnByValue":True,
+                    "functionDeclaration":"function(){return " + _FORM_DESTINATION + "(this)}"})
+                current = snapshot.get("result", {}).get("value")
+                if not current:
+                    return {"success":False, "retryable":False,
+                            "error":"I couldn't verify the file field. I stopped before selecting another file."
+                                    if prior_files else "I couldn't verify the file field. I left the files untouched."}
+                if destination is not None and current != destination:
+                    return {"success":False, "retryable":False, "error":_destination_warning(prior_files, pair)}
+                if receipts is not None and self._mission_steers:
+                    return {"success":False, "retryable":False,
+                            "error":"I paused before the next file selection because your instructions changed."}
+                # Chrome fires change itself. Never redispatch on an uncertain result.
                 try:
                     await self._send_cdp(ws, "DOM.setFileInputFiles", {
                         "files": valid_files, "objectId": obj_id})
-                    settle_until = time.monotonic() + 2.5
-                    verified = await self._attachment_matches(ws, obj_id, expected, role)
-                    if verified:
-                        # Sites often run file validation after the change event.
+                    receipt = _Attachment(self.claimed_tab_id, self.current_url, node, expected,
+                                          time.monotonic()+2.5, role, current)
+                    issue = await self._attachment_issue(ws, obj_id, receipt)
+                    if not issue:
                         await asyncio.sleep(.55)
-                        verified = await self._attachment_matches(ws, obj_id, expected, role)
+                        issue = await self._attachment_issue(ws, obj_id, receipt)
+                    if issue == "destination":
+                        return {"success":False, "outcome":"UNKNOWN", "retryable":False,
+                                "error":_destination_warning(prior_files + expected, pair)}
+                    verified = not issue
                 except Exception:
                     verified = False
                 if not verified:
@@ -6397,7 +6460,7 @@ class BrowserSandboxService:
                             "error": "I couldn't verify the attachment after the form processed it. Please check it before retrying."}
 
                 if receipts is not None:
-                    receipts.append((self.claimed_tab_id, self.current_url, node, expected, settle_until, role))
+                    receipts.append(receipt)
                 return {
                     "success": True,
                     "attachment_verified": True,
@@ -7973,15 +8036,17 @@ class BrowserSandboxService:
                     return await finish("completed",label_answer)
 
             if document_pair and not attachments and any(e.get("type") == "file" for e in elements):
-                check = await self.evaluate_js("(() => {const fields=" + _DOCUMENT_FIELDS +
-                    ";return !!fields && !fields.resume.files.length && !fields.letter.files.length;})()")
-                if check.get("result") is not True:
+                check = (await self.evaluate_js(_DOCUMENT_STATE)).get("result")
+                if not check:
                     return await finish("needs_input", "I need separate, empty resume and cover letter fields. "
                                         "I left both files untouched.")
                 if not await asyncio.to_thread(_distinct_documents, document_pair):
                     return await finish("needs_input", "I need two different, available files for the resume "
                                         "and cover letter. I haven't attached either.")
 
+                if original_fields and original_fields != check:
+                    return await finish("needs_input", "The application changed its destination or document fields. I left the files untouched.")
+                original_fields = check
                 checked_documents = (self.claimed_tab_id, self.current_url)
 
             if (self.browser_mode == "user_chrome" and mission_claimed and not attachments and not recovery_order
@@ -7992,7 +8057,8 @@ class BrowserSandboxService:
                 recovery_order = await asyncio.to_thread(_attachment_order, goal, self.current_url,
                                                          browser_draft.owner(), activity.chat_turn.get())
                 if recovery_order:
-                    original_fields = (await self.evaluate_js(_DOCUMENT_STATE)).get("result")
+                    if not document_pair:
+                        original_fields = (await self.evaluate_js(_DOCUMENT_STATE)).get("result")
                     if original_fields:
                         original_document = await browser_choice.form_stamp(
                             self, self.active_port(), self.claimed_tab_id, self.current_url, bind_document=True)
@@ -8320,7 +8386,7 @@ class BrowserSandboxService:
                             self, self.active_port(), self.claimed_tab_id, self.current_url, bind_document=True)):
                     return await finish("needs_input", "The application changed while waiting. I left the files untouched.")
                 mission_record["local_attachment_recovery"] = True
-                roles = [key for key in recovery_order if not any(r[5]==key for r in attachments)]
+                roles = [key for key in recovery_order if not any(r.role==key for r in attachments)]
                 if roles:
                     field = (await self.evaluate_js("(() => {const fields=" + _DOCUMENT_FIELDS
                         + ";return fields?.[" + json.dumps(roles[0]) + "]?.getAttribute('data-xod-idx')})()")).get("result")
@@ -8432,6 +8498,10 @@ class BrowserSandboxService:
             except EngineUnresponsive as e:
                 if saved_receipts or verified_saves:
                     return await interrupted_write_report("The model stopped responding.")
+                if attachments:
+                    names = ", ".join(name for r in attachments for name, _ in r.expected)
+                    return await finish("needs_input", f"The model stopped responding after I selected {names}. "
+                                        "The site may already have received the selection. Check the form before retrying.")
                 logger.warning(f"Browser mission: {e}")
                 pressed = [f"**\"{lbl}\"**" for (lbl, _p) in done_gated]
                 return await finish(
@@ -8519,10 +8589,13 @@ class BrowserSandboxService:
                 mission_record["notes"] = mission_record["notes"][-30:]
 
             action = str(plan.get("action")).lower()
-            if attachments and not await self._attachments_present(attachments):
+            issue = await self._attachment_problem(attachments) if attachments else None
+            if issue:
                 mission_record["notes"] = []
                 detail = ("I could no longer verify the attachment on the original form. "
                           "I stopped without repeating the upload. Please check the form.")
+                if issue == "destination":
+                    detail = _destination_warning([f for r in attachments for f in r.expected], bool(document_pair))
                 if len(attachments) == 1:
                     for step in reversed(mission_record["steps"]):
                         if step["action"] in ("upload", "upload_resume"):
@@ -8530,7 +8603,7 @@ class BrowserSandboxService:
                             break
                 record("verify_attachment", False, detail)
                 return await finish("needs_input", detail)
-            if document_pair and action == "finish" and {r[5] for r in attachments} != set(document_pair):
+            if document_pair and action == "finish" and {r.role for r in attachments} != set(document_pair):
                 mission_record["notes"] = []
                 return await finish("needs_input", _DOCUMENT_STOP)
             if mission_record.get("identity_retry") and action != "finish":
@@ -9081,14 +9154,15 @@ class BrowserSandboxService:
                     dst_idx = plan.get("target_index")
                     dst_sel = plan.get("target") or (f'[data-xod-idx="{dst_idx}"]' if dst_idx is not None else "")
                     step_res = await self.drag_and_drop(src_sel, dst_sel)
-                elif (document_pair or mission_record.get("local_attachment_recovery")) and action in ("upload", "upload_resume"):
+                elif (document_pair or (recovery_order and original_fields)) and action in ("upload", "upload_resume"):
                     chosen = _extract_explicit_file_path(plan, goal)
                     role = next((key for key, path in (document_pair or recovery_order).items() if path == chosen), None)
-                    if not role or (document_pair and checked_documents != (self.claimed_tab_id, self.current_url)):
+                    if not role or not original_fields or (document_pair and checked_documents != (self.claimed_tab_id, self.current_url)):
                         mission_record["notes"] = []
                         return await finish("needs_input", _DOCUMENT_STOP)
                     step_res = await self.upload_file([chosen], selector_or_index=index,
-                                                      receipts=attachments, role=role)
+                                                      receipts=attachments, role=role,
+                                                      destination=original_fields[0], pair=bool(document_pair))
                 elif action == "upload":
                     explicit_file = _extract_explicit_file_path(plan, goal)
                     if explicit_file:

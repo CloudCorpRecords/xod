@@ -96,6 +96,20 @@ if any(c.startswith("attach_") for c in sys.argv[2:-1]):
     _, form, want = ab.tasks["attach_cv"]
     ab.tasks["attach_pair"] = goal, form, want
     ab.tasks["attach_changed"] = goal, form, want
+    ab.tasks["attach_field_changed"] = goal, form, want
+    ab.tasks["attach_cv_changed"] = ab.tasks["attach_cv"]
+    for case, mutation in {
+        "attach_redirect":"el.form.action='/different-recipient';report('mutated')",
+        "attach_override":"el.form.querySelector('button').formAction='/alternate';report('mutated')",
+        "attach_image":"el.form.querySelector('input[type=image]').formAction='/alternate';report('mutated')",
+        "attach_late":"setTimeout(()=>{el.form.method='post';report('mutated')}, 950)",
+    }.items():
+        page = form
+        if case=="attach_redirect":
+            page = page.replace("<button>", "<input type=hidden name=action><button>")
+        if case=="attach_image":
+            page = page.replace("<button>", "<input type=image alt=Send><button>")
+        ab.tasks[case] = goal, page.replace("report('selected')", "report('selected');"+mutation), want
     ab.tasks["attach_partial"] = goal, form.replace("Cover letter", "References"), want
 
 
@@ -280,7 +294,10 @@ async def run():
                     assert all(case.startswith("attach_") for case in sys.argv[2:-1])
                     async def timeout_attachment(**kwargs):
                         assert kwargs.get("task") == "browser_step"
-                        if case=="attach_changed":
+                        if case=="attach_field_changed":
+                            changed = await sb.evaluate_js("document.getElementById('cv').name='other'")
+                            assert changed.get("result")=="other"
+                        if case in ("attach_changed","attach_cv_changed"):
                             changed = await sb.evaluate_js("document.forms[0].action='/other'")
                             assert changed.get("result")=="/other"
                         raise BrowserPlanExpired("Attachment planning timeout fixture")

@@ -3090,13 +3090,13 @@ async def live():
                 await js("cover.onchange=null;changes=[]")
                 receipts = []
                 assert (await sb.upload_file([path], "#cover", receipts=receipts))["success"]
-                assert await sb._attachments_present(receipts)
+                assert not await sb._attachment_problem(receipts)
                 assert not (await sb.upload_file([path], "#cover", receipts=receipts))["success"]
                 assert await js("changes") == ["cover"]
                 await js("cover.setCustomValidity('invalid')")
-                assert not await sb._attachments_present(receipts)
+                assert await sb._attachment_problem(receipts)
                 await js("cover.setCustomValidity('');cover.replaceWith(cover.cloneNode())")
-                assert not await sb._attachments_present(receipts)
+                assert await sb._attachment_problem(receipts)
                 print("PASS attachment recheck rejects duplicates, delayed invalidation and replaced nodes")
                 from app.services.browser_sandbox import _document_pair
                 resume_path = Path(root) / "Candidate B.txt"
@@ -3117,7 +3117,7 @@ async def live():
                 assert (await attach_letter("#cover"))["success"]
                 assert await js("changes") == ["cover"]
                 await js("document.querySelector('label').textContent='References'")
-                assert not await sb._attachments_present(receipts)
+                assert await sb._attachment_problem(receipts)
                 print("PASS reversed document roles, duplicate fields and relabeling after attachment")
             finally:
                 sb.release_tab_claim()
