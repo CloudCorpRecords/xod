@@ -20,7 +20,7 @@ def api(path, data=None):
         return [json.loads(line[6:]) for line in resp if line.startswith(b"data: {")]
 
 
-def run(model, swap=False, during=False, focus=False, icons=False, rows=False):
+def run(model, swap=False, during=False, focus=False, icons=False, rows=False, cards=False):
     assert model in ("minimax-m3p1-flash", "glm-5p3-flash")
     status = api("browser/status")
     assert status["browser_mode"] == "sandbox" and not status["claimed_tab_id"]
@@ -77,13 +77,17 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False):
             elif self.path==base+"/orders":
                 visits.append("orders")
                 links = f'<p><a href="item1">Order {other}</a></p><p><a href="item2">Order {order}</a></p>'
-                if rows:
+                if rows or cards:
                     numbers = [(1,other),(2,order)] + [(i,secrets.token_hex(3).upper()) for i in range(3,8)]
                     secrets.SystemRandom().shuffle(numbers)
-                    links = '<table>' + ''.join(
-                        f'<tr><th scope="row">Order {number}</th><td>'
-                        f'<button onclick="location.href=\'item{i}\'">Open</button></td></tr>'
-                        for i,number in numbers) + '</table>'
+                    def entry(i,number):
+                        button = f'<button onclick="location.href=\'item{i}\'">Open</button>'
+                        if cards:
+                            return f'<article aria-label="Details"><h3>Order {number}</h3>{button}</article>'
+                        return f'<tr><th scope="row">Order {number}</th><td>{button}</td></tr>'
+                    items = ''.join(entry(i,number) for i,number in numbers)
+                    links = ('<main style="display:grid;grid-template-columns:repeat(3,1fr);direction:rtl">'
+                             +items+'</main>') if cards else '<table>'+items+'</table>'
                 elif icons:
                     links = '<span hidden id="kind">Order</span>' + ''.join(
                         f'<span hidden id="number{i}">{number}</span>'
@@ -192,4 +196,4 @@ def run(model, swap=False, during=False, focus=False, icons=False, rows=False):
 
 if __name__=="__main__":
     run(sys.argv[1],swap="--swap" in sys.argv[2:],during="--during" in sys.argv[2:],focus="--focus" in sys.argv[2:],
-        icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:])
+        icons="--icons" in sys.argv[2:], rows="--rows" in sys.argv[2:], cards="--cards" in sys.argv[2:])

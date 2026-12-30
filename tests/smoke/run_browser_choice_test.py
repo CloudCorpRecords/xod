@@ -2462,14 +2462,21 @@ async def live():
                 print("PASS indexed icon labels match Chrome AX and changed labels block dispatch")
                 await js("document.body.onclick=null;true")
                 for markup in (
+                    "<article><h3>Order A</h3><button>Open</button></article>",
+                    "<ul><li><strong>Order A</strong><button>Open</button></li></ul>",
+                    "<article><h4 hidden>Unrelated</h4><article><h5>Nested</h5></article>"
+                    "<h3>Order A</h3><button>Open</button></article>",
+                    "<div role=listitem><div role=heading>Order A</div><button>Open</button></div>",
+                    "<section><h3>Order A</h3><button>Open</button></section><section><h3>Order C</h3></section>",
                     "<table><tr><th scope=row>Order A</th><td><button>Open</button></td></tr></table>",
                     "<table><tr><td>Order A</td><td><button>Open</button></td></tr></table>",
+                    "<table><tr><td>Order A</td><td><ul><li><button>Open</button></li></ul></td></tr></table>",
                     "<div role=row><span role=rowheader>Order A</span><button>Open</button></div>",
                 ):
                     await js("document.body.innerHTML="+json.dumps(markup)+""";
                         window.presses=0;document.querySelector('button').onclick=()=>presses++;true""")
                     button = next(e for e in (await sb.observe())["elements"] if e["tag"] == "button")
-                    await js("document.querySelector('th,td,[role=rowheader]').textContent='Order B';true")
+                    await js("document.querySelector('th,td,[role=rowheader],h3,strong,[role=heading]').textContent='Order B';true")
                     result = await sb.interact_by_index(index=button["index"], action="click")
                     assert not result["success"] and await js("presses") == 0, (markup, button)
                     assert button["row_context"] == "Order A"
@@ -2489,7 +2496,20 @@ async def live():
                 result = await sb.interact_by_index(index=button["index"], action="click")
                 assert not result["success"] and await js("presses") == 0
                 assert await js("document.querySelectorAll('td')[1].textContent") == "Order Y"
-                print("PASS reused table and ARIA row buttons require a fresh observation")
+                print("PASS reused card, list, table and ARIA row buttons require a fresh observation")
+                for html, expected in [
+                    ('<article aria-label="Details"><h2>Order A</h2><button>Open</button></article>',
+                     'Order A | Details'),
+                    ('<ul><li>Order A<button>Open</button></li></ul>', 'Order A'),
+                ]:
+                    await js("document.body.innerHTML="+json.dumps(html)+""";window.presses=0;
+                        document.querySelector('button').onclick=()=>presses++;true""")
+                    button = next(e for e in (await sb.observe())["elements"] if e["tag"] == "button")
+                    assert button["row_context"] == expected, button
+                    await js("document.querySelector('h2,li').firstChild.data='Order B';true")
+                    result = await sb.interact_by_index(index=button["index"], action="click")
+                    assert not result["success"] and await js("presses") == 0
+                print("PASS shared card name and direct list text still distinguish records")
                 await js("""window.changes=0;
                     document.addEventListener("input",()=>changes++);
                     document.addEventListener("change",()=>changes++);true""")

@@ -1553,8 +1553,34 @@ function controlName(el) {
 // Grids often recycle a button and its parent row on sort or scroll.
 function rowContext(el) {
     if (!el.closest) return '';
-    const row = el.closest('tr,[role=row]');
+    const boundary = 'tr,[role=row],article,[role=article],li,[role=listitem],section';
+    // An action menu inside a table cell is still bound to its table row.
+    const row = el.closest('tr,[role=row]') || el.closest(boundary);
     if (!row) return '';
+    if (!row.matches('tr,[role=row]')) {
+        // A section can be a whole page. Only treat sibling sections as cards.
+        if (row.matches('section:not([role=listitem],[role=article])') &&
+            !row.parentElement?.querySelector(':scope > section ~ section')) return '';
+        const named = controlName(row);
+        // A shared label like "Details" need not identify the particular item.
+        const context = title => named && title && named !== title ? title + ' | ' + named : title || named;
+        const tidy = text => text.trim().replace(/\\s+/g, ' ');
+        const usable = node => node.closest(boundary) === row &&
+            !node.contains(el) && !node.closest('button,[role=button],[hidden],[aria-hidden=true],[contenteditable]') &&
+            node.getClientRects().length && node.checkVisibility({visibilityProperty:true,opacityProperty:true});
+        for (const selector of ['h1,h2,h3,h4,h5,h6,[role=heading]', 'strong,b,dt']) {
+            for (const node of row.querySelectorAll(selector)) {
+                if (!usable(node)) continue;
+                const title = tidy(node.innerText || '');
+                if (title) return context(title);
+            }
+        }
+        if (row.matches('li,[role=listitem]') && !row.isContentEditable) {
+            return context(tidy(Array.from(row.childNodes).filter(node => node.nodeType === 3)
+                .map(node => node.textContent).join(' ')));
+        }
+        return named;
+    }
     const cells = row.cells || row.querySelectorAll('[role=rowheader],[role=cell],[role=gridcell]');
     const preview = [];
     for (const cell of cells) {

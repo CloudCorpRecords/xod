@@ -43,7 +43,8 @@ async def run():
             return [json.loads(line[6:]) for line in response.iter_lines() if line.startswith("data: {")]
         pickup.api = call
         try:
-            await asyncio.to_thread(pickup.run,sys.argv[1],rows=True)
+            cards = "--cards" in sys.argv
+            await asyncio.to_thread(pickup.run,sys.argv[1],rows=not cards,cards=cards)
         finally:
             await asyncio.to_thread(browser.close)
 
