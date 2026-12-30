@@ -2976,7 +2976,7 @@ async def chat_endpoint(request: ChatRequest):
             )) as events:
                 async for event in events:
                     event_type = event.get("type")
-                    if event_type in ("lookup_clarification", "tab_clarification", "tab_reprompt", "desktop_retry"):
+                    if event_type in ("lookup_clarification", "tab_clarification", "tab_reprompt", "desktop_retry", "lookup_export_retry"):
                         tool_events.append(event)
                         continue
                     if event_type == "content":

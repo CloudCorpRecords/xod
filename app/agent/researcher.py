@@ -299,9 +299,13 @@ class AgenticResearcher:
 
         if not attached_image_urls and not attached_document:
             from app.agent import lookup_export
-            export = lookup_export.REQUEST.fullmatch(person_query.strip())
-            if export and await asyncio.to_thread(lookup_export.recent):
-                async for event in lookup_export.stream(person_query.strip(), export[1], active_workspace_path, execute_tool):
+            request = person_query.strip()
+            export = lookup_export.REQUEST.fullmatch(request)
+            rename = lookup_export.RENAME.fullmatch(request)
+            retry = await asyncio.to_thread(lookup_export.pending) if export or rename else None
+            if retry or (export and await asyncio.to_thread(lookup_export.recent)):
+                async for event in lookup_export.stream(request, (export or rename)[1], active_workspace_path,
+                                                        execute_tool, retry=retry):
                     yield event
                 yield {"type":"done"}
                 return

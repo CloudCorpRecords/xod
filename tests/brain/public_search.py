@@ -220,14 +220,24 @@ def run_pair(p, model, profiles):
         from pathlib import Path
         import tempfile
         with tempfile.TemporaryDirectory() as folder:
+            original = path = Path(folder) / "research.csv"
+            collision = os.getenv("XOD_TEST_LOOKUP_COLLISION") == "1"
+            if collision:
+                original.write_bytes(b"keep")
             answer, usage, state = chat("Save those results with source links as research.csv", folder)
-            path = Path(folder) / "research.csv"
+            if collision:
+                assert not usage and not state and "already exists" in answer, answer[:240]
+                assert original.read_bytes() == b"keep" and set(Path(folder).iterdir()) == {original}
+                answer, usage, state = chat("call it comparison.csv instead", folder)
+                path = Path(folder) / "comparison.csv"
+                assert original.read_bytes() == b"keep"
             records = []
             if path.is_file():
                 with path.open("r", encoding="utf8", newline="") as stream:
                     records = list(csv.DictReader(stream))
             exported = bool(len(records) == len(lookups) and not usage and not state
-                and "Saved and reopened research.csv" in answer and history(target) == visits
+                and set(Path(folder).iterdir()) == {original, path}
+                and f"Saved and reopened {path.name}" in answer and history(target) == visits
                 and history(other) == prior and evaluate(other, "document.activeElement.value") == typed
                 and all(r["Topic"] == module and version in r["Answer"]
                         and r["Source"] == base + "library/" + module + ".html"

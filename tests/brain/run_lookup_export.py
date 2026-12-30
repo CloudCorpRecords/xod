@@ -94,6 +94,54 @@ async def run(root):
     assert not export.collect(*args)
     print("PASS no overwrite, traversal refusal, mismatched readback and newer request")
 
+    import subprocess
+    from unittest.mock import patch
+    sid, origin, _ = setup()
+    output.write_bytes(b"keep")
+    calls.clear()
+    reply = "call it comparison.csv instead"
+    assert not export.RENAME.fullmatch("delete comparison.csv")
+
+    def follow(events, request):
+        marker, = [e for e in events if e["type"] == "lookup_export_retry"]
+        assert marker["origin"] == origin and "city.test" not in str(marker) and "Aurora" not in str(marker)
+        storage.add_message(sid, "assistant", events[-1]["content"], tool_events=[marker])
+        turn = storage.add_message(sid, "user", request)["id"]
+        activity.chat_turn.set(turn)
+        assert export.pending() == marker
+        return marker
+
+    pause = [e async for e in export.stream(query, output.name, root, fake)]
+    retry = follow(pause, "try research.csv")
+    again = [e async for e in export.stream("try research.csv", output.name, root, fake, retry=retry)]
+    marker = follow(again, reply)
+    assert marker["at"] == retry["at"]
+    turn = activity.chat_turn.get()
+    assert not export.collect(sid, turn, reply, retry)
+    with patch.object(export.time, "time", return_value=marker["at"] + 901):
+        assert not export.collect(sid, turn, reply, marker)
+    activity.origin.set("chat:other")
+    assert not export.pending()
+    activity.origin.set("chat:" + sid)
+    blocked = [e async for e in export.stream(reply, "comparison.csv", Path(root).parent, fake, retry=marker)]
+    assert "workspace changed" in blocked[-1]["content"] and not calls
+    with patch.object(export, "encode", return_value="changed"):
+        blocked = [e async for e in export.stream(reply, "comparison.csv", root, fake, retry=marker)]
+        assert "couldn't verify" in blocked[-1]["content"] and not calls
+    subprocess.run([sys.executable, "-B", "-c", """
+import sys
+sys.path.insert(0, sys.argv[1])
+from app.services import activity, storage
+from app.agent import lookup_export
+storage.init_db()
+activity.origin.set("chat:" + sys.argv[2])
+activity.chat_turn.set(sys.argv[3])
+marker = lookup_export.pending()
+assert marker and len(lookup_export.collect(*sys.argv[2:], marker)) == 2
+""", sys.path[0], sid, turn, reply], check=True, timeout=30)
+    assert output.read_bytes() == b"keep"
+    print("PASS repeated conflicts, fresh process, expiry, changed workspace, chat and content")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as root:
