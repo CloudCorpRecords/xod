@@ -4628,7 +4628,56 @@ def buffered_jobs():
     print("PASS unread job results require one matching bounded JSON object without failure or ambiguity")
 
 
+async def job_wait_bounds():
+    from types import SimpleNamespace
+    class Page:
+        def __init__(self):
+            self.events=asyncio.Queue()
+        async def send(self, message):
+            self.events.put_nowait(json.dumps({"id":json.loads(message)["id"],"result":{}}))
+        async def recv(self):
+            return await self.events.get()
+
+    for case in ("idle","unrelated","cap","steer","handoff"):
+        browser=SimpleNamespace(active_tab_id="a",claimed_tab_id="a",active_port=lambda:1,
+                                claim_owner="mine",_mission_steers=[])
+        watch=bc.WriteRequestWatch(browser)
+        watch.ws=Page()
+        watch.pending,watch.polls,watch.ack_candidates={},{},{}
+        watch.jobs,watch.failure,watch.buffered_ack={"job"},None,None
+        watch.seen=True
+        async def updates():
+            await asyncio.sleep(.04)
+            if case=="steer":
+                browser._mission_steers.append("stop")
+            elif case=="handoff":
+                browser.claim_owner="other"
+            elif case!="idle":
+                while True:
+                    watch.read_status("other" if case=="unrelated" else "job",{"body":'{"status":"running"}'})
+                    watch.ws.events.put_nowait("{}")
+                    await asyncio.sleep(.04)
+        task=asyncio.create_task(updates())
+        try:
+            idle=3 if case in ("steer","handoff") else .2
+            limit=.45 if case=="cap" else 4
+            start=asyncio.get_running_loop().time()
+            result=await asyncio.wait_for(watch.settle(idle,job_timeout=limit),1.5)
+            elapsed=asyncio.get_running_loop().time()-start
+            assert result==watch.QUEUED,(case,result)
+            if case=="cap":
+                assert .35<elapsed<1,(case,elapsed)
+            if case in ("idle","unrelated"):
+                assert elapsed<.7,(case,elapsed)
+            print("PASS bounded job wait",case,round(elapsed,2))
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+
+
 async def main():
+    if "--job-waits" in sys.argv:
+        await job_wait_bounds()
     buffered_jobs()
     direct_write_replies()
     buffered_acknowledgement()

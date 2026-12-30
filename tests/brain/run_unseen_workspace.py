@@ -130,7 +130,9 @@ async def run(model, seed):
     rejected = seed.startswith("sessionRejected")
     queued = seed.startswith("sessionQueue")
     pending = seed.startswith("sessionQueuePending")
-    job_failed = seed.startswith("sessionQueueFailed")
+    job_failed = seed.startswith(("sessionQueueFailed","sessionQueueLongFailed"))
+    long_job = seed.startswith("sessionQueueLong")
+    poll_count = 4 if long_job else 2
     polls = []
     conflict = seed.startswith("sessionConflict") or rejected or pending or job_failed
     session = "desk=" + secrets.token_hex(20)
@@ -149,10 +151,11 @@ async def run(model, seed):
         html=html.replace(b"out.textContent=response.ok?'Changes saved '+await response.text():'Save failed: record conflict';",
                           b"""const url=response.headers.get('Operation-Location');
                           if(url) {
-                            await fetch(url);
-                            await new Promise(resolve=>setTimeout(resolve,2900));
-                            await fetch(url);
-                          }""")
+                            for(let i=0;i<%d;i++){
+                                if(i) await new Promise(resolve=>setTimeout(resolve,%d));
+                                await fetch(url);
+                            }
+                          }""" % (poll_count, 6000 if long_job else 2900))
     if rejected:
         html=html.replace(b"'Changes saved '+await response.text()", b"'Changes saved'")
     class Page(BaseHTTPRequestHandler):
@@ -198,7 +201,7 @@ async def run(model, seed):
             if queued and self.path=="/jobs/current" and self.authorized():
                 polls.append(time.monotonic())
                 reply={"status":"running"}
-                if len(polls)==2:
+                if len(polls)==poll_count:
                     reply={"status":"completed","ok":not job_failed}
                     if not job_failed:
                         stored.append(attempts[-1])
@@ -261,7 +264,11 @@ async def run(model, seed):
                 print("mission ended",len(attempts),"attempts",len(stored),"commits",flush=True)
                 if queued:
                     print("polls at finish",len(polls),"issue",result.get("write_issue"),flush=True)
-                    assert len(polls)==(0 if pending else 2)
+                    if long_job:
+                        print("observed polling span", round(polls[-1]-polls[0],2) if polls else 0, flush=True)
+                    assert len(polls)==(0 if pending else poll_count)
+                    if long_job:
+                        assert polls[-1]-polls[0]>=17.5
                     if pending:
                         assert result.get("write_issue")=="queued"
                     if job_failed:

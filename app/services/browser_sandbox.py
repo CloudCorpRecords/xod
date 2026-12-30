@@ -12419,7 +12419,8 @@ class BrowserSandboxService:
                 failure = None
                 if observed and observed[0] != "rejected":
                     remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
-                    failure = await requests_watch.settle(remaining)
+                    job_budget = min(120, wall_sec - (time.time() - start_time)) if wall_sec else 120
+                    failure = await requests_watch.settle(remaining, job_timeout=job_budget)
                 elif not observed and self.claim_owner == write_owner and not self._mission_steers:
                     # Even without a visible receipt, distinguish accepted work
                     # from a missing response. Do not start a second long wait.

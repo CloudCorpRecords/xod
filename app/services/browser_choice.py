@@ -1623,7 +1623,10 @@ class WriteRequestWatch(_ClaimedPage):
         super().__init__(browser)
         self.json_writes = {}
         self.tracked_writes = set()
+        self.progress = 0
 
+    IN_PROGRESS = {"queued", "pending", "accepted", "processing", "running",
+                   "in_progress", "in progress", "in-progress"}
     QUEUED = "accepted but unverified"
     REPEATED = "possible duplicate submission"
 
@@ -1808,12 +1811,13 @@ class WriteRequestWatch(_ClaimedPage):
             # a response body as proof, or include its contents in a report.
             if failed:
                 self.failure = self.failure or "a server-reported write failure"
-            elif not tracked and state in ("queued", "pending", "accepted", "processing", "running",
-                                            "in_progress", "in progress", "in-progress"):
+            elif not tracked and state in self.IN_PROGRESS:
                 self.failure = self.failure or self.QUEUED
             return
         if failed:
             self.failure = self.failure or "a failed background job"
+        elif job in self.jobs and state in self.IN_PROGRESS:
+            self.progress += 1
         elif (state in ("completed", "succeeded") and data.get("success", True) is True
               and data.get("ok", True) is True):
             self.jobs.discard(job)
@@ -1894,22 +1898,33 @@ class WriteRequestWatch(_ClaimedPage):
                 if 0 < size <= 16384:
                     return key, None
 
-    async def settle(self, timeout):
+    async def settle(self, timeout, *, job_timeout=None):
         # Drain events through a CDP reply, even when the first write ended
         # before the page painted. Never replay a failed or uncertain action.
         try:
-            async with asyncio.timeout(timeout):
+            loop = asyncio.get_running_loop()
+            start = loop.time()
+            deadline = start + timeout
+            limit = start + (timeout if job_timeout is None else job_timeout)
+            deadline = min(deadline, limit)
+            progress = self.progress
+            async with asyncio.timeout_at(deadline) as timer:
                 self.sequence += 1
                 await self.ws.send(json.dumps(dict(id=self.sequence, method="Page.getFrameTree")))
                 barrier = False
                 barrier_id = self.sequence
                 checks = {}
                 buffers = {}
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + timeout
-                probe_at = deadline - .75 if timeout > 1.5 else None
+                probe_at = deadline - .75 if deadline - start > 1.5 else None
                 checked_retry = False
-                while self.bound():
+                while self.bound() and not getattr(self.browser, "_mission_steers", None):
+                    # Only a fresh in-progress reply from the exact job can
+                    # renew the idle window. Ordinary page traffic cannot.
+                    if progress != self.progress and deadline < limit and not self.failure:
+                        progress = self.progress
+                        deadline = min(limit, loop.time() + timeout)
+                        timer.reschedule(deadline)
+                        probe_at = deadline - .75 if timeout > 1.5 else None
                     if probe_at is not None and loop.time() >= probe_at:
                         probe_at = None
                         for key, job, size in self.buffered_candidates():
@@ -1917,14 +1932,14 @@ class WriteRequestWatch(_ClaimedPage):
                             buffers[self.sequence] = (key, job, size)
                             await self.ws.send(json.dumps(dict(id=self.sequence, method="Network.streamResourceContent",
                                                                params={"requestId": key})))
+                    wake = loop.time() + .5
                     if probe_at is not None and (self.polls or self.ack_candidates):
-                        try:
-                            async with asyncio.timeout_at(probe_at):
-                                event = json.loads(await self.ws.recv())
-                        except TimeoutError:
-                            continue
-                    else:
-                        event = json.loads(await self.ws.recv())
+                        wake = min(wake, probe_at)
+                    try:
+                        async with asyncio.timeout_at(wake):
+                            event = json.loads(await self.ws.recv())
+                    except TimeoutError:
+                        continue
                     command = event.get("id")
                     if command == barrier_id:
                         if "error" in event:
