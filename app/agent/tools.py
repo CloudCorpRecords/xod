@@ -3516,6 +3516,10 @@ def _localize_tools() -> None:
     }
     for t in kept:
         fn = t["function"]
+        if fn["name"] == "browser_click":
+            fn["description"] += (" For a control painted on a canvas, use its full visible label. "
+                                  "If ordinary lookup misses, Windows can read a unique label locally. "
+                                  "Verify the result before repeating a click.")
         if fn["name"] in desktop_descriptions:
             fn["description"] = desktop_descriptions[fn["name"]]
             props = fn["parameters"]["properties"]

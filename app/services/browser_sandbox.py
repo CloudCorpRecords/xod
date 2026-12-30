@@ -5813,11 +5813,16 @@ class BrowserSandboxService:
 
     @_page_action
     async def click(self, selector_or_text: str) -> Dict[str, Any]:
-        """
-        Clicks an element using multi-strategy location (CSS, ARIA, text content, coordinate matching)
-        and true CDP mouse dispatch (mouseMoved, mousePressed, mouseReleased) to bypass synthetic
-        event blocks on modern SPAs (React, Canvas, Webflow) without touching the OS cursor.
-        """
+        """Prefer semantic controls. Read pixels locally only for a genuine canvas miss."""
+        result = await self._click_dom(selector_or_text)
+        if not result.pop("canvas_miss", False):
+            return result
+        from app.services import windows_ocr
+        if not windows_ocr.eligible(selector_or_text):
+            return result
+        return await self.click_visual_target(selector_or_text, windows_ocr.locate, canvas_only=True)
+
+    async def _click_dom(self, selector_or_text):
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
@@ -5831,7 +5836,12 @@ class BrowserSandboxService:
                 const strategy = hit?.strategy;
 
                 if (!hit || !hit.el) {{
-                    return {{ found: false, error: 'Element not found for selector/text: ' + target }};
+                    const canvas = Array.from(document.querySelectorAll('canvas')).some(el => {{
+                        const r = el.getBoundingClientRect();
+                        return r.width && r.height && r.right > 0 && r.bottom > 0 &&
+                            r.left < innerWidth && r.top < innerHeight && __xodIsVisible(el, window);
+                    }});
+                    return {{ found:false, canvas, error:'Element not found for selector/text: ' + target }};
                 }}
 
                 const el = hit.el;
@@ -5862,6 +5872,8 @@ class BrowserSandboxService:
 
                 val, ref = await self._bound_input(ws, find_script)
                 if not val.get("found"):
+                    if val.get("canvas") and not val.get("blocked"):
+                        return {"success":False, "canvas_miss":True, "outcome":"NOT_SENT", "error":val["error"]}
                     return {"success": False, "outcome": "NOT_SENT", "error": val.get("error", "Target element not found"),
                             **({"retryable": False} if val.get("blocked") else {})}
 
@@ -7485,7 +7497,7 @@ class BrowserSandboxService:
                         "screenshot_uri": "data:image/png;base64," + data}
 
     @staticmethod
-    def _same_click_area(original, current, width, height, x, y):
+    def _same_click_area(original, current, width, height, x, y, label_box=None):
         if original == current:
             return True
         from io import BytesIO
@@ -7494,8 +7506,12 @@ class BrowserSandboxService:
         def tile(data):
             with Image.open(BytesIO(base64.b64decode(data))) as image:
                 sx, sy = image.width/width, image.height/height
-                return image.size, image.crop((int((x-16)*sx), int((y-16)*sy),
-                                               int((x+16)*sx), int((y+16)*sy))).tobytes()
+                bounds = (int((x-16)*sx), int((y-16)*sy), int((x+16)*sx), int((y+16)*sy))
+                if label_box:
+                    left, top, right, bottom = label_box
+                    bounds = (min(bounds[0], int(left)-2), min(bounds[1], int(top)-2),
+                              max(bounds[2], int(right)+3), max(bounds[3], int(bottom)+3))
+                return image.size, image.crop(bounds).tobytes()
         return tile(original) == tile(current)
 
     async def _consume_preview(self, ws, token):
@@ -7514,7 +7530,7 @@ class BrowserSandboxService:
         return await self._click_frame(ws, frame[2], frame[3], x, y)
 
     @_page_action
-    async def click_visual_target(self, target, locator):
+    async def click_visual_target(self, target, locator, *, canvas_only=False):
         """Resolve a point in fresh PNG pixels without taking over the manual preview."""
         async with self._lock:
             await self.ensure_browser_running()
@@ -7532,7 +7548,12 @@ class BrowserSandboxService:
             point = await locator(target, "data:image/png;base64," + data)
             if point is None:
                 return {"success": False, "error": "No visual match."}
-            px, py = point
+            label_box = None
+            if canvas_only:
+                left, top, right, bottom = label_box = point
+                px, py = (left + right) / 2, (top + bottom) / 2
+            else:
+                px, py = point
             header = base64.b64decode(data[:32])
             x = float(px) * width / int.from_bytes(header[16:20], "big")
             y = float(py) * height / int.from_bytes(header[20:24], "big")
@@ -7544,24 +7565,38 @@ class BrowserSandboxService:
             async with websockets.connect(endpoint, max_size=50*1024*1024, ping_interval=None) as ws:
                 if geometry != await self._preview_geometry(ws):
                     return self._target_changed()
-                return await self._click_frame(ws, geometry, data, x, y)
+                result = await self._click_frame(ws, geometry, data, x, y, label_box=label_box)
+                if canvas_only and result.get("success"):
+                    result.update(method="windows_ocr", action="click", retryable=False,
+                                  note="Pressed a matching canvas label. Verify the page outcome before repeating.")
+                return result
 
-    async def _click_frame(self, ws, geometry, data, x, y):
+    async def _click_frame(self, ws, geometry, data, x, y, *, label_box=None):
         width, height = geometry[6:8]
         if not (0 <= x < width and 0 <= y < height):
             return self._target_changed()
 
         async def hit():
+            if label_box:
+                visible = await self._send_cdp(ws, "Runtime.evaluate", {
+                    "expression": f"document.elementFromPoint({x},{y})?.tagName === 'CANVAS'"})
+                if visible.get("result", {}).get("value") is not True:
+                    return None
             result = await self._send_cdp(ws, "DOM.getNodeForLocation", {"x": int(x), "y": int(y)})
             return result.get("backendNodeId")
 
         node = await hit()
         now = (await self._capture_frame(ws, {"format":"png"})).get("data")
-        if not node or not now or not await asyncio.to_thread(self._same_click_area, data, now, width, height, x, y):
+        if not node or not now or not await asyncio.to_thread(self._same_click_area, data, now, width, height, x, y, label_box):
             return self._target_changed()
         if geometry != await self._preview_geometry(ws) or await hit() != node:
             return self._target_changed()
         await self._send_cdp(ws, "Input.dispatchMouseEvent", {"type":"mouseMoved", "x":x, "y":y})
+        if label_box:
+            # Canvas hover handlers can repaint a new action on the same DOM node.
+            hover = (await self._capture_frame(ws, {"format":"png"})).get("data")
+            if not hover or not await asyncio.to_thread(self._same_click_area, data, hover, width, height, x, y, label_box):
+                return self._target_changed()
         if geometry != await self._preview_geometry(ws) or await hit() != node:
             return self._target_changed()
         try:
