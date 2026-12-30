@@ -98,13 +98,19 @@ async def run(root):
             print("PASS ordinary DOM button and missing CSS selector skip OCR")
             await js("""panel.onmousemove=null;hits=[];ctx.clearRect(0,0,880,480);
                 draw("Archive batch",540,320);true""")
-            assert not await scan()
-            mixed=await scan(read_canvas=True)
+            with patch.object(windows_ocr,"unique_lines",side_effect=AssertionError("unexpected OCR")):
+                assert not await scan(read_canvas=False)
+                await js("panel.style.width='100px';true")
+                assert not await scan()
+                await js("panel.style.width='';true")
+            print("PASS small mixed canvas and explicit opt-out skip OCR")
+            assert set(await scan(read_canvas=True))=={"Archive batch"}
+            mixed=await scan()
             assert set(mixed)=={"Archive batch"},mixed
             await js("ctx.clearRect(0,0,880,480);draw('Archive batch',265,110);true")
             moved=await press(mixed["Archive batch"])
             assert not moved["success"] and not await js("hits.length"),moved
-            print("PASS mixed pages opt in and a moved label invalidates the number")
+            print("PASS mixed pages automatically expose large canvas labels and reject a moved target")
             await js("""ok.remove();ctx.clearRect(0,0,880,480);
                 const stages=[['Open folder',245,130],['Review files',538,335],['Files ready',369,205]];
                 window.stage=0;

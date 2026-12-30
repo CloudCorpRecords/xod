@@ -1328,6 +1328,21 @@ def _canvas_labels(elements):
     return sorted(e["text"] for e in elements if e.get("source") == "windows_ocr" and e.get("text"))
 
 
+def _canvas_transition(before, after):
+    labels = _canvas_labels(after)
+    if labels:
+        return "Visible canvas text changed." if labels != _canvas_labels(before) else None
+
+    def controls(items):
+        return {(e.get("tag"), e.get("type"), e["text"]) for e in items
+                if e.get("source") != "windows_ocr" and e.get("is_in_viewport")
+                and not e.get("is_disabled") and e.get("text")}
+
+    if controls(after) - controls(before):
+        return "New page controls appeared after the canvas click."
+    return None
+
+
 def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
     """The numbered elements, one short line each: what it is, what it says, its label if that says more, and
     its state. (No coordinates: the model picks by number.)"""
@@ -1469,6 +1484,23 @@ function browsingTarget(node) {
     return target ?? node.ownerDocument.querySelector('base[target]')?.getAttribute('target') ?? '';
 }
 """
+
+# Ignore small decorative canvases on otherwise conventional pages.
+_JS_MAIN_CANVAS = r"""(el => {
+    const r = el.getBoundingClientRect();
+    const l = Math.max(0,r.left), t = Math.max(0,r.top);
+    const w = Math.min(innerWidth,r.right)-l, h = Math.min(innerHeight,r.bottom)-t;
+    return w >= 120 && h >= 60 && w*h >= Math.min(120000, innerWidth*innerHeight*0.2)
+        && el.checkVisibility?.({opacityProperty:true,visibilityProperty:true})
+        && document.elementFromPoint(l+w/2,t+h/2) === el;
+})"""
+
+
+_JS_PAGE_CONTENT = (
+    "({s: document.readyState, n: (document.body && document.body.innerText || '').trim().length,"
+    " canvas: Array.from(document.querySelectorAll('canvas')).some(" + _JS_MAIN_CANVAS + ")})"
+)
+
 
 _JS_SCROLL_PANELS = r"""
 // Retain node identity only in the page's short-lived observation. Panel
@@ -4160,13 +4192,13 @@ class BrowserSandboxService:
                 last_n, steady = -1, 0
                 for _ in range(22):
                     try:
-                        st = (await self._send_cdp(ws, "Runtime.evaluate", {"expression": "({s: document.readyState, n: (document.body && document.body.innerText || '').length})", "returnByValue": True}, timeout=3)).get("result", {}).get("value") or {}
+                        st = (await self._send_cdp(ws, "Runtime.evaluate", {"expression": _JS_PAGE_CONTENT, "returnByValue": True}, timeout=3)).get("result", {}).get("value") or {}
                     except Exception:
                         st = {}
                     n = st.get("n", 0)
                     steady = steady + 1 if n == last_n else 0
                     last_n = n
-                    if st.get("s") == "complete" and steady >= 2 and n > 0:
+                    if st.get("s") == "complete" and steady >= 2 and (n > 0 or st.get("canvas") is True):
                         break
                     await asyncio.sleep(0.12)
 
@@ -4753,7 +4785,8 @@ class BrowserSandboxService:
                     const r=el.getBoundingClientRect();
                     return r.width>=40 && r.height>=16 && r.right>0 && r.bottom>0 &&
                         r.left<innerWidth && r.top<innerHeight && __xodIsVisible(el,window);
-                }}), panels: filter==='all' ? scanPanels(controls) : [], controls: {scan_result}, hasFrames: window.frames.length > 0, hidden: document.hidden}};
+                }}), mainCanvas: filter==='all' && Array.from(document.querySelectorAll('canvas')).some({_JS_MAIN_CANVAS}),
+                panels: filter==='all' ? scanPanels(controls) : [], controls: {scan_result}, hasFrames: window.frames.length > 0, hidden: document.hidden}};
             }})()
             """
 
@@ -4772,7 +4805,9 @@ class BrowserSandboxService:
                     draft_guard.update(state=state, tab=self.active_tab_id)
                 canvas = []
                 if (sys.platform == "win32" and scan.get("hasCanvas") and draft_guard is None
+                        and kwargs.get("read_canvas") is not False
                         and len(elements) < int(max_cnt) and (kwargs.get("read_canvas") is True
+                        or (kwargs.get("read_canvas") == "auto" and scan.get("mainCanvas"))
                         or not any(el.get("is_in_viewport") for el in elements))):
                     try:
                         canvas = await self._canvas_candidates(ws, scan_token, int(max_cnt)-len(elements))
@@ -9715,6 +9750,7 @@ class BrowserSandboxService:
                         await browser_draft.wait_for_open_menu(self)
                 if cart_edit:
                     scan_options["cart_controls"] = True
+                scan_options["read_canvas"] = "auto"
                 obs_res = await self._page_read(self.observe, max_results=70, **scan_options)
                 elements = obs_res.get("elements") or []
                 has_frames = bool(obs_res.get("has_frames"))
@@ -11692,13 +11728,13 @@ class BrowserSandboxService:
                 # Dispatch is single-use. Require a new observation before planning
                 # again, even if the URL and accessible tree haven't changed.
                 queued.clear()
-                before = _canvas_labels(elements)
-                after = _canvas_labels((await self._page_read(self.observe, max_results=70)).get("elements") or [])
-                if not after or after == before:
+                fresh = await self._page_read(self.observe, max_results=70, read_canvas="auto")
+                transition = _canvas_transition(elements, fresh.get("elements") or [])
+                if not transition or self.active_tab_id != origin_tab:
                     detail = "I clicked once but couldn't verify a change on the canvas. I stopped before repeating it."
                     record(action, False, detail, index)
                     return await finish("needs_input", detail)
-                landed, landing_detail, landing_kind = True, "Visible canvas text changed.", "read-back"
+                landed, landing_detail, landing_kind = True, transition, "read-back"
             if pager_index is not None and action == "click" and index == pager_index:
                 advanced = step_res.get("success") and await browser_labels.wait_for_results(
                     self, lookup_target, lookup_pages, observed_page[0], url_before, write_owner)
@@ -13168,17 +13204,19 @@ class BrowserSandboxService:
         """Waits until the document has loaded and shows some content (SPAs render late). A loaded page whose
         text has stopped changing counts as ready even if it's short (a login form)."""
         deadline = time.time() + timeout
-        last_n, steady = -1, 0
+        last_state, steady = None, 0
         while time.time() < deadline:
             try:
                 res = await self.evaluate_js(
-                    "({s: document.readyState, n: (document.body && document.body.innerText || '').trim().length})"
+                    _JS_PAGE_CONTENT
                 )
                 val = res.get("result") or {}
                 n = val.get("n", 0)
-                steady = steady + 1 if n == last_n else 0
-                last_n = n
-                if val.get("s") == "complete" and (n > 80 and steady >= 1 or n > 0 and steady >= 4):
+                canvas = val.get("canvas") is True
+                state = (n, canvas, val.get("s"))
+                steady = steady + 1 if state == last_state else 0
+                last_state = state
+                if val.get("s") == "complete" and (n > 80 and steady >= 1 or (n > 0 or canvas) and steady >= 4):
                     return
             except Exception:
                 pass

@@ -35,6 +35,25 @@ class Preview(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(before, after)
         self.assertNotEqual(before, bs._canvas_labels([visual(10005, "Finished")]))
 
+    def test_canvas_handoff_requires_a_new_visible_control(self):
+        old = {"source": "windows_ocr", "text": "Options"}
+        help_button = {"tag": "button", "text": "Help", "is_in_viewport": True}
+        next_button = dict(help_button, text="Details")
+        before = [old, help_button]
+        for extra in ([], [dict(next_button, is_disabled=True)], [dict(next_button, is_in_viewport=False)]):
+            self.assertIsNone(bs._canvas_transition(before, [help_button, *extra]))
+        self.assertTrue(bs._canvas_transition(before, [help_button, next_button]))
+        self.assertIsNone(bs._canvas_transition(before, [old, next_button]))
+
+    async def test_ready_requires_a_stable_canvas_after_empty_document(self):
+        blank = {"result": {"s": "complete", "n": 0, "canvas": False}}
+        canvas = {"result": {"s": "complete", "n": 0, "canvas": True}}
+        readings = [blank] * 6 + [canvas] * 2 + [blank] + [canvas] * 5
+        self.sb.evaluate_js = AsyncMock(side_effect=readings)
+        with unittest.mock.patch.object(bs.asyncio, "sleep", AsyncMock()):
+            await self.sb._wait_for_page_ready(timeout=1)
+        self.assertEqual(self.sb.evaluate_js.await_count, len(readings))
+
     async def test_canvas_preview_keeps_observed_indexes(self):
         bs.background_chrome.set(None)
         self.sb._bind_scan("visual")

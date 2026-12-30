@@ -18,7 +18,7 @@ BACKEND = Path(
 sys.path.insert(0, str(BACKEND))
 
 
-async def run(root, provider, model, seed):
+async def run(root, provider, model, seed, mixed):
     os.environ.update(XOD_DATA_DIR=str(root), XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
     logging.disable(logging.CRITICAL)
     from app.config import settings
@@ -46,8 +46,30 @@ async def run(root, provider, model, seed):
     <script>
     const c=board.getContext("2d"), rows=[["Returns","Deliveries"],["Standard","Express"]];
     let stage=0, hits=[];
-    const pos=PLACE;
+    const pos=PLACE, mixed=MIXED;
+    if(mixed){
+        const help=document.createElement("button");
+        help.textContent="Help";
+        help.onclick=()=>hits.push("Help");
+        document.body.append(help);
+    }
     function draw(){
+        if(mixed && stage===1){
+            board.hidden=true;
+            const menu=document.createElement("div");
+            for(const label of (pos ? [...rows[1]].reverse() : rows[1])){
+                const b=document.createElement("button");
+                b.textContent=label;
+                b.onclick=e=>{
+                    if(!e.isTrusted)return;
+                    hits.push(label);
+                    if(label===rows[1][1]){menu.remove(); board.hidden=false; stage++;draw();}
+                };
+                menu.append(b);
+            }
+            document.body.prepend(menu);
+            return;
+        }
         c.fillStyle="white"; c.fillRect(0,0,940,530);
         c.textAlign="center"; c.textBaseline="middle"; c.font="bold 36px Arial";
         if(stage===2){c.fillStyle="black";c.fillText("Reference CODE",460,200);return;}
@@ -67,6 +89,7 @@ async def run(root, provider, model, seed):
     draw();
     </script>""".replace("PLACE", str(place))
         .replace("CODE", code)
+        .replace("MIXED", "true" if mixed else "false")
         .encode()
     )
 
@@ -92,7 +115,32 @@ async def run(root, provider, model, seed):
         port=port, data_dir=str(root / "chrome"), fresh_profile=True
     )
     sb.headless = True
-    complete = llm_service.chat_completion
+
+    def timed(name, method):
+        async def measured(*args, **kwargs):
+            begin = time.monotonic()
+            try:
+                return await method(*args, **kwargs)
+            finally:
+                print(
+                    "elapsed",
+                    round(time.monotonic() - start, 2),
+                    name,
+                    round(time.monotonic() - begin, 2),
+                    flush=True,
+                )
+
+        return measured
+
+    for name in (
+        "observe",
+        "_canvas_candidates",
+        "interact_by_index",
+        "_mission_preview",
+        "navigate",
+    ):
+        setattr(sb, name, timed(name, getattr(sb, name)))
+    complete = timed("inference", llm_service.chat_completion)
     calls = []
 
     async def counted(*args, **kwargs):
@@ -148,8 +196,9 @@ if __name__ == "__main__":
     parser.add_argument("--provider", required=True, choices=["fireworks", "openai"])
     parser.add_argument("--model", required=True)
     parser.add_argument("--seed", type=int, default=secrets.randbelow(650000))
+    parser.add_argument("--mixed", action="store_true")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(
         prefix="xod-canvas-model-", ignore_cleanup_errors=True
     ) as tmp:
-        asyncio.run(run(Path(tmp), args.provider, args.model, args.seed))
+        asyncio.run(run(Path(tmp), args.provider, args.model, args.seed, args.mixed))
