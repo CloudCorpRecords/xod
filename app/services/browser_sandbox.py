@@ -2141,25 +2141,38 @@ class BrowserSandboxService:
             return {"success": False, "error": "Browser has a pinned task. Wait for its release."}
         try:
             background = background_chrome.get() is not None
-            mailbox = background and site_or_url == "mailbox"
+            provider = site_or_url if background and site_or_url in ("gmail","outlook") else None
+            mailbox = background and (site_or_url == "mailbox" or bool(provider))
             if mailbox and not adopt_first:
                 return {"success": False, "error": "Select the requested mailbox first."}
             by_title = background and adopt_first and not open_if_missing and site_or_url.startswith(TITLE_PREFIXES)
-            if tab_pick and not by_title:
+            if tab_pick and not (by_title or mailbox):
                 return {"success":False,"error":"Tab selection changed. Please choose the tab again."}
             if named_site:
                 if not by_title:
                     return {"success": False, "opened": False, "error": "A site and title require an existing Chrome tab."}
                 lookup_target(named_site)  # validate before inspecting profiles
-            target = (site_or_url if by_title else None if mailbox else
+            target = (site_or_url if by_title else None if mailbox and not provider else
                       (lookup_target if lookup else destination)(site_or_url))
             if background and not mailbox and not by_title and target[1]:
                 lookup = True
             adopted = False
             if adopt_first and (background or self.browser_mode != "user_chrome"):
                 instances = {}
+                inboxes = {} if mailbox else None
                 port = await choose_chrome(self, target, prefer_page=lookup, account=account, instances=instances,
-                                           named_site=named_site)
+                                           named_site=named_site, **({"inboxes":inboxes,"provider":provider} if mailbox else {}))
+                if provider and not tab_pick and not any(inboxes.values()):
+                    mailbox = False  # preserve explicit provider launch when no matching tab is open
+                if mailbox:
+                    from app.services.browser_choice import choose_inbox, inbox_tabs, tab_stamp
+                    if not any(inboxes.values()) and account:
+                        return {"success":False,"error":ACCOUNT_STOP,"opened":False}
+                    choice = choose_inbox(inboxes,instances,tab_pick)
+                    if not choice["success"]:
+                        return choice
+                    port, inbox = choice["port"], choice["tab"]
+                    target = destination(inbox["url"])
                 if port is None and account:
                     return {"success":False,"error":ACCOUNT_STOP,"opened":False}
                 if port is None:
@@ -2191,13 +2204,6 @@ class BrowserSandboxService:
                         return {"success": False, "error": detail + " No tab was opened.", "opened": False}
                     selected = matches[0]
                     target = destination(selected["url"])
-                if mailbox:
-                    from app.services.browser_choice import inbox_tab, inbox_tabs
-                    candidates = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
-                    candidates = await account_tabs(self, port, inbox_tabs(candidates, self.reader_tabs),
-                                                    account, mode="user_chrome")
-                    inbox = inbox_tab(candidates,self.reader_tabs)
-                    target = destination(inbox["url"])
                 blocked = check_browser_allowed(target[0], "user_chrome")
                 if blocked:
                     return {"success": False, "error": blocked}
@@ -2211,7 +2217,10 @@ class BrowserSandboxService:
             listed = await self.manage_tabs("list")
             if not listed.get("success"):
                 return {"success": False, "error": listed.get("error") or "Could not list tabs."}
-            if by_title:
+            if mailbox:
+                hits = [t for t in inbox_tabs(listed.get("tabs", []), self.reader_tabs)
+                        if tab_stamp(instances[port],t)==tab_stamp(instances[port],inbox)]
+            elif by_title:
                 hits = named_candidates(site_or_url, listed.get("tabs", []), self.reader_tabs, site=named_site)
             else:
                 _, hits = best_tabs(target, listed.get("tabs", []), self.reader_tabs, prefer_page=lookup)
@@ -2220,7 +2229,7 @@ class BrowserSandboxService:
                 hits = await account_tabs(self, port, hits, account)
                 if not hits or port != self.active_port() or self.claimed_tab_id:
                     return {"success": False, "error": ACCOUNT_STOP, "opened": False}
-            if tab_pick:
+            if tab_pick and by_title:
                 hits = narrow_tabs(hits,instances[port],tab_pick)
             if len(hits) > 1:
                 return {"success": False, "error": "Multiple matching tabs. Specify the full page URL or select a tab.",
@@ -2245,6 +2254,9 @@ class BrowserSandboxService:
                     return {**result, "tab_id": tab.get("id"), "next_tool": "browser_tabs"}
             if not result.get("success") or not tab.get("id") or self.active_tab_id != tab["id"]:
                 return {"success": False, "error": result.get("error") or "Tab selection failed. Recheck tabs."}
+            if mailbox and (self.active_tab_id!=inbox["id"] or self.current_url!=inbox["url"]
+                            or self.current_title!=(inbox.get("title") or "") or self.active_port()!=port):
+                return {"success":False,"error":"The selected inbox changed. Please repeat the search.","opened":False}
             if by_title and (self.current_title != selected.get("title") or self.current_url != selected["url"]):
                 return {"success":False,"error":"The named tab changed during selection. Inspect again.","opened":False}
             if hits and ((lookup and tab.get("url") != self.current_url) or

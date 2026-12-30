@@ -65,50 +65,60 @@ def lookup(sid, turn, text):
                 marker=events[0]
                 if marker.get("turn")!=request[0] or not isinstance(marker.get("reply"),str):
                     return
-                source=db.execute("""SELECT id,role,'',tool_events FROM messages
-                    WHERE session_id=? AND rowid <= (SELECT rowid FROM messages WHERE id=? AND session_id=?)
-                    ORDER BY rowid DESC LIMIT 2""",(sid,marker["reply"],sid)).fetchall()
-                if (len(source)!=2 or source[0][0]!=marker["reply"]
-                        or source[0][1]!="assistant" or source[1][1]!="user"):
-                    return
-                reply,request=source
-                events=_events(reply[3])
-                if events is None:
-                    return
+                return from_takeover(sid, turn, marker["reply"])
             # Older versions answered 'continue' with a clarification and no tool calls.
             if not events and CONTINUE.fullmatch(request[2].strip()) and "?" in reply[2]:
                 continue
-            if len(events) != 2:
-                return
-            call, result = events
-            if not (call.get("name") == result.get("name") == "desktop_task" and
-                    call.get("type") == "tool_call" and result.get("type") == "tool_result" and
-                    call.get("id") == result.get("id") == "surface_1"):
-                return
-            data = result.get("data") or {}
-            if not isinstance(data,dict) or not isinstance(call.get("args"),dict):
-                return
-            goal = call["args"].get("goal")
-            if not (data.get("stopped") and str(data.get("error")).startswith(TAKEOVER) and goal):
-                return
-            original = data.get("original_turn") or request[0]
-            row = db.execute("SELECT content FROM messages WHERE id=? AND session_id=? AND role='user'",
-                             (original,sid)).fetchone()
-            if not row:
-                return
-            content = row[0]
-            if content.startswith("["):
-                try:
-                    parts = json.loads(content)
-                    if isinstance(parts,list) and all(isinstance(p,dict) for p in parts):
-                        content = parts
-                except ValueError:
-                    pass
-            from app.services.browser_ops import named_surface
-            return dict(goal=goal, takeover_reply=reply[0], owner=sid, resume_turn=turn,
-                        surface=data.get("surface") or named_surface(goal) or "your browser",
-                        original_turn=original, content=content, count=data.get("count",0),
-                        actions=data.get("recent_actions",[]))
+            return _recover(db, sid, turn, reply, request, events)
+
+
+def from_takeover(sid, turn, reply_id):
+    with closing(get_db_connection()) as db:
+        source=db.execute("""SELECT id,role,'',tool_events FROM messages
+            WHERE session_id=? AND rowid <= (SELECT rowid FROM messages WHERE id=? AND session_id=?)
+            ORDER BY rowid DESC LIMIT 2""",(sid,reply_id,sid)).fetchall()
+        if (len(source)!=2 or source[0][0]!=reply_id
+                or source[0][1]!="assistant" or source[1][1]!="user"):
+            return
+        reply,request=source
+        events=_events(reply[3])
+        if events is None:
+            return
+        return _recover(db, sid, turn, reply, request, events)
+
+
+def _recover(db, sid, turn, reply, request, events):
+    if len(events) != 2:
+        return
+    call, result = events
+    if not (call.get("name") == result.get("name") == "desktop_task" and
+            call.get("type") == "tool_call" and result.get("type") == "tool_result" and
+            call.get("id") == result.get("id") == "surface_1"):
+        return
+    data = result.get("data") or {}
+    if not isinstance(data,dict) or not isinstance(call.get("args"),dict):
+        return
+    goal = call["args"].get("goal")
+    if not (data.get("stopped") and str(data.get("error")).startswith(TAKEOVER) and goal):
+        return
+    original = data.get("original_turn") or request[0]
+    row = db.execute("SELECT content FROM messages WHERE id=? AND session_id=? AND role='user'",
+                     (original,sid)).fetchone()
+    if not row:
+        return
+    content = row[0]
+    if content.startswith("["):
+        try:
+            parts = json.loads(content)
+            if isinstance(parts,list) and all(isinstance(p,dict) for p in parts):
+                content = parts
+        except ValueError:
+            pass
+    from app.services.browser_ops import named_surface
+    return dict(goal=goal, takeover_reply=reply[0], owner=sid, resume_turn=turn,
+                surface=data.get("surface") or named_surface(goal) or "your browser",
+                original_turn=original, content=content, count=data.get("count",0),
+                actions=data.get("recent_actions",[]))
 
 
 def reminder(saved):

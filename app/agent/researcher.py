@@ -3293,7 +3293,9 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                             return
                         if pinned and selection.get("tab_options") and not pick and _activity.chat_turn.get():
                             import time as _clock
+                            takeover = (getattr(self, "desktop_resume", None) or {}).get("takeover_reply")
                             yield {"type":"tab_clarification", "turn":_activity.chat_turn.get(),
+                                   **({"takeover":takeover} if takeover else {}),
                                    "at":_clock.time(),"options":selection["tab_options"]}
                         if not account and not pinned and selection.get("next_tool") == "desktop_task":
                             desktop_goal = goal + (f" Start at {start_url}." if start_url else "")
@@ -3542,7 +3544,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if prior_tab and get_setting("prefer_live_chrome","1") == "0":
             yield {"type":"content","content":browser_choice.SAME_TAB_STOP}
             return
-        context = "" if picking or prior_tab else desktop_resume.reminder(saved)
+        context = "" if prior_tab or (picking and not saved.get("takeover_reply")) else desktop_resume.reminder(saved)
         images = getattr(self, "surface_images", [])
         description = getattr(self, "surface_description", "")
         if images:

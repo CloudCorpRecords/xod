@@ -680,6 +680,9 @@ def _tab_clue(text):
         return ""
     if re.fullmatch(r"(?:open|close|create|make|delete|switch to) .+", text, re.I):
         return None
+    provider = re.fullmatch(r"(?:(?:use|pick|choose) )?(?:my |the )?(gmail|outlook)(?: inbox| mailbox| account)?(?: please)?", text, re.I)
+    if provider:
+        return provider[1]
     version = re.fullmatch(
         r"(?:(?:use|pick|choose) )?(?:the )?(?:version )?(v?\d+(?:\.\d+){1,3})(?: (?:one|tab))?(?: please)?",
         text, re.I)
@@ -868,6 +871,25 @@ def tab_reply(sid, turn, text):
         call = events[0]
         args = call.get("args")
         goal = request[2]
+        saved = {}
+        if isinstance(receipt.get("takeover"),str):
+            from app.services.desktop_resume import from_takeover
+            saved = from_takeover(sid,turn,receipt["takeover"])
+            if not saved:
+                return {"notice":"The interrupted task isn't available anymore. Please repeat the request."}
+            goal = saved["goal"]
+        elif goal.startswith("["):
+            with closing(get_db_connection()) as db:
+                row = db.execute("SELECT content FROM messages WHERE session_id=? AND id=? AND role='user'",
+                                 (sid,request[0])).fetchone()
+            try:
+                parts = json.loads(row[0]) if row else None
+            except ValueError:
+                return
+            if not isinstance(parts,list) or not all(isinstance(p,dict) for p in parts):
+                return
+            goal = " ".join(str(p.get("text","")) for p in parts if p.get("type")=="text")
+            saved["content"]=parts
         if (call.get("name")!="browser_run_mission" or call.get("type")!="tool_call"
                 or call.get("id")!="mission_1" or not isinstance(args,dict)
                 or not isinstance(goal,str) or goal.strip()!=args.get("goal")):
@@ -885,8 +907,8 @@ def tab_reply(sid, turn, text):
             if not marker:
                 return {"notice":"Please repeat the task with the exact page URL."}
             return {"notice":"I still need to know which tab you mean. "+TAB_HINT,"events":[marker]}
-        return dict(goal=goal.strip(),content=goal,surface="your Chrome profile",
-                    tab_pick={"text":clue,"options":options},original_turn=request[0],tab_reprompt=marker)
+        return dict(saved,goal=goal.strip(),content=saved.get("content",goal),surface="your Chrome profile",
+                    tab_pick={"text":clue,"options":options},original_turn=saved.get("original_turn",request[0]),tab_reprompt=marker)
 
 
 def tab_reference(goal):
@@ -936,9 +958,10 @@ def background_site(goal, surface):
 INBOX_SITES = ("gmail", "outlook", "outlook.office.com", "outlook.office365.com")
 
 
-def inbox_tabs(tabs, excluded):
+def inbox_tabs(tabs, excluded, provider=None):
+    sites = INBOX_SITES[:1] if provider=="gmail" else INBOX_SITES[1:] if provider=="outlook" else INBOX_SITES
     return [t for t in tabs if t.get("type") == "page" and t.get("id") and t["id"] not in excluded
-            and any(score(destination(site), t.get("url")) for site in INBOX_SITES)]
+            and any(score(destination(site), t.get("url")) for site in sites)]
 
 
 def inbox_tab(tabs, excluded):
@@ -946,6 +969,32 @@ def inbox_tab(tabs, excluded):
     if len(hits) != 1:
         raise ValueError("Open just one Gmail or Outlook inbox in Chrome and try again. I haven't picked an account.")
     return hits[0]
+
+
+def choose_inbox(inboxes, instances, pick):
+    """Disambiguate across all verified profiles, including the configured one."""
+    candidates = [(port, tab, tab_stamp(instances[port], tab))
+                  for port, tabs in inboxes.items() for tab in tabs]
+    stamps = [stamp for _, _, stamp in candidates]
+    if pick:
+        if sorted(stamps) != sorted(pick["options"]):
+            raise ValueError("The available inbox tabs changed. Please repeat the search.")
+        clue = pick["text"]
+        if clue.casefold() in ("gmail","outlook"):
+            candidates = [item for item in candidates if inbox_tabs([item[1]],(),clue.casefold())]
+        else:
+            candidates = [item for item in candidates
+                          if narrow_tabs([item[1]],instances[item[0]],pick)]
+        if len(candidates)!=1:
+            return dict(success=False,opened=False,tab_unresolved=True,
+                        error="That didn't identify exactly one inbox.")
+    if len(candidates)==1:
+        port, tab, _ = candidates[0]
+        return dict(success=True,port=port,tab=tab)
+    if 2<=len(candidates)<=32:
+        return dict(success=False,opened=False,tab_options=stamps,
+                    error="Which inbox should I use? Reply with Gmail, Outlook, or a unique word from the tab title. No messages were opened.")
+    raise ValueError("Please open the intended inbox in Chrome and repeat the search.")
 
 
 def goal_site(goal):
@@ -995,7 +1044,7 @@ def ports(sandbox_port):
     return [p for p in dict.fromkeys(candidates) if p != sandbox_port]
 
 
-async def choose_chrome(sb, target, *, prefer_page=False, account=None, instances=None, named_site=None):
+async def choose_chrome(sb, target, *, prefer_page=False, account=None, instances=None, named_site=None, inboxes=None, provider=None):
     """Compare all pages (identity previews truncate both URLs and tab lists)."""
     attached = None
     instance = None
@@ -1018,22 +1067,26 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
             if isinstance(target,str) and target.startswith(TITLE_PREFIXES):
                 hits = named_candidates(target, tabs, sb.reader_tabs, site=named_site)
                 rank = int(bool(hits))
-            elif target is None:
-                hits = inbox_tabs(tabs, sb.reader_tabs)
+            elif target is None or inboxes is not None:
+                hits = inbox_tabs(tabs, sb.reader_tabs, provider)
                 rank = int(bool(hits))
             else:
                 rank, hits = best_tabs(target, tabs, sb.reader_tabs, prefer_page=prefer_page)
-            if account and not await account_tabs(sb, port, hits, account, mode="user_chrome"):
-                return None
+            if account:
+                hits = await account_tabs(sb, port, hits, account, mode="user_chrome")
+                if not hits:
+                    return None
             if instances is not None:
                 if not info.get("browser_instance"):
                     return None
                 instances[port] = info["browser_instance"]
+            if inboxes is not None:
+                inboxes[port] = hits
             return rank, port
         except AccountReadError:
             raise
         except Exception as exc:
-            if verified and account:
+            if verified and (account or inboxes is not None):
                 raise AccountReadError("I couldn't read the tabs in one Chrome profile. Try again.") from exc
             return None
 
@@ -1045,6 +1098,8 @@ async def choose_chrome(sb, target, *, prefer_page=False, account=None, instance
     results = [r for r in await asyncio.gather(*(inspect(p) for p in candidates)) if r]
     if not results:
         return None
+    if inboxes is not None and (not provider or any(inboxes.values())):
+        return None  # caller selects the individual tab across all profiles
     rank = max(results)[0]
     best = [p for n, p in results if n == rank]
     if account is SIGNED_IN_TAB and len(results)>1:
