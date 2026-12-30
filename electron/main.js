@@ -11,7 +11,7 @@ const http = require("http");
 const net = require("net");
 const path = require("path");
 const updater = require("./updater");
-const { resolveMode, shouldShedOnClose } = require("./mode");
+const { resolveMode, shouldShedOnClose, showReadyWindow } = require("./mode");
 const { startCaptureBridge } = require("./capture_bridge");
 const { rotateLogIfNeeded, rotateLogInPlace } = require("./log_rotate");
 const mem = require("./memory");
@@ -549,7 +549,7 @@ function showMain() {
   mainWindow.once("ready-to-show", () => {
     if (keepHiddenOnce) keepHiddenOnce = false;             // watchdog reset: rebuilt, still hidden
     else if (hiddenStartPending) hiddenStartPending = false;     // opened at login: only the first window stays hidden
-    else mainWindow.show();
+    else showReadyWindow(mainWindow, splash, WIN);
     if (splash && !splash.isDestroyed()) splash.close();
   });
   // Closing the window keeps Xod running in the tray (tasks, routines and the phone link keep going), unless

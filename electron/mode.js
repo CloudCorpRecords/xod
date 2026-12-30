@@ -31,4 +31,14 @@ function shouldShedOnClose(prefs) {
   return !!(prefs && prefs.background && prefs.lightBackground);
 }
 
-module.exports = { resolveMode, shouldShedOnClose };
+// Startup can take several seconds. If the user has already switched away
+// from the splash, finish opening on Windows without taking focus back.
+function showReadyWindow(main, splash, windows) {
+  if (windows && splash && !splash.isDestroyed() && !splash.isFocused()) {
+    main.showInactive();
+  } else {
+    main.show();
+  }
+}
+
+module.exports = { resolveMode, shouldShedOnClose, showReadyWindow };

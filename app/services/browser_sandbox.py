@@ -1267,6 +1267,24 @@ def browser_idle_minutes() -> int:
 # A consistency check for edits between observation and dispatch. Keep the
 # unabridged draft inside a closure, out of the public observation and model.
 _JS_BROWSING_TARGET = r"""
+// A delegated handler can stop propagation before the window sees the click.
+// Check the native default on the actual bubble path, after existing handlers.
+function guardClickPath(event, guard) {
+    const path = event.composedPath();
+    for (const target of path) target.addEventListener('click', guard);
+    return () => {
+        for (const target of path) target.removeEventListener('click', guard);
+    };
+}
+function canOpenQuietly(link, linkAddress, url) {
+    return link instanceof HTMLAnchorElement && link.ownerDocument === document &&
+        window === top && window.origin === location.origin && location.href === url &&
+        link.isConnected && link.href === linkAddress && link.origin === location.origin &&
+        ['http:', 'https:'].includes(link.protocol) && !link.username && !link.password &&
+        link.target.toLowerCase() === '_blank' && link.relList.contains('noreferrer') &&
+        !link.relList.contains('opener') && !link.matches('[ping],[download],[attributionsrc]') &&
+        !link.onclick;
+}
 function browsingTarget(node) {
     if (!node) return null;
     const link = node.closest('a[href],area[href]');
@@ -1364,6 +1382,8 @@ function fieldState(el, index) {
         el.tagName === 'SELECT' ? Array.from(el.options, o=>[o.selected,o.value,o.text,o.disabled]) :
         el.value;
     return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,browsingTarget(el),
+        el.matches('a,area') && [el.rel, el.referrerPolicy, el.getAttribute('download'),
+            el.getAttribute('ping'), el.getAttribute('attributionsrc')],
         el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
         el.isContentEditable,el.disabled,el.readOnly,el.checked,el.indeterminate,value]);
 }
@@ -1590,11 +1610,12 @@ function bindTarget(el, frames = [], draftStable = () => true) {
     // The button may disappear or change labels in the handler. Retain
     // only whether a trusted click reached it, independent of its new state.
     receipt = (quiet = false) => {
-        let seen = false, blocked = false, press, activation, deferred = false;
+        let seen = false, blocked = false, press, activation, deferred = false, unguard;
         const view = el.ownerDocument.defaultView;
         const action = el.closest('button,input[type=submit],input[type=image]');
         const destination = () => [
             link?.href, browsingTarget(link), browsingTarget(action), link?.getAttribute('download'), link?.rel, link?.referrerPolicy,
+            link?.getAttribute('ping'), link?.getAttribute('attributionsrc'),
             action?.type, action?.form, action?.form?.action, action?.form?.method, action?.form?.target,
             action?.formAction, action?.formMethod, action?.formTarget
         ];
@@ -1622,6 +1643,10 @@ function bindTarget(el, frames = [], draftStable = () => true) {
             }
             // Also accept native label forwarding, which has no matching pointerdown.
             activation = event;
+            if (link) {
+                unguard?.();
+                unguard = guardClickPath(event, guard);
+            }
             seen = true;
         };
         // Preserve handled SPA routes. Recheck the native default action after
@@ -1639,25 +1664,22 @@ function bindTarget(el, frames = [], draftStable = () => true) {
         const clear = () => {
             view.removeEventListener('pointerdown',down,true);
             view.removeEventListener('click',capture,true);
+            unguard?.();
             view.removeEventListener('click',guard);
             el.removeEventListener('click',guard);
         };
         view.addEventListener('pointerdown',down,true);
         view.addEventListener('click',capture,true);
-        view.addEventListener('click',guard);
-        el.addEventListener('click',guard);
+        if (!link) {
+            view.addEventListener('click',guard);
+            el.addEventListener('click',guard);
+        }
         const timer = setTimeout(clear,5000);
         return () => { clearTimeout(timer); clear(); return blocked ? 'retargeted' : deferred ? 'deferred' : seen; };
     };
     const link = el.closest('a[href]');
     const linkAddress = link?.href;
-    const quietLink = () => link instanceof HTMLAnchorElement && !frames.length &&
-        window === top && window.origin === location.origin && location.href === url &&
-        link.isConnected && link.href === linkAddress && link.origin === location.origin &&
-        ['http:', 'https:'].includes(link.protocol) && !link.username && !link.password &&
-        link.target.toLowerCase() === '_blank' && link.relList.contains('noreferrer') &&
-        !link.relList.contains('opener') && !link.matches('[ping],[download],[attributionsrc]') &&
-        !link.onclick;
+    const quietLink = () => !frames.length && canOpenQuietly(link, linkAddress, url);
     const trigger = link || el.closest('button[type=button]');
     let disarm;
     const handlerForPress = () => disarm ? disarm.boundHandler() : trigger?.onclick;
@@ -4309,6 +4331,19 @@ class BrowserSandboxService:
         except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
             return False  # navigation can destroy the original execution context
 
+    async def _complete_quiet_link(self, ws, ref, route, scope, loader):
+        from app.services.surface_policy import check_browser_allowed
+        tree = await self._send_cdp(ws, "Page.getFrameTree", timeout=3)
+        if (not loader or tree["frameTree"]["frame"].get("loaderId") != loader
+                or route["urls"] or check_browser_allowed(route["href"], self.browser_mode)
+                or await self._check_input(ws, ref, "quietLink") is not True
+                or scope != self._dialog_scope()):
+            raise _RetargetedPress()
+        opened = await self._background_tab(f"http://127.0.0.1:{self.active_port()}/json", route["href"])
+        if not opened["success"] or scope != self._dialog_scope():
+            raise RuntimeError("Could not confirm background link.")
+        route["child"] = opened["tab"]["id"]
+
     async def _quiet_context(self, page, origin):
         """Guest profiles cannot create background targets via the browser socket."""
         try:
@@ -4389,16 +4424,7 @@ class BrowserSandboxService:
                 proof = {}
             delivered = proof.get("result", {}).get("value")
             if delivered == "deferred" and quiet:
-                from app.services.surface_policy import check_browser_allowed
-                if (route["urls"] or check_browser_allowed(route["href"], self.browser_mode)
-                        or (await document()).get("loaderId") != before.get("loaderId")
-                        or await self._check_input(ws, ref, "quietLink") is not True
-                        or scope != self._dialog_scope()):
-                    raise _RetargetedPress()
-                opened = await self._background_tab(f"http://127.0.0.1:{self.active_port()}/json", route["href"])
-                if not opened["success"] or scope != self._dialog_scope():
-                    raise RuntimeError("Could not confirm background link.")
-                route["child"] = opened["tab"]["id"]
+                await self._complete_quiet_link(ws, ref, route, scope, before.get("loaderId"))
                 return hit
             if delivered == "retargeted":
                 raise _RetargetedPress()
@@ -5888,6 +5914,29 @@ class BrowserSandboxService:
             };
             let down, blocked = false;
             const enter = key === 'Enter';
+            const anchor = el.matches('a[href],area[href]') ? el : null;
+            const href = anchor?.href, source = location.href;
+            const quietLink = () => canOpenQuietly(anchor, href, source);
+            let quiet = false, deferred = false, unguard;
+            const captureLink = event => {
+                if (down && event.isTrusted && event.detail === 0 && event.composedPath().includes(anchor)) {
+                    unguard?.();
+                    unguard = guardClickPath(event, guardLink);
+                }
+            };
+            // Chrome activates a focused anchor during rawKeyDown. A delegated
+            // click handler can still change the destination after keydown.
+            const guardLink = event => {
+                if (!down || !event.isTrusted || event.detail !== 0 || event.defaultPrevented ||
+                    !event.composedPath().includes(anchor)) return;
+                if (!stable() || anchor.href !== href || (quiet && !quietLink())) {
+                    event.preventDefault();
+                    blocked = true;
+                } else if (quiet && event.currentTarget === view && event.ctrlKey && event.cancelable) {
+                    event.preventDefault();
+                    deferred = event.defaultPrevented;
+                }
+            };
             // Space activates on release even if the earlier keydown changed the form.
             const guardActivation = event => {
                 if (down && event.isTrusted && event.detail === 0 && !stable()) {
@@ -5931,7 +5980,14 @@ class BrowserSandboxService:
                 view.removeEventListener('keydown',listen,true);
                 view.removeEventListener('keydown',guard);
                 view.removeEventListener('keypress',guardEnter);
+                if (enter && anchor) {
+                    view.removeEventListener('click',captureLink,true);
+                    unguard?.();
+                }
             };
+            if (enter && anchor) {
+                view.addEventListener('click',captureLink,true);
+            }
             if (verifyDraft) {
                 view.addEventListener('click',guardActivation,true);
                 view.setTimeout(disarm,3000);
@@ -5941,21 +5997,23 @@ class BrowserSandboxService:
             view.addEventListener('keydown',listen,true);
             view.setTimeout(clear,3000);
             check = mode => {
+                if (mode === 'armLink') return quiet = !down && stable() && quietLink();
+                if (mode === 'quietLink') return deferred && stable() && quietLink();
                 if (mode === 'released') { disarm(); return !blocked; }
                 if (mode === 'armed') return !down && stable();
                 clear();
                 if (blocked) return mode === 'verify' ? false : 'changed';
                 if (!down) return false;
                 if (mode === 'verify') return !down.defaultPrevented && verified();
+                if (deferred) return 'deferred';
                 if (down.defaultPrevented) return 'handled';
                 if (mode === 'afterEnter') return 'delivered';
                 if (!stable()) return 'changed';
                 if (enter) view.addEventListener('keypress',guardEnter);
                 return 'ready';
             };
-            const anchor = el.matches('a[href],area[href]') ? el : null;
             const submitter = keyboardSubmitter(el);
-            return {ready:true,
+            return {ready:true, quietLink: enter && quietLink(),
                 backgroundLink: anchor && !anchor.hasAttribute('download') &&
                     ['http:', 'https:'].includes(anchor.protocol) && browsingTarget(anchor)?.toLowerCase()==='_blank'
                     ? anchor.href : null,
@@ -5973,6 +6031,16 @@ class BrowserSandboxService:
                 route["href"] = state["backgroundLink"]
             await self._send_cdp(ws, "Page.enable")
             route["socket"] = ws
+        loader = None
+        scope = self._dialog_scope()
+        if (sys.platform == "win32" and route and key_name == "Enter" and state.get("quietLink")
+                and state.get("backgroundLink") and background_chrome.get() is not None
+                and route["origin"] == self.active_tab_id == self.claimed_tab_id
+                and await self._quiet_context(ws, route["origin"])):
+            tree = await self._send_cdp(ws, "Page.getFrameTree", timeout=3)
+            loader = tree["frameTree"]["frame"].get("loaderId")
+            if not loader or await self._check_input(ws, ref, "armLink") is not True or scope != self._dialog_scope():
+                return self._target_changed()
         if field_ref and not await self._check_input(ws, field_ref, "enter"):
             return self._target_changed()
         if not await self._check_input(ws, ref, "armed"):
@@ -5995,6 +6063,8 @@ class BrowserSandboxService:
                 if key_name == "Enter" and await self._check_input(ws, ref, "afterEnter") == "changed":
                     delivery = "changed"
             await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "keyUp", **event})
+            if delivery == "deferred":
+                await self._complete_quiet_link(ws, ref, route, scope, loader)
             if route and route.get("watch_write") and not await self._check_input(ws, ref, "released"):
                 delivery = "changed"
         except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):

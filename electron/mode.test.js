@@ -2,7 +2,7 @@
 //   node --test electron/mode.test.js
 const { test } = require("node:test");
 const assert = require("node:assert");
-const { resolveMode, shouldShedOnClose } = require("./mode");
+const { resolveMode, shouldShedOnClose, showReadyWindow } = require("./mode");
 
 test("default launch is the full app", () => {
   assert.equal(resolveMode([], {}).headless, false);
@@ -41,4 +41,16 @@ test("the saved switch decides, and a launch flag or env var overrides it for on
   assert.equal(resolveMode([], { XOD_HEADLESS: "0" }, { headless: true }).headless, false);
   assert.equal(resolveMode(["--headless"], {}, { headless: false }).headless, true);
   assert.equal(resolveMode([], {}, undefined).headless, false);
+});
+
+test("Windows startup keeps the foreground app when the splash loses focus", () => {
+  const calls = [];
+  const main = { show: () => calls.push("show"), showInactive: () => calls.push("inactive") };
+  const splash = { isDestroyed: () => false, isFocused: () => false };
+  showReadyWindow(main, splash, true);
+  showReadyWindow(main, { ...splash, isFocused: () => true }, true);
+  showReadyWindow(main, null, true);
+  showReadyWindow(main, { isDestroyed: () => true }, true);
+  showReadyWindow(main, splash, false);
+  assert.deepStrictEqual(calls, ["inactive", "show", "show", "show", "show"]);
 });

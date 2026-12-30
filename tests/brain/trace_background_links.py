@@ -104,7 +104,7 @@ def trace(root, first):
     return stats
 
 
-def trace_quiet(root):
+def trace_quiet(root, keyboard=False):
     """Real Chrome input, local HTTP, and a separate Edge foreground editor."""
     import asyncio
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -115,6 +115,10 @@ def trace_quiet(root):
     class Site(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
+
+        def do_POST(self):
+            hits.append((self.path,None,None))
+            self.send_error(405)
 
         def do_GET(self):
             if self.path.startswith("/next"):
@@ -129,6 +133,11 @@ def trace_quiet(root):
                     if(e.isTrusted && e.ctrlKey) seen++;
                     if(window.mode==='cancel') e.preventDefault();
                     if(window.mode==='change') e.target.href='/next-other';
+                    if(window.mode==='tracking') e.target.setAttribute('ping','/tracking');
+                    if(window.mode==='delegate') {
+                        e.target.href='/next-delegate';
+                        e.stopPropagation();
+                    }
                 })</script>""" if self.path == "/" else b"<title>Result</title><p>Ready</p>")
 
     with socket.socket() as sock:
@@ -153,14 +162,17 @@ def trace_quiet(root):
         async def exercise():
             token=background_chrome.set("quiet links")
             try:
-                for i,mode in enumerate(("cancel","change","open"),1):
-                    read(f"document.querySelector('a').href='/next';window.mode='{mode}'")
+                for i,mode in enumerate(("cancel","change","delegate","tracking","open"),1):
+                    read(f"document.querySelector('a').removeAttribute('ping');document.querySelector('a').href='/next';window.mode='{mode}'")
+                    if keyboard:
+                        assert read("document.querySelector('a').focus();document.activeElement.tagName==='A'")
                     scan=await sb.observe()
                     link=next(e for e in scan["elements"] if e["tag"]=="a")
                     route={"origin":tab,"urls":[]}
                     handle=sb._popup_route.set(route)
                     try:
-                        result=await sb.interact_by_index(link["index"])
+                        result=(await sb.press_key("Enter",observed=sb._scan_token()) if keyboard else
+                                await sb.interact_by_index(link["index"]))
                     finally:
                         sb._popup_route.reset(handle)
                     await asyncio.sleep(.6)
@@ -194,7 +206,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         os.environ.update(XOD_DATA_DIR=tmp, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
         if "--quiet" in sys.argv:
-            trace_quiet(Path(tmp))
+            trace_quiet(Path(tmp),keyboard="--enter" in sys.argv)
             raise SystemExit(0)
         if "--explicit" in sys.argv:
             trace_new_tabs(Path(tmp))

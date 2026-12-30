@@ -355,6 +355,37 @@ def chrome_editor(stats, profile):
 if __name__ == "__main__":
     # Positive control. Only minimize the disposable editor owned by this test.
     import sys
+    # Invoke --check-startup PID immediately after starting the installed XOD.
+    if len(sys.argv) == 3 and sys.argv[1] == "--check-startup":
+        pid = int(sys.argv[2])
+        assert psutil.Process(pid).name().casefold() == "xod.exe"
+        sys.path.insert(0, os.environ.get("XOD_BENCH_BACKEND", str(Path(__file__).resolve().parents[2])))
+
+        def main_visible():
+            found = []
+            def observe(hwnd, _):
+                if (win32process.GetWindowThreadProcessId(hwnd)[1] == pid and
+                        win32gui.GetClassName(hwnd) == "Chrome_WidgetWin_1" and win32gui.IsWindowVisible(hwnd)):
+                    left, top, right, bottom = win32gui.GetWindowRect(hwnd)
+                    if right-left >= 900 and bottom-top >= 600:
+                        found.append(hwnd)
+            win32gui.EnumWindows(observe, None)
+            return bool(found)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as data:
+            os.environ.update(XOD_DATA_DIR=data, XOD_NO_UPDATE_CHECK="1", XOD_SPEECH="off")
+            outcome = {}
+            with editor(outcome, None):
+                assert not main_visible(), "Editor started too late to test startup"
+                deadline = time.monotonic() + 45
+                while not main_visible():
+                    assert time.monotonic() < deadline, "XOD main window did not appear"
+                    time.sleep(.08)
+                time.sleep(2)
+                assert main_visible()
+            print(json.dumps(outcome))
+            assert outcome["ok"] and not outcome["shell_events"], outcome
+        raise SystemExit(0)
     if sys.argv[1:] != ["--check-loss"]:
         raise SystemExit("Pass --check-loss to briefly minimize a temporary Edge editor.")
     sys.path.insert(0,os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
