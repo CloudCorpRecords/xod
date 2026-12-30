@@ -187,7 +187,7 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
                 if (child.nodeType === Node.TEXT_NODE) {
                     text += child.data.replace(/\s+/g,' ');
                 } else if (child.nodeType === Node.ELEMENT_NODE) {
-                    if (child.matches(excluded) || !rendered(child)) {
+                    if (child.matches(excluded) || child.matches(choices) || !rendered(child)) {
                         text += '\n\uFFFC\n';
                         continue;
                     }
@@ -197,8 +197,42 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
             }
             return text;
         }
+        // Read an account button without clicking it or changing the active profile.
+        // An option is not a sign-in marker. Only a selected entry in the
+        // expanded menu owned by the account control can identify the session.
+        const choices = '[role=menuitemradio],[role=option],[role=menuitemcheckbox],[role=menuitem],[role=menu],[role=listbox]';
+        const usable = node => rendered(node) && !within(node,excluded) &&
+            node.getBoundingClientRect().width>0 && node.getBoundingClientRect().height>0;
+        for (const button of query('button[aria-expanded],[role=button][aria-expanded]')) {
+            if (!within(button,chromeArea) || within(button,choices) || !usable(button)) continue;
+            const name = (button.getAttribute('aria-label') || visibleText(button)).trim();
+            if (!/^(?:switch accounts?|account(?: menu| switcher)?|my account|profile(?: menu)?)$/i.test(name)) continue;
+            const description = (button.getAttribute('aria-description') || '').trim();
+            const desc = description.match(/^(?:signed in as|logged in as|current account)[:\s]+([\w.%+-]+@[\w.-]+\.[a-z]{2,})$/i);
+            if (desc) ids.add(desc[1].toLowerCase());
+            if (button.getAttribute('aria-expanded')!=='true') continue;
+            const id = (button.getAttribute('aria-controls') || '').trim();
+            if (!id || /\s/.test(id)) continue;
+            const menus = button.getRootNode().querySelectorAll('#'+CSS.escape(id));
+            if (menus.length!==1) return false;
+            const menu = menus[0];
+            if (!menu.matches('[role=menu],[role=listbox]') || !usable(menu)) return false;
+            const options = [...menu.querySelectorAll('[role=menuitemradio],[role=option]')]
+                .filter(item=>item.closest('[role=menu],[role=listbox]')===menu);
+            if (!options.length) continue;
+            const selected = options.filter(item=>item.getAttribute(
+                item.matches('[role=option]')?'aria-selected':'aria-checked')==='true');
+            if (selected.length!==1 || !usable(selected[0])) return false;
+            const addresses = new Set();
+            for (const text of [visibleText(selected[0]),selected[0].getAttribute('aria-label') || '']) {
+                for (const match of text.matchAll(/(?:^|[\s:(<])([\w.%+-]+@[\w.-]+\.[a-z]{2,})(?=$|[\s)>])/ig))
+                    addresses.add(match[1].toLowerCase());
+            }
+            if (addresses.size!==1) return false;
+            ids.add([...addresses][0]);
+        }
         for (const el of query('header,nav,[role=banner],[aria-label],[aria-labelledby]')) {
-            if (!within(el,chromeArea) || within(el,excluded) || !rendered(el)) continue;
+            if (!within(el,chromeArea) || within(el,choices) || within(el,excluded) || !rendered(el)) continue;
             const labels = [el.getAttribute('aria-label')];
             if (el.hasAttribute('aria-labelledby') && el.matches('button,[role=button],a[href],[role=menuitem]')) {
                 const root = el.getRootNode(), area = el.closest(chromeArea);
@@ -209,7 +243,7 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
                     return items.length===1 ? items[0] : null;
                 }) : [];
                 if (refs.length && refs.every(node=>node && node.closest(chromeArea)===area &&
-                        !within(node,excluded) && rendered(node))) {
+                        !within(node,excluded) && !within(node,choices) && rendered(node))) {
                     const name = refs.map(node=>visibleText(node).trim()).join(' ');
                     if (name.length<=320 && !name.includes('\uFFFC')) labels.push(name);
                 }

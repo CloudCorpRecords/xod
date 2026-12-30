@@ -2704,7 +2704,7 @@ class BrowserSandboxService:
                 "message": f"Browser successfully restarted in {mode_label}. Ready for operations."
             }
 
-    async def unstuck(self, reload_if_blank: bool = True) -> Dict[str, Any]:
+    async def unstuck(self, reload_if_blank: bool = True, *, capture: bool = True) -> Dict[str, Any]:
         """Inspect the active page and recover a notice or blank browser page without disturbing drafts."""
         async with self._lock:
             await self.ensure_browser_running()
@@ -2734,10 +2734,18 @@ class BrowserSandboxService:
                         await asyncio.sleep(1.5)
                         recovery_log.append("Reloaded a blank or failed browser page")
 
-                ss_res = await self._send_cdp(ws, "Page.captureScreenshot", {"format": "jpeg", "quality": 75})
-                b64 = ss_res.get("data", "")
-                if b64:
-                    self.latest_screenshot_uri = f"data:image/jpeg;base64,{b64}"
+                # Automatic recovery discards the image. A background tab may
+                # not paint, so never block the mission on screenshot capture.
+                screenshot = None
+                if capture:
+                    try:
+                        frame = await self._send_cdp(ws, "Page.captureScreenshot",
+                                                     {"format": "jpeg", "quality": 75}, timeout=2)
+                        if frame.get("data"):
+                            screenshot = "data:image/jpeg;base64," + frame["data"]
+                    except TimeoutError:
+                        logger.debug("Recovery screenshot unavailable on background tab")
+                    self.latest_screenshot_uri = screenshot
 
                 return {
                     "success": True,
@@ -2745,7 +2753,7 @@ class BrowserSandboxService:
                     "current_url": self.current_url,
                     "current_title": self.current_title,
                     "recovery_actions": recovery_log,
-                    "screenshot_uri": self.latest_screenshot_uri,
+                    "screenshot_uri": screenshot,
                     "message": ". ".join(recovery_log) or "Page preserved. Inspect the current controls before continuing."
                 }
 
@@ -7637,6 +7645,8 @@ class BrowserSandboxService:
                 f"PLAN: {json.dumps(mission_record['plan']) if mission_record['plan'] else '(none yet: write one)'}\n"
                 f"NOTES: {json.dumps(mission_record['notes']) if mission_record['notes'] else '(none)'}\n\n"
                 + (f"TIPS FROM PAST VISITS TO {site} (may be outdated; trust the current page over these):\n- " + "\n- ".join(tips) + "\n\n" if tips else "")
+                + ("XOD verified the requested signed-in account on this tab. Leave the account selector alone. "
+                   "Other listed accounts are alternatives. If the page contradicts the verified identity, stop.\n" if account_target else "")
                 + ("You are repeating a navigation cycle. Use the evidence already gathered to work on the current form, or report the specific missing fact. Do not repeat that cycle.\n" if cycle else "")
                 + (f"Calculated from the visible currency expression: USD {draft_total}. Use only for a requested draft total.\n" if draft_total else "")
                 + f"SAVED LOGIN for {site}: {_describe_saved_login(self.current_url)}\n\n"
@@ -9098,7 +9108,7 @@ class BrowserSandboxService:
             if len(mission_record["steps"]) >= 2:
                 a, b = mission_record["steps"][-2], mission_record["steps"][-1]
                 if a["action"] == b["action"] and a["target"] == b["target"] and a["url"] == b["url"] and a["action"] not in ("read_more", "scroll"):
-                    await self.unstuck()
+                    await self.unstuck(capture=False)
                     history.append("NOTE: the last two actions were identical and changed nothing. Try something different.")
 
         return await finish(

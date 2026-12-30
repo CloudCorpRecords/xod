@@ -9,7 +9,7 @@ from http.server import ThreadingHTTPServer
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
 RESUME = IMPLICIT | CHANGED | {"site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
-CROSS_SITE = RESUME | {"site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+CROSS_SITE = RESUME | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None):
@@ -26,7 +26,7 @@ def run_accounts(p, case, model, profiles=None):
     cross = case in CROSS_SITE
     same_tab = case == "site_same_tab"
     popup = case.startswith("account_popup") or (cross and not same_tab)
-    wrong = case in ("site_hidden_identity","site_mine_wrong","site_implicit_conflict","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
+    wrong = case in ("site_inactive","site_hidden_identity","site_mine_wrong","site_implicit_conflict","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
     flip = case in RESUME or case in ("account_change","account_popup_change","site_change")
     editors = {k:secrets.token_hex(12) for k in accounts} if cross else sessions
     editor_accounts = dict(accounts) if cross else accounts
@@ -36,6 +36,21 @@ def run_accounts(p, case, model, profiles=None):
         if case=="site_hidden_identity" and editor:
             return ('<header><div style="opacity:0">Signed in as riley@example.test</div>'
                     '<button>Profile</button></header>')
+        if case=="site_inactive" and editor:
+            return (f'<header><button aria-label="Switch account" aria-controls="team" aria-expanded="true">Profile</button>'
+                    f'<div role="menu" id="team"><button role="menuitemradio" aria-checked="false" '
+                    f'aria-label="Account: riley@example.test">Riley</button>'
+                    f'<button role="menuitemradio" aria-checked="true">{address}</button></div></header>')
+        if case in ("site_switcher","site_closed"):
+            other = "sam@example.test" if address=="riley@example.test" else "riley@example.test"
+            closed = case=="site_closed"
+            description = f'aria-description="Signed in as {address}"' if closed else ''
+            hidden = "hidden" if closed else ""
+            return (f'<header><button aria-label="Switch account" {description} aria-controls="team" '
+                    f'aria-expanded="{str(not closed).lower()}">Profile</button></header>'
+                    f'<div role="menu" id="team" {hidden}>'
+                    f'<button role="menuitemradio" aria-checked="false">{other}</button>'
+                    f'<button role="menuitemradio" aria-checked="true">{address}</button></div>')
         if case=="site_labelled":
             return (f'<header><button aria-labelledby="kind identity"><span id="kind">Account:</span> '
                     f'<span id="identity">{address}</span></button></header>')
@@ -78,7 +93,7 @@ def run_accounts(p, case, model, profiles=None):
                     self.end_headers()
                     return
                 editor_visits.append(key)
-                if case in ("account_popup_wrong","site_wrong","site_mine_wrong","site_hidden_identity"):
+                if case in ("account_popup_wrong","site_wrong","site_mine_wrong","site_hidden_identity","site_inactive"):
                     editor_accounts[key] = "sam@example.test"
             else:
                 return self.send_error(404)

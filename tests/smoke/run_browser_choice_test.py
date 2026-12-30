@@ -2116,6 +2116,25 @@ async def live():
                 assert await identity(f'<header>{control}<div inert>{who}</div></header>')==""
                 assert await identity(f'<header>{control}{who}<div>Signed in as sam@example.test</div></header>') is None
                 print("PASS account button labels require visible references in the same header and no conflicting identity")
+                switcher = ('<header><button aria-controls="people" aria-label="Switch account" '
+                            'aria-expanded="true" onclick="window.touched=true">Profile</button></header>')
+                options = ('<div role="listbox" id="people"><span role="option" aria-selected="false" '
+                           'aria-label="Account: sam@example.test">Sam</span>'
+                           '<span role="option" aria-selected="true">riley@example.test</span></div>')
+                assert await identity(switcher+options)==email
+                assert await identity(switcher.replace("true","false")+options)==""
+                assert await identity(switcher.replace("Switch account","Share with")+options)==""
+                assert await identity(switcher+options.replace('aria-selected="false"','aria-selected="true"')) is None
+                assert await identity(switcher+options.replace('aria-selected="true"','hidden aria-selected="true"')) is None
+                assert await identity(switcher+options+options) is None
+                assert await identity(switcher+options.replace('riley@example.test','riley@example.test sam@example.test')) is None
+                closed = switcher.replace('aria-expanded="true"','aria-expanded="false" aria-description="Signed in as sam@example.test"')
+                assert await identity(closed+options)=="sam@example.test"
+                assert await identity(closed.replace('aria-expanded="false"','aria-expanded="true"')+options) is None
+                assert await identity('<header><div role="menu"><button role="menuitemradio" aria-checked="false" '
+                                      'aria-label="Account: riley@example.test">Signed in as riley@example.test</button></div></header>')==""
+                assert (await sb.evaluate_js("window.touched===true"))["result"] is False
+                print("PASS switcher uses one active identity, rejects conflicting or unrelated menus and never clicks")
                 await label("<header>Signed in as sam@example.test</header><main>Shared with riley@example.test</main>")
                 with patch.object(sb,"observe",side_effect=AssertionError("wrong profile observed")) as observed, \
                      patch.object(sb,"extract_clean_markdown",side_effect=AssertionError("wrong account read")) as read:
@@ -2327,7 +2346,21 @@ async def live():
                     document.onkeydown = e => events.push(e.key);
                     document.querySelector('#confirm').onclick=()=>events.push(window.confirm('Confirm change?'));
                 })()""")
-                result = await sb.unstuck()
+                send_recovery = sb._send_cdp
+                captures = []
+                async def no_paint(ws, method, *args, **kwargs):
+                    if method=="Page.captureScreenshot":
+                        captures.append(kwargs.get("timeout"))
+                        raise TimeoutError()
+                    return await send_recovery(ws, method, *args, **kwargs)
+                with patch.object(sb, "_send_cdp", no_paint):
+                    automatic = await sb.unstuck(capture=False)
+                    assert automatic["success"] and not captures
+                    sb.latest_screenshot_uri = "stale"
+                    result = await sb.unstuck()
+                    assert captures==[2] and result["success"] and result["screenshot_uri"] is None
+                    assert sb.latest_screenshot_uri is None
+                print("PASS automatic recovery skips capture and missing screenshot cannot abort recovery or reuse stale pixels")
                 assert not result["unstuck"] and await inspect(
                     "[draft.value, document.activeElement.id, events, document.body.style.overflow]"
                 ) == ["in progress","draft",[],"hidden"], result.get("message")

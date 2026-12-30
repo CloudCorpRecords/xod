@@ -195,7 +195,7 @@ def make_service(script, page, llm_delay=0.0):
         return {"success": True}
     sb.press_key = press_key
 
-    async def unstuck():
+    async def unstuck(*, capture=True):
         return None
     sb.unstuck = unstuck
 
