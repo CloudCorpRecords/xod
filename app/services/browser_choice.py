@@ -176,16 +176,49 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
             if (text.length <= 1000 && expired.test(text)) return {expired:true};
         }
         const ids = new Set();
-        for (const el of query(
-            'header,nav,[role=banner],[aria-label]')) {
-            if (!within(el,'header,nav,[role=banner]')) continue;
-            if (within(el,'article,blockquote,pre,code,main,[role=main],[contenteditable=true],[aria-hidden=true],[inert]') ||
-                !el.checkVisibility({visibilityProperty:true,opacityProperty:true})) continue;
-            for (const raw of [el.innerText, el.getAttribute('aria-label')]) {
+        const chromeArea = 'header,nav,[role=banner]';
+        const excluded = 'article,blockquote,pre,code,main,[role=main],[contenteditable=true],[aria-hidden=true],[inert]';
+        const rendered = el => el.checkVisibility({visibilityProperty:true,opacityProperty:true});
+        // innerText includes transparent and inert descendants. Preserve line
+        // boundaries and never join an identity across a skipped subtree.
+        function visibleText(el) {
+            let text = '';
+            for (const child of el.childNodes) {
+                if (child.nodeType === Node.TEXT_NODE) {
+                    text += child.data.replace(/\s+/g,' ');
+                } else if (child.nodeType === Node.ELEMENT_NODE) {
+                    if (child.matches(excluded) || !rendered(child)) {
+                        text += '\n\uFFFC\n';
+                        continue;
+                    }
+                    const line = child.localName==='br' || !getComputedStyle(child).display.startsWith('inline');
+                    text += (line?'\n':'') + visibleText(child) + (line?'\n':'');
+                }
+            }
+            return text;
+        }
+        for (const el of query('header,nav,[role=banner],[aria-label],[aria-labelledby]')) {
+            if (!within(el,chromeArea) || within(el,excluded) || !rendered(el)) continue;
+            const labels = [el.getAttribute('aria-label')];
+            if (el.hasAttribute('aria-labelledby') && el.matches('button,[role=button],a[href],[role=menuitem]')) {
+                const root = el.getRootNode(), area = el.closest(chromeArea);
+                const names = el.getAttribute('aria-labelledby').trim().split(/\s+/);
+                const refs = area && names.length<=6 ? names.map(id=>{
+                    if (!id) return null;
+                    const items = root.querySelectorAll('#'+CSS.escape(id));
+                    return items.length===1 ? items[0] : null;
+                }) : [];
+                if (refs.length && refs.every(node=>node && node.closest(chromeArea)===area &&
+                        !within(node,excluded) && rendered(node))) {
+                    const name = refs.map(node=>visibleText(node).trim()).join(' ');
+                    if (name.length<=320 && !name.includes('\uFFFC')) labels.push(name);
+                }
+            }
+            for (const raw of [visibleText(el), ...labels]) {
                 const text = (raw || '').trim();
                 for (const match of text.matchAll(/(?:^|\n)\s*(?:signed in as|logged in as|current account)[:\s]+([\w.%+-]+@[\w.-]+\.[a-z]{2,})(?=\s|$)/ig))
                     ids.add(match[1].toLowerCase());
-                if (/^account[:\s]/i.test(text) && raw === el.getAttribute('aria-label') ||
+                if (/^account[:\s]/i.test(text) && labels.includes(raw) ||
                     location.hostname === 'mail.google.com' && /^google account[:\s]/i.test(text) ||
                     ['outlook.live.com','outlook.office.com','outlook.office365.com'].includes(location.hostname)
                         && /^microsoft account[:\s]/i.test(text))

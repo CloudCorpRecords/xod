@@ -2099,6 +2099,23 @@ async def live():
                     assert marker == (None if "<nav>" in html else ""), (html,marker)
                     rejected = await sb.find_tab(url, False, account=email)
                     assert not rejected["success"] and not rejected["opened"], rejected
+                async def identity(html):
+                    await label(html)
+                    return await bc.visible_account(sb,sb.active_port(),{"id":found["tab_id"],"url":found["url"]})
+                for attr in ('style="opacity:0"', 'aria-hidden="true"', 'inert', 'style="display:none"'):
+                    stale=f'<div {attr}>Signed in as riley@example.test</div>'
+                    assert await identity(f'<header>{stale}<button>Profile</button></header>')=="",attr
+                    assert await identity(f'<header>{stale}<div>Signed in as sam@example.test</div></header>')=="sam@example.test"
+                assert await identity('<header>Signed in as <b>riley@example.test</b></header>')==email
+                print("PASS invisible and inert child text cannot supply or override the active header account")
+                control='<button aria-labelledby="kind who"><span id="kind">Account:</span></button>'
+                who='<span id="who">riley@example.test</span>'
+                assert await identity(f'<header>{control}{who}</header>')==email
+                assert await identity(f'<header>{control}</header><main>{who}</main>')==""
+                assert await identity(f'<header>{control}{who}{who}</header>')==""
+                assert await identity(f'<header>{control}<div inert>{who}</div></header>')==""
+                assert await identity(f'<header>{control}{who}<div>Signed in as sam@example.test</div></header>') is None
+                print("PASS account button labels require visible references in the same header and no conflicting identity")
                 await label("<header>Signed in as sam@example.test</header><main>Shared with riley@example.test</main>")
                 with patch.object(sb,"observe",side_effect=AssertionError("wrong profile observed")) as observed, \
                      patch.object(sb,"extract_clean_markdown",side_effect=AssertionError("wrong account read")) as read:
