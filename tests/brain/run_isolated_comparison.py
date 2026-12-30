@@ -223,7 +223,7 @@ async def run():
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]
-                        elif case=="public_sort":
+                        elif case in ("public_sort","public_cart","public_cart_edit"):
                             from public_shop import run_shop
                             row=await run_shop(ab.p,sb,case,model,tmp.name)
                         elif case=="public_session":

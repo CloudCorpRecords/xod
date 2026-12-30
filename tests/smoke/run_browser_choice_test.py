@@ -1168,6 +1168,33 @@ async def live():
                     "Portland","97205","last",["city","postal","note"],1]
                 print("PASS unchanged form fills three fields and submits exactly once")
                 return
+            if "--cart-state" in sys.argv:
+                from app.services.browser_catalog import cart_state
+                from app.services.browser_sandbox import evaluate_mission_verdict
+                page=await sb.find_or_open_site_tab(url+"/cart",False)
+                assert (await sb.claim_tab(page["tab_id"]))["success"]
+                try:
+                    markup="""<div class="cart-item"><a href="/item">Lunch</a>
+                        <input id="qty" type="number" value="1"><span id="cost">$10</span></div>
+                        <div class="total">$10</div>"""
+                    for name,expr in (("quantity","qty.value=2"),("price","cost.textContent='$15'"),
+                            ("destination","document.links[0].href='/other'"),
+                            ("removal","document.querySelector('.cart-item').remove()"),
+                            ("subtotal","document.querySelector('.total').textContent='$20'")):
+                        await sb.evaluate_js("document.body.innerHTML="+json.dumps(markup))
+                        saved=await cart_state(sb)
+                        assert saved and saved==await cart_state(sb)
+                        await sb.evaluate_js(expr)
+                        changed=await cart_state(sb)
+                        assert changed and saved!=changed,name
+                        print("PASS cart change",name)
+                    verdict=evaluate_mission_verdict({"cart_changed":True,"steps":[{"action":"click","status":"success"}]})
+                    assert not verdict["passed"] and verdict["reason"]=="cart_changed"
+                    print("PASS earlier successful clicks cannot override a cart change")
+                finally:
+                    sb.release_tab_claim()
+                assert await cart_state(sb) is None
+                return
             if "--select-rebuild" in sys.argv:
                 await sb.find_or_open_site_tab(url + "/work", False)
                 async def js(expr):

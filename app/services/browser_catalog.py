@@ -208,3 +208,47 @@ async def read(browser,goal):
     if requested(goal):
         answer,_ = await Scan(browser,goal).step(browser)
         return answer
+
+
+_CART_STATE = r"""(() => {
+    if (!document.body || document.readyState==='loading') return null;
+    const visible=el=>el.getClientRects().length && !el.closest('[hidden],[aria-hidden=true]') &&
+        getComputedStyle(el).visibility==='visible';
+    const rows=[...document.querySelectorAll(
+        '.cart_item,.cart-item,.basket-item,[data-cart-item],[data-testid="cart-item"],[data-test="cart-item"]'
+    )].filter(visible);
+    const page=/(?:^|[\/#_-])(?:cart|basket|bag)(?:[\/#.?_-]|$)/i.test(location.pathname+location.hash);
+    if (!rows.length && !page) return false;
+    const roots=rows.length ? rows : [document.querySelector('main,[role=main]')||document.body];
+    const items=roots.map(row=>[
+        row.innerText,
+        [...row.querySelectorAll('input[type=number],select,input[name*="qty" i],input[name*="quantity" i]')]
+            .filter(e=>visible(e) && !['password','file','hidden'].includes(e.type))
+            .map(e=>[e.name,e.value]),
+        [...row.querySelectorAll('a[href]')].filter(visible).map(e=>e.href)
+    ]);
+    const totals=[...document.querySelectorAll('[class*="total" i],[data-test*="total" i]')]
+        .filter(visible).map(e=>e.innerText);
+    return [location.href,performance.timeOrigin,items,totals];
+})()"""
+
+
+async def cart_state(browser):
+    """Bind a plan to its cart view. Keep only an in-memory digest of the rows."""
+    import hashlib
+    import json
+    tab = browser.claimed_tab_id
+    owner = browser.claim_owner
+    if not tab or tab != browser.active_tab_id:
+        return
+    try:
+        data = (await asyncio.wait_for(browser.evaluate_js(_CART_STATE), 3)).get("result")
+        if tab != browser.active_tab_id or tab != browser.claimed_tab_id or owner != browser.claim_owner:
+            return
+        if data is False:
+            return False  # A catalog page, not an open cart.
+        if not isinstance(data,list) or len(data)!=4 or data[0]!=browser.current_url:
+            return
+        return tab, owner, hashlib.sha256(json.dumps(data).encode()).digest()
+    except Exception:
+        return

@@ -1669,6 +1669,9 @@ def evaluate_mission_verdict(
         "destination_title": current_title,
     }
 
+    if mission_record.get("cart_changed"):
+        return {**base, "passed": False, "reason": "cart_changed",
+                "detail": "The cart changed during planning. The previous total is no longer verified."}
     if _missing_draft_receipt(mission_record.get("goal") or "", steps):
         return {**base, "passed": False, "reason": "missing_draft_receipt", "detail": _MISSING_RECEIPT}
     if _reported_incomplete(mission_record.get("final_answer")):
@@ -7153,6 +7156,13 @@ class BrowserSandboxService:
             site = credential_vault.site_key(self.current_url)
             if site and site not in sites_seen:
                 sites_seen.append(site)
+            cart_view = False
+            if (mission_claimed and not mail_phase and re.search(r"\b(?:cart|basket|shopping bag)\b",goal,re.I)):
+                from app.services import browser_catalog
+                cart_view = await browser_catalog.cart_state(self)
+                if cart_view is None:
+                    mission_record["notes"] = []
+                    return await finish("incomplete", "I couldn't verify the current cart. Please check it before continuing.")
             observed_guard = None
             if mail_phase == "results":
                 mail_state = await mail_results.settled(self, before_search, mail_request)
@@ -7754,6 +7764,15 @@ class BrowserSandboxService:
                         queued.append({**t, "action": str(t["action"]).lower(), "_sig": sig})
                 queued_url = self.current_url
 
+            # A price, quantity or removal can change while the planner is
+            # answering. Discard the stale plan before any click or completion.
+            if cart_view and cart_view != await browser_catalog.cart_state(self):
+                queued.clear()
+                mission_record["notes"] = []
+                mission_record["cart_changed"] = True
+                record("finish", False, "The cart changed during planning.")
+                return await finish("incomplete", "The cart changed while I was checking it. "
+                                    "I stopped without making further changes. Please review the current items.")
             # Working memory: the model's plan and anything worth remembering.
             if isinstance(plan.get("plan"), list) and plan["plan"]:
                 mission_record["plan"] = [str(p)[:120] for p in plan["plan"][:8]]

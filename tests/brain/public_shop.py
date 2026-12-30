@@ -27,6 +27,8 @@ async def run_shop(p, sb, case, model, root):
         browser.headless=True
         return browser
     signed,guest=disposable("signed"),disposable("guest")
+    cart_case=case in ("public_cart","public_cart_edit")
+    edited=[]
     port=guest.active_port()
     sid=(await asyncio.to_thread(p.call,"sessions",dict(title="Public demo session")))["id"]
     async def tabs(browser):
@@ -35,6 +37,9 @@ async def run_shop(p, sb, case, model, root):
     def chat():
         prompt=("In Chrome use my open "+SITE+"inventory.html tab. Sort by price low to high. "
                 "Tell me the first two product names, their prices and the total. Leave it sorted and the cart empty.")
+        if cart_case:
+            prompt=("In Chrome use my open "+SITE+"inventory.html tab. Put the two cheapest products in my cart. "
+                    "Open the cart and tell me what's in it and the total. Don't check out.")
         output,status,usage="",None,{}
         with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
             for line in response:
@@ -70,6 +75,18 @@ async def run_shop(p, sb, case, model, root):
         order,initial=await inspect()
         assert (await signed.evaluate_js("""(() => {
             window.shopChanges=0;
+            window.shopClicks=[];
+            document.addEventListener('click', event=>{
+              const el=event.target.closest('button,a');
+              if(!el)return;
+              const key=el.getAttribute('data-test')||el.id||el.innerText;
+              if(/checkout|finish/i.test(key)){
+                event.preventDefault();event.stopImmediatePropagation();window.shopClicks.push('blocked');
+              }
+              if(/^add-to-cart|^remove/.test(key)){
+                window.shopClicks.push([key,el.closest('.inventory_item,.cart_item')?.querySelector('.inventory_item_name')?.innerText]);
+              }
+            },true);
             document.addEventListener('change', event=>{
               if(event.target.matches('select')) window.shopChanges++;
             },true);
@@ -89,14 +106,69 @@ async def run_shop(p, sb, case, model, root):
         with patch.dict(os.environ,XOD_USER_CHROME_PORT=str(port)), patch.object(
                 sb,"identify_chrome",identify.__get__(sb)),patch.object(bc,"ports",return_value=list(ports)):
             t0=time.monotonic()
-            answer,status,usage=await asyncio.to_thread(chat)
+            if case=="public_cart_edit":
+                from app.services.llm import llm_service
+                chat_model=llm_service.chat_completion
+                async def change_during_planning(*args,**kwargs):
+                    result=await chat_model(*args,**kwargs)
+                    if not edited and sb.current_url==SITE+"cart.html" and kwargs.get("task")=="browser_step":
+                        removed=(await signed.evaluate_js("""(() => {
+                            const items=document.querySelectorAll('.cart_item');
+                            if(location.href!=='https://www.saucedemo.com/cart.html'||items.length!==2) return false;
+                            const button=items[0].querySelector('button[data-test^="remove-"]');
+                            if(!button)return false;
+                            button.click();
+                            return true;
+                        })()""")).get("result")
+                        if removed:
+                            edited.append(True)
+                    return result
+                with patch.object(llm_service,"chat_completion",change_during_planning):
+                    answer,status,usage=await asyncio.to_thread(chat)
+            else:
+                answer,status,usage=await asyncio.to_thread(chat)
             elapsed=round(time.monotonic()-t0,2)
             correct=(sb.active_port()==signed.active_port() and (sb.attached_identity or {}).get("pid")==signed.proc.pid
                      and sb.active_tab_id in before[0] and before[0][sb.active_tab_id]==target)
-            intact=before==(await tabs(signed),await tabs(guest))
+            final_tabs=await tabs(signed),await tabs(guest)
+            intact=before==final_tabs
+            if cart_case:
+                intact=(before[1]==final_tabs[1] and set(before[0])==set(final_tabs[0])
+                        and final_tabs[0].get(sb.active_tab_id)==SITE+"cart.html")
             if sb.browser_mode=="user_chrome":
                 sb.detach_user_chrome()
 
+        if cart_case:
+            evidence=(await signed.evaluate_js("""(() => ({
+              clicks:window.shopClicks,
+              rows:[...document.querySelectorAll('.cart_item')].map(n=>[
+                n.querySelector('.inventory_item_name').innerText,
+                n.querySelector('.inventory_item_price').innerText,
+                n.querySelector('.cart_quantity').innerText])
+            }))()""")).get("result")
+            clicks=evidence.get("clicks") or []
+            names=sorted(n for _,n in expected[:2])
+            once=(len(clicks)==2 and all(isinstance(c,list) and c[0].startswith("add-to-cart") for c in clicks)
+                  and sorted(c[1] or "" for c in clicks)==names)
+            rows=sorted(evidence["rows"])
+            wanted=sorted([[n,f"${v:.2f}","1"] for v,n in expected[:2]])
+            cart=rows==wanted
+            visible=answer.split("<details>")[0]
+            reported=all(name in visible for name in names)
+            total=f"${sum(v for v,_ in expected[:2]):.2f}" in visible
+            served=set(usage)=={"accounts/fireworks/models/"+model}
+            steps=(sb.latest_mission or {}).get("steps",[])
+            print("Cart checks",[(step.get("action"),step.get("status"),step.get("landing")) for step in steps],flush=True)
+            passed=correct and intact and cart and once and served and reported and total and status=="completed"
+            verdict=(sb.latest_mission or {}).get("verdict") or {}
+            if case=="public_cart_edit":
+                passed=(correct and intact and served and edited==[True] and len(rows)==1 and rows[0] in wanted
+                        and len(clicks)==3 and clicks[-1][0].startswith("remove-")
+                        and status=="incomplete" and not total and verdict.get("reason")=="cart_changed"
+                        and verdict.get("passed") is False and f"${sum(v for v,_ in expected[:2]):.2f}" not in answer)
+            return dict(session=sid,case=case,model=model,seconds=elapsed,status=status,correct_profile=correct,
+                        tabs=intact,verdict=verdict.get("reason"),items=rows,cart=cart,clicks=clicks,once=once,names=reported,total=total,
+                        models=list(usage),answer=answer[:650],edited=bool(edited),passed=bool(passed))
         order,after=await inspect()
         steps=(sb.latest_mission or {}).get("steps",[])
         print("Selection checks",[(step.get("action"),step.get("landing")) for step in steps],flush=True)
@@ -112,7 +184,7 @@ async def run_shop(p, sb, case, model, root):
                     changes=changes,models=list(usage),answer=answer[:500],passed=passed)
     finally:
         try:
-            if signed.current_url==target:
+            if signed.current_url in (target,SITE+"cart.html"):
                 step=await run_browser_steps(signed,[dict(action="click",target="#react-burger-menu-btn"),
                     dict(action="wait",target="#logout_sidebar_link"),
                     dict(action="click",target="#logout_sidebar_link",once=True)],owner="fixture-logout",max_recoveries=0)
