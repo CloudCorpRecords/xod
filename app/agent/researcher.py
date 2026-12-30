@@ -297,6 +297,15 @@ class AgenticResearcher:
                 yield event
             return
 
+        if not attached_image_urls and not attached_document:
+            from app.agent import lookup_export
+            export = lookup_export.REQUEST.fullmatch(person_query.strip())
+            if export and await asyncio.to_thread(lookup_export.recent):
+                async for event in lookup_export.stream(person_query.strip(), export[1], active_workspace_path, execute_tool):
+                    yield event
+                yield {"type":"done"}
+                return
+
         has_image = bool(attached_image_urls)
         has_document = bool(attached_document or "[Attached Document:" in user_query or "[Attached File from Computer:" in user_query)
 

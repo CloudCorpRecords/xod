@@ -768,7 +768,7 @@ _DRAFT_EDIT = re.compile(
 _NEXT_LOOKUP = re.compile(
     r"(?:what about|how about|and(?= .+\?$)) [\x22\x60“]?(?P<term>[\w+-]+(?: [\w+-]+){0,4})[\x22\x60”]?\??", re.I)
 _LOOKUP = re.compile(
-    r"\b(?:search(?: for)?|look up|find) [\x22\x60“]?[\w+-]+(?: [\w+-]+){0,4}?[\x22\x60”]?"
+    r"\b(?:search(?: for)?|look up|find) [\x22\x60“]?(?P<topic>[\w+-]+(?: [\w+-]+){0,4}?)[\x22\x60”]?"
     r"(?P<tail>(?:,? (?:and )?open (?:its|the) (?:[\w-]+ ){0,2}page)?"
     r",? (?:and |then )?(?:tell me|show me|report|check) (?P<question>(?:which|when|where|what|how|the) [\w -]{1,130}))[.?!]?$", re.I)
 _NOT_LOOKUP = re.compile(
@@ -851,7 +851,7 @@ def same_tab_reply(sid, turn, text, edit=None, *, term=None):
                 goal += " and tell me the new receipt number"
             goal += "."
         return dict(goal=goal,content=text,surface="your Chrome profile",
-                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid})
+                    prior_tab={**saved,"account":account or prior,"current":turn,"owner":sid,"repeat_lookup":bool(term)})
     except (ValueError,TypeError,KeyError,AttributeError):
         return stop
 

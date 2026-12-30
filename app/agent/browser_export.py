@@ -186,6 +186,12 @@ async def deliver(target, fields, execute):
     if not body:
         yield {"type": "file_failed", "content": "I couldn't verify safe, complete form values to save."}
         return
+    async for event in deliver_body(target, body, execute, f"{len(fields)} fields", "draft"):
+        yield event
+
+
+async def deliver_body(target, body, execute, description, prefix):
+    """Create a new workspace file and verify both its bytes and its content."""
     expected = hashlib.sha256(body.encode("utf8")).hexdigest()
     from app.agent.record_export import transient_read
     op, retries = "write", 0
@@ -198,7 +204,7 @@ async def deliver(target, fields, execute):
             yield {"type": "file_failed", "conflict": stable and op == "write", "content": f"{target.name} already exists or its path changed. I stopped the file step."}
             return
         name = f"computer_{op}_file"
-        cid = f"draft_{op}" + (f"_{retries}" if retries else "")
+        cid = f"{prefix}_{op}" + (f"_{retries}" if retries else "")
         args = {"filepath": target.name}
         if op == "write":
             args.update(content=body, create_only=True)
@@ -233,4 +239,4 @@ async def deliver(target, fields, execute):
         if op == "read":
             break
         op = "read"
-    yield {"type": "file_verified", "content": f"Saved and reopened {target.name}. All {len(fields)} fields matched."}
+    yield {"type": "file_verified", "content": f"Saved and reopened {target.name}. All {description} matched."}

@@ -158,9 +158,10 @@ def run_pair(p, model, profiles):
     before, side, prior = snapshot(target), snapshot(other), history(other)
     assert evaluate(other, "document.querySelector('input[name=q]').focus(); document.activeElement.name==='q'")
     sid=p.call("sessions",dict(title="Public docs across profiles"))["id"]
-    def chat(prompt):
+    def chat(prompt, folder=None):
         answer, usage, state = "", {}, None
-        with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as res:
+        with p.call("chat",dict(session_id=sid,fireworks_model=model,active_workspace_path=folder,
+                                messages=[dict(role="user",content=prompt)])) as res:
             for line in res:
                 if not line.startswith(b"data: {"):
                     continue
@@ -203,12 +204,41 @@ def run_pair(p, model, profiles):
         landed=snapshot(target)==[(before[0][0],base+"library/"+module+".html")]
         passed=bool(intact and proof and searched and landed and status=="completed" and version in answer
                     and set(usage)=={"accounts/fireworks/models/"+model})
+        if short:
+            passed = passed and f"{module} was added in version {version}. See {base}library/{module}.html" in answer
+            if module == "graphlib":
+                passed = passed and base + "whatsnew/3.9.html#new-modules" in answer
+            if module == "contextvars":
+                passed = passed and "3.7.1" not in answer
         turns.append(dict(module=module,passed=passed,characters=len(typed)-previous,intact=intact,proof=proof,
                           searched=searched,landed=landed,answer=answer[:360],status=status,usage=usage))
         if not passed:
             break
-    stale_stop = None
-    if short and passed:
+    stale_stop = exported = None
+    if short and passed and os.getenv("XOD_TEST_LOOKUP_EXPORT") == "1":
+        import csv
+        from pathlib import Path
+        import tempfile
+        with tempfile.TemporaryDirectory() as folder:
+            answer, usage, state = chat("Save those results with source links as research.csv", folder)
+            path = Path(folder) / "research.csv"
+            records = []
+            if path.is_file():
+                with path.open("r", encoding="utf8", newline="") as stream:
+                    records = list(csv.DictReader(stream))
+            exported = bool(len(records) == len(lookups) and not usage and not state
+                and "Saved and reopened research.csv" in answer and history(target) == visits
+                and history(other) == prior and evaluate(other, "document.activeElement.value") == typed
+                and all(r["Topic"] == module and version in r["Answer"]
+                        and r["Source"] == base + "library/" + module + ".html"
+                        for r,(module,version,_,_) in zip(records,lookups)))
+            print("CSV result", exported, len(records), answer[:240], flush=True)
+            if exported and os.getenv("XOD_TEST_LOOKUP_SAMPLES"):
+                sample = Path(os.environ["XOD_TEST_LOOKUP_SAMPLES"]) / ("research-" + model + ".csv")
+                with sample.open("xb") as out:
+                    out.write(path.read_bytes())
+            passed = exported
+    elif short and passed:
         target.call("Page.navigate", url="about:blank")
         for _ in range(50):
             if snapshot(target) == [(before[0][0], "about:blank")]:
@@ -223,4 +253,4 @@ def run_pair(p, model, profiles):
                           and evaluate(other, "document.activeElement.value") == typed)
         passed = passed and stale_stop
     return dict(case="docs_pair",model=model,session=sid,seconds=round(time.monotonic()-start,2),
-                passed=passed,turns=turns,history=visits,characters=len(typed),stale_stop=stale_stop)
+                passed=passed,turns=turns,history=visits,characters=len(typed),stale_stop=stale_stop,exported=exported)

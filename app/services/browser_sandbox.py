@@ -6710,6 +6710,7 @@ class BrowserSandboxService:
             # What it already did on this page (typed the message, filled the form), so it doesn't redo it.
             history.extend(f"(before the pause) {h}" for h in (prev.get("log") or [])[-10:])
         mission_record["chat_owner"] = browser_draft.owner()
+        lookup_parent = prior_tab["turn"] if prior_tab and prior_tab.get("repeat_lookup") else None
         mission_record["draft_recovery"] = bool(draft_turn)
         mission_record["log"] = history
         self.latest_mission = mission_record
@@ -6884,6 +6885,10 @@ class BrowserSandboxService:
                                      and saved_field[:2]==(tab,url) and len(saved_receipts)+len(verified_saves)==1 else None),
                         account=account_target[3] if account_target and isinstance(account_target[3],str) else None,
                         stamp=browser_choice.tab_stamp(self.attached_identity["browser_instance"],dict(id=tab,url=url)))
+                    if browser_choice._LOOKUP.search(goal):
+                        from app.agent import lookup_export
+                        mission_record["chrome_followup"].update(lookup_url=lookup_export.source(url),
+                                                              lookup_parent=lookup_parent)
             # The mission's tab claim (AGE-100) ends with the mission, on every
             # outcome. The wrapper's finally covers an exception escaping here.
             if getattr(self, "_mission_claim_id", None) == mission_record["mission_id"]:
@@ -7800,6 +7805,14 @@ class BrowserSandboxService:
                     mission_record["verified_read"] = "catalog"
                     record("finish",True,"Compared listed prices twice on the requested tab.")
                     return await finish("completed",answer)
+                version = await browser_labels.module_version(self, goal)
+                if version is False:
+                    return await finish("needs_input", "I couldn't verify a single introduction version for this module.")
+                if version and not self._mission_steers:
+                    mission_record["verified_read"] = "module_version"
+                    mission_record["notes"] = []
+                    record("finish", True, "Read the module's own version note twice on the same page.")
+                    return await finish("completed", version)
                 label_answer = await browser_labels.read(self,goal)
                 if label_answer and not self._mission_steers:
                     mission_record["verified_read"] = "labels"
