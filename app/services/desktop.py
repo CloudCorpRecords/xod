@@ -665,11 +665,20 @@ def _win_edit_style(app):
     return style
 
 
-def _win_edit_read(hwnd):
+def _require_win_edit(app, style):
+    # A field can become masked or read-only without losing focus.
+    if style is None or _win_edit_style(app) != style:
+        raise DesktopError("Stopped: the text field changed during input.")
+
+
+def _win_edit_read(app, style):
+    hwnd = app["focus"]
+    _require_win_edit(app, style)
     length = _win_edit_message(hwnd, 0xE)  # WM_GETTEXTLENGTH, in UTF-16 units
     if length > 65534:
         raise DesktopError("Stopped: this edit is too large to verify safely.")
     buf = ctypes.create_unicode_buffer(length + 1)
+    _require_win_edit(app, style)
     copied = _win_edit_message(hwnd, 0xD, len(buf), ctypes.addressof(buf))
     if copied != length:
         raise DesktopError("Stopped: the text field changed while reading it.")
@@ -682,13 +691,14 @@ def _edit_stamp(data, selection):
 
 
 def _win_edit_snapshot(app, observing=False):
-    if app.get("bundle") in TERMINAL_APPS or _win_edit_style(app) is None:
+    if app.get("bundle") in TERMINAL_APPS:
+        return None
+    style = _win_edit_style(app)
+    if style is None:
         return None
     if observing and (check_app(app) or _focused_is_password()):
         raise DesktopError("Stopped: cannot inspect this field.")
-    _same_front(app)
-    hwnd = app["focus"]
-    return _edit_stamp(_win_edit_read(hwnd), _win_edit_message(hwnd, 0xB0))
+    return _edit_stamp(_win_edit_read(app, style), _win_edit_message(app["focus"], 0xB0))
 
 
 def _check_edit_snapshot(target, current):
@@ -707,7 +717,7 @@ def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], No
         raise DesktopError("Stopped: the field cannot accept that text.")
     replacement = re.sub(r"\r\n?|\n", "\r\n", text) if style & 4 else text
 
-    before = _win_edit_read(hwnd)
+    before = _win_edit_read(app, style)
     selection = _win_edit_message(hwnd, 0xB0)  # EM_GETSEL
     _check_edit_snapshot(app, _edit_stamp(before, selection))
     start, end = selection & 65535, (selection >> 16) & 65535
@@ -725,15 +735,14 @@ def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], No
     limit = _win_edit_message(hwnd, 0xD5)  # EM_GETLIMITTEXT
     if len(expected) // 2 > limit:
         raise DesktopError(f"Stopped before typing: the field limit is {limit} UTF-16 units.")
-    if before != _win_edit_read(hwnd) or selection != _win_edit_message(hwnd, 0xB0):
+    if before != _win_edit_read(app, style) or selection != _win_edit_message(hwnd, 0xB0):
         raise DesktopError("Stopped: the field or selection changed before typing.")
     _check_takeover()
-    _same_front(app)
+    _require_win_edit(app, style)
     value = ctypes.create_unicode_buffer(replacement)
     _win_edit_message(hwnd, 0xC2, 1, ctypes.addressof(value))  # EM_REPLACESEL, undoable
     def verify():
-        _same_front(app)
-        if _win_edit_read(hwnd) != expected:
+        if _win_edit_read(app, style) != expected:
             raise DesktopError("Stopped: the field did not retain the expected text. Check it before retrying.")
 
         if _win_edit_message(hwnd, 0xB0) != caret:
@@ -1771,7 +1780,7 @@ async def _run_input(go):
 
     worker = asyncio.create_task(asyncio.to_thread(run))
     try:
-        await asyncio.shield(worker)
+        return await asyncio.shield(worker)
     except asyncio.CancelledError:
         cancelled.set()
         # Finish releasing keys/buttons and restoring the clipboard before returning.

@@ -35,6 +35,10 @@ def fixture():
     print(json.dumps([window, *controls, other, other_edit]), flush=True)
     msg = wt.MSG()
     while api.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
+        if msg.message==0x8001 and msg.wParam in (0xCC,0xCF):
+            api.SendMessageW(wt.HWND(controls[0]),msg.wParam,msg.lParam,0)
+            print("updated",flush=True)
+            continue
         api.TranslateMessage(ctypes.byref(msg))
         api.DispatchMessageW(ctypes.byref(msg))
     api.DestroyWindow(window)
@@ -190,14 +194,10 @@ async def test(d, child, handles):
         assert read(first) == "A\U0001f600caf\u00e9C" and read(second) == "abc"
         print("PASS same-window focus change stops input")
         focus[0] = first
-        real_sleep = asyncio.sleep
-        async def update_field(seconds):
-            if seconds == 0.8:
-                value = ctypes.create_unicode_buffer("hand edited")
-                send(first, 0xC, 0, ctypes.addressof(value))
-            else:
-                await real_sleep(seconds)
-        with patch.object(asyncio, "sleep", update_field):
+        def update_field():
+            value = ctypes.create_unicode_buffer("hand edited")
+            send(first, 0xC, 0, ctypes.addressof(value))
+        with patch.object(d, "_wait_for_return", update_field):
             try:
                 await d.type_text(" end", enter=True)
             except d.DesktopError as exc:
@@ -279,13 +279,10 @@ async def test(d, child, handles):
             assert read(first) == "replacement"
             print("PASS private observation prevents stale key and type after planning")
 
-        async def select_before_enter(seconds):
-            if seconds == 0.8:
-                await move_caret()
-            else:
-                await real_sleep(seconds)
+        def select_before_enter():
+            send(first, 0xB1, 0, 4)
 
-        with patch.object(asyncio, "sleep", select_before_enter):
+        with patch.object(d, "_wait_for_return", select_before_enter):
             try:
                 await d.type_text("!", enter=True)
             except d.DesktopError as exc:
@@ -294,6 +291,66 @@ async def test(d, child, handles):
                 raise AssertionError("Enter followed a changed selection")
         assert read(first) == "r!eplacement"
         print("PASS selection change alone prevents delayed Enter")
+
+        # The focused control can become protected after a successful write.
+        # Change real Win32 state in the gap before Enter and count any later reads.
+        def set_control(message,value):
+            api = ctypes.windll.user32
+            thread = api.GetWindowThreadProcessId(wt.HWND(window),None)
+            assert api.PostThreadMessageW(thread,0x8001,message,value)
+            assert child.stdout.readline().strip()=="updated"
+        for trigger in (0xE, 0xD5):  # after WM_GETTEXTLENGTH or EM_GETLIMITTEXT
+            protected = []
+            def protect_during_check(hwnd, msg, *args):
+                if protected and msg in (0xD, 0xC2):
+                    raise AssertionError("Accessed text after the control became protected")
+                result = send(hwnd,msg,*args)
+                if msg==trigger and not protected:
+                    set_control(0xCC,ord("*"))
+                    protected.append(True)
+                return result
+            try:
+                with patch.object(d, "_win_edit_message", side_effect=protect_during_check):
+                    try:
+                        await d.type_text("private")
+                    except d.DesktopError as exc:
+                        assert protected and "protected" in str(exc), exc
+                    else:
+                        raise AssertionError("Missed newly protected text")
+            finally:
+                set_control(0xCC,0)
+            assert read(first)=="r!eplacement"
+        print("PASS masking during length or limit checks stops native text access")
+        send(first, 0xB1, 0, 0)
+        for message, value in ((0xCC, ord("*")), (0xCF, 1)):  # EM_SETPASSWORDCHAR, EM_SETREADONLY
+            protected = []
+            reads = []
+            def change_style():
+                set_control(message,value)
+                protected.append(True)
+            def observe(hwnd, msg, *args):
+                if protected and msg in (0xD, 0xE, 0xB0, 0xC2):
+                    reads.append(msg)
+                return send(hwnd, msg, *args)
+            try:
+                with (patch.object(d, "_win_edit_message", side_effect=observe),
+                      patch.object(d, "_wait_for_return", change_style),
+                      patch.object(d, "_press") as keys):
+                    try:
+                        await d.type_text("x", enter=True)
+                    except d.DesktopError as exc:
+                        assert "protected" in str(exc), exc
+                    assert protected and not reads and not keys.called, (reads, keys.call_count)
+            finally:
+                set_control(message,0)
+        print("PASS late password and read-only changes prevent read-back and Enter")
+
+        with patch.object(d, "_press") as keys:
+            result = await d.type_text("ok", enter=True)
+            assert keys.call_count==1 and keys.call_args.args[0]==["return"]
+            assert result["verified"]=="read-back" and "directly" in result["did"]
+            assert read(first)=="xxokr!eplacement"
+        print("PASS native verified input reports direct editing and one Enter")
 
 
 def main():
