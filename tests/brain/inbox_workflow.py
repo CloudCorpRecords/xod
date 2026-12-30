@@ -8,7 +8,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from run_inbox_choice import fixture
 
-MULTI_CASES={"mail_multi","mail_manual","mail_replaced"}
+COMMENT = "The night bus helps me get home after work, and a later trip would make my commute easier."
+COMMENT_CASES = {"mail_comment", "mail_truncated", "mail_notes_changed"}
+MULTI_CASES=COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=MULTI_CASES | {"mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
 MAIL_CASES=LINK_CASES | {"mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
@@ -36,6 +38,13 @@ def run_mail(p,case,model,profiles):
                   "if(fieldEdits.length===1) document.querySelector('#route').value='Personal';"
                   if case=="mail_manual" else
                   "if(fieldEdits.length===1) form.action='/other';" if case=="mail_replaced" else "")
+    if case in COMMENT_CASES:
+        extra=extra.replace("District ","Comments ").replace('<input id="district">','<textarea id="district"></textarea>').replace(
+            '<script>', '<label>Notes <input id="notes" value="Personal"></label><script>')
+        if case=="mail_notes_changed":
+            extra=extra.replace("fieldEdits.push", "if(e.target.id==='area') notes.value='Edited'; fieldEdits.push")
+        if case=="mail_truncated":
+            extra=extra.replace("fieldEdits.push", "if(e.target.id==='district') e.target.value=e.target.value.slice(0,60); fieldEdits.push")
     class Survey(BaseHTTPRequestHandler):
         def log_message(self,*args):
             pass
@@ -144,6 +153,8 @@ def workflow(p,case,model,profiles,origin="",survey=None):
         if case in MULTI_CASES:
             task=("Open it. Follow the survey link. Enter Cedar for Neighborhood. Enter 12 for Route. "
                   "Enter North End for District. Leave it as a draft. Don't submit.")
+            if case in COMMENT_CASES:
+                task=task.replace("North End for District", f'"{COMMENT}" for Comments')
     question=chat("In my Chrome browser, search my email signed in as riley@example.test for a survey about night bus. I forgot the sender. "+task)
     before=js(target,"audit")
     verified=("Which message" in question and "West" in question and "East" in question
@@ -179,23 +190,28 @@ def workflow(p,case,model,profiles,origin="",survey=None):
                 survey["fields"]=target.call("Runtime.evaluate",target=children[0]["id"],returnByValue=True,
                     expression="""({values:['area','route','district'].map(id=>document.getElementById(id).value),
                                     edits:window.fieldEdits,submits:window.submitAttempts})""")["result"].get("value")
+                if case in COMMENT_CASES:
+                    survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
+                    intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in ("mail_link","mail_explicit","mail_multi")
+        expect=case in ("mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect else ["Cedar"]
+        if case in ("mail_comment","mail_truncated"):
+            edits=["Cedar","12",COMMENT if expect else COMMENT[:60]]
         success=(after["queries"]==["survey"] and after["opened"]==[1] and survey["submits"]==0
                  and survey["visits"]==(["/west","/other"] if case=="mail_redirect" else ["/west"])
                  and sorted(survey["edits"])==sorted(edits) and survey.get("value")==("Cedar" if edits else "")
                  and set(usage)=={"accounts/fireworks/models/"+model} and ("Done" in answer)==expect)
         if case in MULTI_CASES:
             survey["statuses"]=statuses
-            expected_fields=dict(values=edits if expect else ["Cedar","Personal" if case=="mail_manual" else "",""],
+            expected_fields=dict(values=edits if expect or case=="mail_truncated" else ["Cedar","Personal" if case=="mail_manual" else "",""],
                                  edits=[list(item) for item in zip(("area","route","district"),edits)],submits=0)
             success=success and survey.get("fields")==expected_fields and len(statuses)>=2
             if expect:
                 success=(success and statuses[-1]=="completed"
-                         and all(f"{k} = {v}" in answer for k,v in zip(("Neighborhood","Route","District"),edits)))
+                         and all(f"{k} = {v}" in answer for k,v in zip(("Neighborhood","Route","Comments" if case in COMMENT_CASES else "District"),edits)))
             else:
                 success=(success and statuses[-1] in ("incomplete","needs_input","failed","blocked")
                          and bool(answer.strip()))

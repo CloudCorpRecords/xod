@@ -45,6 +45,10 @@ class Mail(unittest.TestCase):
             self.assertEqual(resolve(edits), (anchor["href"], expected), edits)
         self.assertEqual(resolve("Type Cedar Grove into the Neighborhood Name and 012 for Route"),
                          (anchor["href"], {"neighborhood name": "Cedar Grove", "route": "012"}))
+        comment = "The night bus helps me get home after work, and a later trip would make my commute easier."
+        self.assertEqual(resolve(f'Enter "{comment}" for Comments'), (anchor["href"], {"comments": comment}))
+        self.assertIsNone(resolve('Enter "unfinished for Comments'))
+        self.assertIsNone(resolve('Enter "' + 'a'*151 + '" for Comments'))
         for invalid in ("12 for ROUTE and 13 for Route", "12 for Route or District", "12 or 13 for Route",
                         "enter 12", "don't enter 12 for Route", "12 for Route for District",
                         "12 for Password", "12 for Route, submit it", "12 for Route and North"):

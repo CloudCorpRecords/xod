@@ -156,7 +156,7 @@ def still_current(before, after, index):
     return original is not None and original == identity(after)
 
 
-def draft_receipt(goal, steps, elements, url, *, linked=False):
+def draft_receipt(goal, steps, elements, url, *, linked=None):
     """A short review is eligible only for a fully populated, named draft."""
     if not re.search(r"\b(?:draft|without submitting|do not submit|don['’]t submit)\b", goal, re.I):
         return None
@@ -164,12 +164,15 @@ def draft_receipt(goal, steps, elements, url, *, linked=False):
         return None
     written = {s.get("target") for s in steps if s.get("url") == url and s.get("action") == "type"
                and s.get("verified") == "read-back" and s.get("status") == "success"}
-    value_pattern = r"[\w. -]{1,60}" if linked else r"[\w.-]{1,60}"
+    value_pattern = r"[\w.,!? '’-]{1,150}" if linked else r"[\w.-]{1,60}"
     fields = {}
     for el in elements:
         if el.get("tag") in ("a", "button"):
             continue
-        if el.get("tag") != "input" or el.get("type") not in (None, "", "text", "number"):
+        if linked and (el.get("label") or el.get("text") or "").casefold() not in linked:
+            continue
+        if not (linked and el.get("tag") == "textarea") and (
+                el.get("tag") != "input" or el.get("type") not in (None, "", "text", "number")):
             return None
         label, value = el.get("label") or el.get("text"), el.get("value")
         if (not label or label in fields or not re.fullmatch(r"[\w -]{2,50}", label)
@@ -179,7 +182,7 @@ def draft_receipt(goal, steps, elements, url, *, linked=False):
         event = next((s for s in reversed(steps) if s.get("url") == url and s.get("action") == "type"
                       and s.get("target") == el.get("index")), None)
         if (not event or event.get("status") != "success" or event.get("verified") != "read-back"
-                or event.get("landing") != f'field read back: "{label}" now = "{value}"'):
+                or event.get("landing") != f'field read back: "{label}" now = "{value[:60]}"'):
             return None
         fields[label] = value
     if len(fields) != len(written):

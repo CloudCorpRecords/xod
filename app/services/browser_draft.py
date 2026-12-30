@@ -100,7 +100,7 @@ def fingerprint(sb, goal, elements, text, targets, *, complete=False, blank=Fals
 # Same synchronous DOM check at observation, before focus, and after focus.
 # This transient state stays out of the mission history and model messages.
 DOM_STATE = r"""() => {
-    const inputs = __xodCollect('input:not([type=hidden])').map(hit => hit.el);
+    const inputs = __xodCollect('input:not([type=hidden]),textarea').map(hit => hit.el);
     if (inputs.length > 16 || inputs.some(e => e.type === 'password')) return null;
     return [location.href, __xodPageText(), inputs.map(e => [
         e.ownerDocument.URL, e.getAttribute('data-xod-idx'), e.id, e.name, e.type, e.value, e.disabled, e.readOnly,
@@ -115,11 +115,11 @@ def linked_fields(state, edits, written):
     """Bind every requested linked-draft field to the current DOM_STATE inventory."""
     if (not isinstance(state, list) or len(state) != 3 or not isinstance(state[2], list)
             or not isinstance(edits, dict) or not isinstance(written, dict)
-            or not 1 <= len(edits) == len(state[2]) <= 16 or not written.keys() <= edits.keys()):
+            or not 1 <= len(edits) <= len(state[2]) <= 16 or not written.keys() <= edits.keys()):
         return None
     result = {}
     for field in state[2]:
-        if (not isinstance(field, list) or len(field) != 15 or field[4] not in ("text", "number")
+        if (not isinstance(field, list) or len(field) != 15 or field[4] not in ("text", "number", "textarea")
                 or field[6] is not False or field[7] is not False or field[8] not in (None, "false")
                 or field[10] or not isinstance(field[13], list)):
             return None
@@ -138,17 +138,19 @@ def linked_fields(state, edits, written):
         if len(names) != 1:
             return None
         name, = names
-        if (not name or name not in edits or name in result or index in result.values()
+        if (not name or name in result or index in result.values()
                 or re.search(r"password|passcode|login|security|verification|otp|card|secret", name)):
             return None
+        result[name] = index
+        if name not in edits:
+            continue
         value = edits[name]
         if (not isinstance(value, str) or not value.strip()
                 or (field[4] == "number" and not re.fullmatch(r"-?(?:[0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value))
                 or (name in written and written[name] != value)
                 or field[5] != written.get(name, "")):
             return None
-        result[name] = index
-    return result
+    return result if edits.keys() <= result.keys() else None
 
 
 def allow_replacement(guard, index, goal, value):
@@ -183,8 +185,8 @@ def guard_script(guard):
         const replacement = """ + json.dumps(guard.get("replace")) + r""";
         const snapshot = """ + DOM_STATE + r""";
         const safe = () => {
-            if (__xodIndex(targetIdx)?.el !== el || !(el instanceof el.ownerDocument.defaultView.HTMLInputElement)
-                || !['text','number'].includes(el.type) || el.matches(':disabled')
+            if (__xodIndex(targetIdx)?.el !== el || !el.matches('input,textarea')
+                || !['text','number','textarea'].includes(el.type) || el.matches(':disabled')
                 || (el.value !== '' && !(clear && replacement?.[0]===targetIdx && replacement[1]===val))
                 || el.readOnly || el.getAttribute('aria-disabled') === 'true'
                 || JSON.stringify(snapshot()) !== JSON.stringify(expected)) return false;

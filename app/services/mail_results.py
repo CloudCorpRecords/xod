@@ -123,6 +123,15 @@ def linked_draft(goal, request, elements, index):
     # Consume the whole suffix. Searching for individual matches would silently
     # skip malformed instructions between two otherwise valid fields.
     tail = " ".join(goal[follow.end():].split()).rstrip(".!")
+    # Keep punctuation and conjunctions inside quoted answers literal.
+    quoted = {}
+    def protect(match):
+        token = f"@{len(quoted)}"
+        quoted[token] = match[1]
+        return token
+    if "@" in tail:
+        return None
+    tail = re.sub(r'''["“]([\w.,!? '’-]{1,150})["”]''', protect, tail)
     clauses = re.split(r"(?:[.!?,] +(?:and )?| and | then )", tail, flags=re.I)
     if re.fullmatch(r"(?:please )?(?:do not|don['’]t) submit(?: it)?", clauses[-1], re.I):
         clauses.pop()
@@ -135,7 +144,7 @@ def linked_draft(goal, request, elements, index):
         verb = re.match(r"(?:then )?(?:please )?(?:fill in|enter|put|type) ", clause, re.I)
         if not verb and not edits:
             return None
-        pair = re.fullmatch(r"([\w.-]+(?: [\w.-]+){0,4}?) (?:for|in|into) (?:the )?([\w-]+(?: [\w-]+){0,4})",
+        pair = re.fullmatch(r"(@\d+|[\w.-]+(?: [\w.-]+){0,4}?) (?:for|in|into) (?:the )?([\w-]+(?: [\w-]+){0,4})",
                             clause[verb.end():] if verb else clause, re.I)
         if not pair or re.search(r"\b(?:and|or|then|not|but|for|in|into|enter|put|type|fill|submit)\b",
                                  " ".join(pair.groups()), re.I):
@@ -143,7 +152,10 @@ def linked_draft(goal, request, elements, index):
         label = pair[2].casefold()
         if label in edits or len(pair[1]) > 60 or not 2 <= len(pair[2]) <= 50:
             return None
-        edits[label] = pair[1]
+        value = quoted.get(pair[1], pair[1])
+        if value != value.strip() or not value:
+            return None
+        edits[label] = value
     if not edits:
         return None
     links=[el for el in elements if el.get("tag")=="a" and el.get("href")

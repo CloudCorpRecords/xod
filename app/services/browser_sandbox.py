@@ -810,10 +810,18 @@ async def _draft_completion(goal, steps, field, value, complete, *, pairs=None, 
     if not re.search(r"\b(?:leave (?:it |this |the form )?as a draft|do not submit|don['’]t submit|"
                      r"without submitting|stop before (?:sending|submitting))\b", goal, re.I):
         return ""
-    if not value or len(value) > 60 or not field.endswith(f'now = "{value}"'):
+    if not value or len(value) > (150 if pairs else 60) or not field.endswith(f'now = "{value[:60]}"'):
         return ""
     if not steps or steps[-1].get("verified") != "read-back" or steps[-1].get("status") != "success":
         return ""
+    if len(value) > 60:
+        # The landing record is a preview. Only expand it from a full,
+        # independently verified match on this exact field.
+        match = next((label for label, source, actual in pairs if source == actual == value
+                      and field == f'"{label}" now = "{value[:60]}"'), None)
+        if not match:
+            return ""
+        field = f'"{match}" now = "{value}"'
     evidence = [{"action": s.get("action"), "status": s.get("status"),
                  "result": str(s.get("landing") or "")[:160]} for s in steps[-16:]]
     instructions = (
@@ -6753,7 +6761,8 @@ class BrowserSandboxService:
                 return None
             # Only values can change between authorized writes, including
             # during final review. A replacement form needs a fresh decision.
-            layout = [f[:5] + f[6:] for f in state[2]]
+            targets = {indices[name] for name in linked_edit}
+            layout = [f[:5] + f[6:] if int(f[1]) in targets else f for f in state[2]]
             if linked_layout is None:
                 linked_layout = layout
             return indices if layout == linked_layout else None
@@ -6766,7 +6775,7 @@ class BrowserSandboxService:
             current = (await self.observe(max_results=70, draft_guard=guard)).get("elements") or []
             if not linked_indices(guard):
                 return None
-            fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, selected_link, linked=True)
+            fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, selected_link, linked=linked_edit)
             if (fields and len(fields) == len(linked_edit)
                     and {k.casefold(): v for k, v in fields.items()} == linked_edit):
                 return fields
@@ -8331,7 +8340,8 @@ class BrowserSandboxService:
             label = (element or {}).get("text", "") if element else ""
             if linked_edit:
                 if (action != "type" or index != indices[next_label] or self.current_url != selected_link
-                        or not element or element.get("tag") != "input" or element.get("type") not in ("", None, "text", "number")
+                        or not element or element.get("tag") not in ("input", "textarea")
+                        or element.get("type") not in ("", None, "text", "number", "textarea")
                         or (element.get("label") or label).strip().casefold() != next_label
                         or element.get("value") or plan.get("text") != linked_edit[next_label]
                         or plan.get("press_enter") or plan.get("then")):
@@ -8606,8 +8616,9 @@ class BrowserSandboxService:
                     form_started = True
             draft_guard = {} if batch or draft_turn or recovery.endpoint else None
             if (draft_guard is None and observed_guard is not None and action == "type"
-                    and element and element.get("tag") == "input" and not _looks_like_search_box(element)
-                    and element.get("type") in (None, "", "text", "number") and not _is_password_field(element)):
+                    and element and (element.get("tag") == "input" or (linked_edit and element.get("tag") == "textarea"))
+                    and not _looks_like_search_box(element)
+                    and element.get("type") in (None, "", "text", "number", "textarea") and not _is_password_field(element)):
                 draft_guard = observed_guard
                 if not draft_guard.get("state") or draft_guard["state"][:2] != [url_before, text_before]:
                     return await finish("needs_input", batch_stop)
@@ -9344,7 +9355,7 @@ class BrowserSandboxService:
             + "Ask me to continue and I'll pick up from here."
         )
 
-    async def _field_state(self, index: Any) -> str:
+    async def _field_state(self, index: Any, *, expected=None) -> str:
         """'"Desired salary" now = "90000"' (or checked / not checked) for the element at this index. Never a
         password's contents."""
         if index is None:
@@ -9358,7 +9369,9 @@ class BrowserSandboxService:
                 if (el.type === 'checkbox' || el.type === 'radio') return {{lab, checked: el.checked}};
                 let v = el.tagName === 'SELECT' ? (el.selectedOptions[0] ? el.selectedOptions[0].text : '') : (el.value ?? el.innerText ?? '');
                 if (el.type === 'password') v = v ? '[password entered]' : '';
-                return {{lab, v: String(v).slice(0, 60)}};
+                const expected = {json.dumps(expected)};
+                if (expected !== null && String(v) !== expected) return null;
+                return {{lab, v: Array.from(String(v).slice(0, 120)).slice(0, 60).join("")}};
             }})()""")
         except Exception:
             return ""
@@ -9574,9 +9587,11 @@ class BrowserSandboxService:
                 if self.current_url != url_before:
                     return True, "page moved after typing; read-back not applicable", "state-read"
                 want = str(plan.get("text", ""))
-                held = await self._field_state(index)
+                # The human-facing preview is capped. Check the entire value
+                # in the browser before accepting a matching prefix.
+                held = await self._field_state(index, **({"expected": want} if len(want) >= 60 else {}))
                 if not held:
-                    return False, "the field is gone after typing", "read-back"
+                    return False, "the field is gone or changed after typing", "read-back"
                 shown = held.rsplit('now = "', 1)[-1].rstrip('"') if 'now = "' in held else None
                 if shown is not None and shown == want[:60]:
                     return True, f"field read back: {held}", "read-back"
