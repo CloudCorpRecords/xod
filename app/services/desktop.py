@@ -541,7 +541,7 @@ def _win_uia_prop(el, prop_id: int):
             pass
 
 
-def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None, document_check=None) -> Tuple[List[Dict[str, Any]], List[str]]:
     # The front window's controls from UI Automation, in the same shape elements() returns on a Mac.
     # Any failure degrades to no controls: the screenshot and window list still work.
     found: List[Dict[str, Any]] = []
@@ -576,7 +576,11 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             if not tabs_hwnd and el != root and _win_uia_prop(el, 30022) is True:  # IsOffscreen
                 continue
             ctype = _win_uia_prop(el, 30003)                         # ControlType
-            if tabs_hwnd and ctype == 50030:  # Do not search page content for browser tabs.
+            if tabs_hwnd and ctype == 50030:
+                # Inspect only the outer document, never its contents or child frames.
+                if (document_check and _win_uia_prop(el,30011) == "RootWebArea"
+                        and _win_uia_prop(el,30022) is False):
+                    document_check(_win_uia_prop(el,30045))
                 continue
             # Overflow tabs can be offscreen or have no rectangle. In discovery
             # mode expose only their labels, never a target for mouse input.
@@ -669,7 +673,7 @@ def _win_tab_snapshot(rows):
     return tuple((r["identity"],_win_tab_digest(r["label"]),r["selected"]) for r in rows)
 
 
-def _win_select_tab(binding, cancelled=None):
+def _win_select_tab(binding, cancelled=None, *, targets=()):
     """Select an observed browser tab via UIA. No coordinates, keystrokes or new tabs."""
     _ready()
     if not WIN or not binding:
@@ -722,7 +726,20 @@ def _win_select_tab(binding, cancelled=None):
     _win_elements(tabs_hwnd=app["hwnd"],budget=1.6,tab_action=select)
     if not verified:
         raise DesktopError("Stopped: I couldn't verify the selected browser tab. Check it before continuing.")
-    return _did("Selected existing browser tab",app)
+    # A page can put any service name in its title. Verify the selected
+    # document from a fresh UIA tree before another planning turn sees it.
+    from app.services.browser_choice import score
+    matches = []
+    def check_address(url):
+        matches.append(isinstance(url,str) and any(score(target,url) for target in targets))
+
+    rows,_ = _win_elements(tabs_hwnd=app["hwnd"],budget=1.6,document_check=check_address)
+    _same_front(app)
+    current = _win_tab_snapshot(rows)
+    if (matches != [True] or not current or len(current)!=len(snapshot)
+            or current[index] != (*snapshot[index][:2],True)):
+        raise DesktopError("Stopped: I couldn't verify the selected tab's address. Check the browser before continuing.")
+    return _did("Selected existing browser tab and verified its address",app)
 
 
 def _win_focus_handle(app: Dict[str, Any]) -> int:

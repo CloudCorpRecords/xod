@@ -41,6 +41,17 @@ def native_tabs():
 def check():
     sys.path.insert(0,os.environ.get("XOD_BENCH_BACKEND",str(Path(__file__).resolve().parents[2])))
     from app.services import desktop_task as dt,desktop
+    app=dict(name="Google Chrome",pid=1,hwnd=2)
+    seen=dict(app=app["name"],pid=1,hwnd=2)
+    bindings=[(app,1,())]
+    goal="Switch to my Gmail tab in Chrome"
+    assert dt._direct_tab_switch(goal,seen,bindings)
+    for request in ("Don't "+goal,goal+" and reply",goal+" tomorrow",goal.replace("Chrome","Edge"),
+                    "Check my Gmail", "Select the Gmail tab in Chrome and delete this"):
+        assert not dt._direct_tab_switch(request,seen,bindings)
+    assert not dt._direct_tab_switch(goal,dict(seen,hwnd=3),bindings)
+    assert not dt._direct_tab_switch(goal,seen,bindings*2)
+    assert not dt._direct_tab_switch(goal,seen,[])
     front=gui.GetForegroundWindow()
     with subprocess.Popen([sys.executable,"-B",__file__,"--fixture"],stdout=subprocess.PIPE,
                           creationflags=subprocess.CREATE_NO_WINDOW,text=True) as proc:

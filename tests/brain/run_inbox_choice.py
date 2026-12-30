@@ -12,8 +12,8 @@ from websockets.sync.client import connect
 from visible_profiles import pair
 
 
-def fixture(profile, url, title, body="<p>Fixture only</p>"):
-    tab, = profile.tabs()
+def fixture(profile, url, title, body="<p>Fixture only</p>", *, tab_id=None):
+    tab, = [t for t in profile.tabs() if tab_id is None or t["id"]==tab_id]
     with connect(tab["webSocketDebuggerUrl"]) as ws:
         ws.send(json.dumps(dict(id=1,method="Fetch.enable",params={})))
         assert json.loads(ws.recv(timeout=4))["id"]==1
