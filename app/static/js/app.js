@@ -3864,6 +3864,7 @@ function initBrowserInteractiveCard(card, initialUri) {
   let preview = null;
   let previewVersion = 0;
   let clicking = false;
+  let refreshing = false;
   async function refreshCardImage() {
     if (isTakeover) return refreshPreview();
     const result = await fetch("/api/browser/screenshot", { method: "POST" });
@@ -3871,15 +3872,16 @@ function initBrowserInteractiveCard(card, initialUri) {
     if (!isTakeover && data.screenshot_uri) img.src = data.screenshot_uri;
   }
 
-  async function refreshPreview() {
+  async function refreshPreview(forTyping = false) {
     const version = ++previewVersion;
     preview = null;
-    if (!isTakeover || !img) return;
+    if ((!isTakeover && !forTyping) || !img) { refreshing = false; return; }
+    refreshing = true;
     if (coordsReadout) coordsReadout.textContent = "Updating…";
     try {
       const response = await fetch("/api/browser/takeover-preview", { method: "POST" });
       const frame = await response.json();
-      if (version !== previewVersion || !isTakeover) return;
+      if (version !== previewVersion || (!isTakeover && !forTyping)) return;
       if (!response.ok || !frame.success || !frame.preview_token || !frame.screenshot_uri ||
           !(frame.width > 0 && frame.height > 0)) throw new Error("Preview unavailable");
       img.src = frame.screenshot_uri;
@@ -3890,13 +3892,15 @@ function initBrowserInteractiveCard(card, initialUri) {
         img.addEventListener("error", done(reject), { signal: events.signal });
       });
       if (!img.naturalWidth) throw new Error("Preview failed to load");
-      if (version !== previewVersion || !isTakeover || img.src !== frame.screenshot_uri) return;
+      if (version !== previewVersion || (!isTakeover && !forTyping) || img.src !== frame.screenshot_uri) return;
       preview = frame;
       if (coordsReadout) coordsReadout.textContent = "Ready";
     } catch {
-      if (version !== previewVersion || !isTakeover) return;
+      if (version !== previewVersion || (!isTakeover && !forTyping)) return;
       if (coordsReadout) coordsReadout.textContent = "Click to refresh";
-      showToast("Preview unavailable. Click the preview to refresh it.");
+      showToast("Preview unavailable. Refresh the preview and check the field.");
+    } finally {
+      if (version === previewVersion) refreshing = false;
     }
   }
 
@@ -3921,7 +3925,7 @@ function initBrowserInteractiveCard(card, initialUri) {
     });
 
     hud.addEventListener("click", async (e) => {
-      if (!isTakeover || clicking || typing) return;
+      if (!isTakeover || clicking || typing || refreshing) return;
       if (!preview || img.src !== preview.screenshot_uri) {
         await refreshPreview();
         return;
@@ -3962,9 +3966,30 @@ function initBrowserInteractiveCard(card, initialUri) {
   }
 
   let typing = false;
+  let draftToken = null;
+  directInput?.addEventListener("focus", () => {
+    if (!isTakeover && !typing && !clicking) refreshPreview(true);
+  });
+  directInput?.addEventListener("input", () => {
+    if (!directInput.value) draftToken = null;
+    else if (!draftToken) draftToken = preview?.preview_token;
+  });
   async function submitDirectText(pressEnter) {
-    if (typing || clicking || !directInput?.value) return;
+    if (typing || clicking || refreshing || !directInput?.value) return;
+    if (!preview || img.src !== preview.screenshot_uri || !img.complete) {
+      await refreshPreview(true);
+      draftToken = preview?.preview_token;
+      if (preview) showToast("Preview updated. Check the field and choose Type again.");
+      return;
+    }
+    if (draftToken && draftToken !== preview.preview_token) {
+      draftToken = preview.preview_token;
+      showToast("The preview changed. Check the field before typing.");
+      return;
+    }
     const text = directInput.value;
+    const token = preview.preview_token;
+    preview = null;
     typing = true;
     directInput.readOnly = true;
     if (sendBtn) sendBtn.disabled = true;
@@ -3974,14 +3999,19 @@ function initBrowserInteractiveCard(card, initialUri) {
       const res = await fetch("/api/browser/type-direct", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, press_enter: pressEnter })
+        body: JSON.stringify({ text, press_enter: pressEnter, preview_token: token })
       });
       const data = await res.json();
       if (!res.ok || !data.success) {
         showToast(data.error || "Typing could not be confirmed. Check the page before trying again.");
+        if (data.outcome === "NOT_SENT") {
+          await refreshPreview(true);
+          draftToken = preview?.preview_token;
+        }
         return;
       }
       if (directInput.value === text) directInput.value = "";
+      draftToken = null;
       if (isTakeover && data.screenshot_uri) await refreshPreview();
       else if (data.screenshot_uri) img.src = data.screenshot_uri;
       else showToast(pressEnter ? "Text entered and Enter pressed." : "Text entered.");

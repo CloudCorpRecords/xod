@@ -82,6 +82,55 @@ async def run(root):
         result=await sb.type_direct("sample42")
         check("rich selection",result["success"] and await js("editor.textContent==='sample42'"))
 
+        async def send(frame):
+            return await sb.type_direct("entry47",True,preview_token=frame["preview_token"])
+        for name,setup,change in [
+            ("focus moved","","second.focus()"),
+            ("same node replaced","","first.replaceWith(first.cloneNode());first.focus()"),
+            ("selection moved","first.value='abc'","first.setSelectionRange(0,1)"),
+            ("submit changed","","document.querySelector('button').formAction='#other'"),
+            ("same length password","first.type='password';first.value='abc'","first.value='def'"),
+            ("new draft","","first.value='existing'"),
+            ("read only","","first.readOnly=true"),
+        ]:
+            await reset(setup)
+            frame=await sb.takeover_preview()
+            await js(change+";true")
+            before=await js("[first.value,second.value,submits]")
+            result=await send(frame)
+            after=await js("[first.value,second.value,submits]")
+            check("preview "+name,not result["success"] and result.get("retryable") is False and before==after)
+        await reset()
+        frame=await sb.takeover_preview()
+        result=await send(frame)
+        check("preview exact field",result["success"] and await js("first.value==='entry47' && submits===1"))
+        duplicate=await send(frame)
+        check("preview replay refused",not duplicate["success"] and await js("first.value==='entry47' && submits===1"))
+        await reset()
+        old=await sb.takeover_preview()
+        new=await sb.takeover_preview()
+        stale=await send(old)
+        check("older preview refused",not stale["success"] and await js("!first.value && !submits"))
+        fresh=await send(new)
+        check("newer preview retained",fresh["success"] and await js("first.value==='entry47' && submits===1"))
+        await reset()
+        frame=await sb.takeover_preview()
+        original=sb.active_tab_id
+        other=await sb.manage_tabs("new",url=page.as_uri())
+        assert other["success"]
+        await asyncio.sleep(.35)
+        await reset()
+        mismatch=await send(frame)
+        check("same URL other tab",not mismatch["success"] and await js("!first.value && !submits"))
+        assert (await sb.manage_tabs("close",target_id=other["tab"]["id"]))["success"]
+        assert (await sb.manage_tabs("switch",target_id=original))["success"]
+        check("original untouched",await js("!first.value && !submits"))
+        await js("""document.body.innerHTML='<div id="editor" contenteditable>before</div>';
+            editor.focus();getSelection().selectAllChildren(editor);true""")
+        frame=await sb.takeover_preview()
+        await js("getSelection().collapseToEnd();true")
+        changed=await send(frame)
+        check("rich selection moved",not changed["success"] and await js("editor.textContent==='before'"))
         # Load the shipped markup and event handlers in Chrome. Stub the transport
         # so repeated clicks and responses can be controlled without a user server.
         source=(BACKEND/"app/static/js/app.js").read_text(encoding="utf8")
@@ -91,8 +140,14 @@ async def run(root):
         ui.write_text('<!doctype html><body><img class="browser-viewport-img">'+markup+
             """<script>
             const calls=[],messages=[],showToast=m=>messages.push(m);
-            let respond;
+            let respond,seq=0;
             window.fetch=(url,options)=>new Promise(resolve=>{
+                if(url.endsWith('/takeover-preview')){
+                    const screenshot_uri=document.createElement('canvas').toDataURL();
+                    resolve({ok:true,json:async()=>({success:true,width:300,height:150,screenshot_uri,
+                        preview_token:"frame"+(++seq)})});
+                    return;
+                }
                 calls.push([url,JSON.parse(options.body)]);
                 respond=data=>resolve({ok:true,json:async()=>data});
             });
@@ -105,15 +160,24 @@ async def run(root):
             </script>""",encoding="utf8")
         await sb.navigate(ui.as_uri())
         check("composition and repeats ignored",await js("box.value='draft';key({isComposing:true});key({repeat:true});!calls.length"))
+        import websockets
+        async with websockets.connect(await sb._get_active_tab_ws_url()) as card_ws:
+            await sb._send_cdp(card_ws,"Emulation.setFocusEmulationEnabled",{"enabled":True})
+            await js("box.focus();true")
+        await asyncio.sleep(.25)
         check("single type request",await js("""key({});withEnter.click();typeOnly.click();key({});
-            calls.length===1 && calls[0][0]==='/api/browser/type-direct' && calls[0][1].press_enter===false &&
+            calls.length===1 && calls[0][0]==='/api/browser/type-direct' && calls[0][1].press_enter===false && calls[0][1].preview_token==="frame1" &&
             typeOnly.disabled && withEnter.disabled && box.readOnly"""))
-        await js("respond({success:false,error:'No field'});true")
+        await js("respond({success:false,outcome:'NOT_SENT',error:'No field'});true")
+        await asyncio.sleep(.25)
         check("failure visible and editable",await js("messages[0]==='No field' && !box.readOnly && box.value==='draft'"))
-        check("explicit Enter",await js("withEnter.click();calls.length===2 && calls[1][1].press_enter===true"))
+        check("explicit Enter",await js("withEnter.click();calls.length===2 && calls[1][1].press_enter===true && calls[1][1].preview_token==='frame2'"))
         await js("respond({success:true});true")
         check("confirmed clears input",await js("!box.value && !box.readOnly && !typeOnly.disabled && !withEnter.disabled"))
-        check("type button skips enter",await js("box.value='other';typeOnly.click();calls.length===3 && !calls[2][1].press_enter"))
+        await js("box.value='other';typeOnly.click();typeOnly.click();true")
+        await asyncio.sleep(.25)
+        check("missing preview cannot type",await js("calls.length===2 && box.value==='other'"))
+        check("type button skips enter",await js("typeOnly.click();calls.length===3 && !calls[2][1].press_enter && calls[2][1].preview_token==='frame3'"))
     finally:
         sb.close()
         bs.background_chrome.reset(token)

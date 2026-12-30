@@ -5504,6 +5504,7 @@ class BrowserClickCoordsRequest(BaseModel):
     button: Optional[str] = "left"
 
 class BrowserTypeDirectRequest(BaseModel):
+    preview_token: Optional[str] = None
     text: str
     press_enter: Optional[bool] = False
 
@@ -5801,7 +5802,8 @@ async def browser_click_coords_endpoint(req: BrowserClickCoordsRequest):
 async def browser_type_direct_endpoint(req: BrowserTypeDirectRequest):
     """Sends keystrokes directly into whatever DOM element has focus."""
     try:
-        return await browser_sandbox_service.type_direct(text=req.text, press_enter=bool(req.press_enter))
+        return await browser_sandbox_service.type_direct(text=req.text, press_enter=bool(req.press_enter),
+                                                        preview_token=req.preview_token)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 

@@ -6573,11 +6573,36 @@ class BrowserSandboxService:
                 width, height, _, _, _, scale = before[6:12]
                 if scale != 1 or not width or not height:
                     return {"success": False, "error": "Reset pinch zoom before taking over."}
+                # Keep the form, selection and field snapshot inside the document.
+                # Use a separate nonce so the page never receives the API token.
+                nonce = secrets.token_hex(16)
+                bind_focus = "(() => {" + _JS_OBSERVED_FIELDS + "const id=" + json.dumps(nonce) + r""";
+                    const key = Symbol.for('xod.takeoverFocus');
+                    const el = keyboardTarget();
+                    delete document[key];
+                    if (!el || !(el.matches('input,textarea') || el.isContentEditable)) return;
+                    const same = bindKeyboardTarget();
+                    const form = el.form;
+                    const value = el.value;
+                    const selection = () => el.isContentEditable ? el.ownerDocument.getSelection() : null;
+                    const sel = selection();
+                    const anchor = sel?.anchorNode, end = sel?.focusNode;
+                    const startOffset = sel?.anchorOffset, endOffset = sel?.focusOffset;
+                    document[key] = token => {
+                        const current = selection();
+                        return token === id && same() && el.form === form && el.value === value &&
+                            current?.anchorNode === anchor && current?.focusNode === end &&
+                            current?.anchorOffset === startOffset && current?.focusOffset === endOffset;
+                    };
+                    const bound = document[key];
+                    setTimeout(() => { if (document[key] === bound) delete document[key]; }, 90000);
+                })()"""
+                await self._send_cdp(ws, "Runtime.evaluate", {"expression": bind_focus})
                 data = (await self._send_cdp(ws, "Page.captureScreenshot", {"format": "png"}, timeout=4))["data"]
                 if before != await self._preview_geometry(ws):
                     return self._target_changed()
                 token = secrets.token_urlsafe(24)
-                self._takeover_frame = (token, time.monotonic(), before, data)
+                self._takeover_frame = (token, time.monotonic(), before, data, nonce)
 
                 def expire():
                     if self._takeover_frame and self._takeover_frame[0] == token:
@@ -6601,15 +6626,22 @@ class BrowserSandboxService:
                                                int((x+16)*sx), int((y+16)*sy))).tobytes()
         return tile(original) == tile(current)
 
-    async def _click_preview(self, ws, token, x, y):
+    async def _consume_preview(self, ws, token):
         frame = self._takeover_frame
         if not frame or frame[0] != token:
-            return self._target_changed()
+            return None
         self._takeover_frame = None
-        _, created, geometry, data = frame
+        if time.monotonic()-frame[1] > 90 or frame[2] != await self._preview_geometry(ws):
+            return None
+        return frame
+
+    async def _click_preview(self, ws, token, x, y):
+        frame = await self._consume_preview(ws, token)
+        if not frame:
+            return self._target_changed()
+        _, _, geometry, data, _ = frame
         width, height = geometry[6:8]
-        if (time.monotonic()-created > 90 or not (0 <= x < width and 0 <= y < height)
-                or geometry != await self._preview_geometry(ws)):
+        if not (0 <= x < width and 0 <= y < height):
             return self._target_changed()
 
         async def hit():
@@ -6695,7 +6727,7 @@ class BrowserSandboxService:
             "screenshot_uri": ss.get("screenshot_uri")
         }
 
-    async def type_direct(self, text: str, press_enter: bool = False) -> Dict[str, Any]:
+    async def type_direct(self, text: str, press_enter: bool = False, *, preview_token: Optional[str] = None) -> Dict[str, Any]:
         """Apply a takeover edit to one focused control, then optionally press Enter."""
         def stop(message, uncertain=False):
             return {"success": False, "retryable": False, "error": message,
@@ -6710,7 +6742,20 @@ class BrowserSandboxService:
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
                 # Keep the expected value inside the page. A single insertion prevents
                 # an input handler from redirecting the rest of a password elsewhere.
-                script = "(() => {" + _JS_OBSERVED_FIELDS + "const text=" + json.dumps(text) + r""";
+                nonce = None
+                if preview_token is not None:
+                    frame = await self._consume_preview(ws, preview_token)
+                    if not frame:
+                        return stop("Preview expired or changed. Check the field before typing again.")
+                    nonce = frame[4]
+                script = "(() => {" + _JS_OBSERVED_FIELDS + "const [text,id]=" + json.dumps([text, nonce]) + r""";
+                    if (id !== null) {
+                        const key = Symbol.for('xod.takeoverFocus');
+                        const same = document[key];
+                        delete document[key];
+                        if (typeof same !== 'function' || !same(id))
+                            return {error:'The focused field or selection changed. Check the field before typing again.'};
+                    }
                     const el = keyboardTarget();
                     if (!el) return {};
                     const rich = el.isContentEditable;
