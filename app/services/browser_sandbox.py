@@ -875,6 +875,25 @@ async def _draft_completion(goal, steps, field, value, complete, *, pairs=None, 
     return ""
 
 
+def _planned_key(plan):
+    """Use the same explicit key for approval checks and dispatch."""
+    keys = []
+    for field in ("text", "key"):
+        value = plan.get(field)
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str):
+            return None
+        key = "Space" if value == " " else value.strip()
+        if not key:
+            return None
+        keys.append(key)
+    if not keys or (len(keys) == 2 and keys[0] != keys[1] and
+                    (len(keys[0]) == 1 or keys[0].lower() != keys[1].lower())):
+        return None
+    return keys[0]
+
+
 def _looks_like_search_box(element: Optional[Dict[str, Any]]) -> bool:
     """Search inputs are fields where pressing Enter runs a search and sends nothing."""
     if not element:
@@ -1247,9 +1266,30 @@ def browser_idle_minutes() -> int:
 _JS_OBSERVED_FIELDS = """
 const fieldKey = Symbol.for('xod.observedFields');
 const scanKey = Symbol.for('xod.controlScans');
+function keyboardTarget() {
+    let el = document.activeElement;
+    while (el) {
+        if (el.matches('iframe,frame') && !el.contentDocument) return null;
+        const nested = el.shadowRoot?.activeElement || el.contentDocument?.activeElement;
+        if (!nested || nested === el) break;
+        el = nested;
+    }
+    return el;
+}
+function bindKeyboardTarget() {
+    const el = keyboardTarget();
+    if (!el) return () => false;
+    const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
+        el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
+        el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd,
+        el.matches('button,[role=button]') ? el.innerText : null]);
+    const original = identity();
+    return () => el.isConnected && keyboardTarget() === el && original === identity();
+}
 function startScan(token) {
     const scans = document[scanKey] ??= new Map();
     const controls = new WeakMap();
+    controls.keyboard = bindKeyboardTarget();
     scans.set(token, controls);
     // A stale task must re-read the page if its observation has expired.
     if (scans.size > 8) scans.delete(scans.keys().next().value);
@@ -3901,6 +3941,7 @@ class BrowserSandboxService:
                 {_JS_DEEP_QUERY_HELPERS}
                 {_JS_OBSERVED_FIELDS}
                 const controls = startScan({json.dumps(scan_token)});
+                const keyboardFocus = keyboardTarget();
                 document[fieldKey] = new WeakMap();
 
                 let selectors = [
@@ -4008,6 +4049,7 @@ class BrowserSandboxService:
                         || el.nextElementSibling);
                     results.push({{
                         index: scanId,
+                        focused: el === keyboardFocus,
                         contenteditable: el.isContentEditable,
                         tag: tag,
                         role: role,
@@ -5146,7 +5188,7 @@ class BrowserSandboxService:
         typed = await self.type_text("input[name=q]", query, press_enter=False)
         if not typed.get("success") or not await check(f"document.activeElement==={box} && {box}.value==={json.dumps(query)}"):
             return {"success": False, "error": "Gmail search lost focus. Inspect the tab."}
-        await self.press_key("Enter")
+        await self.press_key("Enter", gmail_query=query)
         for _ in range(20):
             if await check("location.hash.startsWith('#search/') && decodeURIComponent(location.hash.slice(8).replaceAll('+',' '))==="
                            + json.dumps(query) + " && !!document.querySelector('[role=main]')"):
@@ -5602,14 +5644,14 @@ class BrowserSandboxService:
                 await asyncio.sleep(0.3)
                 return {"success": True, "drag": val, "url": self.current_url, "title": self.current_title}
 
-    async def press_key(self, key: str) -> Dict[str, Any]:
+    async def press_key(self, key: str, *, observed=None, gmail_query=None) -> Dict[str, Any]:
         """Dispatches key event (Enter, Escape, Tab, arrows, or any printable character like A, B, 7)."""
         key_map = {
             "enter": (13, "Enter", "Enter", "\r"),
             "return": (13, "Enter", "Enter", "\r"),
             "escape": (27, "Escape", "Escape", ""),
             "esc": (27, "Escape", "Escape", ""),
-            "tab": (9, "Tab", "Tab", "\t"),
+            "tab": (9, "Tab", "Tab", ""),
             "backspace": (8, "Backspace", "Backspace", ""),
             "delete": (46, "Delete", "Delete", ""),
             "space": (32, " ", "Space", " "),
@@ -5626,47 +5668,76 @@ class BrowserSandboxService:
             "alt": (18, "Alt", "AltLeft", ""),
         }
 
-        raw_key = str(key or "").strip()
+        raw_key = ("Space" if key == " " else key.strip()) if isinstance(key, str) else ""
         k_clean = raw_key.lower()
         if k_clean in key_map:
             vk_code, key_name, code_name, text_val = key_map[k_clean]
-        elif len(raw_key) == 1:
+        elif re.fullmatch(r"f(?:[1-9]|1[0-2])", k_clean):
+            vk_code, key_name, code_name, text_val = 111 + int(k_clean[1:]), k_clean.upper(), k_clean.upper(), ""
+        elif len(raw_key) == 1 and raw_key.isprintable():
             ch = raw_key
-            vk_code = ord(ch.upper())
-            key_name = ch
-            code_name = f"Key{ch.upper()}" if ch.isalpha() else (f"Digit{ch}" if ch.isdigit() else ch)
-            text_val = ch
+            vk_code = ord(ch.upper()) if ch.isascii() else 0
+            key_name = text_val = ch
+            code_name = (f"Key{ch.upper()}" if ch.isalpha() else f"Digit{ch}" if ch.isdigit() else ch) if ch.isascii() else ""
         else:
-            vk_code, key_name, code_name, text_val = (0, raw_key, raw_key, "")
+            return {"success": False, "retryable": False, "error": "Missing or unsupported browser key."}
 
         async with self._lock:
             await self.ensure_browser_running()
             ws_url = await self._get_active_tab_ws_url()
 
             async with websockets.connect(ws_url, max_size=50*1024*1024, ping_interval=None) as ws:
-                await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                    "type": "rawKeyDown",
-                    "windowsVirtualKeyCode": vk_code,
-                    "key": key_name,
-                    "code": code_name,
-                    "unmodifiedText": text_val,
-                    "text": text_val,
-                })
-                if text_val and len(raw_key) == 1:
-                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                        "type": "char",
-                        "windowsVirtualKeyCode": vk_code,
-                        "key": key_name,
-                        "code": code_name,
-                        "unmodifiedText": text_val,
-                        "text": text_val,
-                    })
-                await self._send_cdp(ws, "Input.dispatchKeyEvent", {
-                    "type": "keyUp",
-                    "windowsVirtualKeyCode": vk_code,
-                    "key": key_name,
-                    "code": code_name,
-                })
+                # Bind keydown and the optional character to one focused node.
+                # A handler can move focus, replace the field or consume the key.
+                script = ("(() => {" + _JS_OBSERVED_FIELDS +
+                          "const [token,key,query,printable] = " +
+                          json.dumps([observed, key_name, gmail_query, bool(text_val)]) + r""";
+                    const el = keyboardTarget();
+                    if (!el || (token != null && !document[scanKey]?.get(token)?.keyboard?.()))
+                        return {error:'Keyboard target changed since observation.'};
+                    if (query !== null && (location.origin !== 'https://mail.google.com' ||
+                        el !== document.querySelector('input[name=q]') || el.value !== query))
+                        return {error:'Gmail search lost focus.'};
+                    if (printable && el.matches('input[type=password],input[type=file],[autocomplete=one-time-code]'))
+                        return {error:'Protected field. Use the dedicated input flow.'};
+                    const stable = bindKeyboardTarget();
+                    const view = el.ownerDocument.defaultView;
+                    let down;
+                    const listen = event => {
+                        if (event.isTrusted && event.key === key && event.composedPath().includes(el))
+                            down = event;
+                    };
+                    const clear = () => view.removeEventListener('keydown',listen,true);
+                    view.addEventListener('keydown',listen,true);
+                    view.setTimeout(clear,3000);
+                    check = mode => {
+                        if (mode === 'armed') return !down && stable();
+                        clear();
+                        if (!down) return false;
+                        if (down.defaultPrevented) return 'handled';
+                        return stable() ? 'ready' : 'changed';
+                    };
+                    return {ready:true};
+                })()""")
+                state, ref = await self._bound_input(ws, script)
+                if not ref or not state.get("ready"):
+                    return {"success": False, "retryable": False,
+                            "error": state.get("error") or "Keyboard target unavailable."}
+                if not await self._check_input(ws, ref, "armed"):
+                    return self._target_changed()
+                event = {"windowsVirtualKeyCode": vk_code, "key": key_name, "code": code_name}
+                try:
+                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "rawKeyDown", **event})
+                    delivery = await self._check_input(ws, ref, "key")
+                    if text_val and delivery == "ready":
+                        await self._send_cdp(ws, "Input.dispatchKeyEvent", {
+                            "type": "char", **event, "unmodifiedText": text_val, "text": text_val})
+                    await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "keyUp", **event})
+                except (RuntimeError, TimeoutError, OSError, websockets.exceptions.ConnectionClosed):
+                    delivery = False
+                if not delivery or (text_val and delivery == "changed"):
+                    return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                            "error": "The keyboard target changed or delivery was uncertain. Inspect before retrying."}
 
                 await asyncio.sleep(0.8)
 
@@ -8102,6 +8173,7 @@ class BrowserSandboxService:
                 elements = obs_res.get("elements") or []
                 has_frames = bool(obs_res.get("has_frames"))
                 hidden_page = obs_res.get("hidden") is True
+            keyboard_scan = self._scan_token()
             element_text_map = _compact_element_map(elements)
             md_res = await self._page_read(self.extract_clean_markdown, max_length=40000)
             page_md = _strip_link_targets(md_res.get("markdown", "") or "")
@@ -8900,6 +8972,11 @@ class BrowserSandboxService:
                 mission_record["notes"] = mission_record["notes"][-30:]
 
             action = str(plan.get("action")).lower()
+            if action == "press_key":
+                requested_key = _planned_key(plan)
+                if not requested_key:
+                    return await finish("needs_input", "I couldn't identify a single key to press. I left the page unchanged.")
+                plan["text"] = requested_key
             problem = await self._attachment_problem(attachments) if attachments else None
             if problem:
                 issue, confirmed = problem
@@ -9066,6 +9143,11 @@ class BrowserSandboxService:
 
             # --- Safety pause before anything that sends, pays, posts or deletes ----------
             index = plan.get("index")
+            if action == "press_key":
+                focused = next((e for e in elements if e.get("focused")), None)
+                if index is not None and (not focused or str(index) != str(focused["index"])):
+                    return await finish("needs_input", "The requested control is not focused. I stopped before pressing the key.")
+                index = focused["index"] if focused else None
             element = self._element_by_index(index)
             label = (element or {}).get("text", "") if element else ""
             if linked_edit:
@@ -9093,15 +9175,20 @@ class BrowserSandboxService:
                 if s.get("action") == "type" and s.get("url") == self.current_url and s.get("status") == "success"
             })
             enter_in_form = (
-                action == "press_key" and str(plan.get("text") or "Enter").lower() in ("enter", "return")
-                and last_typed is not None and last_typed["url"] == self.current_url
-                and not _looks_like_search_box(last_typed_el)
-                and not _looks_like_list_entry_box(last_typed_el)
+                action == "press_key" and requested_key.lower() in ("enter", "return")
+                and ((element and element.get("tag") == "input" and element.get("type") not in ("submit","button","image"))
+                     or (not element and last_typed is not None and last_typed["url"] == self.current_url))
+                and not _looks_like_search_box(element or last_typed_el)
+                and not _looks_like_list_entry_box(element or last_typed_el)
                 and (page_has_final_submit or distinct_typed_here >= 2)
             )
             if enter_in_form:
                 label = label or "Enter (submits the form)"
-            gated = (action in ("click", "choose") and _looks_like_final_submit(label, element)) or enter_in_form
+            activates = (action == "press_key" and requested_key.lower() in ("enter", "return", "space")
+                         and element is not None
+                         and (element.get("tag") in ("button", "a") or element.get("role") == "button"
+                              or element.get("type") in ("submit", "button", "image")))
+            gated = ((action in ("click", "choose") or activates) and _looks_like_final_submit(label, element)) or enter_in_form
             page_path = urllib.parse.urlparse(self.current_url).path
             approved_now = False
             bound_click = False
@@ -9113,7 +9200,7 @@ class BrowserSandboxService:
             reload_page = ((same_page or lookup_here) and not mission_record["steers"]
                            and not re.search(r"\b(?:reload|refresh|reopen)\b", goal, re.I)
                            and ((action == "navigate" and (plan.get("url") or plan.get("target")) == self.current_url)
-                                or (action == "press_key" and str(plan.get("key")).lower() in
+                                or (action == "press_key" and requested_key.lower() in
                                     ("f5", "ctrl+r", "control+r", "cmd+r", "meta+r"))))
             repeat_write = action == "click" and (receipt_key in verified_saves or receipt_key in saved_receipts)
             lookup_stamp = None
@@ -9616,7 +9703,7 @@ class BrowserSandboxService:
                         found = f"From {_page_name(self.current_title, self.current_url)}: {step_res['found']}"
                         mission_record["notes"] = (mission_record["notes"] + [found[:600]])[-30:]
                 elif action == "press_key":
-                    step_res = await self.press_key(plan.get("text") or "Enter")
+                    step_res = await self.press_key(requested_key, **({"observed": keyboard_scan} if keyboard_scan else {}))
                 elif action == "navigate":
                     step_res = await self.navigate(plan.get("url") or plan.get("target") or "")
                 elif action == "back":

@@ -115,7 +115,7 @@ def make_service(script, page, llm_delay=0.0):
         return {"success": True, "action": action}
     sb.manage_tabs = manage_tabs
 
-    async def observe(max_results=70):
+    async def observe(max_results=70, **kwargs):
         sb.indexed_elements = [dict(e) for e in ELEMENTS]
         return {"success": True, "elements": sb.indexed_elements}
     sb.observe = observe
@@ -191,7 +191,8 @@ def make_service(script, page, llm_delay=0.0):
         return {"success": True}
     sb.scroll = scroll
 
-    async def press_key(key):
+    async def press_key(key, **kwargs):
+        log.setdefault("keys", []).append(key)
         return {"success": True}
     sb.press_key = press_key
 
@@ -409,6 +410,21 @@ async def main():
     check("Blocked popup stops without replaying the launcher",
           result["status"]=="needs_input" and "delayed popup" in result["final_answer"]
           and len(log["interacts"])==1, result["final_answer"])
+    for request, expected in (({"key":"Tab"},["Tab"]),({"text":"ArrowDown"},["ArrowDown"]),
+                              ({"text":"Enter","key":"Tab"},[]),({},[])):
+        sb, log = make_service([plan("press_key",**request),plan("finish",answer="Checked focus.")],FakePage())
+        result = await sb.run_browser_mission("Use the requested key and check the current focus.",
+                                              start_url="http://t.local/form",max_steps=3)
+        check("Keyboard plan "+repr(request), log.get("keys",[])==expected
+              and (bool(expected) or result["status"]=="needs_input"),str(log.get("keys")))
+    from unittest.mock import patch
+    for key in ("Enter", "Space"):
+        with patch.dict(ELEMENTS[-1], text="Send", focused=True), patch(
+                "app.services.sentinel.permissionless_mode",return_value=False):
+            sb, log = make_service([plan("press_key",key=key)], FakePage())
+            result = await sb.run_browser_mission("Prepare the message as a draft.",
+                                                  start_url="http://t.local/form",max_steps=3)
+            check("Focused Send button "+key, not log.get("keys") and result["status"]!="completed",result["status"])
     await scenario_search_result()
     await scenario_public_form()
     await scenario_a()

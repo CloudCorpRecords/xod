@@ -7,7 +7,7 @@ Three runs, each 10+ steps across tabs:
   Run 1 research: search on the home page, follow results, open the catalog in a
         second tab, extract, switch back and forth by URL and by index, assert.
   Run 2 recovery: a result that renders 900 ms late (settle recovery), a button
-        covered by an overlay that only the alternate dispatch reaches, then a
+        blocked until its overlay is explicitly dismissed, then a
         full form fill with read-back and a verified submit message.
   Run 3 tab juggling: open three tabs, switch by title, close the middle one,
         verify the counts and that the run stayed on its claimed tab.
@@ -32,9 +32,11 @@ os.environ.update({"XOD_DATA_DIR": str(TMP / "data"), "XOD_NO_UPDATE_CHECK": "1"
                    "PYTHON_KEYRING_BACKEND": "tests.support.filekeyring.FileKeyring",
                    "XOD_TEST_KEYRING_FILE": str(TMP / "keys.json"), "XOD_SECRETS_SERVICE": "Xod test keys"})
 (TMP / "data").mkdir(parents=True)
-sys.path.insert(0, str(ROOT))
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", str(ROOT))).resolve()
+sys.path[:0] = [str(backend), str(ROOT)]
 
 from app import paths
+assert Path(paths.__file__).resolve().parents[1] == backend
 paths.DEV_ENV_PATH = TMP / "absent.env"
 
 PAGES = {
@@ -73,7 +75,9 @@ PAGES = {
       <div style="position:relative; width:220px; height:60px;">
         <button id="covered" style="width:220px; height:60px;"
           onclick="document.getElementById('cov').textContent = 'Covered button reached'">Covered Button</button>
-        <div style="position:absolute; inset:0; background:rgba(200,0,0,0.35);"></div>
+        <div style="position:absolute; inset:0; background:rgba(200,0,0,0.35);">
+          <button id="dismiss" onclick="this.parentNode.remove()">Dismiss notice</button>
+        </div>
       </div>
       <p id="cov">not reached yet</p>""",
     "/form": """<!doctype html><title>Test Form</title>
@@ -84,7 +88,8 @@ PAGES = {
       <label>Agree <input id="agree" type="checkbox"></label>
       <button id="save" onclick="document.getElementById('saved').textContent =
         'Saved: ' + document.getElementById('name').value">Save</button>
-      <p id="saved">not saved yet</p>""",
+      <p id="saved">not saved yet</p>
+      <div style="height:150vh"></div><input id="nextField" aria-label="Next field">""",
     "/tab2": "<!doctype html><title>Marker Two</title><h1>Marker Two Page</h1>",
     "/tab3": "<!doctype html><title>Marker Three</title><h1>Marker Three Page</h1>",
 }
@@ -163,9 +168,20 @@ async def main():
         ok &= report("run 1 research across tabs", run1)
         ok &= "Item Gamma" in run1["extracts"].get("catalog", "")
 
+        blocked = await run_browser_steps(sb, [
+            {"action": "navigate", "url": f"{base}/catalog"},
+            {"action": "click", "target": "#covered", "expect": {"text_contains": "Covered button reached"}},
+        ], owner="longform-covered")
+        untouched = await sb.evaluate_js("cov.textContent==='not reached yet' && !!document.getElementById('dismiss')")
+        protected = (blocked["status"] == "incomplete" and blocked["steps"][-1]["status"] == "failed"
+                     and untouched.get("result") is True)
+        print("PASS" if protected else "FAIL", "covered control remained untouched")
+        ok &= protected
+
         run2 = await run_browser_steps(sb, [
             {"action": "navigate", "url": f"{base}/catalog"},
             {"action": "click", "target": "#reveal", "expect": {"text_contains": "Secret Item 42"}},
+            {"action": "click", "target": "#dismiss"},
             {"action": "click", "target": "#covered", "expect": {"text_contains": "Covered button reached"}},
             {"action": "navigate", "url": f"{base}/form"},
             {"action": "type", "selector": "#name", "text": "Ada Lovelace"},
@@ -181,9 +197,13 @@ async def main():
         ], owner="longform-live-2")
         ok &= report("run 2 recovery and form", run2)
         s2 = {s["step_num"]: s for s in run2["steps"]}
-        print("  reveal step:", s2.get(2, {}).get("status"), "| covered step:", s2.get(3, {}).get("status"))
+        print("  reveal step:", s2.get(2, {}).get("status"), "| covered step:", s2.get(4, {}).get("status"))
         ok &= s2.get(2, {}).get("status") in ("landed", "recovered")
-        ok &= s2.get(3, {}).get("status") in ("landed", "recovered")
+        ok &= s2.get(4, {}).get("status") in ("landed", "recovered")
+
+        checked = await sb.evaluate_js("document.activeElement===document.getElementById('nextField') && scrollY>0")
+        print("PASS" if checked.get("result") else "FAIL", "Tab reached next field after scrolling")
+        ok &= checked.get("result") is True
 
         run3 = await run_browser_steps(sb, [
             {"action": "navigate", "url": f"{base}/home"},

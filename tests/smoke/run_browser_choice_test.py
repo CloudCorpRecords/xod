@@ -684,7 +684,7 @@ async def checks():
     check.press_key.assert_not_called()
     check.evaluate_js = mock.AsyncMock(return_value={"result": True})
     assert (await check.search_gmail("survey"))["search_verified"]
-    check.press_key.assert_awaited_once_with("Enter")
+    check.press_key.assert_awaited_once_with("Enter", gmail_query="survey")
     print("PASS decimal draft totals, ambiguous math, Gmail focus loss and verified search")
     for bad in ("file:///c:/", "javascript:alert(1)", "https://github.com@evil.test", "data:,hello",
                 "https://foo.test\\@example.com", "bad input", "https://a.test:70000"):
