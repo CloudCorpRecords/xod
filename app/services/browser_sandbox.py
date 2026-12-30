@@ -1536,6 +1536,8 @@ function armDelayedLink(trigger, x, y) {
             if (window.setTimeout===timer) window.setTimeout = schedule;
         }
     }
+    // Only this exact temporary wrapper represents the original handler.
+    restore.boundHandler = () => trigger.onclick === wrapped ? original : null;
     trigger.onclick = wrapped;
     schedule.call(window,restore,1000);
     return restore;
@@ -1544,26 +1546,67 @@ function bindTarget(el, frames = []) {
     // The button may disappear or change labels in the handler. Retain
     // only whether a trusted click reached it, independent of its new state.
     receipt = () => {
-        let seen = false;
+        let seen = false, blocked = false, press, activation;
         const view = el.ownerDocument.defaultView;
-        // A label handler can cancel activation. Only the control's own
-        // trusted event (including native label forwarding) proves delivery.
-        const capture = event => {
-            if (event.isTrusted && event.composedPath().includes(el)) seen = true;
+        const action = el.closest('button,input[type=submit],input[type=image]');
+        const destination = () => [
+            link?.href, link?.target, link?.getAttribute('download'), link?.rel, link?.referrerPolicy,
+            action?.type, action?.form, action?.form?.action, action?.form?.method, action?.form?.target,
+            action?.formAction, action?.formMethod, action?.formTarget
+        ];
+        const route = destination(), bound = identity();
+        const redirected = () => destination().some((v,i) => v !== route[i]);
+        const matches = event => event.isTrusted && event.button === 0 &&
+            event.composedPath().includes(el);
+        const down = event => {
+            if (matches(event)) press = event;
         };
-        const clear = () => view.removeEventListener('click',capture,true);
+        const cancel = event => {
+            blocked = true;
+            event.preventDefault();
+            event.stopImmediatePropagation();
+        };
+        // A page can reuse the same DOM node for a different result between
+        // pointerdown and click. Never let the replacement receive activation.
+        const capture = event => {
+            if (!matches(event)) return;
+            if (press && event.pointerId === press.pointerId &&
+                (!el.isConnected || el.disabled || el.getAttribute('aria-disabled') === 'true' ||
+                 redirected() || identity().some((v,i) => v !== bound[i]))) {
+                cancel(event);
+                return;
+            }
+            // Also accept native label forwarding, which has no matching pointerdown.
+            activation = event;
+            seen = true;
+        };
+        // Preserve handled SPA routes. Recheck the native default action after
+        // target and delegated handlers, without requiring labels to stay fixed.
+        const guard = event => {
+            if (event === activation && !event.defaultPrevented && redirected()) cancel(event);
+        };
+        const clear = () => {
+            view.removeEventListener('pointerdown',down,true);
+            view.removeEventListener('click',capture,true);
+            view.removeEventListener('click',guard);
+            el.removeEventListener('click',guard);
+        };
+        view.addEventListener('pointerdown',down,true);
         view.addEventListener('click',capture,true);
+        view.addEventListener('click',guard);
+        el.addEventListener('click',guard);
         const timer = setTimeout(clear,5000);
-        return () => { clearTimeout(timer); clear(); return seen; };
+        return () => { clearTimeout(timer); clear(); return blocked ? 'retargeted' : seen; };
     };
     const link = el.closest('a[href]');
     const trigger = link || el.closest('button[type=button]');
+    let disarm;
+    const handlerForPress = () => disarm ? disarm.boundHandler() : trigger?.onclick;
     const identity = () => [el.id, el.name, el.type, el.href, el.form?.action,
-        el.closest('a[href]'), link?.href, link?.target, link?.download, trigger?.onclick,
+        el.closest('a[href]'), link?.href, link?.target, link?.download, handlerForPress(),
         el.getAttribute('aria-label'), el.isContentEditable ? null : el.textContent];
     const prior = identity();
     const url = location.href;
-    let disarm;
     check = (mode, x, y) => {
         if (mode === 'reservation') return disarm?.reservation ? disarm.reservation() : true;
         if (mode === 'disarm') { disarm?.(); return true; }
@@ -1606,7 +1649,7 @@ function bindTarget(el, frames = []) {
             // explicit popup handlers that don't branch on keyboard modifiers.
             if (trigger && trigger.contains(actual) && typeof trigger.onclick === 'function'
                 && (!link || (!link.hasAttribute('download') && ['http:', 'https:'].includes(link.protocol)))) {
-                const handler = Function.prototype.toString.call(trigger.onclick);
+                const handler = Function.prototype.toString.call(handlerForPress());
                 if (/\bwindow\s*\.\s*open\s*\(/.test(handler) && !/ctrlKey|metaKey|getModifierState/.test(handler)) {
                     if (arm && !frames.length) disarm = armDelayedLink(trigger,x,y);
                     return 'script-popup';
@@ -2061,6 +2104,14 @@ def _browser_instance(version):
     if not isinstance(endpoint, str) or not endpoint:
         return None
     return hashlib.sha256(endpoint.encode()).hexdigest()
+
+
+class _RetargetedPress(RuntimeError):
+    """The page repurposed a control mid-gesture. Its handlers may have run."""
+
+    def result(self):
+        return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                "error": "The control or destination changed during the click. Inspect the page before continuing."}
 
 
 class BrowserSandboxService:
@@ -4226,6 +4277,8 @@ class BrowserSandboxService:
             except RuntimeError:
                 proof = {}
             delivered = proof.get("result", {}).get("value")
+            if delivered == "retargeted":
+                raise _RetargetedPress()
             if delivered is False:
                 raise RuntimeError("No trusted click was delivered to the intended control.")
             if proof.get("exceptionDetails") or delivered is not True:
@@ -4475,9 +4528,11 @@ class BrowserSandboxService:
                             pressed = await self._press_bound_control(ws, ref, x, y)
                             if not pressed:
                                 return self._target_changed()
+                    except _RetargetedPress as err:
+                        return err.result()
                     except Exception as cdp_err:
                         if val.get("needs_mouse_click"):
-                            return {"success": False, "outcome": "UNKNOWN",
+                            return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                                     "error": f"Mouse dispatch uncertain ({type(cdp_err).__name__}). Check the page before retrying."}
                         return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                                 "error": "Could not confirm pointer movement. Inspect the page again."}
@@ -5126,8 +5181,10 @@ class BrowserSandboxService:
                     pressed = await self._press_bound_control(ws, ref, x, y)
                     if not pressed:
                         return self._target_changed()
+                except _RetargetedPress as err:
+                    return err.result()
                 except Exception:
-                    return {"success": False, "outcome": "UNKNOWN",
+                    return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                             "error": "Click dispatch uncertain. Check the page before retrying."}
 
                 # Wait for any navigation or SPA render update
