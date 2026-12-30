@@ -1601,6 +1601,25 @@ def browser_idle_minutes() -> int:
 # A consistency check for edits between observation and dispatch. Keep the
 # unabridged draft inside a closure, out of the public observation and model.
 _JS_BROWSING_TARGET = r"""
+// Compare record metadata locally only. Never put these values in observations.
+const recordAttributes = ['data-record-id','data-record-key','data-entity-id','data-row-key','data-row-id'];
+const recordSelector = recordAttributes.map(a=>'['+a+']').join(',') +
+    ',form[data-id],[role=form][data-id],[role=dialog][data-id]';
+function editorMarker(el) {
+    return el.matches(recordSelector) && (el.matches('input,textarea,select,form,[contenteditable]') ||
+        el.querySelector('input,textarea,select,[contenteditable]') || el.shadowRoot);
+}
+function recordMarker(el) {
+    return [...recordAttributes.map(a=>el.getAttribute(a)),el.getAttribute('data-id')];
+}
+function recordScope(el) {
+    const scope = [];
+    for (let node=el; node; node=node.parentNode || node.host || node.defaultView?.frameElement) {
+        if (node.matches?.(recordSelector)) scope.push(recordMarker(node));
+    }
+    if (el.form?.matches?.(recordSelector)) scope.push(recordMarker(el.form));
+    return scope;
+}
 // A delegated handler can stop propagation before the window sees the click.
 // Check the native default on the actual bubble path, after existing handlers.
 function guardEventPath(event, guard) {
@@ -1846,13 +1865,14 @@ function bindEditRecord(field) {
     const selector = 'h1,h2,h3,h4,h5,h6,[role=heading],legend,[aria-current=page],[role=tab][aria-selected=true]';
     const snapshot = () => JSON.stringify(roots.map(root => [
         root.URL,
+        Array.from(root.querySelectorAll(recordSelector)).filter(editorMarker).map(recordMarker),
         Array.from(root.querySelectorAll(selector))
             .filter(h => !h.closest('[hidden],[aria-hidden=true]') && h.getClientRects().length &&
                 h.checkVisibility({visibilityProperty:true,opacityProperty:true}))
             .map(h => (h.innerText || h.getAttribute('aria-label') || '').trim())
     ]));
-    const before = snapshot(), row = rowContext(field);
-    return () => rowContext(field) === row && snapshot() === before;
+    const before = snapshot(), row = rowContext(field), scope = JSON.stringify(recordScope(field));
+    return () => rowContext(field) === row && JSON.stringify(recordScope(field)) === scope && snapshot() === before;
 }
 function bindDraft(fields, collect) {
     // A hidden record ID or external submitter can reroute an otherwise identical draft.
@@ -1968,7 +1988,7 @@ function fieldState(el, index) {
     return JSON.stringify([String(index),location.href,el.id,el.name,el.type,el.form?.action,browsingTarget(el),
         el.matches('a,area') && [el.rel, el.referrerPolicy, el.getAttribute('download'),
             el.getAttribute('ping'), el.getAttribute('attributionsrc')],
-        rowContext(el),controlName(el),el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
+        rowContext(el),recordScope(el),controlName(el),el.getAttribute('aria-label'),el.getAttribute('role'),el.getAttribute('aria-checked'),
         el.isContentEditable,el.disabled,el.readOnly,el.checked,el.indeterminate,value]);
 }
 """

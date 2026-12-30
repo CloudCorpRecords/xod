@@ -112,6 +112,10 @@ async def form_stamp(sb, port, tab, url, *, bind_document=False, record=False, h
                     state.push(['heading',el.localName,(el.innerText || el.getAttribute('aria-label') || '').trim().replace(/\s+/g,' ')]);
                     if (state.length>512) throw Error();
                 }
+                if (record && editorMarker(el)) {
+                    state.push(['record',el.localName,recordMarker(el)]);
+                    if (state.length>512) throw Error();
+                }
                 if (headingsOnly) continue;
                 if (el.matches('button,input') && el.form && ['submit','image'].includes(el.type)) {
                     state.push(['submitter',el.id,submissionRoute(el)]);

@@ -1831,6 +1831,7 @@ async def live():
                     ("replacement", "city.oninput=()=>postal.replaceWith(postal.cloneNode())", "start"),
                     ("redirected focus", "postal.onfocus=()=>note.focus()", "start"),
                     ("previous edit", "postal.onfocus=()=>city.value='mine'", "start"),
+                    ("silent record switch", "contact.dataset.recordId='A';postal.onfocus=()=>contact.dataset.recordId='B'", "start"),
                     ("new record", "postal.onfocus=()=>contact.insertAdjacentHTML('afterbegin','<h2>Record B</h2>')", "start"),
                 ]:
                     await setup(handler)
@@ -2609,6 +2610,34 @@ async def live():
                     assert await js("eventsSeen") == expected[:expected.index(event)+1]
                     assert await js("q.value") == ("" if event == "focus" else "C")
                     print("PASS stopped on record switch at", event)
+                for event in ("focus","observe","input","change","stable"):
+                    await js("""document.body.innerHTML='<h2>Editor</h2><section data-record-id=A><input id=q></section>';
+                        window.writes=[];
+                        window.swapRecord=()=>q.parentElement.dataset.recordId='B';
+                        q.oninput=()=>writes.push(q.parentElement.dataset.recordId);
+                        true""")
+                    if event not in ("observe","stable"):
+                        await js("q.addEventListener("+json.dumps(event)+",swapRecord);true")
+                    idx = (await sb.observe())["elements"][0]["index"]
+                    if event=="observe":
+                        await js("swapRecord();true")
+                    result = await sb.interact_by_index(index=idx, action="type", text="C")
+                    actual = await js("[q.value,writes]")
+                    expected = ["",[]] if event in ("focus","observe") else ["C",["A"]]
+                    assert actual==expected, (event,actual,result)
+                    assert bool(result.get("success")) == (event=="stable"), (event,result)
+                    assert event=="stable" or result.get("retryable") is False, result
+                    print("PASS unchanged editor heading with record key",event)
+                async def identity():
+                    return await bc.form_stamp(sb,sb.active_port(),sb.active_tab_id,sb.current_url,
+                                               bind_document=True,headings_only=True)
+                before=await identity()
+                await js("q.value='draft';true")
+                assert before and before==await identity()
+                await js("swapRecord();true")
+                after=await identity()
+                assert after and before!=after
+                print("PASS cross-turn identity ignores edits and detects a silent record switch")
                 await js("document.body.innerHTML='<input id=q type=checkbox>';q.onmousemove=()=>q.checked=true;true")
                 idx = (await sb.observe())["elements"][0]["index"]
                 result = await sb.interact_by_index(index=idx, action="check")
