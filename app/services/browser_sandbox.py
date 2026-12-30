@@ -2587,10 +2587,28 @@ class BrowserSandboxService:
             self._next_dialog_policy = None
         await ws.send(json.dumps(payload))
 
-        start_t = time.time()
-        while time.time() - start_t < timeout:
-            remaining = max(0.1, timeout - (time.time() - start_t))
-            raw = await asyncio.wait_for(ws.recv(), timeout=remaining)
+        deadline = time.monotonic() + timeout
+        # A throttled Chrome tab can queue mouseMoved until its next rendered
+        # frame. Never send a second move or a press to flush the first one.
+        wake = (time.monotonic() + .3 if background_chrome.get() is not None
+                and method == "Input.dispatchMouseEvent" and payload["params"].get("type") == "mouseMoved"
+                and not payload["params"].get("buttons") and payload["params"].get("button","none") == "none"
+                and timeout > .5 else None)
+        while (now := time.monotonic()) < deadline:
+            if wake is not None and now >= wake:
+                # Request one pixel only. Discard the separate response, even
+                # if it arrives before the original move acknowledgement.
+                wake = None
+                await ws.send(json.dumps({"id":self._next_id(),"method":"Page.captureScreenshot",
+                    "params":{"captureBeyondViewport":False,
+                              "clip":{"x":0,"y":0,"width":1,"height":1,"scale":1}}}))
+                continue
+            try:
+                raw = await asyncio.wait_for(ws.recv(), timeout=(wake or deadline) - now)
+            except TimeoutError:
+                if wake is None:
+                    raise
+                continue
             data = json.loads(raw)
             if isinstance(ws, _DocumentResponses) and data.get("method") in ("Network.responseReceived", "Network.requestWillBeSent"):
                 ws.observe(data)

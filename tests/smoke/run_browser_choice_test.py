@@ -101,6 +101,42 @@ async def account_restart():
         activity.chat_turn.reset(turn)
 
 
+async def delayed_move():
+    class Socket:
+        def __init__(self):
+            self.sent = []
+            self.responses = asyncio.Queue()
+
+        async def send(self, message):
+            command = json.loads(message)
+            self.sent.append(command)
+            if command["method"]=="Page.captureScreenshot":
+                assert command["params"]["clip"] == dict(x=0,y=0,width=1,height=1,scale=1)
+                await self.responses.put(json.dumps(dict(id=command["id"],result=dict(data="ignored"))))
+
+        async def recv(self):
+            return await self.responses.get()
+
+    token = bc.background.set("Background move")
+    try:
+        sb = BrowserSandboxService()
+        for event, extra in [("mouseMoved",{}),("mousePressed",{}),("mouseMoved",{"button":"left"})]:
+            ws = Socket()
+            try:
+                await sb._send_cdp(ws,"Input.dispatchMouseEvent",dict(type=event,**extra),timeout=.65)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError("Unacknowledged input treated as delivered")
+            expected=["Input.dispatchMouseEvent"]
+            if event=="mouseMoved" and not extra:
+                expected.append("Page.captureScreenshot")
+            assert [item["method"] for item in ws.sent]==expected
+        print("PASS delayed move renders once, never repeats input or accepts a render as delivery")
+    finally:
+        bc.background.reset(token)
+
+
 async def previous_chrome_tab():
     import time
     from unittest.mock import AsyncMock
@@ -366,6 +402,7 @@ async def checks():
     assert not replacement(change.replace("project", "other"))
     print("PASS draft replacement binds the requested field, exact value and action")
     await previous_chrome_tab()
+    await delayed_move()
     await lookup_restart()
     tab_followup()
     from app.services.browser_sandbox import _displayed_total, _displayed_sum
