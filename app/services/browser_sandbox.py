@@ -2590,10 +2590,10 @@ class BrowserSandboxService:
                 if provider and not tab_pick and not any(inboxes.values()):
                     mailbox = False  # preserve explicit provider launch when no matching tab is open
                 if mailbox:
-                    from app.services.browser_choice import choose_inbox, inbox_tabs, tab_stamp
+                    from app.services.browser_choice import resolve_inbox, inbox_tabs, tab_stamp, SELECTED_TAB
                     if not any(inboxes.values()) and account:
                         return {"success":False,"error":ACCOUNT_STOP,"opened":False}
-                    choice = choose_inbox(inboxes,instances,tab_pick)
+                    choice = await resolve_inbox(self,inboxes,instances,tab_pick)
                     if not choice["success"]:
                         return choice
                     port, inbox = choice["port"], choice["tab"]
@@ -2646,6 +2646,18 @@ class BrowserSandboxService:
             if not listed.get("success"):
                 return {"success": False, "error": listed.get("error") or "Could not list tabs."}
             if mailbox:
+                if tab_pick and tab_pick["text"] == SELECTED_TAB:
+                    # Recheck account membership and visibility after adoption. A switch
+                    # while Chrome was attaching must never redirect the search.
+                    fresh, identities = {}, {}
+                    await choose_chrome(self, target, prefer_page=lookup, account=account, instances=identities,
+                                        inboxes=fresh, provider=provider)
+                    again = await resolve_inbox(self,fresh,identities,tab_pick)
+                    if (not again["success"] or again["port"] != port or identities.get(port) != instances[port]
+                            or again["tab"]["id"] != inbox["id"] or self.active_port() != port):
+                        return {"success":False,"opened":False,"tab_unresolved":True,
+                                "error":"The selected inbox changed. Select just one of the original inboxes "
+                                        "and reply “use the selected tab”. No search ran."}
                 hits = [t for t in inbox_tabs(listed.get("tabs", []), self.reader_tabs)
                         if tab_stamp(instances[port],t)==tab_stamp(instances[port],inbox)]
             elif by_title:

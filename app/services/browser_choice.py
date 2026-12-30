@@ -784,12 +784,19 @@ async def resolve_tab_pick(sb, port, matches, instance, pick):
     """Read visibility only on the original named candidates. Never activate a tab."""
     if pick["text"] != SELECTED_TAB:
         return narrow_tabs(matches, instance, pick)
-    if (not instance or not 2 <= len(matches) <= 32 or len(matches) != len(pick["options"])
-            or {tab_stamp(instance,t) for t in matches} != set(pick["options"])):
-        return []
-    import websockets
+    choice = await _visible_candidate(sb,{port:matches},{port:instance},pick)
+    return [choice[1]] if choice else []
 
-    async def visibility(tab):
+
+async def _visible_candidate(sb, groups, instances, pick):
+    """Require the same complete set across profiles and exactly one visible page."""
+    import websockets
+    candidates = [(port,t) for port,tabs in groups.items() for t in tabs]
+    if (not 2 <= len(candidates) <= 32 or any(not instances.get(p) for p,_ in candidates)
+            or sorted(tab_stamp(instances[p],t) for p,t in candidates) != sorted(pick["options"])):
+        return None
+
+    async def visibility(port,tab):
         async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['id']}",
                                       open_timeout=2, close_timeout=.2) as ws:
             frame = (await sb._send_cdp(ws,"Page.getFrameTree"))["frameTree"]["frame"]
@@ -803,12 +810,12 @@ async def resolve_tab_pick(sb, port, matches, instance, pick):
             return value[2]
     try:
         async with asyncio.timeout(3):
-            states = await asyncio.gather(*(visibility(t) for t in matches),return_exceptions=True)
-        if states.count("visible")==1 and states.count("hidden")==len(matches)-1:
-            return [matches[states.index("visible")]]
+            states = await asyncio.gather(*(visibility(p,t) for p,t in candidates),return_exceptions=True)
+        if states.count("visible")==1 and states.count("hidden")==len(candidates)-1:
+            return candidates[states.index("visible")]
     except Exception:
         pass
-    return []
+    return None
 
 
 def narrow_tabs(matches, instance, pick):
@@ -1228,6 +1235,20 @@ def inbox_tab(tabs, excluded):
     return hits[0]
 
 
+async def resolve_inbox(sb, inboxes, instances, pick):
+    if not pick or pick["text"] != SELECTED_TAB:
+        return choose_inbox(inboxes,instances,pick)
+    current = choose_inbox(inboxes,instances,None)
+    if sorted(current.get("tab_options",[])) != sorted(pick["options"]):
+        raise ValueError("The available inbox tabs changed. Please repeat the search.")
+    selected = await _visible_candidate(sb,inboxes,instances,pick)
+    if not selected:
+        return dict(success=False,opened=False,tab_unresolved=True,
+                    error="Select just one matching inbox in Chrome. In other windows, switch to a different "
+                          "page, then reply “use the selected tab”.")
+    return dict(success=True,port=selected[0],tab=selected[1])
+
+
 def choose_inbox(inboxes, instances, pick):
     """Disambiguate across all verified profiles, including the configured one."""
     candidates = [(port, tab, tab_stamp(instances[port], tab))
@@ -1250,7 +1271,7 @@ def choose_inbox(inboxes, instances, pick):
         return dict(success=True,port=port,tab=tab)
     if 2<=len(candidates)<=32:
         return dict(success=False,opened=False,tab_options=stamps,
-                    error="Which inbox should I use? Reply with Gmail, Outlook, or a unique word from the tab title. No messages were opened.")
+                    error="Which inbox should I use? Reply with Gmail, Outlook, a unique word from the tab title, or “use the selected tab”. No messages were opened.")
     raise ValueError("Please open the intended inbox in Chrome and repeat the search.")
 
 

@@ -26,9 +26,10 @@ FILTER_STOP={"mail_filter_noop","mail_filter_changed","mail_filter_redirect"}
 FILTER_CASES=FILTER_STOP | {"mail_filter","mail_filter_search"}
 COMBO_STOP=FILTER_STOP | {"mail_combo_rebound","mail_combo_duplicate","mail_combo_takeover","mail_combo_changed","mail_combo_account"}
 COMBO_CASES=FILTER_CASES | {"mail_combo","mail_combo_resume"} | COMBO_STOP
-MULTI_CASES=COMBO_CASES | MANY_CASES | SELECT_CASES | LATE_CASES | EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
+SELECTED_INBOX={"mail_selected","mail_selected_switch","mail_selected_draft"}
+MULTI_CASES={"mail_selected_draft"} | COMBO_CASES | MANY_CASES | SELECT_CASES | LATE_CASES | EXISTING_CASES | INVALID_CASES | RESUME_CASES | {"mail_same","mail_delayed"} | COMMENT_CASES | {"mail_multi","mail_manual","mail_replaced"}
 LINK_CASES=SAME_TAB | MULTI_CASES | {"mail_takeover","mail_link","mail_wrong_account","mail_redirect","mail_explicit"}
-MAIL_CASES=LINK_CASES | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
+MAIL_CASES=LINK_CASES | SELECTED_INBOX | {"mail_late","mail_topic","mail_ambiguous","mail_second","mail_changed","mail_number","mail_continue","mail_switched"}
 
 
 def late_takeover(sb, case, selected, ports):
@@ -273,8 +274,12 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     setTimeout(()=>location.assign(url),1800);
                 };""")
     tab=fixture(target,"https://mail.google.com/mail/u/0/?audit="+secrets.token_hex(4),"Inbox - Gmail",html)
-    other=fixture(sibling,"https://outlook.office.com/mail/inbox?audit="+secrets.token_hex(4),"Outlook",
-                  '<header>Signed in as sam@example.test</header><input aria-label="Search mail">')
+    if case in SELECTED_INBOX:
+        other=fixture(sibling,"https://mail.google.com/mail/u/0/?audit="+secrets.token_hex(4),"Inbox - Gmail",
+                      html.replace(codes[1],"wrong-profile"))
+    else:
+        other=fixture(sibling,"https://outlook.office.com/mail/inbox?audit="+secrets.token_hex(4),"Outlook",
+                      '<header>Signed in as sam@example.test</header><input aria-label="Search mail">')
     def js(profile,expression):
         return profile.call("Runtime.evaluate",target=tab if profile is target else other,
                             expression=expression,returnByValue=True)["result"]["value"]
@@ -369,6 +374,49 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
     hint="" if case in ("mail_topic","mail_multi") else "I forgot the sender. "
     with foreground or nullcontext():
         question=chat("In my Chrome browser, search my email signed in as riley@example.test for a survey about night bus. "+hint+task)
+        if case in SELECTED_INBOX:
+            print("Inbox choice",question[:240],flush=True)
+            empty=dict(queries=[],opened=[])
+            assert "inbox" in question.lower() and js(target,"audit")==js(sibling,"audit")==empty
+            assert js(target,"document.visibilityState")==js(sibling,"document.visibilityState")=="visible"
+            unclear=chat("use the selected tab")
+            assert not steps and js(target,"audit")==js(sibling,"audit")==empty,unclear
+            scratch=sibling.call("Target.createTarget",target=other,url="about:blank")["targetId"]
+            spare=None
+            try:
+                sibling.call("Page.bringToFront",target=scratch)
+                assert js(sibling,"document.visibilityState")=="hidden"
+                if case=="mail_selected_switch":
+                    from unittest.mock import patch
+                    from app.services.browser_sandbox import browser_sandbox_service as sb
+                    spare=target.call("Target.createTarget",target=tab,url="about:blank",background=True)["targetId"]
+                    target.call("Page.bringToFront",target=tab)
+                    adopt=sb.adopt_user_chrome
+                    switched=[]
+                    async def switch(*args,**kwargs):
+                        result=await adopt(*args,**kwargs)
+                        if result.get("success"):
+                            target.call("Page.bringToFront",target=spare)
+                            sibling.call("Page.bringToFront",target=other)
+                            switched.append([js(target,"document.visibilityState"),js(sibling,"document.visibilityState")])
+                        return result
+                    with patch.object(sb,"adopt_user_chrome",switch),target.watch_pages() as primary,sibling.watch_pages() as secondary:
+                        notice=chat("use the tab I selected")
+                    intact=not any(primary.values()) and not any(secondary.values())
+                    assert switched==[["hidden","visible"]] and intact and not usage
+                    assert js(target,"audit")==js(sibling,"audit")==empty
+                    assert "selected inbox changed" in notice and "No search ran" in notice,notice
+                    print("PASS profile switch stopped before search or inference",flush=True)
+                    sibling.call("Page.bringToFront",target=scratch)
+                    target.call("Page.bringToFront",target=tab)
+                with target.watch_pages() as primary,sibling.watch_pages() as secondary:
+                    question=chat("use the tab I selected")
+                assert not any(primary.values()) and not any(secondary.values())
+                assert js(sibling,"audit")==empty and "Which message" in question,question
+            finally:
+                if spare:
+                    target.call("Target.closeTarget",target=spare,targetId=spare)
+                sibling.call("Target.closeTarget",target=scratch,targetId=scratch)
         before=js(target,"audit")
         verified=("Which message" in question and "West" in question and "East" in question
                   and before==dict(queries=["survey"],opened=[]))
@@ -497,7 +545,7 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
                     survey["notes"]=target.call("Runtime.evaluate",target=children[0]["id"],expression="notes.value")["result"].get("value")
                     intact=intact and survey["notes"]==("Edited" if case=="mail_notes_changed" else "Personal")
         after["survey"]=survey
-        expect=case in {"mail_combo","mail_combo_resume","mail_filter","mail_filter_search"} or case in SELECT_OK or case in ("mail_many_resume","mail_many","mail_late_resume","mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
+        expect=case in {"mail_selected_draft","mail_combo","mail_combo_resume","mail_filter","mail_filter_search"} or case in SELECT_OK or case in ("mail_many_resume","mail_many","mail_late_resume","mail_existing","mail_same","mail_delayed","mail_resume","mail_link","mail_explicit","mail_multi","mail_comment")
         edits=["Cedar"] if expect else []
         if case in MULTI_CASES:
             edits=["Cedar","12","North End"] if expect or case in INVALID_CASES else ["Cedar"]
@@ -612,6 +660,9 @@ def workflow(p,case,model,profiles,origin="",survey=None,*,foreground=None):
             if not expect:
                 success=(success and bool(final_status) and final_status[-1] in ("incomplete","needs_input","failed","blocked")
                          and bool(answer.strip()))
+    if case in SELECTED_INBOX:
+        after["other_inbox"]=js(sibling,"audit")
+        intact=intact and after["other_inbox"]==dict(queries=[],opened=[])
     return dict(case=case,model=model,session=sid,seconds=round(time.monotonic()-start,2),tabs=intact,
                 question=question[:440],answer=answer[:300],audit=after,usage=usage,steps=steps,
                 passed=bool(verified and intact and success))
