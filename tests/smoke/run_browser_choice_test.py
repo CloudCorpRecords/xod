@@ -2369,6 +2369,24 @@ async def live():
                 assert await identity(f'<header>{control}<div inert>{who}</div></header>')==""
                 assert await identity(f'<header>{control}{who}<div>Signed in as sam@example.test</div></header>') is None
                 print("PASS account button labels require visible references in the same header and no conflicting identity")
+                described = ('<button aria-label="Profile" aria-describedby="kind who">Me</button>'
+                             '<span id="kind">Current account</span>')
+                assert await identity(f'<header>{described}{who}</header>')==email
+                assert await identity(f'<header>{described}{who}{who}</header>')==""
+                assert await identity(f'<header>{described}</header><main>{who}</main>')==""
+                assert await identity(f'<header>{described}<div inert>{who}</div></header>')==""
+                assert await identity(f'<header>{described}{who}</header>'.replace('Profile','Share with'))==""
+                stale = described.replace('<button ', '<button aria-expanded="false" aria-description="Signed in as sam@example.test" ')
+                named = described.replace('Profile','Account: sam@example.test')
+                assert await identity(f'<header>{named}{who}</header>') is None
+                assert await identity(f'<header>{stale}{who}</header>') is None
+                assert await identity(f'<header>{stale}</header>')==""
+                assert await identity(f'<header>{stale}{who}</header>'.replace('sam@example.test',email))==email
+                await label('<header><div id="accountHost"></div></header>')
+                shadow = "document.getElementById('accountHost').attachShadow({mode:'open'}).innerHTML="
+                await sb.evaluate_js(shadow + json.dumps(described+who))
+                assert await bc.visible_account(sb,sb.active_port(),{"id":found["tab_id"],"url":found["url"]})==email
+                print("PASS referenced current account, stale descriptions, hidden and ambiguous identities")
                 switcher = ('<header><button aria-controls="people" aria-label="Switch account" '
                             'aria-expanded="true" onclick="window.touched=true">Profile</button></header>')
                 options = ('<div role="listbox" id="people"><span role="option" aria-selected="false" '

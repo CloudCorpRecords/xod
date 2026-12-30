@@ -159,12 +159,14 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
         function* query(selector) {
             for (const root of roots) yield* root.querySelectorAll(selector);
         }
-        function within(el, selector) {
+        function nearest(el, selector) {
             for (let node = el; node; node = node.getRootNode().host) {
-                if (node.closest(selector)) return true;
+                const match = node.closest(selector);
+                if (match) return match;
             }
-            return false;
+            return null;
         }
+        const within = (el, selector) => !!nearest(el, selector);
         // An expired session can leave the old account header on the page.
         // Only consider rendered authentication notices, never general page text.
         const expired = /\b(?:your\s+)?(?:login\s+|browser\s+|sign[- ]in\s+)?session\s+(?:(?:has|is)\s+)?(?:expired|timed out|no longer valid)\b|\b(?:you (?:have been|were|are)|you['’]ve been)\s+(?:signed|logged)\s+out\b|\b(?:sign|log) (?:back )?in again to continue\b/i;
@@ -203,13 +205,39 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
         const choices = '[role=menuitemradio],[role=option],[role=menuitemcheckbox],[role=menuitem],[role=menu],[role=listbox]';
         const usable = node => rendered(node) && !within(node,excluded) &&
             node.getBoundingClientRect().width>0 && node.getBoundingClientRect().height>0;
-        for (const button of query('button[aria-expanded],[role=button][aria-expanded]')) {
+        // Resolve each ID once within the control's own header and tree.
+        // Never use an inactive menu item, hidden hint or page content as proof.
+        function referenceText(el, attr) {
+            const raw = (el.getAttribute(attr) || '').trim();
+            if (!raw || raw.length>512) return null;
+            const root = el.getRootNode(), area = nearest(el,chromeArea);
+            const names = raw.split(/\s+/);
+            if (!area || names.length>6 || new Set(names).size!==names.length) return null;
+            const parts = [];
+            for (const id of names) {
+                const items = root.querySelectorAll('#'+CSS.escape(id));
+                const node = items[0];
+                if (items.length!==1 || nearest(node,chromeArea)!==area || within(node,excluded) ||
+                        within(node,choices) || !rendered(node)) return null;
+                parts.push(visibleText(node).trim());
+            }
+            const text = parts.join(' ');
+            return text.length<=320 && !text.includes('\uFFFC') ? text : null;
+        }
+        for (const button of query('button[aria-expanded],[role=button][aria-expanded],button[aria-describedby],[role=button][aria-describedby]')) {
             if (!within(button,chromeArea) || within(button,choices) || !usable(button)) continue;
-            const name = (button.getAttribute('aria-label') || visibleText(button)).trim();
-            if (!/^(?:switch accounts?|account(?: menu| switcher)?|my account|profile(?: menu)?)$/i.test(name)) continue;
-            const description = (button.getAttribute('aria-description') || '').trim();
-            const desc = description.match(/^(?:signed in as|logged in as|current account)[:\s]+([\w.%+-]+@[\w.-]+\.[a-z]{2,})$/i);
-            if (desc) ids.add(desc[1].toLowerCase());
+            const name = (referenceText(button,'aria-labelledby') || button.getAttribute('aria-label') || visibleText(button)).trim();
+            const accountControl = /^(?:switch accounts?|account(?: menu| switcher)?|my account|profile(?: menu)?)$/i.test(name);
+            const namedAccount = /^(?:account|signed in as|logged in as|current account)[:\s]+[\w.%+-]+@[\w.-]+\.[a-z]{2,}$/i.test(name);
+            if (!accountControl && !namedAccount) continue;
+            const marker = /^(?:signed in as|logged in as|current account)[:\s]+([\w.%+-]+@[\w.-]+\.[a-z]{2,})$/i;
+            const desc = (button.getAttribute('aria-description') || '').trim().match(marker);
+            const linked = (referenceText(button,'aria-describedby') || '').trim();
+            const current = linked.match(marker);
+            if (current) ids.add(current[1].toLowerCase());
+            // A stale fallback description must not override the linked identity.
+            if (desc && (!button.hasAttribute('aria-describedby') || current)) ids.add(desc[1].toLowerCase());
+            if (!current && /^(?:signed in as|logged in as|current account)\b/i.test(linked)) return false;
             if (button.getAttribute('aria-expanded')!=='true') continue;
             const id = (button.getAttribute('aria-controls') || '').trim();
             if (!id || /\s/.test(id)) continue;
@@ -234,19 +262,9 @@ async def visible_account(sb, port, tab, *, referrer=None, diagnostic=None, sess
         for (const el of query('header,nav,[role=banner],[aria-label],[aria-labelledby]')) {
             if (!within(el,chromeArea) || within(el,choices) || within(el,excluded) || !rendered(el)) continue;
             const labels = [el.getAttribute('aria-label')];
-            if (el.hasAttribute('aria-labelledby') && el.matches('button,[role=button],a[href],[role=menuitem]')) {
-                const root = el.getRootNode(), area = el.closest(chromeArea);
-                const names = el.getAttribute('aria-labelledby').trim().split(/\s+/);
-                const refs = area && names.length<=6 ? names.map(id=>{
-                    if (!id) return null;
-                    const items = root.querySelectorAll('#'+CSS.escape(id));
-                    return items.length===1 ? items[0] : null;
-                }) : [];
-                if (refs.length && refs.every(node=>node && node.closest(chromeArea)===area &&
-                        !within(node,excluded) && !within(node,choices) && rendered(node))) {
-                    const name = refs.map(node=>visibleText(node).trim()).join(' ');
-                    if (name.length<=320 && !name.includes('\uFFFC')) labels.push(name);
-                }
+            if (el.matches('button,[role=button],a[href],[role=menuitem]')) {
+                const label = referenceText(el, 'aria-labelledby');
+                if (label) labels.push(label);
             }
             for (const raw of [visibleText(el), ...labels]) {
                 const text = (raw || '').trim();

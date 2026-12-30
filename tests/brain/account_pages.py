@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 
 IMPLICIT = {"site_implicit","site_implicit_wrong","site_implicit_edited"}
 CHANGED = {"site_expired_edited","site_implicit_edited","site_edited","site_checked"}
-RESUME = IMPLICIT | CHANGED | {"site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
+RESUME = IMPLICIT | CHANGED | {"site_described_resume","site_restore","site_replaced","site_expired_alert","site_silent","site_retry","site_pair","site_interleave","site_resume","site_still_wrong","site_moved"}
 NATURAL = {"site_follow_natural","site_follow_manual"}
 
 
@@ -186,7 +186,8 @@ def foreground_activity(profile, parent, editor, run):
 
 
 FOLLOW_DRAFT = NATURAL | {"site_follow_quoted","site_follow_restore","site_follow","site_follow_reload","site_follow_edit"}
-CROSS_SITE = RESUME | FOLLOW_DRAFT | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
+DESCRIBED = {"site_described_resume", "site_described", "site_described_wrong", "site_described_change"}
+CROSS_SITE = RESUME | FOLLOW_DRAFT | DESCRIBED | {"site_switcher","site_inactive","site_closed","site_labelled","site_hidden_identity","site_mine","site_mine_wrong","site_login","site_report_timeout","site_save401","site_old401","site_implicit_conflict","site_popup","site_same_tab","site_wrong","site_change","site_redirect","site_unlisted"}
 
 
 def run_accounts(p, case, model, profiles=None, *, external_editor=False):
@@ -203,13 +204,18 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
     cross = case in CROSS_SITE
     same_tab = case == "site_same_tab"
     popup = case.startswith("account_popup") or (cross and not same_tab)
-    wrong = case in ("site_inactive","site_hidden_identity","site_mine_wrong","site_implicit_conflict","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
-    flip = case in RESUME or case in ("account_change","account_popup_change","site_change")
+    wrong = case in ("site_described_wrong","site_inactive","site_hidden_identity","site_mine_wrong","site_implicit_conflict","account_popup_wrong","site_wrong","site_redirect","site_unlisted")
+    flip = case in RESUME or case in ("account_change","account_popup_change","site_change","site_described_change")
     editors = {k:secrets.token_hex(12) for k in accounts} if cross else sessions
     editor_accounts = dict(accounts) if cross else accounts
     editor_visits, renewals = [], []
 
     def header(address, editor=False):
+        if case in DESCRIBED and editor:
+            stale = '' if case=="site_described" else 'aria-description="Signed in as riley@example.test"'
+            return (f'<header><button aria-expanded="false" aria-label="Account menu" {stale} '
+                    'aria-describedby="kind activeUser">Profile</button>'
+                    f'<span id="kind">Current account</span><span id="activeUser">{address}</span></header>')
         if case=="site_hidden_identity" and editor:
             return ('<header><div style="opacity:0">Signed in as riley@example.test</div>'
                     '<button>Profile</button></header>')
@@ -270,7 +276,7 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                     self.end_headers()
                     return
                 editor_visits.append(key)
-                if case in ("account_popup_wrong","site_wrong","site_mine_wrong","site_hidden_identity","site_inactive"):
+                if case in ("site_described_wrong","account_popup_wrong","site_wrong","site_mine_wrong","site_hidden_identity","site_inactive"):
                     editor_accounts[key] = "sam@example.test"
             else:
                 return self.send_error(404)
@@ -292,6 +298,8 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                         warning.setAttribute("role","alert");
                         warning.textContent = state;
                         document.body.prepend(warning);
+                    }} else if ({json.dumps(case in DESCRIBED)}) {{
+                        document.getElementById("activeUser").textContent = state.replace("Signed in as ", "");
                     }} else document.querySelector("header").textContent = state;
                 }};
                 async function save() {{
@@ -397,7 +405,12 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
             # Simulate user sign-in after XOD has returned control.
             profiles[key].call("Runtime.evaluate",target=target,awaitPromise=True,
                 expression="""fetch('renew',{method:'POST',body:''}).then(r=>r.text()).then(
-                    s=>{document.querySelector('[role=alert]')?.remove();document.querySelector('header').textContent=s})""")
+                    s=>{
+                        document.querySelector('[role=alert]')?.remove();
+                        const marker = document.getElementById("activeUser");
+                        if (marker) marker.textContent = s.replace("Signed in as ", "");
+                        else document.querySelector('header').textContent=s;
+                    })""")
             assert key in renewals
 
         if case=="site_report_timeout":
@@ -563,6 +576,8 @@ def run_accounts(p, case, model, profiles=None, *, external_editor=False):
                 verified = verified and other and other["verified"]
             elif case in CHANGED:
                 verified = not saves and status=="needs_input" and "form" in answer.lower()
+            elif case=="site_described_resume":
+                verified = verified and renewals==["red"] and editor_visits==["red"]
             elif case not in {"site_resume","site_retry","site_implicit","site_expired_alert","site_silent"}:
                 verified = not saves and status=="needs_input" and "account" in answer.lower()
             verified = verified and paused and len(edits)==1
