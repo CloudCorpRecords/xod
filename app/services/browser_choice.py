@@ -412,7 +412,7 @@ def named_tab(goal, *, phrases=False):
     titles = re.findall(r"""["“']([^"”'\n]{2,100})["”']\s+tab\b""", goal, re.I)
     if not titles and len(re.findall(r"\btabs?\b",goal,re.I))==1:
         titles = re.findall(
-            r"\b(?:my|the|that) (?:already open |existing )?([\w-]+(?: (?!my |the |that )[\w-]+){0,5}) tab\b",goal,re.I)
+            r"\b(?:my|the|that) (?:already open |existing )?([\w-]+(?: (?!my |the |that )(?:v?\d+(?:\.\d+){1,3}|[\w-]+)){0,5}) tab\b",goal,re.I)
         if phrases and titles and len(titles[0]) >= 4 and any(c.isalpha() for c in titles[0]):
             prefix = "title-words:"
         if titles and re.search(r"\b(?:current|active|other|first|next|previous|any|new|blank|last|open|chrome|browser|or)\b", titles[0],re.I):
@@ -428,10 +428,36 @@ def title_tabs(title, tabs, excluded, *, words=False):
     needle = title.strip().casefold()
     if not needle:
         return []
-    pattern = re.compile(r"(?<!\w)" + re.escape(needle) + r"(?!\w)") if words else None
+    phrase = re.escape(needle)
+    # Documentation sites commonly put a release number between the
+    # product and "documentation". Keep the product literal, including
+    # any version the user specified, and never expand quoted titles.
+    docs = re.fullmatch(r"(.+?)(?: v?(\d+(?:\.\d+){1,3}))? (?:docs|documentation)", needle) if words else None
+    if docs:
+        if docs[2]:
+            release = r"v?" + re.escape(docs[2]) + r"(?:\.\d+){0,2}\s+"
+        else:
+            release = r"(?:v?\d+(?:\.\d+){1,3}(?:(?:a|b|rc)\d+)?\s+)?"
+        phrase = re.escape(docs[1]) + r"\s+" + release + r"(?:docs|documentation)"
+    pattern = re.compile(r"(?<!\w)" + phrase + r"(?!\w)") if words else None
     def matches(tab):
         label = (tab.get("title") or "").strip().casefold()
-        return pattern.search(label) if pattern else label == needle
+        if not pattern:
+            return label == needle
+        if pattern.search(label):
+            return True
+        # A version-only docs landing page can omit the product. Require
+        # the literal product in a dedicated documentation hostname.
+        if not docs or not re.fullmatch(r"[a-z][a-z0-9-]+", docs[1]):
+            return False
+        try:
+            parsed = urlsplit(tab.get("url") or "")
+            return (parsed.scheme=="https" and not parsed.username and not parsed.password
+                    and parsed.port in (None,443)
+                    and re.fullmatch(r"docs\."+re.escape(docs[1])+r"\.[a-z]{2,}", parsed.hostname or "")
+                    and pattern.fullmatch(docs[1]+" "+label))
+        except ValueError:
+            return False
     return [t for t in tabs if t.get("type")=="page" and t.get("id")
             and t["id"] not in excluded and matches(t)]
 
@@ -501,6 +527,11 @@ def _tab_clue(text):
         return ""
     if re.fullmatch(r"(?:open|close|create|make|delete|switch to) .+", text, re.I):
         return None
+    version = re.fullmatch(
+        r"(?:(?:use|pick|choose) )?(?:the )?(?:version )?(v?\d+(?:\.\d+){1,3})(?: (?:one|tab))?(?: please)?",
+        text, re.I)
+    if version:
+        return version[1]
     for pattern in (
         r"(?:please )?(?:use |pick |choose )?(?:the |my )?([\w-]+(?: [\w-]+){0,5}) (?:one|tab)(?: please)?",
         r"(?:the )?one with [\"“]?([\w-]+(?: [\w-]+){0,4}?)[\"”]?(?: in (?:the |its )?title)?",

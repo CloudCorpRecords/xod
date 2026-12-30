@@ -405,6 +405,28 @@ async def checks():
         assert not bc.named_tab("use the other tab", phrases=True)
         assert not bc.named_tab("use my first tab or the last tab", phrases=True)
         assert bc.named_candidates(bc.named_tab("Use the team dashboard tab",phrases=True),[board],[]) == [board]
+        docs_key, site = bc.tab_reference("In Chrome, use the Python docs tab I have open. Search for tomllib.")
+        assert docs_key=="title-words:Python docs" and not site, (docs_key,site)
+        docs = dict(board,title="Python 3.15.3 documentation")
+        old = dict(duplicate,title="Python 3.12.1 documentation")
+        assert bc.named_candidates(docs_key,[docs,old],[])==[docs,old]
+        assert not bc.named_candidates("title:Python docs",[docs],[])
+        assert not bc.named_candidates(docs_key,[dict(docs,title="CPython 3.15.3 documentation")],[])
+        assert not bc.named_candidates("title-words:Python 3.11 docs",[docs],[])
+        assert bc.named_candidates("title-words:Project docs",[dict(docs,title="Project documentation")],[])
+        legacy = dict(old, title="3.12.16 Documentation",url="https://docs.python.org/3.12/")
+        assert bc.named_candidates(docs_key,[docs,legacy],[])==[docs,legacy]
+        for host in ("docs.python.org.example.org","docs.cpython.org","example.org","docs.python.org@other.net"):
+            assert not bc.named_candidates(docs_key,[dict(legacy,url="https://"+host+"/")],[])
+        explicit, constraint = bc.tab_reference("In Chrome, use the Python 3.12 docs tab I have open.")
+        assert not constraint and bc.named_candidates(explicit,[docs,legacy],[])==[legacy], explicit
+        assert not bc.named_candidates("title-words:Python 3.1 docs",[docs,legacy],[])
+        pick = dict(text=bc._tab_clue("the 3.12 one"),options=[bc.tab_stamp("test",legacy)])
+        assert bc.narrow_tabs([docs,legacy],"test",pick)==[legacy]
+        assert not bc.narrow_tabs([docs,legacy,dict(legacy,id="duplicate")],"test",pick)
+        assert not bc._tab_clue("the 3.12 one or 3.15")
+        print("PASS version replies stay bound to the offered tab and reject duplicate or unrelated hosts")
+        print("PASS versioned documentation titles support shorthand, preserve ambiguity and respect quoted titles")
         scoped = "https://example.org"
         assert bc.tab_reference("Use the dashboard tab at https://example.org in Chrome.") == (phrase,scoped)
         assert bc.tab_reference("On example.org, use the dashboard tab.") == (phrase,"example.org")

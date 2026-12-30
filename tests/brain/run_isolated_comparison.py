@@ -9,7 +9,7 @@ editor startup and teardown from elapsed times. Requires English Edge and pywin3
 By default profile identity is a test double. On Windows set XOD_TEST_PROFILE_PAIR=1
 with accounts or account_change to use two visible guest processes with native
 identification. Add XOD_TEST_HEADLESS_PAIR=1 for two disposable background
-profiles and a test-only classification override, incompatible with restart and
+profiles and a test-only classification override, incompatible with
 visible focus tests. Discovery is restricted to the two test ports. No personal tabs are used.
 With that pair set XOD_TEST_RESTART=1 to spawn a new backend process for each chat
 turn. Use site_resume, site_pair, site_edited, site_retry, site_moved or site_still_wrong.
@@ -195,6 +195,9 @@ async def run():
                                 row["correct_profile"]=(len(set(w for w,_ in workers))==len(workers)
                                                         and [pid for _,pid in workers]==expected_ids)
                             row["passed"]=row["passed"] and row["correct_profile"]
+                        elif case.startswith("public_search_"):
+                            from public_search import run_search
+                            row = await run_search(ab.p, chrome, case, model)
                         elif case=="script_popup":
                             observed=[]
                             identify_receipt=bs._lookup_receipt
