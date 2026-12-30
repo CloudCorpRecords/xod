@@ -1694,7 +1694,7 @@ def evaluate_mission_verdict(
 
     if mission_record.get("form_changed"):
         return {**base, "passed": False, "reason": "form_changed",
-                "detail": "The form changed during planning. The previous plan is stale."}
+                "detail": "The form changed or could not be verified. The previous plan is stale."}
     if mission_record.get("cart_changed"):
         return {**base, "passed": False, "reason": "cart_changed",
                 "detail": "The cart changed during planning. The previous total is no longer verified."}
@@ -7020,6 +7020,27 @@ class BrowserSandboxService:
         batch_stop = "I couldn't verify the same draft and field values. I stopped without submitting."
         queued: List[Dict[str, Any]] = []      # chained actions still to do on this page
         queued_url = ""
+        queued_form = None
+
+        async def chain_stamp():
+            tab = self.claimed_tab_id
+            port = self.active_port()
+            owner = self.claim_owner
+            if not tab or tab != self.active_tab_id or self.browser_mode != "user_chrome":
+                return None
+            stamp = await browser_choice.form_stamp(self, port, tab, queued_url, bind_document=True)
+            if (stamp and tab == self.active_tab_id == self.claimed_tab_id and port == self.active_port()
+                    and owner == self.claim_owner and self.browser_mode == "user_chrome"):
+                return port, tab, owner, stamp
+            return None
+
+        async def stop_changed_form():
+            queued.clear()
+            mission_record["notes"] = []
+            mission_record["form_changed"] = True
+            record("finish", False, "The form changed or could not be verified before the next action.")
+            return await finish("incomplete", "I couldn't confirm the form stayed unchanged. I stopped before the next action. Please review the draft.")
+
         look_next = False
         self._steer_event = asyncio.Event()
         mission_record["steers"] = []
@@ -7398,6 +7419,11 @@ class BrowserSandboxService:
             # page is still the one they were planned for and the element is still the same one.
             plan: Dict[str, Any] = {}
             step_example = ""
+            required_form = None
+            from_queue = False
+            watch_form = self.browser_mode=="user_chrome" and any(
+                e.get("tag") in ("input","textarea","select") or e.get("role") in ("textbox","combobox")
+                or e.get("contenteditable") for e in elements)
             from app.services import browser_approval
             if allow_submit and approval:
                 # The person chose this exact action. Do not ask a model to
@@ -7413,12 +7439,13 @@ class BrowserSandboxService:
                     history.append("NOTE: the rest of the chained actions were dropped because the page changed; look again.")
                     queued.clear()
                 else:
+                    required_form = queued_form
                     plan = {k: v for k, v in nxt.items() if k != "_sig"}
                     if el is not None:
                         plan["index"] = el.get("index")
                     what = ((el.get("label") or el.get("text") or "") if el else "")[:40]
                     plan["reasoning"] = plan.get("reasoning") or f"(continuing) {nxt.get('action')} {what}".strip()
-                    mission_record["chained_steps"] = mission_record.get("chained_steps", 0) + 1
+                    from_queue = True
 
             # Fast by default. Thinking turns on when the model asks for it (escalate_next),
             # after a failure, when going in circles, or right after the user approved something.
@@ -7680,9 +7707,6 @@ class BrowserSandboxService:
                 if plan:
                     raise _Chained()
                 from contextlib import nullcontext
-                watch_form = self.browser_mode=="user_chrome" and any(
-                    e.get("tag") in ("input","textarea","select") or e.get("role") in ("textbox","combobox")
-                    or e.get("contenteditable") for e in elements)
                 notice = engine_notice.set(engine_note)
                 try:
                     async with browser_choice.FormEditWatch(self) if watch_form else nullcontext():
@@ -7723,11 +7747,7 @@ class BrowserSandboxService:
                 if think:
                     mission_record["thinking_steps"] += 1
             except browser_choice.FormChanged:
-                queued.clear()
-                mission_record["notes"] = []
-                mission_record["form_changed"] = True
-                record("finish", False, "The form changed or could not be verified during planning.")
-                return await finish("incomplete", "I couldn't confirm the form stayed unchanged while I was planning. I stopped before the next action. Please review the draft.")
+                return await stop_changed_form()
             except _Chained:
                 pass
             except verification_backup.Unavailable as failure:
@@ -8253,6 +8273,12 @@ class BrowserSandboxService:
                     return await finish("needs_input", browser_choice.FORM_STOP)
                 if action not in ("wait", "scroll", "hover"):
                     return_form = None
+            # Recheck the prior step's document and draft after all other
+            # asynchronous checks, even when the queued target still matches.
+            if required_form is not None and required_form != await chain_stamp():
+                return await stop_changed_form()
+            if from_queue:
+                mission_record["chained_steps"] = mission_record.get("chained_steps", 0) + 1
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             try:
                 if account_target and watch_write:
@@ -8396,6 +8422,13 @@ class BrowserSandboxService:
             except Exception as e:
                 step_res = {"success": False, "error": str(e) or type(e).__name__}
 
+            # Snapshot after our own input, before landing verification, settling
+            # and observation give another editor time to change sibling fields.
+            queued_form = None
+            if queued and watch_form and step_res.get("success") and self.current_url == queued_url:
+                queued_form = await chain_stamp()
+                if queued_form is None:
+                    queued.clear()  # do not continue an unverifiable chain
             if watch_write and not step_res.get("success"):
                 record(action, False, "Could not confirm dispatch.", index)
                 return await finish("needs_input", "I could not confirm whether the click went through. Check the page before retrying.")

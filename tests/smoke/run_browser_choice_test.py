@@ -1196,6 +1196,48 @@ async def live():
                         assert (await sb.evaluate_js("presses"))["result"]==expected
                     print("PASS missing click proof prevents success",fragment)
                 return
+            if "--chain-watch" in sys.argv:
+                import websockets
+                from app.services.llm import llm_service
+                await sb.find_or_open_site_tab(url+"/draft",False)
+                landing=sb._mission_step_landing
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                with patch.object(sb,"browser_mode","user_chrome"):
+                    for manual in (True,False):
+                        await js("""document.body.innerHTML='<label>Project<input id=project></label>'
+                            +'<label>Notes<input id=notes></label><button id=preview>Preview</button><output></output>';
+                            window.previews=0;window.edits=0;notes.oninput=e=>edits+=Number(e.isTrusted);
+                            preview.onclick=()=>{previews++;document.querySelector('output').textContent='Preview ready'};true""")
+                        planned=[]
+                        async def choose(**kwargs):
+                            if planned:
+                                return {"content":json.dumps({"action":"finish","answer":"Preview ready."})}
+                            planned.append(True)
+                            field=next(e["index"] for e in sb.indexed_elements if e.get("tag")=="input")
+                            button=next(e["index"] for e in sb.indexed_elements if e.get("tag")=="button")
+                            return {"content":json.dumps({"action":"type","index":field,"text":"Harbor",
+                                                          "then":[{"action":"click","index":button}]})}
+                        async def between(action,*args,**kwargs):
+                            result=await landing(action,*args,**kwargs)
+                            if action=="type" and manual:
+                                async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{sb.active_tab_id}") as ws:
+                                    await sb._send_cdp(ws,"Runtime.evaluate",{"expression":"notes.focus()"})
+                                    await sb._send_cdp(ws,"Input.insertText",{"text":"manual note"})
+                            return result
+                        with patch.object(llm_service,"chat_completion",choose),patch.object(sb,"_mission_step_landing",between):
+                            result=await sb.run_browser_mission("Name the project Harbor and click Preview.",
+                                                                start_url="current",max_steps=4)
+                        state=await js("[project.value,notes.value,edits,previews]")
+                        verdict=result.get("verdict",{}).get("reason")
+                        print("chain",manual,state,verdict,result.get("chained_steps"),result.get("final_answer","")[:130])
+                        if manual:
+                            assert state==["Harbor","manual note",1,0] and verdict=="form_changed"
+                            assert result["status"]=="incomplete" and result.get("chained_steps",0)==0
+                        else:
+                            assert state==["Harbor","",0,1] and result.get("chained_steps")==1
+                        print("PASS queued preview", "blocked after edit" if manual else "ran once without edit")
+                return
             if "--form-watch" in sys.argv:
                 import websockets
                 other=await sb.find_or_open_site_tab(url+"/notes",False)
