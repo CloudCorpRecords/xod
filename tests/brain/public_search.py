@@ -1,6 +1,7 @@
 """Read-only checks against a public documentation site in a disposable browser."""
 import asyncio
 import json
+import os
 import re
 import time
 from urllib.parse import urlsplit, parse_qs
@@ -174,11 +175,16 @@ def run_pair(p, model, profiles):
     start=time.monotonic()
     typed=""
     turns=[]
-    for module, version, char, prompt in (
+    short = os.getenv("XOD_TEST_SHORT_FOLLOWUP") == "1"
+    lookups = [
         ("graphlib", "3.9", "x", "In Chrome, use the Python 3.12 docs tab I have open. Search for graphlib, "
                                   "open its module page and tell me which Python version added it."),
-        ("tomllib", "3.11", "y", "Can you search for tomllib in that same tab, open its module page and tell me which Python version added it?"),
-    ):
+        ("tomllib", "3.11", "y", "What about tomllib?" if short else
+         "Can you search for tomllib in that same tab, open its module page and tell me which Python version added it?"),
+    ]
+    if short:
+        lookups.append(("contextvars", "3.7", "z", "And contextvars?"))
+    for module, version, char, prompt in lookups:
         previous = len(typed)
         with ThreadPoolExecutor(max_workers=1) as pool:
             job=pool.submit(chat,prompt)
@@ -201,5 +207,20 @@ def run_pair(p, model, profiles):
                           searched=searched,landed=landed,answer=answer[:360],status=status,usage=usage))
         if not passed:
             break
+    stale_stop = None
+    if short and passed:
+        target.call("Page.navigate", url="about:blank")
+        for _ in range(50):
+            if snapshot(target) == [(before[0][0], "about:blank")]:
+                break
+            time.sleep(.1)
+        assert snapshot(target) == [(before[0][0], "about:blank")]
+        changed = history(target)
+        notice, extra, outcome = chat("How about pathlib?")
+        stale_stop = bool(not extra and not outcome and "previous Chrome tab" in notice
+                          and snapshot(target) == [(before[0][0], "about:blank")]
+                          and history(target) == changed and history(other) == prior and snapshot(other) == side
+                          and evaluate(other, "document.activeElement.value") == typed)
+        passed = passed and stale_stop
     return dict(case="docs_pair",model=model,session=sid,seconds=round(time.monotonic()-start,2),
-                passed=passed,turns=turns,history=visits,characters=len(typed))
+                passed=passed,turns=turns,history=visits,characters=len(typed),stale_stop=stale_stop)

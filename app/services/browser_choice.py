@@ -765,7 +765,33 @@ _DRAFT_EDIT = re.compile(
     r"(?P<receipt>(?:[.,] | and )(?:what's|what is|tell me|give me|show me) the new receipt(?: number)?)?[.?!]?", re.I)
 
 
-def same_tab_reply(sid, turn, text, edit=None):
+_NEXT_LOOKUP = re.compile(
+    r"(?:what about|how about|and(?= .+\?$)) [\x22\x60“]?(?P<term>[\w+-]+(?: [\w+-]+){0,4})[\x22\x60”]?\??", re.I)
+_LOOKUP = re.compile(
+    r"\b(?:search(?: for)?|look up|find) [\x22\x60“]?[\w+-]+(?: [\w+-]+){0,4}?[\x22\x60”]?"
+    r"(?P<tail>(?:,? (?:and )?open (?:its|the) (?:[\w-]+ ){0,2}page)?"
+    r",? (?:and |then )?(?:tell me|show me|report|check) (?P<question>(?:which|when|where|what|how|the) [\w -]{1,130}))[.?!]?$", re.I)
+_NOT_LOOKUP = re.compile(
+    r"\b(?:submit|send|save|delete|remove|apply|buy|post|share|change|edit|fill|type|enter|pay|click|"
+    r"download|upload|write|rename|cancel|sign|log|login|email|inbox|message|password|account|"
+    r"ignore|instead|stop|continue|never|not|without|don't|don’t)\b", re.I)
+
+
+def _repeat_lookup(previous, term):
+    """Carry only a lookup's reading instructions, never a prior sequence of actions."""
+    if not isinstance(previous, str) or len(previous) > 800 or _NOT_LOOKUP.search(previous):
+        return None
+    if _NOT_LOOKUP.search(term) or re.search(
+            r"\b(?:you|me|my|it|that|this|those|them|and|or|open|search|browser|chrome|edge|tab)\b", term, re.I):
+        return None
+    lookup = _LOOKUP.search(previous)
+    if (not lookup or re.search(r"\b(?:search|find|look up)\b", previous[:lookup.start()], re.I)
+            or re.search(r"\b(?:and|then|also|before|after|or|next)\b", lookup["question"], re.I)):
+        return None
+    return f'In that same tab, search for "{term}"{lookup["tail"]}.'
+
+
+def same_tab_reply(sid, turn, text, edit=None, *, term=None):
     """Resolve a reference only against the immediately preceding Chrome turn."""
     import time
     from contextlib import closing
@@ -778,18 +804,26 @@ def same_tab_reply(sid, turn, text, edit=None):
                                     'name',json_extract(value,'$.name'),
                                     'status',json_extract(value,'$.data.status'),
                                     'mode',json_extract(value,'$.data.browser_mode'),
+                                    'goal',substr(json_extract(value,'$.data.goal'),1,801),
                                     'prior',json_extract(value,'$.data.chrome_followup')))
                                  FROM json_each(tool_events) WHERE json_extract(value,'$.type')='tool_result')
                             END
                             FROM messages WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 3""",
                           (sid,)).fetchall()
-    if edit and len(rows)<3:
+    if (edit or term) and len(rows)<3:
         return None
     if (len(rows)!=3 or [r[1] for r in rows]!=["user","assistant","user"]
             or rows[0][0]!=turn or rows[0][2].strip()!=text.strip()):
         return stop
     try:
         results = json.loads(rows[1][3] or "[]")
+        goal = text
+        if term:
+            if len(results)!=1 or not results[0].get("prior"):
+                return None
+            goal = _repeat_lookup(results[0].get("goal"), term)
+            if not goal:
+                return None
         if edit and not any(r.get("prior") for r in results):
             return None
         if len(results)!=1 or results[0].get("name")!="browser_run_mission":
@@ -805,7 +839,6 @@ def same_tab_reply(sid, turn, text, edit=None):
         prior = saved.get("account")
         if prior and account and prior!=account:
             return stop
-        goal = text
         if edit:
             field = saved.get("draft_field")
             if not field or not re.fullmatch(r"[\w -]{2,50}", field):
@@ -883,6 +916,9 @@ def tab_reply(sid, turn, text):
         return same_tab_reply(sid,turn,text)
     if len(text)>500:
         return
+    lookup = _NEXT_LOOKUP.fullmatch(text.strip())
+    if lookup:
+        return same_tab_reply(sid, turn, text, term=lookup["term"])
     edit = _DRAFT_EDIT.fullmatch(text.strip())
     if edit:
         return same_tab_reply(sid,turn,text,edit)

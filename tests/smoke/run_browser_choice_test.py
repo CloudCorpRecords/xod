@@ -144,15 +144,37 @@ async def previous_chrome_tab():
     goal = "In that same tab, search for the new report"
     address = "https://example.org/search"
     pick = dict(port=9224,account=None,document="d"*64,stamp=bc.tab_stamp("chrome-A",dict(id="origin",url=address)))
-    def request(age=0,goal=goal,field=None):
+    def request(age=0,goal=goal,field=None,source="Read the site in Chrome"):
         owner=storage.create_session("Previous Chrome page")["id"]
-        old=storage.add_message(owner,"user","Read the site in Chrome")["id"]
-        data=dict(status="completed",browser_mode="user_chrome",latest_screenshot_uri="x"*150000,
+        old=storage.add_message(owner,"user",source)["id"]
+        data=dict(status="completed",browser_mode="user_chrome",goal=source,latest_screenshot_uri="x"*150000,
                   chrome_followup=dict(pick,turn=old,at=time.time()-age,draft_field=field))
         storage.add_message(owner,"assistant","Done",tool_events=[
             dict(type="tool_result",name="browser_run_mission",data=data)])
         current=storage.add_message(owner,"user",goal)["id"]
         return owner,current,goal
+    source = "In Chrome, search for Austin and tell me the opening hours."
+    follow = "What about San Diego?"
+    args = request(source=source, goal=follow)
+    result = bc.tab_reply(*args)
+    assert result["goal"] == 'In that same tab, search for "San Diego" and tell me the opening hours.'
+    assert result["content"] == follow and result["prior_tab"]["stamp"] == pick["stamp"]
+    assert bc.tab_reply(*request(source=source, goal="how about San Diego"))["goal"] == result["goal"]
+    assert bc.tab_reply(*request(source=source, goal="and another thing")) is None
+    assert bc.tab_reply(*request(901, follow, source=source))["notice"] == bc.SAME_TAB_STOP
+    for prev in ("Tell me the time", "Search for Austin and tell me the hours and send a message",
+                 "Search for Austin and tell me the hours then reserve a table",
+                 "In Chrome, search for Austin and save the draft."):
+        assert bc.tab_reply(*request(source=prev, goal=follow)) is None
+    for question in ("What about me?", "What about deleting it?", "What about the other tab?",
+                     "And submit?", "What about Houston and open a new tab?"):
+        assert bc.tab_reply(*request(source=source, goal=question)) is None
+    storage.add_message(args[0], "assistant", "Done")
+    storage.add_message(args[0], "user", "Tell me about clouds")
+    storage.add_message(args[0], "assistant", "Clouds are visible.")
+    current = storage.add_message(args[0], "user", follow)["id"]
+    assert bc.tab_reply(args[0], current, follow) is None
+    print("PASS short search follow-up, stale tab, unrelated prior topic, actions and changed topic")
     args=request()
     entry=bc.tab_reply(*args)["prior_tab"]
     for follow in ("Can you search for tomllib in that same tab and tell me which Python version added it?",
