@@ -83,6 +83,57 @@ def run():
                 assert item is None,case
             print("PASS completed draft",case)
 
+        assert signin.asks_prior_receipt("What was the receipt number?")
+        assert signin.asks_prior_receipt("Show me the confirmation for my previous draft.")
+        assert not signin.asks_prior_receipt("continue")
+        assert not signin.asks_prior_receipt("What was my receipt number? Save another.")
+        for case in ("small talk","multiple questions","continue after topic","newer receipt","plain conflict",
+                     "different tool","late generic","last draft today","last draft expired","newer warning",
+                     "mixed request","other user turn","no original","quoted code","new draft","question limit"):
+            owner = storage.create_session(case)["id"]
+            activity.origin.set("chat:" + owner)
+            def save(code, age=0, issue=None):
+                prev = storage.add_message(owner, "user", "Save the draft.")["id"]
+                data = dict(status="completed", chat_owner=owner, write_turn=prev, draft_done=True, draft_receipt=code)
+                if issue:
+                    data = dict(status="needs_input", chat_owner=owner, write_turn=prev, write_issue=issue)
+                entry = dict(type="tool_result", name="browser_run_mission", data=data)
+                result = storage.add_message(owner,"assistant","Check for duplicates." if issue else "Receipt "+code,
+                                             tool_events=[entry])
+                with closing(storage.get_db_connection()) as db, db:
+                    db.execute("UPDATE messages SET created_at=created_at-? WHERE id=?", (age,result["id"]))
+            if case!="no original":
+                save("AB-123", 86500 if case=="last draft expired" else 7200 if case in ("late generic","last draft today") else 0)
+            if case=="newer receipt":
+                save("CD-456")
+            if case=="newer warning":
+                save(None,issue="duplicate")
+            for _ in range(25 if case=="question limit" else 3 if case=="multiple questions" else 1):
+                storage.add_message(owner,"user","Save another draft" if case=="new draft" else "Where is Paris?")
+                events = [dict(type="tool_result",name="other",data={})] if case=="different tool" else []
+                note={"plain conflict":"The receipt is X-908.", "quoted code":"Confirmation code 123."}.get(case,"France.")
+                storage.add_message(owner,"assistant",note,tool_events=events)
+            prompt = "what was the receipt number again?"
+            if case.startswith("last draft"):
+                prompt="what was the receipt number for my last draft?"
+            if case=="continue after topic":
+                prompt="continue"
+            if case=="mixed request":
+                prompt+=" Send it to my team."
+            current=storage.add_message(owner,"user",prompt)["id"]
+            activity.chat_turn.set(current if case!="other user turn" else "different")
+            item=signin.waiting_write()
+            if case in ("small talk","multiple questions","newer receipt","last draft today"):
+                assert item and item["draft_receipt"]==("CD-456" if case=="newer receipt" else "AB-123"),case
+                if case=="last draft today":
+                    import time
+                    assert item["expires"] < time.time()
+            elif case=="newer warning":
+                assert item and item["write_issue"]=="duplicate" and not item["confirmed_write"]
+            else:
+                assert item is None,case
+            print("PASS earlier receipt",case)
+
         for case in (*signin.WRITE_WARNINGS, "unknown", "wrong turn", "wrong chat", "stale warning",
                      "conflicting receipt", "intervening task", "new request"):
             owner = storage.create_session(case)["id"]

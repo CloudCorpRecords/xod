@@ -2957,6 +2957,10 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
             if report and (report.get("write_issue") or report.get("draft_done")):
                 return dict(goal=report["goal"], start_url="current", allow_submit=False,
                             account_return=report["token"], max_steps=0, resuming=True)
+            if browser_signin.asks_prior_receipt(query):
+                # Don't let a language model substitute a different chat's receipt.
+                return dict(goal="Clarify the earlier receipt.", start_url="current", allow_submit=False,
+                            account_return="write_missing", max_steps=0, resuming=True)
         # A short reply can recover an interrupted draft after the in-memory
         # mission is gone. Never use it to authorize submission or file export.
         from app.services import desktop_resume
@@ -3150,6 +3154,10 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         # A stored save result needs no browser claim, tab selection or inference.
         if account_return and str(account_return).startswith("write_"):
             from app.services import browser_signin
+            if account_return == "write_missing":
+                yield {"type":"content", "content":"I couldn't verify a recent receipt in this chat. "
+                       "Which site or draft should I check?"}
+                return
             saved = browser_signin.waiting_write()
             if (saved and (saved.get("write_issue") or saved.get("draft_done"))
                     and saved["token"] == account_return and saved["goal"] == goal):

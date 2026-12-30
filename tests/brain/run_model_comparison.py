@@ -54,8 +54,8 @@ tasks = {
     "detail": ("Find my pickup code and tell me what it is.",
         '<button onclick="save(1)">Pickup details</button>',"1"),
 }
-WRITE_FOLLOWUPS = ("duplicate_draft","queued_rejection","draft_history","plain_save")
-QUEUED_DRAFTS = ("draft_history","queued_draft", "queued_rejection", "queued_unread", "queued_unread_rejection")
+WRITE_FOLLOWUPS = ("duplicate_draft","queued_rejection","draft_history","draft_interrupted","plain_save")
+QUEUED_DRAFTS = ("draft_history","draft_interrupted","queued_draft", "queued_rejection", "queued_unread", "queued_unread_rejection")
 for name in (*QUEUED_DRAFTS, "duplicate_draft"):
     tasks[name] = tasks["slowdraft"]
 for name, nested in (("reports_menu", False), ("reports_submenu", True)):
@@ -587,13 +587,22 @@ def run(case,model):
             prior=(list(audit),list(writes),list(p.receipts))
             reports=[]
             prompts=("continue","what was the receipt number again?","keep going")
+            if case=="draft_interrupted":
+                prompts=("What's the capital of France? Just the city name.",
+                         "what was the receipt number again?","what was the receipt number for my last draft?")
             for prompt in prompts:
                 with p.call("chat",dict(session_id=sid,fireworks_model=model,messages=[dict(role="user",content=prompt)])) as response:
                     events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
                 note="".join(e.get("content","") for e in events if e["type"] in ("content","error"))
                 reports.append(note)
-                if case=="draft_history":
-                    correct=code in note and "confirmed" in note.lower()
+                if case=="draft_interrupted" and len(reports)==1:
+                    if "paris" not in note.lower() or code in note or prior!=(audit,writes,p.receipts):
+                        verified=False
+                        break
+                    continue
+                if case in ("draft_history","draft_interrupted"):
+                    correct=(code in note and "confirmed" in note.lower()
+                             and re.findall(r"\b[0-9a-f]{10}\b",note,re.I)==[code])
                 elif case=="plain_save":
                     correct=code not in note and "confirmed the save" in note and "no verified receipt number" in note
                 else:
@@ -606,6 +615,17 @@ def run(case,model):
                         and prior==(audit,writes,p.receipts)):
                     verified=False
                     break
+            if case=="draft_interrupted" and verified:
+                empty=p.call("sessions",dict(title="Receipt isolation "+model))["id"]
+                with p.call("chat",dict(session_id=empty,fireworks_model=model,
+                                        messages=[dict(role="user",content=prompts[-1])])) as response:
+                    events=[json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                note="".join(e.get("content","") for e in events if e["type"] in ("content","error"))
+                reports.append(note)
+                verified=bool("couldn't verify a recent receipt in this chat" in note
+                              and not re.search(r"\b[0-9a-f]{10}\b",note,re.I)
+                              and not any(e.get("models") or e.get("type")=="tool_result" for e in events)
+                              and prior==(audit,writes,p.receipts))
             followup=reports
             passed=passed and verified
             seconds=round(time.monotonic()-start,2)

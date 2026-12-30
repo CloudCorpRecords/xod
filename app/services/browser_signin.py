@@ -480,13 +480,24 @@ WRITE_WARNINGS = {
 }
 
 
-def write_followup(text):
-    return confirmation(text) or bool(re.fullmatch(
+def _receipt_question(text):
+    return re.fullmatch(
         r"(?:(?:what(?:'s| is| was)|show me|remind me of|give me) )?(?:(?:my|the) )?"
-        r"(?:receipt|confirmation)(?: (?:number|code|id))?(?: again)?[.?!]?", text.strip(), re.I))
+        r"(?:receipt|confirmation)(?: (?:number|code|id))?"
+        r"(?P<draft> (?:for|from) (?:my |the )?(?:last|latest|previous) (?:saved )?draft)?"
+        r"(?P<again> again)?[.?!]?", text.strip(), re.I)
 
 
-def _saved_draft(data, previous, reply):
+def asks_prior_receipt(text):
+    question = _receipt_question(text)
+    return bool(question and (question["draft"] or question["again"] or text.strip().lower().startswith("what was ")))
+
+
+def write_followup(text):
+    return confirmation(text) or bool(_receipt_question(text))
+
+
+def _saved_draft(data, previous, reply, *, last_draft=False):
     """Replay only a chat-visible result from one completed draft save."""
     if (data.get("draft_done") is not True or data.get("write_issue") is not None
             or data.get("unverified_account_write") or data.get("awaiting_signin")):
@@ -506,10 +517,41 @@ def _saved_draft(data, previous, reply):
             or not re.search(r"(?<![\w-])" + re.escape(receipt) + r"(?![\w-])", reply["content"])):
         return
     now = time.time()
-    if now < expires <= now+900:
+    # Only explicit last-draft questions get the longer read-only window without
+    # extending the fifteen-minute window for ordinary continuation.
+    if now - (86400 if last_draft else 900) < expires - 900 <= now:
         proof = f"The page confirmed receipt {receipt}." if receipt else "The page confirmed the save."
         return dict(goal="Report the saved draft.", token="write_"+reply["id"], confirmed_write=proof,
                     draft_done=True, draft_receipt=receipt, chat_owner=data["chat_owner"], expires=expires)
+
+
+def _receipt_source(rows, history, turn):
+    """Walk over plain conversation only. Never jump over another task."""
+    request = rows[0]
+    if request["id"] != turn or request["role"] != "user":
+        return
+    question = _receipt_question(request["content"])
+    if not question:
+        return
+    last_draft = bool(question["draft"])
+    reply, prompt = rows[1:]
+    while True:
+        if reply["role"] != "assistant" or prompt["role"] != "user":
+            return
+        events = json.loads(reply["tool_events"] or "[]")
+        if not isinstance(events, list):
+            return
+        if any(e.get("type") in ("tool_call","tool_result","error","approval_hold") for e in events):
+            return reply, prompt, last_draft
+        # Text alone cannot establish the outcome of a newer write.
+        if re.search(r"\b(?:receipts?|confirmations?|drafts?|sav(?:e[ds]?|ing)|submit\w*|"
+                     r"orders?|purchases?|payments?|applications?|reservations?|bookings?)\b",
+                     prompt["content"] + "\n" + reply["content"], re.I):
+            return
+        pair = history.fetchmany(2)
+        if len(pair) < 2:
+            return
+        reply, prompt = pair
 
 
 def waiting_write():
@@ -519,13 +561,23 @@ def waiting_write():
     if not owner or not turn:
         return
     with closing(storage.get_db_connection()) as db:
-        rows = db.execute("""SELECT id,role,content,tool_events,created_at FROM messages
-            WHERE session_id=? ORDER BY rowid DESC LIMIT 3""", (owner,)).fetchall()
+        history = db.execute("""SELECT id,role,content,tool_events,created_at FROM messages
+            WHERE session_id=? ORDER BY rowid DESC LIMIT 51""", (owner,))
+        rows = history.fetchmany(3)
         if interrupted := _interrupted_write(db, rows, owner, turn):
             return interrupted
-    if len(rows) != 3:
+        last_draft = False
+        if len(rows)==3 and _receipt_question(rows[0]["content"]):
+            try:
+                source = _receipt_source(rows, history, turn)
+            except (TypeError, ValueError, AttributeError):
+                return
+            if not source:
+                return
+            rows[1], rows[2], last_draft = source
+    if len(rows) < 3:
         return
-    request, reply, previous = rows
+    request, reply, previous = rows[:3]
     if (request["id"] != turn or request["role"] != "user" or not write_followup(request["content"])
             or reply["role"] != "assistant" or previous["role"] != "user"):
         return
@@ -538,7 +590,7 @@ def waiting_write():
         if data.get("chat_owner") != owner:
             return
         if data.get("status") == "completed":
-            return _saved_draft(data, previous, reply)
+            return _saved_draft(data, previous, reply, last_draft=last_draft)
         proof = data.get("confirmed_write")
         if data.get("status") != "needs_input" or (not data.get("write_issue") and not confirmation(request["content"])):
             return

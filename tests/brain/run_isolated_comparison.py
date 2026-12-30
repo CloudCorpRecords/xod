@@ -178,7 +178,7 @@ async def run():
                 return False
             return case == "reports_called" or (
                 os.getenv("XOD_TEST_BACKGROUND_WORK") == "1" and
-                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection","duplicate_draft","draft_history","plain_save",
+                (case.startswith("attach_") or case in {"draft","lookup","embedded","slowdraft","queued_draft","queued_rejection","queued_unread","queued_unread_rejection","duplicate_draft","draft_history","draft_interrupted","plain_save",
                                                                 "embedded_draft","scaled_lookup","scaled_draft"}))
 
         def call(endpoint,body=None):
@@ -779,10 +779,11 @@ async def run():
                             if restart and case in ab.WRITE_FOLLOWUPS:
                                 row["workers"]=list(workers)
                                 row["turn_activity"]=list(turn_activity)
-                                count=4
+                                count=5 if case=='draft_interrupted' else 4
                                 row["passed"] = (row["passed"] and len(workers)==count and len({pid for pid,_ in workers})==count
                                                  and workers[0][1]==chrome.proc.pid and not any(pid for _,pid in workers[1:])
-                                                 and turn_activity[1:]==[[0,0]]*(count-1))
+                                                 and turn_activity[1][0]==0
+                                                 and all(t==[0,0] for t in turn_activity[2 if case=="draft_interrupted" else 1:]))
                             if restart and case in ab.RESUME_RESULTS:
                                 row["workers"]=list(workers)
                                 row["turn_seconds"]=list(turn_durations)
@@ -824,7 +825,7 @@ async def run():
                             # read-only follow-up for focus, text loss and new tabs.
                             if case in ab.WRITE_FOLLOWUPS:
                                 turns = row["activity"] = stats["activity"]
-                                row["passed"] = row["passed"] and len(turns)==4
+                                row["passed"] = row["passed"] and len(turns)==(5 if case=="draft_interrupted" else 4)
                                 for turn in turns[1:]:
                                     row["passed"] &= uninterrupted(turn["typing"], instant=True) and not any(turn["page_changes"].values())
                                     if os.getenv("XOD_TEST_EDGE_ACTIVITY") == "1":
