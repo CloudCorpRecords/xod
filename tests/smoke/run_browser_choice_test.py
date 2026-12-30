@@ -1226,6 +1226,28 @@ async def live():
                             assert await on_child("document.body.textContent")=="my draft"
                         assert await js("clicks===1 && review.onclick===originalHandler && setTimeout===originalTimer && open===originalOpen")
                         print("PASS reserved tab with new content is never overwritten")
+                        # Navigate to the same URL from outside the launcher's timer.
+                        # A matching opener and destination must not authorize input.
+                        sb.release_tab_claim()
+                        assert (await sb.claim_tab(origin,owner="mission:popup-test"))["success"]
+                        press = sb._press_bound_control
+                        snapshot = await ids()
+                        navigated = []
+                        async def take_over(ws,*args):
+                            result = await press(ws,*args)
+                            pages = (await sb._send_cdp(ws,"Target.getTargets"))["targetInfos"]
+                            child, = [t["targetId"] for t in pages if t["type"]=="page"
+                                      and t.get("openerId")==origin and t["targetId"] not in snapshot]
+                            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{child}") as conn:
+                                nav = await sb._send_cdp(conn,"Page.navigate",{"url":url+"/review"})
+                                assert nav.get("loaderId") and not nav.get("errorText")
+                                navigated.append(child)
+                            return result
+                        with patch.object(sb,"_press_bound_control",take_over):
+                            rejected = await sb.click("#review")
+                        assert len(navigated)==1 and rejected.get("retryable") is False and not rejected["success"], rejected
+                        assert "new tab" in rejected["error"]
+                        print("PASS identical URL and opener cannot substitute for the delayed site navigation")
                         await js("clicks=0;true")
                     before = [t["id"] for t in (await sb.manage_tabs("list"))["tabs"]]
                     assert (await sb.click("#review"))["success"]

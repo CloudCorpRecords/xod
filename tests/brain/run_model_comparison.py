@@ -91,7 +91,10 @@ for name in ("plain_save", "rejected_save", "silent_save"):
 
 tasks["delayed_popup"] = tasks["script_popup"]
 tasks["busy_popup"] = tasks["script_popup"]
-POPUPS = {"script_popup", "delayed_popup", "busy_popup"}
+TAKEOVERS = {"taken_popup","selected_popup"}
+for name in TAKEOVERS:
+    tasks[name] = tasks["script_popup"]
+POPUPS = {"script_popup", "delayed_popup", "busy_popup"} | TAKEOVERS
 
 
 def run(case,model):
@@ -103,6 +106,7 @@ def run(case,model):
     title=("Team dashboard " if case.startswith("reports_") else "Training desk ")+secrets.token_hex(3)
     audit=[]
     writes=[]
+    edits=[]
     rendered=threading.Event()
     plain=case in ("plain_save","rejected_save","silent_save")
     class Fixture(p.Handler):
@@ -113,7 +117,7 @@ def run(case,model):
             if case=="busy_popup" and self.path=="/launch":
                 return self.reply('<title>Notes</title><input value=unsaved>',"text/html")
             if case in POPUPS and self.path==p.path:
-                if case in ("delayed_popup","busy_popup"):
+                if case!="script_popup":
                     return self.reply(f"""<title>{title}</title><a href="/launch" id="track">Open tracking form</a>
                         <script>track.onclick=e=>{{e.preventDefault();
                             setTimeout(()=>window.open('{p.path}/review','_blank'),2400)
@@ -126,6 +130,13 @@ def run(case,model):
                     }}</script>""","text/html")
             if case in POPUPS and self.path==p.path+"/review":
                 audit.append("opened")
+                if case in TAKEOVERS:
+                    return self.reply('<title>'+title+'</title>'+html+"""
+                        <p id=statusLine></p><script>
+                        q.oninput=()=>fetch(location.pathname+'?edited',{method:'POST'});
+                        async function save(v){statusLine.innerText=await(await fetch(location.pathname,
+                            {method:'POST',body:String(v)})).text()}
+                        </script>""","text/html")
             elif case=="practice" or self.path!=p.path:
                 return super().do_GET()
             self.reply('<title>'+title+'</title>'+html.replace('CODE',code)+'''
@@ -136,6 +147,9 @@ def run(case,model):
                     await fetch(location.pathname+"?rendered",{method:"POST"})
                 }</script>''',"text/html")
         def do_POST(self):
+            if case in TAKEOVERS and self.path==p.path+"/review?edited":
+                edits.append(True)
+                return self.reply("ok")
             if plain and self.path==p.path+"?rendered" and self.headers.get("Origin")==p.origin:
                 rendered.set()
                 return self.reply("ok")
@@ -258,10 +272,14 @@ def run(case,model):
                     extra.pop(k)
                 # The isolated runner checks that this exact tab still has the draft.
             verified = verified and writes==[want] and audit==["opened"] and list(extra.values())==[p.origin+p.path+"/review"]
+            if case in TAKEOVERS:
+                verified=(not edits and not writes and not p.receipts and audit==["opened"]
+                          and list(extra.values())==[p.origin+p.path+"/review"]
+                          and "tab" in output.lower())
             owned.update(extra)
         intact=tabs()==(owned | notes)
         served=set(usage)=={"accounts/fireworks/models/"+model}
-        passed=verified and intact and served and status==("needs_input" if case in ("profile","rejected_save","silent_save") else "completed")
+        passed=verified and intact and served and status==("needs_input" if case in TAKEOVERS or case in ("profile","rejected_save","silent_save") else "completed")
         if case=="reports_cancel":
             verified=bool(not usage and not writes and not tools and "Canceled" in output)
             passed=verified and intact
@@ -272,7 +290,7 @@ def run(case,model):
             verified=bool(not writes and not p.receipts and not usage and "multiple matching tabs" in output.lower())
             passed=verified and intact
         return dict(passed=passed,followup=followup,clarification=first_reply,status=status,case=case,model=model,session=sid,seconds=seconds,verified=verified,tabs=intact,
-                    review_loads=len(audit) if case in POPUPS else None,
+                    input_events=len(edits) if case in TAKEOVERS else None,review_loads=len(audit) if case in POPUPS else None,
                     writes=len(writes),menu_events=writes if case.startswith("reports_") else None,rendered=rendered.is_set(),receipts=len(p.receipts),usage=usage,tools=tools,answer=output[:550])
     finally:
         try:

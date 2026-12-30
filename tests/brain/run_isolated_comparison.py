@@ -211,6 +211,39 @@ async def run():
                                 return value
                             with ExitStack() as checks:
                                 checks.enter_context(patch.object(bs,"_lookup_receipt",capture))
+                                if case=="selected_popup":
+                                    import websockets
+                                    takeover=[]
+                                    original_tabs=sb._tabs_block
+                                    async def select_child(*args,**kwargs):
+                                        view=await original_tabs(*args,**kwargs)
+                                        if sb.current_url==ab.p.origin+ab.p.path+"/review" and not takeover:
+                                            child=sb.active_tab_id
+                                            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{child}") as conn:
+                                                await sb._send_cdp(conn,"Page.bringToFront")
+                                                state=await sb._send_cdp(conn,"Runtime.evaluate",{
+                                                    "expression":"document.visibilityState","returnByValue":True})
+                                                assert state["result"]["value"]=="visible"
+                                                takeover.append(child)
+                                        return view
+                                    checks.enter_context(patch.object(sb,"_tabs_block",select_child))
+                                if case=="taken_popup":
+                                    import websockets
+                                    takeover=[]
+                                    original_press=sb._press_bound_control
+                                    async def take_over(ws,*args):
+                                        hit=await original_press(ws,*args)
+                                        if hit=="script-popup" and not takeover:
+                                            parent=(await sb._send_cdp(ws,"Target.getTargetInfo"))["targetInfo"]["targetId"]
+                                            pages=(await sb._send_cdp(ws,"Target.getTargets"))["targetInfos"]
+                                            child,=[t["targetId"] for t in pages if t["type"]=="page"
+                                                    and t.get("openerId")==parent and t["url"]=="about:blank"]
+                                            async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{child}") as conn:
+                                                result=await sb._send_cdp(conn,"Page.navigate",{"url":ab.p.origin+ab.p.path+"/review"})
+                                                assert result.get("loaderId") and not result.get("errorText")
+                                                takeover.append(child)
+                                        return hit
+                                    checks.enter_context(patch.object(sb,"_press_bound_control",take_over))
                                 if case=="busy_popup":
                                     import websockets
                                     noise=[]
@@ -236,7 +269,11 @@ async def run():
                                             await sb._send_cdp(ws,"Target.closeTarget",{"targetId":noise[0]})
                                     row["passed"]=row["passed"] and row["notes_preserved"]
                             row["lookup_verified"]=observed==ab.p.receipts and len(observed)==1
-                            row["passed"]=row["passed"] and row["lookup_verified"]
+                            if case in ab.TAKEOVERS:
+                                row["takeover_verified"]=len(takeover)==1 and not observed
+                                row["passed"]=row["passed"] and row["takeover_verified"]
+                            else:
+                                row["passed"]=row["passed"] and row["lookup_verified"]
                         else:
                             row=await asyncio.to_thread(ab.run,case,model)
                         if visible:

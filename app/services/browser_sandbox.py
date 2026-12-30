@@ -1189,7 +1189,18 @@ function armDelayedLink(trigger, x, y) {
                     !blank.head?.hasChildNodes(); }
                 catch { return false; }
             };
-            let fired = false;
+            let fired = false, dispatched = false;
+            // An opener and URL can both match after the user takes over.
+            // Keep the dispatch evidence on this click's private CDP reference.
+            restore.reservation = () => {
+                if (!dispatched) return !fired && untouched() ? 'pending' : false;
+                try {
+                    if (taken || child.closed) return false;
+                    if (child.document===blank) return 'pending';
+                    if (child.location.href!==url.href || !child.document.hidden) return false;
+                    return {url:url.href};
+                } catch { return false; }
+            };
             const id = schedule.call(window,()=>{
                 fired = true;
                 if (!untouched()) return;
@@ -1202,6 +1213,7 @@ function armDelayedLink(trigger, x, y) {
                 function useReserved(destination, target) {
                     if (destination!==match[2] || target!=='_blank' || !untouched()) return null;
                     child.location.replace(url.href);
+                    dispatched = true;
                     return child;
                 }
                 try {
@@ -1237,6 +1249,7 @@ function bindTarget(el, frames = []) {
     const url = location.href;
     let disarm;
     check = (mode, x, y) => {
+        if (mode === 'reservation') return disarm?.reservation ? disarm.reservation() : true;
         if (mode === 'disarm') { disarm?.(); return true; }
         const arm = mode === 'arm';
         if (arm) mode = 'click';
@@ -3758,6 +3771,21 @@ class BrowserSandboxService:
                 await self._check_input(ws, ref, "disarm")
         return hit
 
+    async def _reserved_destination(self, ws, ref, pressed):
+        """Only missions auto-follow popups. A direct click returns at dispatch."""
+        if pressed != "script-popup" or not (self.claim_owner or "").startswith("mission:"):
+            return None
+        deadline = time.monotonic() + 5
+        while True:
+            state = await self._check_input(ws, ref, "reservation")
+            if state is True:  # ordinary handler without a reserved tab
+                return None
+            if isinstance(state, dict) and isinstance(state.get("url"), str) and state["url"]:
+                return state["url"]
+            if state != "pending" or time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(.12)
+
     @staticmethod
     def _target_changed():
         return {"success": False, "retryable": False,
@@ -3998,6 +4026,10 @@ class BrowserSandboxService:
                                 "error": "Pointer delivered but the expected menu item is not visible. Observe again."}
                 else:
                     await asyncio.sleep(0.2 if act_str == "type" and not press_enter else 1.2)
+                reserved_url = await self._reserved_destination(ws, ref, pressed)
+                if reserved_url is False:
+                    return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                            "error": "I couldn't confirm the new tab opened as expected. I stopped before entering anything there."}
                 if act_str == "type" and not press_enter and not await self._check_input(ws, ref, "retained"):
                     return self._entry_unconfirmed()
 
@@ -4024,6 +4056,7 @@ class BrowserSandboxService:
                     "interacted": val,
                     "popup_expected": pressed in ("new-tab-link","script-popup"),
                     "script_popup": pressed == "script-popup",
+                    "reserved_url": reserved_url,
                     "url": self.current_url,
                     "title": self.current_title,
                     "screenshot_uri": self.latest_screenshot_uri
@@ -4612,6 +4645,11 @@ class BrowserSandboxService:
 
                 # Wait for any navigation or SPA render update
                 await asyncio.sleep(1.5)
+                reserved_url = await self._reserved_destination(ws, ref, pressed)
+                if reserved_url is False:
+                    return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                            "error": "I couldn't confirm the new tab opened as expected. I stopped before entering anything there."}
+
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})
@@ -4640,6 +4678,7 @@ class BrowserSandboxService:
                     "clicked_element": val,
                     "popup_expected": pressed in ("new-tab-link","script-popup"),
                     "script_popup": pressed == "script-popup",
+                    "reserved_url": reserved_url,
                     "delta": delta,
                     "url": self.current_url,
                     "title": self.current_title,
@@ -6877,6 +6916,25 @@ class BrowserSandboxService:
             return await finish("needs_input", f"{proof} {reason} I couldn't verify the rest of the request. "
                                 "Please specify only the remaining steps.")
 
+        # Only guard tabs this mission created in the background. A different
+        # foreground tab (including the user's original draft) must not pause it.
+        reserved_tabs = set()
+        async def popup_handoff():
+            if expected_tab not in reserved_tabs:
+                return None
+            if expected_tab == self.claimed_tab_id == self.active_tab_id:
+                try:
+                    state = await self.evaluate_js("document.visibilityState")
+                    if (state.get("result") == "hidden"
+                            and expected_tab == self.claimed_tab_id == self.active_tab_id):
+                        return None
+                except Exception:
+                    logger.debug("Could not recheck the reserved tab", exc_info=True)
+            reason = "I couldn't confirm the new tab was still in the background. I paused to avoid interrupting you."
+            if saved_receipts or verified_saves:
+                return await interrupted_write_report(reason)
+            return await finish("needs_input", reason)
+
         blocked_replays = set()
         expected_tab = self.claimed_tab_id
         tab_lost = "I lost the working tab. Select the intended page and ask me to continue."
@@ -6937,6 +6995,8 @@ class BrowserSandboxService:
                         mission_record["signin_return"] = True
                         return await finish("needs_input", browser_signin.STOP)
                     return await finish("needs_input", tab_lost)
+            if (handoff := await popup_handoff()) is not None:
+                return handoff
             # --- Bot checks: hand off to the human, never try to defeat them ---------
             try:
                 captcha = await self.detect_captcha()
@@ -7923,6 +7983,8 @@ class BrowserSandboxService:
                 self.current_url = fresh_url
                 record(action, False, "Page changed before dispatch. No input sent.")
                 continue
+            if (handoff := await popup_handoff()) is not None:
+                return handoff
             origin_tab = self.active_tab_id
             url_before = self.current_url
             watch_write = wait_receipt or plain_save
@@ -8212,7 +8274,8 @@ class BrowserSandboxService:
                     return await finish("needs_input", ambiguous)
                 if matches:
                     popup = matches[0]
-                    if self.active_tab_id != origin_tab or not popup.get("url"):
+                    if (self.active_tab_id != origin_tab or not popup.get("url")
+                            or (step_res.get("reserved_url") and popup["url"] != step_res["reserved_url"])):
                         record(action, False, changed_tab, index)
                         return await finish("needs_input", changed_tab)
                     blocked = _sp.check_browser_allowed(popup["url"], self.browser_mode)
@@ -8239,6 +8302,8 @@ class BrowserSandboxService:
                         record(action, False, reason, index)
                         return await finish("needs_input", reason)
                     expected_tab = popup["id"]
+                    if step_res.get("reserved_url"):
+                        reserved_tabs.add(expected_tab)
                     self.current_url = current[0]["url"]
                     blocked = _sp.check_browser_allowed(self.current_url, self.browser_mode)
                     if blocked:
