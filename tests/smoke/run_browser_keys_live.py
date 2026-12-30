@@ -88,7 +88,39 @@ async def run(root):
         await reset("first.onkeydown=()=>second.focus()")
         result=await sb.press_key("Enter")
         check("redirected Enter",not result["success"] and await js("events.length===1 && !submits"))
-        for key in ("", "NextThing", "Ctrl+Oops"):
+        await reset()
+        await js("second.focus()")
+        result=await sb.press_key("Shift+Tab")
+        check("backward focus",result["success"] and await js("document.activeElement===first && !submits"))
+        for key,start,end,expected in [
+            ("Control + A",3,3,["one two",0,7]),
+            ("Shift+ArrowLeft",4,4,["one two",3,4]),
+            ("Ctrl+Shift+ArrowRight",4,4,["one two",4,7]),
+            ("Shift+Home",4,4,["one two",0,4]),
+            ("Ctrl+Backspace",7,7,["one ",4,4]),
+            ("Ctrl+Delete",4,4,["one ",4,4]),
+            ("Ctrl+Backspace",1,6,["oo",1,1]),
+        ]:
+            await reset(f"first.value='one two';first.setSelectionRange({start},{end})")
+            await sb.observe()
+            result=await sb.press_key(key,observed=sb._scan_token())
+            state=await js("[first.value,first.selectionStart,first.selectionEnd]")
+            check(key,result["success"] and state==expected and await js("events.length===1 && !submits"),state)
+        for name,handler in [
+            ("cancel","first.onkeydown=e=>e.preventDefault()"),
+            ("redirect","first.onkeydown=()=>second.focus()"),
+            ("stopped redirect","first.onkeydown=e=>{second.focus();e.stopPropagation()}"),
+            ("password","first.type='password'"),
+            ("otp","first.autocomplete='one-time-code'"),
+            ("readonly","first.readOnly=true"),
+            ("boundary","first.setSelectionRange(0,0)"),
+            ("late undo","first.oninput=()=>setTimeout(()=>first.value='one two',50)"),
+        ]:
+            await reset("first.value='one two';second.value='private';"+handler)
+            result=await sb.press_key("Ctrl+Backspace")
+            check("unverified "+name,not result["success"] and not result.get("retryable")
+                  and await js("first.value==='one two' && second.value==='private' && !submits"))
+        for key in ("", "NextThing", "Ctrl+Oops","Ctrl+Enter","Shift+Enter","Ctrl+V","Ctrl+Tab","Ctrl+Ctrl+A"):
             await reset()
             result=await sb.press_key(key)
             check("invalid "+repr(key),not result["success"] and await js("!events.length && !submits"))

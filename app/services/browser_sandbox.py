@@ -397,7 +397,7 @@ How to work:
 - Use "select" for <select> fields and "choose" for custom form dropdowns.
 - For navigation menus, use the numbered controls. If the requested item is visible, click it directly. Otherwise open the relevant menu or submenu, then inspect the new controls. Hover for mouse-over menus. Never use "choose" on menu triggers or menu items.
 - Drag and drop: use "drag" with "index" (source element) and "target_index" (drop target element).
-- Key presses: use "press_key" with "text" (e.g. "A", "B", "7", "Enter", "Escape"); read the page result afterwards instead of re-clicking the same input.
+- Key presses: use "press_key" with "text" (e.g. "A", "7", "Enter", "Escape", "Shift+Tab"). In writable text fields use "Ctrl+A", "Shift+ArrowLeft", "Ctrl+Backspace" as one string; read the page result afterwards instead of re-clicking the same input.
 - Long pages: "read_more" shows the next part of the page text; "scroll" moves the view so more elements appear ([below] = below the visible area).
 - If a link opened a new tab, it shows in OPEN TABS; "switch_tab" to the one you need.
 - Forms: fill EVERY field the USER PROFILE or the user's messages cover (including optional ones) before Continue/Next/Submit. Empty fields show no val=.
@@ -877,6 +877,8 @@ async def _draft_completion(goal, steps, field, value, complete, *, pairs=None, 
 
 def _planned_key(plan):
     """Use the same explicit key for approval checks and dispatch."""
+    if any(plan.get(k) for k in ("modifiers", "modifier", "ctrlKey", "shiftKey", "altKey", "metaKey")):
+        return None  # Never silently send the bare key.
     keys = []
     for field in ("text", "key"):
         value = plan.get(field)
@@ -1281,7 +1283,7 @@ function bindKeyboardTarget() {
     if (!el) return () => false;
     const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
         el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
-        el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd,
+        el.getAttribute('aria-disabled'), el.getAttribute('title'), el.selectionStart, el.selectionEnd, el.selectionDirection,
         el.matches('button,[role=button]') ? el.innerText : null]);
     const original = identity();
     return () => el.isConnected && keyboardTarget() === el && original === identity();
@@ -5645,7 +5647,7 @@ class BrowserSandboxService:
                 return {"success": True, "drag": val, "url": self.current_url, "title": self.current_title}
 
     async def press_key(self, key: str, *, observed=None, gmail_query=None) -> Dict[str, Any]:
-        """Dispatches key event (Enter, Escape, Tab, arrows, or any printable character like A, B, 7)."""
+        """Send one key or a supported shortcut to the current browser target."""
         key_map = {
             "enter": (13, "Enter", "Enter", "\r"),
             "return": (13, "Enter", "Enter", "\r"),
@@ -5670,6 +5672,20 @@ class BrowserSandboxService:
 
         raw_key = ("Space" if key == " " else key.strip()) if isinstance(key, str) else ""
         k_clean = raw_key.lower()
+        modifiers = 0
+        if "+" in k_clean and len(k_clean) > 1:
+            *prefix, base = [part.strip() for part in k_clean.split("+")]
+            mods = {"ctrl" if part == "control" else part for part in prefix}
+            if len(mods) != len(prefix) or not (
+                (mods == {"shift"} and base == "tab")
+                or (mods == {"ctrl"} and base in {"a", "backspace", "delete"})
+                or (mods in ({"shift"}, {"ctrl", "shift"}) and
+                    base in {"arrowleft", "arrowright", "home", "end"})
+            ):
+                return {"success": False, "retryable": False, "error": "Unsupported browser shortcut."}
+            modifiers = (2 if "ctrl" in mods else 0) | (8 if "shift" in mods else 0)
+            k_clean = base
+            key_map["a"] = (65, "a", "KeyA", "")
         if k_clean in key_map:
             vk_code, key_name, code_name, text_val = key_map[k_clean]
         elif re.fullmatch(r"f(?:[1-9]|1[0-2])", k_clean):
@@ -5690,8 +5706,8 @@ class BrowserSandboxService:
                 # Bind keydown and the optional character to one focused node.
                 # A handler can move focus, replace the field or consume the key.
                 script = ("(() => {" + _JS_OBSERVED_FIELDS +
-                          "const [token,key,query,printable] = " +
-                          json.dumps([observed, key_name, gmail_query, bool(text_val)]) + r""";
+                          "const [token,key,query,printable,mods,code] = " +
+                          json.dumps([observed, key_name, gmail_query, bool(text_val), modifiers, code_name]) + r""";
                     const el = keyboardTarget();
                     if (!el || (token != null && !document[scanKey]?.get(token)?.keyboard?.()))
                         return {error:'Keyboard target changed since observation.'};
@@ -5702,18 +5718,67 @@ class BrowserSandboxService:
                         return {error:'Protected field. Use the dedicated input flow.'};
                     const stable = bindKeyboardTarget();
                     const view = el.ownerDocument.defaultView;
+                    const editing = mods && key !== 'Tab';
+                    const editable = () => el.matches('input,textarea') && !el.readOnly &&
+                        !el.matches(':disabled,[aria-disabled=true],[aria-readonly=true]') &&
+                        !/(one-time-code|password|cc-)/i.test(el.autocomplete) &&
+                        ['text','textarea','search','url','tel'].includes(el.type);
+                    if (editing && !editable()) return {error:'Focus a writable, unprotected text field first.'};
+                    const before = editing ? el.value : null;
+                    const lo = el.selectionStart, hi = el.selectionEnd, dir = el.selectionDirection;
+                    const verified = () => {
+                        const now = keyboardTarget();
+                        if (!editing) return !!now && now !== el && !now.matches('body,html');
+                        if (now !== el || !editable()) return false;
+                        const a = el.selectionStart, b = el.selectionEnd;
+                        if (key === 'a') return before === el.value && !a && b === before.length;
+                        if (key === 'Backspace' || key === 'Delete') {
+                            if (a !== b || el.value.length >= before.length) return false;
+                            const end = a + before.length - el.value.length;
+                            if (lo !== hi ? a !== lo || end !== hi : key === 'Backspace' ? end !== lo : a !== hi)
+                                return false;
+                            return el.value === before.slice(0,a) + before.slice(end);
+                        }
+                        const anchor = dir === 'backward' ? hi : lo;
+                        const moving = dir === 'backward' ? lo : hi;
+                        const backward = el.selectionDirection === 'backward';
+                        return el.value === before && (backward ? b : a) === anchor &&
+                            (backward ? a : b) !== moving;
+                    };
                     let down;
                     const listen = event => {
-                        if (event.isTrusted && event.key === key && event.composedPath().includes(el))
-                            down = event;
+                        if (!event.isTrusted || event.key !== key || !event.composedPath().includes(el)) return;
+                        if (mods && (event.code !== code || event.ctrlKey !== !!(mods & 2) ||
+                            event.shiftKey !== !!(mods & 8) || event.altKey || event.metaKey)) return;
+                        if (editing && (!stable() || !editable())) {
+                            event.preventDefault();
+                            return;
+                        }
+                        down = event;
                     };
-                    const clear = () => view.removeEventListener('keydown',listen,true);
+                    const guard = event => {
+                        if (event === down && (!stable() || !editable())) event.preventDefault();
+                    };
+                    const guardEdit = event => {
+                        if (down && event.isTrusted && event.inputType?.startsWith('delete') &&
+                            (!event.composedPath().includes(el) || !stable() || !editable())) event.preventDefault();
+                    };
+                    const clear = () => {
+                        view.removeEventListener('beforeinput',guardEdit,true);
+                        view.removeEventListener('keydown',listen,true);
+                        view.removeEventListener('keydown',guard);
+                    };
+                    if (editing) {
+                        view.addEventListener('keydown',guard);
+                        view.addEventListener('beforeinput',guardEdit,true);
+                    }
                     view.addEventListener('keydown',listen,true);
                     view.setTimeout(clear,3000);
                     check = mode => {
                         if (mode === 'armed') return !down && stable();
                         clear();
                         if (!down) return false;
+                        if (mode === 'verify') return !down.defaultPrevented && verified();
                         if (down.defaultPrevented) return 'handled';
                         return stable() ? 'ready' : 'changed';
                     };
@@ -5725,7 +5790,7 @@ class BrowserSandboxService:
                             "error": state.get("error") or "Keyboard target unavailable."}
                 if not await self._check_input(ws, ref, "armed"):
                     return self._target_changed()
-                event = {"windowsVirtualKeyCode": vk_code, "key": key_name, "code": code_name}
+                event = {"windowsVirtualKeyCode": vk_code, "key": key_name, "code": code_name, "modifiers": modifiers}
                 try:
                     await self._send_cdp(ws, "Input.dispatchKeyEvent", {"type": "rawKeyDown", **event})
                     delivery = await self._check_input(ws, ref, "key")
@@ -5740,6 +5805,9 @@ class BrowserSandboxService:
                             "error": "The keyboard target changed or delivery was uncertain. Inspect before retrying."}
 
                 await asyncio.sleep(0.8)
+                if modifiers and not await self._check_input(ws, ref, "verify"):
+                    return {"success": False, "retryable": False, "outcome": "UNKNOWN",
+                            "error": "Shortcut effect unverified. Inspect focus and field state before retrying."}
 
                 title_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "document.title"})
                 url_res = await self._send_cdp(ws, "Runtime.evaluate", {"expression": "window.location.href"})

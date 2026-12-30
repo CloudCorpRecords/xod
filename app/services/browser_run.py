@@ -18,7 +18,7 @@ A run is a list of step dicts:
   {"action": "type", "selector": "#q", "text": "hello", "press_enter": true}
   {"action": "fill", "fields": [{"selector": "#name", "value": "Ada"}]}
   {"action": "scroll", "direction": "down", "amount": 600}   or {"to_selector": "#footer"}
-  {"action": "press_key", "key": "Enter"}
+  {"action": "press_key", "key": "Enter"}  # or Shift+Tab, Ctrl+A in a text field
   {"action": "wait", "target": "#results"}        or {"seconds": 2}
   {"action": "extract", "name": "headline"}       page text stored under this name in the run record
   {"action": "assert", "expect": {...}}          verification only, no action
@@ -287,7 +287,11 @@ async def _do_action(sb, step: Dict[str, Any], state: Dict[str, Any],
                                amount=int(step.get("amount", 500)),
                                to_selector=step.get("to_selector"))
     if action == "press_key":
-        return await sb.press_key(step["key"])
+        from app.services.browser_sandbox import _planned_key
+        key = _planned_key(step)
+        if not key:
+            return {"success": False, "retryable": False, "error": "Provide one key string, e.g. Ctrl+A."}
+        return await sb.press_key(key)
     if action == "wait":
         if step.get("target"):
             return await sb.wait_for_selector(step["target"],

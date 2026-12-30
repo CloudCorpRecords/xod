@@ -602,7 +602,7 @@ You have direct non-intrusive access to control this computer in the background:
 - `browser_interact`: Deterministically click, type, hover, select, or check elements by numeric Set-of-Marks `index`, CSS `selector`, or `text_target`. Automatically re-indexes if DOM changed.
 - `browser_extract_data`: Stagehand-style structured data extraction primitive. Synthesizes clean structured JSON entities (lists, tables, pricing) from the page according to an extraction instruction.
 - `browser_fill_form`: Provide a fields array with a string value and an observed label, placeholder, name, index or selector per field. For an authorized submission include both submit_index and expect for a new visible confirmation. Never repeat a click because a receipt is delayed.
-- `browser_press_key`: Send key presses (Enter, Escape, Tab, ArrowDown, etc.) to the page or target element.
+- `browser_press_key`: Send one key (Enter, Escape, Tab, Shift+Tab, ArrowDown). In writable text fields send shortcuts like Ctrl+A or Ctrl+Backspace as one string.
 - `browser_hover`: Hover over elements by index or selector to trigger dropdowns, tooltips, or hover menus.
 - `browser_set_visibility`: Toggle between silent background headless Chrome (`headless=True`) and visible native desktop Chrome on macOS (`headless=False`) so the user can observe live or solve CAPTCHAs.
 - `browser_snoop_network`: Capture intercepted background fetch/XHR API responses and JSON payloads directly from SPAs.

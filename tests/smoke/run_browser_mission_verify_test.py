@@ -411,6 +411,9 @@ async def main():
           result["status"]=="needs_input" and "delayed popup" in result["final_answer"]
           and len(log["interacts"])==1, result["final_answer"])
     for request, expected in (({"key":"Tab"},["Tab"]),({"text":"ArrowDown"},["ArrowDown"]),
+                              ({"key":"Ctrl+A"},["Ctrl+A"]),({"text":"Shift+Tab"},["Shift+Tab"]),
+                              ({"key":"Ctrl+A","text":"Enter"},[]),
+                              ({"key":"Backspace","modifiers":["Control"]},[]),
                               ({"text":"Enter","key":"Tab"},[]),({},[])):
         sb, log = make_service([plan("press_key",**request),plan("finish",answer="Checked focus.")],FakePage())
         result = await sb.run_browser_mission("Use the requested key and check the current focus.",

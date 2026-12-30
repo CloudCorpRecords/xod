@@ -1807,7 +1807,7 @@ TOOL_DEFINITIONS = [
                 "properties": {
                     "key": {
                         "type": "string",
-                        "description": "The key name to press (e.g. 'Enter', 'Escape', 'Tab', 'ArrowDown', 'Backspace')."
+                        "description": "One key string, e.g. Enter or Shift+Tab. In writable text fields use Ctrl+A, Ctrl+Backspace, Ctrl+Delete or Shift with ArrowLeft/ArrowRight/Home/End (optionally Ctrl+Shift)."
                     }
                 },
                 "required": ["key"]
@@ -5302,7 +5302,11 @@ async def _execute_tool(name: str, arguments: Dict[str, Any], active_workspace_p
             return await browser_sandbox_service.smart_inspect()
 
         elif name == "browser_press_key":
-            return await browser_sandbox_service.press_key(arguments["key"])
+            from app.services.browser_sandbox import _planned_key
+            key = _planned_key(arguments)
+            if not key:
+                return {"success": False, "retryable": False, "error": "Provide one key string, e.g. Ctrl+A."}
+            return await browser_sandbox_service.press_key(key)
 
         elif name == "browser_hover":
             return await browser_sandbox_service.hover(arguments["target"], expect_selector=arguments.get("expect_selector"))

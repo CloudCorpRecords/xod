@@ -53,7 +53,7 @@ Before calling ANY tool, deliberate and reason internally:
   3. `browser_dismiss_overlays`: Close a visibly dismissible cookie or newsletter notice. Inspect the page again if a choice is needed.
   4. `browser_interact`: Deterministic interaction by numeric Set-of-Marks `index`, CSS `selector`, or `text_target` (clicks, typing, hovering, checking).
   5. `browser_fill_form`: Provide a fields array with a string value and an observed label, placeholder, name, index or selector per field. For an authorized submission include both submit_index and expect for a new visible confirmation. Never repeat a click because a receipt is delayed.
-  6. `browser_press_key`: Presses keys like 'Enter', 'Escape', 'Tab', 'ArrowDown' on elements or document.
+  6. `browser_press_key`: Send one key such as Enter, Escape, Tab or Shift+Tab. For writable text fields use Ctrl+A, Shift+ArrowLeft or Ctrl+Backspace as one string.
   7. `browser_hover`: Hovers over elements to reveal dropdowns, mega-menus, or tooltips.
   8. `browser_set_visibility`: Toggles between silent background headless Chrome (`headless=True`) and visible native desktop Chrome (`headless=False`) so the user can observe live or solve CAPTCHAs.
   9. `browser_snapshot`: Captures viewport or full-page screenshots, optionally rendering Set-of-Marks overlays (`overlay_som=True`).

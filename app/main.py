@@ -5517,7 +5517,7 @@ class BrowserScrollRequest(BaseModel):
 class BrowserHoverRequest(BaseModel):
     target: str
 
-class BrowserKeyRequest(BaseModel):
+class BrowserKeyRequest(BaseModel, extra="forbid"):
     key: str
 
 class BrowserWaitRequest(BaseModel):
@@ -5871,7 +5871,7 @@ async def browser_dialog_endpoint(req: BrowserDialogRequest):
 
 @app.post("/api/browser/key")
 async def browser_key_endpoint(req: BrowserKeyRequest):
-    """Dispatches a keyboard event (Enter, Escape, Tab, ArrowDown, Backspace) to page."""
+    """Send one key string such as Enter, Shift+Tab or Ctrl+A to the browser."""
     try:
         return await browser_sandbox_service.press_key(key=req.key)
     except Exception as e:
