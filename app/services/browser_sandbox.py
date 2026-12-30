@@ -6739,8 +6739,23 @@ class BrowserSandboxService:
         verified_saves = set()
         draft_entries = []
         saved_field = None
+        selected_link = None
+        linked_edit = None
 
         async def finish(status: str, answer: str) -> Dict[str, Any]:
+            if status=="completed" and linked_edit:
+                # A model's finish claim alone cannot prove a change on a
+                # destination reached through a selected email.
+                field, value = linked_edit
+                confirmed = False
+                if (self.current_url==selected_link and account_target and await same_account()
+                        and self.claimed_tab_id==self.active_tab_id):
+                    current = (await self.observe(max_results=70)).get("elements") or []
+                    fields = browser_choices.draft_receipt(goal,mission_record["steps"],current,selected_link)
+                    confirmed = bool(fields and len(fields)==1 and any(
+                        k.casefold()==field.casefold() and v==value for k,v in fields.items()))
+                if not confirmed:
+                    status, answer = "needs_input", "I couldn't verify the final draft on the selected account. Nothing was submitted."
             if status == "completed" and previous_receipts:
                 answer, mission_record["notes"] = _receipt_report(
                     goal, answer, mission_record["notes"], previous_receipts, saved_receipts.values())
@@ -7124,7 +7139,7 @@ class BrowserSandboxService:
             previous = urllib.parse.urlsplit(previous_url)
             if (previous.scheme, previous.netloc) != origin:
                 return None
-            new_origin = account_destination(account_instruction, link, page["url"])
+            new_origin = account_destination(account_instruction, link, page["url"],selected_link=selected_link)
             if (not new_origin or self.active_port() != port or self.claimed_tab_id != page["id"]
                     or self.active_tab_id != page["id"] or _sp.check_browser_allowed(page["url"], self.browser_mode)):
                 return None
@@ -8277,6 +8292,14 @@ class BrowserSandboxService:
             index = plan.get("index")
             element = self._element_by_index(index)
             label = (element or {}).get("text", "") if element else ""
+            if linked_edit and action not in ("finish","ask_user","wait","scroll","read_more"):
+                expected_label,expected_value = linked_edit
+                if (action!="type" or self.current_url!=selected_link or not account_target
+                        or not element or element.get("tag")!="input" or element.get("type") not in ("",None,"text","number")
+                        or (element.get("label") or label).strip().casefold()!=expected_label.casefold()
+                        or element.get("value") or plan.get("text")!=expected_value or plan.get("press_enter") or plan.get("then")
+                        or any(s.get("action")=="type" and s.get("url")==selected_link for s in mission_record["steps"])):
+                    return await finish("needs_input","I couldn't verify the requested draft field. I stopped without submitting.")
 
             # Enter right after typing into a multi-field or submit-bearing form submits that form.
             # Do NOT gate plain Enter inside search boxes or local list-entry inputs like TodoMVC (E9/W19).
@@ -8552,6 +8575,9 @@ class BrowserSandboxService:
                 draft_guard = observed_guard
                 if not draft_guard.get("state") or draft_guard["state"][:2] != [url_before, text_before]:
                     return await finish("needs_input", batch_stop)
+            if linked_edit and action=="type" and (not draft_guard or draft_guard is not observed_guard
+                    or len(draft_guard["state"][2])!=1):
+                return await finish("needs_input", "I couldn't identify a single editable draft field. Nothing was entered.")
             if draft_turn or recovery.endpoint:
                 verified = await browser_draft.validate(self, mission_record["goal"], receipt, guard=draft_guard)
                 if (not verified or index not in verified[2] or (recovery.endpoint and
@@ -8793,10 +8819,19 @@ class BrowserSandboxService:
                 site_stop = ("I couldn't verify the destination for this account. I stopped before entering anything "
                              "there. Please check the open page and specify the intended editor URL.")
                 if account_target and link:
+                    if (not linked_edit and mail_choice and not mail_phase and verified_mail_checks()
+                            and mission_record["steps"][-1].get("verified_mail_open")
+                            and not allow_submit and not form_started and not step_res.get("script_popup")
+                            and isinstance(account_target[3],str) and account_target[1]==origin_tab
+                            and browser_choice.inbox_tabs([dict(type="page",id=origin_tab,url=url_before)],())):
+                        requested_edit = mail_results.linked_draft(account_instruction,mail_request,elements,index)
+                        if requested_edit and requested_edit[0]==link:
+                            selected_link = link
+                            linked_edit = requested_edit[1:]
                     requested = urllib.parse.urlsplit(link)
                     cross_link = requested.scheme in ("http", "https") and (
                         requested.scheme, requested.netloc) != account_target[2]
-                    if cross_link and (not account_destination(account_instruction, link, link)
+                    if cross_link and (not account_destination(account_instruction, link, link,selected_link=selected_link)
                                        or (not matches and self.current_url == url_before)
                                        or (matches and any(page.get("url") != link for page in matches))):
                         record(action, False, site_stop, index)
@@ -8832,7 +8867,7 @@ class BrowserSandboxService:
                     if blocked:
                         return await finish("blocked", blocked)
                     if account_target:
-                        if (not account_child(account_target, origin_tab, popup, link, account_instruction)
+                        if (not account_child(account_target, origin_tab, popup, link, account_instruction,selected_link=selected_link)
                                 or not await same_account()):
                             record(action, False, ACCOUNT_STOP, index)
                             return await finish("needs_input", ACCOUNT_STOP)
@@ -8863,7 +8898,7 @@ class BrowserSandboxService:
                         port, _, origin, address = account_target
                         parsed = urllib.parse.urlsplit(self.current_url)
                         new_binding = None
-                        if account_child(account_target, origin_tab, current[0], link, account_instruction):
+                        if account_child(account_target, origin_tab, current[0], link, account_instruction,selected_link=selected_link):
                             if (parsed.scheme, parsed.netloc) != origin:
                                 new_binding = await cross_site_binding(current[0], link, url_before)
                             elif self.active_port() == port and await account_matches(
@@ -9111,6 +9146,14 @@ class BrowserSandboxService:
                                         self, goal, mission_record["steps"], complete=True)
                                 pairs = None
                                 calculation = ""
+                                if linked_edit and url_before == selected_link:
+                                    field_name, requested_value = linked_edit
+                                    current = (await self.observe(max_results=70)).get("elements") or []
+                                    fields = browser_choices.draft_receipt(goal,mission_record["steps"],current,url_before)
+                                    if fields and len(fields)==1:
+                                        actual_name, actual_value = next(iter(fields.items()))
+                                        if actual_name.casefold()==field_name.casefold() and actual_value==requested_value:
+                                            pairs = [(actual_name, requested_value, actual_value)]
                                 if completed_batch:
                                     current = (await self.observe(max_results=70)).get("elements") or []
                                     fields = browser_choices.draft_receipt(goal, mission_record["steps"], current, url_before)

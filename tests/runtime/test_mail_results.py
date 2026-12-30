@@ -17,6 +17,21 @@ def link(title, **kw):
 
 
 class Mail(unittest.TestCase):
+    def test_selected_draft(self):
+        goal=GOAL+" Follow the survey link. Fill in Cedar for Neighborhood and leave it as a draft."
+        anchor=link("Open survey",href="https://transit.example.test/feedback")
+        def resolve(text, elements=None):
+            return mail.linked_draft(text,mail.intent(text),elements or [anchor],1)
+        self.assertEqual(resolve(goal),(anchor["href"],"Neighborhood","Cedar"))
+        self.assertIsNone(resolve(goal,[anchor,dict(anchor,index=2)]))
+        self.assertIsNone(resolve(goal,[dict(anchor,index=2)]))
+        self.assertIsNone(resolve(goal,[dict(anchor,text="Submit survey")]))
+        for change in ("Do not follow the survey link","Follow the survey link at example.org",
+                       "Follow the survey link only if it is approved","Open another site"):
+            self.assertIsNone(resolve(goal.replace("Follow the survey link",change)))
+        self.assertIsNone(resolve(goal.replace("Cedar","Cedar or Pine")))
+        self.assertIsNone(resolve(goal.replace("Neighborhood","Password")))
+
     def test_clues(self):
         self.assertEqual(mail.intent(GOAL), ("survey", {"night", "bus"}, False))
         self.assertEqual(mail.intent("Find the surveys in my email, I forgot the sender.")[0], "survey")

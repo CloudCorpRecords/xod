@@ -108,6 +108,32 @@ def intent(goal):
     return request
 
 
+def linked_draft(goal, request, elements, index):
+    """Bind an explicit survey-link instruction to one visible anchor and one literal edit."""
+    if (not request or request[0] not in ("survey","questionnaire")
+            or not re.search(r"\bdraft\b",goal,re.I)
+            or re.search(r"https?://|(?<![@\w.-])[\w-]+\.[a-z]{2,}\b|"
+                         r"\b(?:unless|except|avoid|instead|if|skip|never|password|passcode|otp|payment)\b",goal,re.I)):
+        return None
+    kind=request[0]
+    if not re.search(rf"(?:^|[.!?]\s+|\bthen\s+)(?:please\s+)?(?:open|follow|click)\s+(?:the |its |that )?{kind} link(?=[.!?,]|$)",goal,re.I):
+        return None
+    edits=re.findall(r"(?:^|[.!?,]\s+|\bthen\s+)(?:please )?(?:fill in|enter|put|type) "
+                     r"([\w.-]+(?: [\w.-]+){0,4}?) (?:for|in|into) (?:the )?([\w-]+(?: [\w-]+){0,4}?)"
+                     r"(?= and (?:leave|keep|stop)\b|[.!?,]|$)",goal,re.I)
+    if len(edits)!=1:
+        return None
+    links=[el for el in elements if el.get("tag")=="a" and el.get("href")
+           and re.search(rf"\b{kind}\b",el.get("text") or "",re.I)]
+    if len(links)!=1 or links[0].get("index")!=index or not re.fullmatch(
+            rf"(?:open |start |take |view |go to )?(?:the )?{kind}",links[0]["text"].strip(),re.I):
+        return None
+    value,label=edits[0]
+    if re.search(r"\b(?:and|or|then|not|but|unless)\b",value+" "+label,re.I):
+        return None
+    return links[0]["href"],label,value
+
+
 def search(elements, request):
     boxes = [el for el in elements if el.get("type") in ("text", "search", None, "")
              and (el.get("type") == "search" or el.get("role") == "searchbox"
