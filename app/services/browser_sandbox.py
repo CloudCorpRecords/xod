@@ -3739,7 +3739,7 @@ class BrowserSandboxService:
 
                 }}
 
-                return {scan_result};
+                return {{controls: {scan_result}, hasFrames: window.frames.length > 0}};
             }})()
             """
 
@@ -3751,7 +3751,8 @@ class BrowserSandboxService:
                 })
                 if res.get("exceptionDetails"):
                     raise RuntimeError("Chrome could not read the page controls. Inspect the tab before continuing.")
-                elements = res.get("result", {}).get("value") or []
+                scan = res.get("result", {}).get("value") or {}
+                elements = scan.get("controls") or []
                 if draft_guard is not None and len(elements) == 2:
                     elements, state = elements
                     draft_guard.update(state=state, tab=self.active_tab_id)
@@ -3780,6 +3781,7 @@ class BrowserSandboxService:
                     "url": self.current_url,
                     "title": self.current_title,
                     "element_count": len(elements),
+                    "has_frames": bool(scan.get("hasFrames")),
                     "elements": elements,
                     "text_map": "\n".join(text_map_lines)
                 }
@@ -7239,6 +7241,7 @@ class BrowserSandboxService:
                     mission_record["notes"] = []
                     return await finish("incomplete", "I couldn't verify the current cart. Please check it before continuing.")
             observed_guard = None
+            has_frames = False
             if mail_phase == "results":
                 mail_state = await mail_results.settled(self, before_search, mail_request)
                 if not mail_state:
@@ -7255,6 +7258,7 @@ class BrowserSandboxService:
                 obs_res = await self._page_read(self.observe, max_results=70, **(
                     {"draft_guard": observed_guard} if observed_guard is not None else {}))
                 elements = obs_res.get("elements") or []
+                has_frames = bool(obs_res.get("has_frames"))
             element_text_map = _compact_element_map(elements)
             md_res = await self._page_read(self.extract_clean_markdown, max_length=40000)
             page_md = _strip_link_targets(md_res.get("markdown", "") or "")
@@ -7421,9 +7425,9 @@ class BrowserSandboxService:
             step_example = ""
             required_form = None
             from_queue = False
-            watch_form = self.browser_mode=="user_chrome" and any(
+            watch_form = self.browser_mode == "user_chrome" and (has_frames or any(
                 e.get("tag") in ("input","textarea","select") or e.get("role") in ("textbox","combobox")
-                or e.get("contenteditable") for e in elements)
+                or e.get("contenteditable") for e in elements))
             from app.services import browser_approval
             if allow_submit and approval:
                 # The person chose this exact action. Do not ask a model to

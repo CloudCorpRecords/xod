@@ -994,7 +994,8 @@ class FormEditWatch:
         self.port = browser.active_port()
         self.owner = browser.claim_owner
         self.ws = None
-        self.world = None
+        self.worlds = []
+        self.children = []
         self.sequence = 0
 
     def bound(self):
@@ -1002,12 +1003,19 @@ class FormEditWatch:
         return (self.tab and self.tab == b.active_tab_id == b.claimed_tab_id
                 and self.port == b.active_port() and self.owner == b.claim_owner)
 
-    async def call(self, method, **params):
+    async def call(self, method, *, session=None, **params):
         self.sequence += 1
-        await self.ws.send(json.dumps(dict(id=self.sequence, method=method, params=params)))
+        request = dict(id=self.sequence, method=method, params=params)
+        if session:
+            request["sessionId"] = session
+        await self.ws.send(json.dumps(request))
         while True:
             response = json.loads(await self.ws.recv())
-            if response.get("id") == self.sequence:
+            if response.get("method") == "Target.attachedToTarget":
+                info = response["params"]
+                if info["targetInfo"]["type"] == "iframe":
+                    self.children.append(info["sessionId"])
+            if response.get("id") == self.sequence and response.get("sessionId") == session:
                 return response["result"]
 
     async def __aenter__(self):
@@ -1029,57 +1037,22 @@ class FormEditWatch:
             async with asyncio.timeout(3):
                 self.ws = await websockets.connect(
                     f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",open_timeout=2,close_timeout=.2)
-                frame = (await self.call("Page.getFrameTree"))["frameTree"]["frame"]
-                world = await self.call("Page.createIsolatedWorld", frameId=frame["id"], worldName="xod-edit-watch")
-                self.world = world["executionContextId"]
-                # Give this watch an isolated cleanup handle even if installation
-                # times out after the renderer has already received the command.
                 self.handle = "__xodWatch_" + secrets.token_hex(16)
-                result = await self.call("Runtime.evaluate", contextId=self.world, expression=r"""
-                    (key => {
-                        const controller = new AbortController(), url = location.href;
-                        let changed = false;
-                        function input(event) {
-                            if (event.isTrusted) changed=true;
-                        }
-                        function roots() {
-                            const found = new Set([document]);
-                            for (const root of found) {
-                                for (const el of root.querySelectorAll('*')) {
-                                    if (el.shadowRoot) found.add(el.shadowRoot);
-                                    if ((el.localName==='iframe' || el.localName==='frame') && el.contentDocument)
-                                        found.add(el.contentDocument);
-                                }
-                            }
-                            return found;
-                        }
-                        const initial = roots();
-                        function dispose() {
-                            clearTimeout(timeout);
-                            controller.abort();
-                            delete globalThis[key];
-                        }
-                        const timeout = setTimeout(dispose, 300000);
-                        globalThis[key] = () => {
-                            dispose();
-                            if (changed || url!==location.href) return false;
-                            const current = roots();
-                            // A replaced frame can have the same URL but its new
-                            // document wasn't covered by the old input listeners.
-                            return current.size===initial.size && [...initial].every(root=>current.has(root));
-                        };
-                        try {
-                            for (const root of initial)
-                                for (const type of ['input','change'])
-                                    root.addEventListener(type,input,{capture:true,passive:true,signal:controller.signal});
-                            return true;
-                        } catch {
-                            dispose();
-                            return false;
-                        }
-                    })
-                """ + "(" + json.dumps(self.handle) + ")", returnByValue=True, silent=True)
-                started = result["result"].get("value") is True and self.bound()
+                self.children.append(None)
+                expected = 1
+                # Auto-attach only descendants of the claimed page. Chrome
+                # omits out-of-process frames from the parent's frame tree.
+                for session in self.children:
+                    tree = (await self.call("Page.getFrameTree", session=session))["frameTree"]
+                    frames = [tree]
+                    for node in frames:
+                        frames.extend(node.get("childFrames", []))
+                        expected += await self.install(node["frame"]["id"], session)
+                    if expected > len(self.worlds):
+                        await self.call("Target.setAutoAttach", session=session,
+                                        autoAttach=True, waitForDebuggerOnStart=False, flatten=True,
+                                        filter=[{"type": "iframe"}])
+                started = expected == len(self.worlds) and self.bound()
                 return started
         except Exception:
             return False
@@ -1087,14 +1060,74 @@ class FormEditWatch:
             if self.ws is not None and not started:
                 await self.unchanged()
 
+    async def install(self, frame_id, session):
+        result = await self.call("Page.createIsolatedWorld", frameId=frame_id,
+                                 session=session, worldName="xod-edit-watch")
+        world = result["executionContextId"]
+        self.worlds.append((session, world))
+        result = await self.call("Runtime.evaluate", session=session, contextId=world, expression=r"""
+            (key => {
+                const controller = new AbortController(), url = location.href;
+                let changed = false;
+                function input(event) {
+                    if (event.isTrusted) changed=true;
+                }
+                function roots() {
+                    const found = new Set([document]);
+                    for (const root of found) {
+                        for (const el of root.querySelectorAll('*')) {
+                            if (el.shadowRoot) found.add(el.shadowRoot);
+                            if (el.localName==='iframe' || el.localName==='frame')
+                                found.add(el);
+                        }
+                    }
+                    return found;
+                }
+                const initial = roots();
+                function dispose() {
+                    clearTimeout(timeout);
+                    controller.abort();
+                    delete globalThis[key];
+                }
+                const timeout = setTimeout(dispose, 300000);
+                globalThis[key] = () => {
+                    dispose();
+                    if (changed || url!==location.href) return false;
+                    const current = roots();
+                    // A replaced frame can have the same URL but its new
+                    // document wasn't covered by the old input listeners.
+                    return current.size===initial.size && [...initial].every(root=>current.has(root));
+                };
+                try {
+                    for (const root of initial)
+                        for (const type of ['input','change'])
+                            root.addEventListener(type,input,{capture:true,passive:true,signal:controller.signal});
+                    return window.frames.length;
+                } catch {
+                    dispose();
+                    return false;
+                }
+            })
+        """ + "(" + json.dumps(self.handle) + ")", returnByValue=True, silent=True)
+        count = result["result"]["value"]
+        if type(count) is not int:
+            raise FormChanged
+        return count
+
     async def unchanged(self):
         try:
-            if self.world is None:
-                return False
+            valid = bool(self.worlds)
             async with asyncio.timeout(2):
-                result = await self.call("Runtime.evaluate",contextId=self.world,
-                    expression=f"globalThis[{json.dumps(self.handle)}]?.()",returnByValue=True,silent=True)
-                return self.bound() and result["result"].get("value") is True
+                for session, world in reversed(self.worlds):
+                    try:
+                        result = await self.call("Runtime.evaluate", session=session, contextId=world,
+                            expression=f"globalThis[{json.dumps(self.handle)}]?.()",returnByValue=True,silent=True)
+                        if result["result"].get("value") is not True:
+                            valid = False
+                    except Exception:
+                        # A navigated frame must not prevent sibling cleanup.
+                        valid = False
+                return valid and self.bound()
         except Exception:
             return False
         finally:

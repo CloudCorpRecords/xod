@@ -632,6 +632,12 @@ async def live():
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
             self.end_headers()
+            if self.path == "/embedded-editor":
+                self.wfile.write(b"""<input style="width:200px;height:40px"><script>
+                    document.querySelector('input').oninput=e=>{if(e.isTrusted) parent.postMessage('trusted','*')};
+                    parent.postMessage('ready','*');
+                    </script>""")
+                return
             if self.path in ("/delayed", "/busy"):
                 import time
                 self.wfile.write(b'<html><head><title>Working</title></head><body>')
@@ -1195,6 +1201,87 @@ async def live():
                         assert not result["success"],result
                         assert (await sb.evaluate_js("presses"))["result"]==expected
                     print("PASS missing click proof prevents success",fragment)
+                return
+            if "--frame-watch" in sys.argv:
+                import websockets
+                tab=await sb.find_or_open_site_tab(url+"/draft",False)
+                assert (await sb.claim_tab(tab["tab_id"]))["success"]
+                sibling=ThreadingHTTPServer(("127.0.0.1",0),Handler)
+                threading.Thread(target=sibling.serve_forever,daemon=True).start()
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                async def wait_for(expr):
+                    for _ in range(60):
+                        if await js(expr):
+                            return
+                        await asyncio.sleep(.1)
+                    raise AssertionError(expr)
+                missed=[]
+                try:
+                    for host in ("127.0.0.1","localhost"):
+                        src=f"http://{host}:{sibling.server_port}/embedded-editor"
+                        await js(f"""window.edits=0;window.loaded=false;
+                            window.onmessage=e=>{{if(e.origin===new URL('{src}').origin && e.source===frames[0]){{
+                                if(e.data==='ready') loaded=true;
+                                if(e.data==='trusted') edits++;
+                            }}}};
+                            document.body.innerHTML='<input><iframe style="position:absolute;left:0;top:60px;border:0" src="{src}"></iframe>';true""")
+                        await wait_for("loaded")
+                        assert await js("document.querySelector('iframe').contentDocument===null")
+                        async with bc.FormEditWatch(sb):
+                            pass
+                        print("PASS unchanged embedded editor",host)
+                        async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['tab_id']}") as ws:
+                            tree=await sb._send_cdp(ws,"Page.getFrameTree")
+                            print("child frames in main process",len(tree["frameTree"].get("childFrames",[])))
+                            try:
+                                async with bc.FormEditWatch(sb):
+                                    for event in ("mousePressed","mouseReleased"):
+                                        await sb._send_cdp(ws,"Input.dispatchMouseEvent",{"type":event,
+                                            "x":40,"y":80,"button":"left","clickCount":1})
+                                    await sb._send_cdp(ws,"Input.insertText",{"text":"test"})
+                                    await wait_for("edits===1")
+                            except bc.FormChanged:
+                                assert await js("edits===1")
+                                print("PASS trusted edit in embedded editor",host)
+                            else:
+                                missed.append(host)
+                    assert not missed,missed
+                    sb.release_tab_claim()
+                    from app.services.llm import llm_service
+                    await js("""document.querySelector('input').remove();window.clicks=0;
+                        document.body.insertAdjacentHTML('afterbegin','<button onclick="clicks++">Preview</button>');
+                        true""")
+                    observed=await sb.observe()
+                    assert observed["has_frames"] and all(e["tag"]!="input" for e in observed["elements"])
+                    for edit in (True,False):
+                        prompted=[]
+                        async def decide(**kwargs):
+                            if prompted:
+                                return {"content":json.dumps({"action":"finish","answer":"Preview opened."})}
+                            prompted.append(True)
+                            button=next(e["index"] for e in sb.indexed_elements if e["tag"]=="button")
+                            if edit:
+                                async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab['tab_id']}") as ws:
+                                    for event in ("mousePressed","mouseReleased"):
+                                        await sb._send_cdp(ws,"Input.dispatchMouseEvent",{"type":event,
+                                            "x":40,"y":80,"button":"left","clickCount":1})
+                                    await sb._send_cdp(ws,"Input.insertText",{"text":"extra"})
+                                    await wait_for("edits===2")
+                            return {"content":json.dumps({"action":"click","index":button})}
+                        with patch.object(sb,"browser_mode","user_chrome"),patch.object(llm_service,"chat_completion",decide):
+                            result=await sb.run_browser_mission("Click Preview.",start_url="current",max_steps=3)
+                        assert prompted and await js("edits===2"),(prompted,result.get("status"),result.get("final_answer"),await js("[edits,clicks]"))
+                        if edit:
+                            assert result["verdict"]["reason"]=="form_changed" and await js("clicks===0"),result.get("status")
+                            print("PASS embedded-only editor blocks stale mission click")
+                        else:
+                            assert await js("clicks===1"),result.get("status")
+                            print("PASS embedded-only editor allows fresh mission click")
+                finally:
+                    sb.release_tab_claim()
+                    sibling.shutdown()
+                    sibling.server_close()
                 return
             if "--chain-watch" in sys.argv:
                 import websockets
