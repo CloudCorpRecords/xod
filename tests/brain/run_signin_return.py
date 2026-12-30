@@ -63,6 +63,14 @@ def retry_history():
                 db.execute("DELETE FROM messages WHERE id='7'")
                 db.commit()
                 assert S._consume(saved) and not S._consume(saved)
+                db.execute("INSERT INTO chat_signin_wait VALUES('one','0','test',?)",(time.time()+600,))
+                db.execute("UPDATE messages SET content='Do not continue' WHERE id='6'")
+                db.commit()
+                assert not S.waiting()
+                assert S.waiting(cancel=True)["goal"] == goal
+                assert S.interrupt("Do not continue")[1] == "test"
+                assert not S._consume(saved) and not S.interrupt("Do not continue")
+                print("PASS a stop consumes only the current login and cannot be replayed")
                 print("PASS early retries, unrelated messages, stale turns, changed evidence and one-time consumption")
         finally:
             activity.chat_turn.reset(turn)
@@ -71,6 +79,19 @@ def retry_history():
 
 async def run():
     retry_history()
+    for stop in ["stop", "never mind", "Cancel the browser task", "Don't continue", "Never mind, cancel that"]:
+        assert S.CANCEL.fullmatch(stop)
+    for unrelated in ["continue", "please don't cancel", "cancel my flight", "stop and open a new tab"]:
+        assert not S.CANCEL.fullmatch(unrelated)
+    waiting = dict(owner="one", token="abc", goal="title")
+    paused = dict(chat_owner="one", goal="title", status="needs_input", signin_return=True)
+    browser = SimpleNamespace(_signin_return=waiting, latest_mission=paused)
+    S.retire(browser, "other", "abc", "cancelled")
+    S.retire(browser, "one", "stale", "cancelled")
+    assert browser._signin_return and paused["signin_return"]
+    S.retire(browser, "one", "abc", "cancelled")
+    assert browser._signin_return is None and paused["status"] == "cancelled"
+    assert not S.resume_signin(browser, "Continue") and S.idle_after_other_chat(browser, "other")
     browser = SimpleNamespace(sandbox_port=5555, active_tab_id="login", claimed_tab_id=None,
                               manage_tabs=AsyncMock(return_value={"success":False}))
     with patch.object(S, "_waiting_tabs", return_value={"login"}):

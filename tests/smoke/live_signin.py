@@ -169,6 +169,15 @@ async def exercise(app):
                         if "--reverse" in sys.argv:
                             expected.reverse()
                             assert (await sb.manage_tabs("switch", target_id=tab))["success"]
+                        if "--cancel-one" in sys.argv:
+                            cancelled, untouched, _ = expected.pop()
+                            assert "cancel" in (await send("Don't continue", cancelled)).lower()
+                            assert "cancel" in (await send("Continue", cancelled)).lower()
+                            assert sb.active_tab_id == untouched and not attempts
+                            with closing(storage.get_db_connection()) as db:
+                                assert dict(db.execute("SELECT session_id,tab FROM chat_signin_wait")) == {
+                                    expected[0][0]:expected[0][1]}
+                            print("PASS cancellation preserved the other login", flush=True)
                         concurrent = "--simultaneous" in sys.argv
                         if concurrent:
                             started = asyncio.get_running_loop().time()
@@ -216,6 +225,23 @@ async def exercise(app):
                     assert sb.current_url==site+"/secure" and sb.active_tab_id!=tab
                     assert key not in (await sb.evaluate_js("navigation.entries().map(e=>e.key)"))["result"]
                     print("PASS unrelated tab has the exact requested URL with a different history",flush=True)
+                if "--superseded" in sys.argv or "--cancel-login" in sys.argv:
+                    unrelated = sb.active_tab_id
+                    try:
+                        cancel = "--cancel-login" in sys.argv
+                        response = await send("Never mind, cancel that" if cancel else "/engine status")
+                        result = await send("Continue")
+                        assert sb.active_tab_id == unrelated and sb.current_url == "about:blank", "Revived prior browser task"
+                        assert not attempts and not sb.claimed_tab_id and "secure area" not in result.lower()
+                        if cancel:
+                            assert "cancel" in response.lower() and "cancel" in result.lower()
+                            with closing(storage.get_db_connection()) as db:
+                                assert not db.execute("SELECT 1 FROM chat_signin_wait WHERE session_id=?", (sid,)).fetchone()
+                        print("PASS canceled or superseded login did not take over the browser", flush=True)
+                    finally:
+                        assert (await sb.manage_tabs("switch", target_id=tab))["success"]
+                        await verify_logout(sb,tab,site)
+                    return
                 started=asyncio.get_running_loop().time()
                 if restart:
                     payload = dict(sid=sid,root=os.environ["XOD_DATA_DIR"],tab=tab,folder=folder,

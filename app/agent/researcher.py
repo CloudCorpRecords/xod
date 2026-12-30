@@ -3028,7 +3028,11 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         if last.get("account_return") and browser_signin.confirmation(query):
             return dict(goal=last["goal"], start_url="current", allow_submit=False,
                         account_return=last["mission_id"], max_steps=25, resuming=True)
-        if ((last.get("signin_return") and browser_signin.resume_signin(sandbox, query))
+        # A stale sign-in must never fall through to generic keyword-based
+        # continuation, including negative messages such as "don't continue".
+        if last.get("signin_return") and not browser_signin.resume_signin(sandbox, query):
+            last = {}
+        if (last.get("signin_return")
                 or (last.get("mail_signin") and re.fullmatch(r"(?:please )?(?:continue|resume)[.!]?", query.strip(), re.I))):
             return dict(goal=last["goal"], start_url="current", allow_submit=False,
                         max_steps=25, resuming=True)

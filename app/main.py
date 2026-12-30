@@ -2833,6 +2833,17 @@ async def chat_endpoint(request: ChatRequest):
                                                last_msg, request.active_workspace_path)
         researcher.desktop_resume = None
         tab_events = None
+        if (response is None and not is_new_session and chat_turn_id and isinstance(last_msg, str)
+                and not request.attached_document and not request.source):
+            from app.services import browser_signin
+            if browser_signin.CANCEL.fullmatch(last_msg.strip()) or browser_signin.signin_reply(last_msg):
+                notice = await asyncio.to_thread(browser_signin.interrupt, last_msg)
+                if notice:
+                    response, cancelled_token = notice
+                    if cancelled_token:
+                        from app.services.browser_sandbox import browser_sandbox_service as sandbox
+                        browser_signin.retire(sandbox, session_id, cancelled_token, response)
+                        tab_events = [{"type":"signin_cancelled"}]
         if (response is None and not inference_control.paused() and not is_new_session and not request.source
                 and not request.voice and not request.route and not request.attached_document):
             from app.services import desktop_resume

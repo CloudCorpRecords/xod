@@ -33,11 +33,17 @@ def signin_reply(text):
         text.strip(), re.I))
 
 
+CANCEL = re.compile(
+    r"(?:(?:never ?mind|forget it)[, ]+)?(?:please )?(?:cancel|stop|drop|forget)"
+    r"(?: (?:it|this|that|(?:the|this|that) (?:browser task|task|sign-in|login)))?[.! ]*"
+    r"|(?:never ?mind|don['’]?t continue|do not continue)[.! ]*", re.I)
+
+
 def resume_signin(browser, text):
-    if confirmation(text):
+    saved = getattr(browser, "_signin_return", None) or {}
+    if saved and confirmation(text) and not saved.get("token"):
         return True
-    if signin_reply(text):
-        saved = getattr(browser, "_signin_return", None) or {}
+    if saved.get("token") and signin_reply(text):
         receipt = waiting()
         return bool(receipt and receipt["token"] == saved.get("token"))
     return False
@@ -50,7 +56,7 @@ def idle_after_other_chat(browser, owner):
     other = last.get("chat_owner")
     if not owner or not other or other == owner:
         return False
-    if last.get("status") == "completed":
+    if last.get("status") == "completed" or (last.get("status") == "cancelled" and last.get("signin_cancelled")):
         return True
     # Changing the in-memory mission is safe only when the other login
     # can be recovered independently after this chat has finished.
@@ -241,7 +247,7 @@ def _consume(saved):
                           (saved["owner"],saved["token"],time.time(),turn,saved["owner"])).rowcount==1
 
 
-def waiting():
+def waiting(*, cancel=False):
     """Recover a sign-in request across only verified, unsuccessful retries."""
     from app.services import activity, browser_draft, storage
     owner, turn = browser_draft.owner(), activity.chat_turn.get()
@@ -275,8 +281,9 @@ def waiting():
         return
     goal = rows[-1]["content"].strip()
     for request, reply in zip(rows[::2], rows[1::2]):
-        if (request["role"]!="user" or not signin_reply(request["content"])
-                or reply["role"]!="assistant"):
+        valid = (CANCEL.fullmatch(request["content"].strip()) if cancel and request["id"] == turn
+                 else signin_reply(request["content"]))
+        if request["role"]!="user" or not valid or reply["role"]!="assistant":
             return
         results = json.loads(reply["results"] or "[]")
         if len(results)!=1:
@@ -291,6 +298,55 @@ def waiting():
         elif pause["steps"]!=0 or pause["answer"]!=STOP or STOP not in reply["content"]:
             return
     return dict(item, goal=goal)
+
+
+def retire(browser, owner, token, message):
+    """Clear just the matching in-memory handoff on the event-loop thread."""
+    saved = getattr(browser, "_signin_return", None) or {}
+    if not token or saved.get("owner") != owner or saved.get("token") != token:
+        return
+    browser._signin_return = None
+    last = browser.latest_mission or {}
+    if (last.get("chat_owner") == owner and last.get("signin_return")
+            and last.get("status") == "needs_input" and last.get("goal") == saved.get("goal")):
+        last.update(status="cancelled", signin_cancelled=True, signin_return=False, final_answer=message)
+
+
+def interrupt(text):
+    """Resolve a stop or stale continuation without running a browser or a model."""
+    from app.services import activity, browser_draft, storage
+    owner, turn = browser_draft.owner(), activity.chat_turn.get()
+    cancel = CANCEL.fullmatch(text.strip())
+    if not owner or not turn or not (cancel or signin_reply(text)):
+        return
+    item = waiting(cancel=bool(cancel))
+    if item:
+        if cancel and _consume(dict(owner=owner, token=item["token"])):
+            return "Canceled the paused browser task. I left the tab open.", item["token"]
+        return
+    with closing(storage.get_db_connection()) as db:
+        rows = db.execute("""SELECT id,role,CASE WHEN role='assistant' AND json_valid(tool_events)
+            THEN (SELECT group_concat(json_extract(value,'$.type')) FROM json_each(tool_events)
+                  WHERE type='object') END FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 2""",
+            (owner,)).fetchall()
+        if (len(rows)!=2 or rows[0][0]!=turn or rows[0][1]!="user" or rows[1][1]!="assistant"):
+            return
+        if rows[1][2]=="signin_cancelled":
+            return "That browser task was canceled. Send a new request to start it again.", None
+        if cancel or rows[1][2]:
+            return
+        # Don't claim later follow-ups to unrelated tasks. Only guard the
+        # first topic change directly after the paused browser response.
+        if (db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='chat_signin_wait'").fetchone()
+                and db.execute("""SELECT 1 FROM chat_signin_wait w JOIN messages m ON m.session_id=w.session_id
+                    WHERE w.session_id=? AND w.expires>? AND m.role='assistant' AND m.rowid=(
+                      SELECT rowid FROM messages WHERE session_id=? ORDER BY rowid DESC LIMIT 1 OFFSET 3)
+                    AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(m.tool_events)
+                      THEN m.tool_events ELSE '[]' END) WHERE type='object'
+                      AND json_extract(value,'$.data.signin_return')=1
+                      AND json_extract(value,'$.data.chat_owner')=w.session_id)""",
+                               (owner,time.time(),owner)).fetchone()):
+            return "The conversation changed since sign-in. Please repeat the browser request. I left the tabs untouched.", None
 
 
 async def reconnect(browser, token, goal):
