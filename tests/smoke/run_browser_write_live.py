@@ -112,6 +112,8 @@ async def run(root):
         if "--repeat" in sys.argv:
             cases=[("repeat-receipt","POST"),("repeat-retry","PUT"),("repeat-http","POST"),("repeat-delay","PATCH"),
                    ("repeat-distinct-success","POST"),("repeat-xhr","POST"),("reused-drop","PUT")]
+        if "--timeouts" in sys.argv:
+            cases=[("timeout-"+name,"POST") for name in ("first","retry","reload","success","twice","after")]
         for mode,method in cases:
             await sb.navigate(base+"/start?"+mode)
             setup="""document.body.innerHTML='<h1>Project</h1><input value="Harbor"><button id="store">Save draft</button><output id="note"></output>';
@@ -147,7 +149,8 @@ async def run(root):
                         request.open('METHOD','/MODE');
                         request.send('test');
                     } else {
-                        fetch('/MODE',{method:'METHOD',body:'test'}).then(async response=>{
+                        const headers='MODE'==='fast-drop'?{'X-Test-Attempt':crypto.randomUUID()}:{};
+                        fetch('/MODE',{method:'METHOD',body:'test',headers}).then(async response=>{
                             if ('MODE'.startsWith('queued-') && 'MODE'!=='queued-receipt' && response.headers.has('Location')) {
                                 const poll='MODE'==='queued-unrelated'?'/jobs/other':response.headers.get('Location');
                                 await fetch(poll);
@@ -162,7 +165,21 @@ async def run(root):
                 await sb.evaluate_js("fetch('/prior-error',{method:'POST'});true")
                 await asyncio.wait_for(prior_started.wait(),3)
             plans=iter([True])
+            calls=[]
             async def choose(**kwargs):
+                from app.services.llm import BrowserPlanExpired
+                calls.append(kwargs["max_tokens"])
+                if mode.startswith("timeout-"):
+                    if mode=="timeout-reload" and len(calls)==1:
+                        await sb.evaluate_js("setTimeout(()=>location.reload(),0);true")
+                        await asyncio.sleep(.6)
+                        assert (await sb.evaluate_js(setup.replace("MODE",mode).replace("METHOD",method)))["result"]
+                    if ((mode=="timeout-first" and len(calls)==1)
+                            or (mode=="timeout-retry" and len(calls)==2)):
+                        assert (await sb.evaluate_js("document.querySelector('input').value='Edited'"))["result"]=="Edited"
+                    if (len(calls)==1 and mode!="timeout-after") or mode=="timeout-twice" or (
+                            mode=="timeout-after" and len(calls)==2):
+                        raise BrowserPlanExpired()
                 if next(plans,None):
                     action={"action":"click","index":next(e["index"] for e in sb.indexed_elements if e["tag"]=="button")}
                 else:
@@ -177,6 +194,14 @@ async def run(root):
             repeat=mode.startswith("repeat-")
             expected=["1","1","2"] if mode=="repeat-retry" else ["1","2"]
             ok=requests.count(mode)==(len(expected) if repeat else 1) and clicks==1
+            if mode=="fast-drop":
+                # Chrome can retry a PUT on a stale pooled socket. Distinguish
+                # one JS fetch replayed by Chrome from two app-level sends.
+                ids=attempts.get(mode,[])
+                print("Transport requests",mode,len(ids),flush=True)
+                ok=(clicks==1 and len(ids) in (1,2) and len(set(ids))==1 and ids[0]!="-"
+                    and "connection failed" in result["final_answer"]
+                    and (len(ids)==1 or "more than once" in result["final_answer"]))
             if mode=="reused-drop":
                 print("Attempts",mode,attempts.get(mode),flush=True)
                 ok=clicks==1 and attempts.get(mode)==["once","once"] and "duplicate" in result["final_answer"]
@@ -189,6 +214,20 @@ async def run(root):
                 ok=ok and result["status"]=="completed" and evidence and mode in replied
             else:
                 ok=ok and result["status"]=="needs_input" and not evidence
+            if mode.startswith("timeout-"):
+                print("Planner",mode,calls,flush=True)
+                if mode in ("timeout-first","timeout-retry","timeout-reload"):
+                    ok=(not requests.count(mode) and not clicks and not evidence and result.get("form_changed")
+                        and len(calls)==(2 if mode=="timeout-retry" else 1))
+                    if mode!="timeout-reload":
+                        ok=ok and (await sb.evaluate_js("document.querySelector('input').value"))["result"]=="Edited"
+                elif mode=="timeout-twice":
+                    ok=not clicks and not requests.count(mode) and len(calls)==2 and result["status"]=="needs_input"
+                elif mode=="timeout-after":
+                    ok=(clicks==1 and requests.count(mode)==1 and evidence and len(calls)==2
+                        and "confirmed the save" in result["final_answer"])
+                else:
+                    ok=ok and result.get("expired_plans")==1 and 0 < calls[1] < calls[0]
             if mode.startswith("queued-"):
                 job="other" if mode=="queued-unrelated" else mode
                 ok=ok and polls.count(job)==(0 if mode in ("queued-receipt","queued-noheader") else 2)

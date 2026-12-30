@@ -775,7 +775,22 @@ async def run():
                             turn_durations.clear()
                             restart_evidence.clear()
                             previous_mission=sb.latest_mission
-                            row=await asyncio.to_thread(ab.run,case,model)
+                            if case=="queued_draft" and os.getenv("XOD_TEST_PLAN_TIMEOUT")=="1":
+                                from app.services.llm import llm_service, BrowserPlanExpired
+                                original_call=llm_service.chat_completion
+                                budgets=[]
+                                async def first_timeout(*args,**kwargs):
+                                    if kwargs.get("task")=="browser_step":
+                                        budgets.append(kwargs.get("max_tokens"))
+                                        if len(budgets)==1:
+                                            raise BrowserPlanExpired("Simulated initial browser deadline")
+                                    return await original_call(*args,**kwargs)
+                                with patch.object(llm_service,"chat_completion",first_timeout):
+                                    row=await asyncio.to_thread(ab.run,case,model)
+                                row["plan_budgets"]=budgets
+                                row["passed"]=bool(row["passed"] and len(budgets)>1 and 0<budgets[1]<budgets[0])
+                            else:
+                                row=await asyncio.to_thread(ab.run,case,model)
                             if restart and case in ab.WRITE_FOLLOWUPS:
                                 row["workers"]=list(workers)
                                 row["turn_activity"]=list(turn_activity)

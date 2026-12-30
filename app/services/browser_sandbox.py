@@ -8672,6 +8672,7 @@ class BrowserSandboxService:
                 history.append(f"(note) {text}")
 
         expired_plans = 0
+        retry_stamp = None
         llm_failures = 0
         retry_menu = False
         retry_ok: Optional[Tuple[str, str]] = None
@@ -8698,16 +8699,19 @@ class BrowserSandboxService:
 
         cleanup.push_async_callback(finish_frame_watch)
 
-        async def chain_stamp():
-            tab = self.claimed_tab_id
+        async def chain_stamp(planning_url=None):
+            mode = self.browser_mode
+            claim = self.claimed_tab_id
+            tab = self.active_tab_id
             port = self.active_port()
             owner = self.claim_owner
-            if not tab or tab != self.active_tab_id or self.browser_mode != "user_chrome":
+            if not tab or (planning_url is None and mode != "user_chrome") or (mode == "user_chrome" and tab != claim):
                 return None
-            stamp = await browser_choice.form_stamp(self, port, tab, queued_url, bind_document=True)
-            if (stamp and tab == self.active_tab_id == self.claimed_tab_id and port == self.active_port()
-                    and owner == self.claim_owner and self.browser_mode == "user_chrome"):
-                return port, tab, owner, stamp
+            url = queued_url if planning_url is None else planning_url
+            stamp = await browser_choice.form_stamp(self, port, tab, url, bind_document=True)
+            if (stamp and tab == self.active_tab_id and claim == self.claimed_tab_id and port == self.active_port()
+                    and owner == self.claim_owner and self.browser_mode == mode):
+                return mode, port, tab, claim, owner, url, stamp
             return None
 
         async def stop_changed_form():
@@ -9211,9 +9215,12 @@ class BrowserSandboxService:
             step_example = ""
             required_form = None
             from_queue = False
-            watch_form = self.browser_mode == "user_chrome" and (has_frames or any(
+            if retry_stamp is not None and retry_stamp != await chain_stamp(self.current_url):
+                return await stop_changed_form()
+            form_present = has_frames or any(
                 e.get("tag") in ("input","textarea","select") or e.get("role") in ("textbox","combobox")
-                or e.get("contenteditable") for e in elements))
+                or e.get("contenteditable") for e in elements)
+            watch_form = self.browser_mode == "user_chrome" and form_present
             from app.services import browser_approval
             if cart_edit:
                 from app.services import browser_catalog
@@ -9603,6 +9610,16 @@ class BrowserSandboxService:
             try:
                 if plan:
                     raise _Chained()
+                # An expired request did not dispatch, but page scripts or a reload
+                # may have replaced the draft while the model was thinking.
+                plan_stamp = retry_stamp
+                if form_present and not (plan_stamp or original_document or saved_receipts or verified_saves):
+                    plan_stamp = await chain_stamp(self.current_url)
+                fast_tokens = MISSION_FAST_STEP_TOKENS
+                if retry_stamp and not (choices or think or draft_turn):
+                    fast_tokens = min(fast_tokens, 512)
+                    messages.append({"role": "user", "content": "The previous plan timed out before execution. "
+                                     "Use the fresh observation. Return only the next JSON action. Do not repeat completed steps."})
                 from contextlib import nullcontext
                 notice = engine_notice.set(engine_note)
                 try:
@@ -9614,7 +9631,7 @@ class BrowserSandboxService:
                             messages=messages,
                             temperature=0.1,
                             max_tokens=((8 if repair_plan or mail_form or job_menu or proposal else 2) if choices else
-                                        MISSION_STEP_TOKENS if think else MISSION_FAST_STEP_TOKENS),
+                                        MISSION_STEP_TOKENS if think else fast_tokens),
                             think=None if think and not choices else False,
                             task="browser_step",
                             json_object=not choices,
@@ -9678,6 +9695,10 @@ class BrowserSandboxService:
                 queued.clear()
                 if attachments and not document_pair:
                     return await finish("needs_input", "The planner timed out after file selection. Check the attachment before continuing.")
+                if form_present and not original_document:
+                    if not plan_stamp or plan_stamp != await chain_stamp(self.current_url):
+                        return await stop_changed_form()
+                    retry_stamp = plan_stamp
                 if expired_plans >= 2:
                     return await finish("needs_input", "Fireworks timed out twice while choosing the next step. "
                                         "I stopped without executing either delayed plan. Say continue to retry.")
@@ -9713,6 +9734,10 @@ class BrowserSandboxService:
                     mission_record["now"] = ""
                     continue
             mission_record["now"] = ""
+            dispatch_stamp = retry_stamp
+            if dispatch_stamp is not None and dispatch_stamp != await chain_stamp(self.current_url):
+                return await stop_changed_form()
+            retry_stamp = None
             # The model flagged this step as needing real thought: rerun it in thinking mode.
             if not think and plan.get("think") is True:
                 dataset_recorder.label(step_example, 0, "asked to think")
@@ -10368,6 +10393,8 @@ class BrowserSandboxService:
                     return_form = None
             # Recheck the prior step's document and draft after all other
             # asynchronous checks, even when the queued target still matches.
+            if dispatch_stamp is not None and dispatch_stamp != await chain_stamp(self.current_url):
+                return await stop_changed_form()
             if required_form is not None and required_form != await chain_stamp():
                 return await stop_changed_form()
             if not await finish_frame_watch():
