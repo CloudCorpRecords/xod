@@ -230,6 +230,51 @@ async def run(root):
             assert sb.active_tab_id==sb.claimed_tab_id==secondary and sb.claim_owner=="other"
             print("PASS claim change during inventory discards stale results")
             assert (await sb.claim_tab(current,owner="other"))["success"]
+            async def fields(tab,expr):
+                async with websockets.connect(f"ws://127.0.0.1:{port}/devtools/page/{tab}") as page:
+                    reply=await send(page,"Runtime.evaluate",{"expression":expr,"returnByValue":True})
+                    return reply["result"]["value"]
+            for tab in (current,duplicate):
+                assert await fields(tab,"""document.body.innerHTML='<input id="item"><button id="review">Review</button>';
+                    window.hits=0;review.onclick=()=>hits++;item.focus();true""")
+            async with sb._lock:
+                pending=[asyncio.create_task(op) for op in (sb.type_text("#item","queued"),sb.click("#review"))]
+                await asyncio.sleep(0)
+                assert all(not task.done() for task in pending)
+                assert (await sb.claim_tab(duplicate,owner="other"))["success"]
+            results=await asyncio.gather(*pending)
+            values=[await fields(tab,"[item.value,hits]") for tab in (current,duplicate)]
+            assert values==[["",0],["",0]],values
+            assert all(not r["success"] and not r["retryable"] and r["outcome"]=="NOT_SENT" for r in results)
+            assert (await sb.claim_tab(current,owner="other"))["success"]
+            print("PASS queued typing and clicking cannot move to an identical replacement page")
+            for mode in ("switch back","reclaim"):
+                async with sb._lock:
+                    queued=asyncio.create_task(sb.type_text("#item","expired"))
+                    await asyncio.sleep(0)
+                    if mode=="switch back":
+                        assert (await sb.claim_tab(duplicate,owner="other"))["success"]
+                    else:
+                        sb.release_tab_claim()
+                    assert (await sb.claim_tab(current,owner="other"))["success"]
+                assert (await queued)["outcome"]=="NOT_SENT"
+                assert await fields(current,"item.value")==""
+                print("PASS queued edit expires after",mode)
+            async def after_release(ws,method,params=None,**kwargs):
+                result=await send(ws,method,params,**kwargs)
+                if method=="Input.dispatchMouseEvent" and params.get("type")=="mouseReleased":
+                    sb.active_tab_id=sb.claimed_tab_id=duplicate
+                    sb.current_title="Other work"
+                return result
+            with patch.object(sb,"_send_cdp",after_release):
+                delivered=await sb.click("#review")
+            assert not delivered["success"] and not delivered["retryable"] and delivered["outcome"]=="UNKNOWN",delivered
+            assert sb.current_title=="Other work" and sb.active_tab_id==duplicate
+            assert [await fields(tab,"hits") for tab in (current,duplicate)]==[1,0]
+            assert (await sb.claim_tab(current,owner="other"))["success"]
+            assert (await sb.type_text("#item","fresh"))["success"]
+            assert [await fields(tab,"item.value") for tab in (current,duplicate)]==["fresh",""]
+            print("PASS handoff after release preserves one click and a fresh action succeeds")
             devtools=sb._devtools
             async def replaced(endpoint,*args,**kwargs):
                 payload=await devtools(endpoint,*args,**kwargs)

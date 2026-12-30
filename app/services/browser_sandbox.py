@@ -1,5 +1,6 @@
 import asyncio
 from contextvars import ContextVar
+from functools import wraps
 import secrets
 import base64
 import glob
@@ -2471,6 +2472,28 @@ class _TabBindingChanged(RuntimeError):
     """The caller no longer owns the tab it selected."""
 
 
+def _page_action(method):
+    """Bind a page operation before it waits for the shared browser lock."""
+    @wraps(method)
+    async def run(self, *args, **kwargs):
+        if self._action_guard.get() is not None:
+            self._check_action_binding()
+            return await method(self, *args, **kwargs)
+        guard = {"binding": self._page_binding(), "url": self.current_url, "started": False}
+        token = self._action_guard.set(guard)
+        try:
+            result = await method(self, *args, **kwargs)
+            self._check_action_binding()
+            return result
+        except _TabBindingChanged:
+            return {"success": False, "retryable": False,
+                    "outcome": "UNKNOWN" if guard["started"] else "NOT_SENT",
+                    "error": "The working tab or task changed. Inspect the original page before continuing."}
+        finally:
+            self._action_guard.reset(token)
+    return run
+
+
 class _DocumentResponses:
     """Per-navigation CDP stream. Keep only document status and retry restrictions."""
     def __init__(self, ws, check=None):
@@ -2556,11 +2579,13 @@ class BrowserSandboxService:
         self.pending_draft_export = None
         self.indexed_elements: List[Dict[str, Any]] = []
         # Readers may share a Chrome tab but never the planner's last observation.
+        self._action_guard = ContextVar("browser_action_guard", default=None)
         self._scan = ContextVar("browser_control_scan", default=None)
         self._popup_route = ContextVar("browser_popup_route", default=None)
         self._chat_scans = {}
         self.active_workspace_path: Optional[str] = None
-        self.active_tab_id: Optional[str] = None
+        self._active_tab_id: Optional[str] = None
+        self._tab_epoch = 0
         # Tab claim (AGE-99): while a claim is held, the primitives drive the claimed tab only.
         # If that tab disappears, they fail loudly instead of silently adopting another tab.
         # Only an explicit manage_tabs action (new, switch, close, claim, release) may move or clear it.
@@ -2583,6 +2608,17 @@ class BrowserSandboxService:
         self.reader_tabs: set = set()
         self._msg_id = 0
         self._lock = asyncio.Lock()
+
+    @property
+    def active_tab_id(self):
+        return self._active_tab_id
+
+    @active_tab_id.setter
+    def active_tab_id(self, tab):
+        # Switching away and back must still invalidate queued input.
+        if self._active_tab_id != tab:
+            self._tab_epoch += 1
+            self._active_tab_id = tab
 
     def active_port(self) -> int:
         """Returns the active CDP port (adopted user Chrome port or sandbox DEBUG_PORT)."""
@@ -3064,6 +3100,7 @@ class BrowserSandboxService:
 
     async def ensure_browser_running(self) -> bool:
         """Verifies Chrome is running on active_port() or launches sandbox Chrome."""
+        self._check_action_binding()
         if self.browser_mode == "user_chrome":
             binding = (self.active_port(), self.attached_identity)
             state = await asyncio.to_thread(self._probe_devtools, 2.5)
@@ -3195,7 +3232,17 @@ class BrowserSandboxService:
             async with asyncio.timeout(12):
                 return await read(**kwargs)
 
+    def _page_binding(self):
+        return (self.browser_mode, self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner, self._tab_epoch)
+
+    def _check_action_binding(self):
+        guard = self._action_guard.get()
+        if guard and (guard["binding"] != self._page_binding()
+                      or (not guard["started"] and guard["url"] != self.current_url)):
+            raise _TabBindingChanged("The page changed during an action.")
+
     async def _get_active_tab_ws_url(self) -> str:
+        self._check_action_binding()
         scope = self._dialog_scope()
         port = self.active_port()
         tabs = json.loads(await self._devtools(f"http://127.0.0.1:{port}/json", 2.0))
@@ -3225,6 +3272,8 @@ class BrowserSandboxService:
             raise _TabBindingChanged("Several browser tabs are open. Select the intended page first.")
         if pages:
             self.active_tab_id = pages[0]["id"]
+            if guard := self._action_guard.get():
+                guard["binding"] = self._page_binding()
             return pages[0]["webSocketDebuggerUrl"]
         if self.browser_mode == "user_chrome":
             raise RuntimeError("No usable desktop tab is available.")
@@ -3236,6 +3285,8 @@ class BrowserSandboxService:
                 raise _TabBindingChanged("The binding changed while opening a blank page.")
             if new_tab.get("webSocketDebuggerUrl"):
                 self.active_tab_id = new_tab.get("id")
+                if guard := self._action_guard.get():
+                    guard["binding"] = self._page_binding()
                 return new_tab["webSocketDebuggerUrl"]
         except _TabBindingChanged:
             raise
@@ -3247,7 +3298,7 @@ class BrowserSandboxService:
     def _dialog_scope(self):
         from app.services import activity
         return (self.active_port(), self.active_tab_id, self.current_url,
-                self.claimed_tab_id, self.claim_owner, activity.origin.get())
+                self.claimed_tab_id, self.claim_owner, activity.origin.get(), self._tab_epoch)
 
     def set_next_dialog(self, accept: bool = True, prompt_text: Optional[str] = None) -> Dict[str, Any]:
         """Only the next dialog in this task on this page may receive the answer."""
@@ -3305,6 +3356,9 @@ class BrowserSandboxService:
                         "error": f"Could not verify the browser dialog ({type(exc).__name__})."}
 
     async def _send_cdp(self, ws, method: str, params: Optional[Dict[str, Any]] = None, timeout: float = 15.0) -> Dict[str, Any]:
+        if guard := self._action_guard.get():
+            self._check_action_binding()
+            guard["started"] = True
         # Runtime.evaluate works directly. Subscribing on every short-lived
         # socket can stall a background renderer while it replays past events.
         if background_chrome.get() is not None and method == "Runtime.enable":
@@ -3324,6 +3378,8 @@ class BrowserSandboxService:
                 and timeout > .5 else None)
         while (now := time.monotonic()) < deadline:
             if wake is not None and now >= wake:
+                if guard:
+                    self._check_action_binding()
                 # A clipped capture can resize a hidden Chrome tab to the clip
                 # bounds until it is activated. Keep the viewport unchanged and
                 # discard the render locally. Only the move reply counts.
@@ -3337,6 +3393,8 @@ class BrowserSandboxService:
                 if wake is None:
                     raise
                 continue
+            if guard:
+                self._check_action_binding()
             data = json.loads(raw)
             if isinstance(ws, _DocumentResponses) and data.get("method") in ("Network.responseReceived", "Network.requestWillBeSent"):
                 ws.observe(data)
@@ -3848,6 +3906,7 @@ class BrowserSandboxService:
                 await self._send_cdp(ws, "Runtime.enable")
                 return await self.handle_captcha_internal(ws, auto_click=auto_click, wait_sec=wait_sec)
 
+    @_page_action
     async def dismiss_overlays(self) -> Dict[str, Any]:
         """Close one visible notice without accepting terms or removing page elements."""
         async with self._lock:
@@ -4024,8 +4083,7 @@ class BrowserSandboxService:
                 "retried": retried}
 
     async def _navigate_internal(self, url: str, *, inspect_only: bool = False) -> Dict[str, Any]:
-        def binding():
-            return (self.browser_mode, self.active_port(), self.active_tab_id, self.claimed_tab_id, self.claim_owner)
+        binding = self._page_binding
 
         def check():
             if binding() != expected:
@@ -4865,6 +4923,7 @@ class BrowserSandboxService:
         return {"success": False, "retryable": False, "outcome": "UNKNOWN",
                 "error": "I sent the text but couldn't verify it stayed in the field. Check the page before retrying."}
 
+    @_page_action
     async def interact_by_index(
         self,
         index: Optional[Any] = None,
@@ -5166,6 +5225,7 @@ class BrowserSandboxService:
                     "screenshot_uri": self.latest_screenshot_uri
                 }
 
+    @_page_action
     async def fill_form(self, fields: List[Dict[str, Any]], submit_index: Optional[Any] = None,
                         *, receipt=None) -> Dict[str, Any]:
         """
@@ -5724,6 +5784,7 @@ class BrowserSandboxService:
                 "url": self.current_url
             }
 
+    @_page_action
     async def click(self, selector_or_text: str) -> Dict[str, Any]:
         """
         Clicks an element using multi-strategy location (CSS, ARIA, text content, coordinate matching)
@@ -5835,6 +5896,7 @@ class BrowserSandboxService:
                     "screenshot_uri": self.latest_screenshot_uri
                 }
 
+    @_page_action
     async def search_gmail(self, query: str) -> Dict[str, Any]:
         """Wait for Gmail to hydrate, confirm focus, then verify the search route."""
         if not query.strip():
@@ -5861,6 +5923,7 @@ class BrowserSandboxService:
             await asyncio.sleep(.35)
         return {"success": False, "error": "Gmail did not confirm this query. Inspect search results before acting."}
 
+    @_page_action
     async def type_text(self, selector: str, text: str, press_enter: bool = False, clear_first: bool = True) -> Dict[str, Any]:
         """
         Fills text into an input field or textarea, safely bypassing React prototype value
@@ -6021,6 +6084,7 @@ class BrowserSandboxService:
                     "screenshot_uri": self.latest_screenshot_uri
                 }
 
+    @_page_action
     async def scroll(self, direction: str = "down", amount: int = 500, to_selector: Optional[str] = None,
                      *, panel: Optional[int] = None, panel_scan: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -6167,6 +6231,7 @@ class BrowserSandboxService:
                                  "css_hover": hit["css_hover"]}
         return result
 
+    @_page_action
     async def select_option(self, selector: str, value: str) -> Dict[str, Any]:
         """Selects an option in a <select> element by value, visible label, or index,
         piercing Shadow DOM and same-origin iframes, and reads back the selected value."""
@@ -6213,6 +6278,7 @@ class BrowserSandboxService:
                     return {"success": False, "error": val.get("error", "Option not found")}
                 return {"success": True, **val, "url": self.current_url, "title": self.current_title}
 
+    @_page_action
     async def set_checkbox(self, selector: str, checked: bool = True) -> Dict[str, Any]:
         """Deterministically sets a checkbox or radio input to checked/unchecked with read-back."""
         async with self._lock:
@@ -6245,6 +6311,7 @@ class BrowserSandboxService:
                     return {"success": False, "error": val.get("error", "Checkbox not found")}
                 return {"success": True, "checked": val.get("checked"), "url": self.current_url, "title": self.current_title}
 
+    @_page_action
     async def drag_and_drop(self, source: str, target: str) -> Dict[str, Any]:
         """Performs HTML5 DragEvent drag-and-drop (with DataTransfer) plus CDP mouse fallback."""
         async with self._lock:
@@ -6522,6 +6589,7 @@ class BrowserSandboxService:
             result["popup_expected"] = True
         return result
 
+    @_page_action
     async def press_key(self, key: str, *, observed=None, gmail_query=None) -> Dict[str, Any]:
         """Send one key or a supported shortcut to the current browser target."""
         key_map = {
@@ -6830,6 +6898,7 @@ class BrowserSandboxService:
                     **data
                 }
 
+    @_page_action
     async def evaluate_js(self, expression: str) -> Dict[str, Any]:
         """Runs arbitrary JavaScript in the page context and returns output."""
         async with self._lock:
@@ -6870,6 +6939,8 @@ class BrowserSandboxService:
         if match is None:
             return {"success": False, "error": f"Tab {tab_id} not found among open page tabs",
                     "claimed_tab_id": self.claimed_tab_id}
+        if self.claimed_tab_id != tab_id:
+            self._tab_epoch += 1
         self.claimed_tab_id = tab_id
         self._next_dialog_policy = None
         self.claim_owner = owner
@@ -6883,6 +6954,8 @@ class BrowserSandboxService:
         """Drops the tab claim; primitives go back to following the active tab."""
         self._next_dialog_policy = None
         was = self.claimed_tab_id
+        if was is not None:
+            self._tab_epoch += 1
         self.claimed_tab_id = None
         self.claim_owner = None
         return {"success": True, "action": "release", "released_tab_id": was}
@@ -7433,6 +7506,7 @@ class BrowserSandboxService:
                     "error":"Click delivery was uncertain. Check the page before trying again."}
         return {"success":True, "action":"click_coordinates", "x":x, "y":y}
 
+    @_page_action
     async def click_coordinates(self, x: float, y: float, click_count: int = 1, button: str = "left",
                                 *, preview_token: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -7494,6 +7568,7 @@ class BrowserSandboxService:
             "screenshot_uri": ss.get("screenshot_uri")
         }
 
+    @_page_action
     async def type_direct(self, text: str, press_enter: bool = False, *, preview_token: Optional[str] = None) -> Dict[str, Any]:
         """Apply a takeover edit to one focused control, then optionally press Enter."""
         def stop(message, uncertain=False):
@@ -7773,6 +7848,7 @@ class BrowserSandboxService:
         except Exception:
             return "field", 0
 
+    @_page_action
     async def upload_file(
         self,
         file_paths: List[str],
@@ -12441,6 +12517,7 @@ class BrowserSandboxService:
             return {"success": False, "error": f"recovery retry failed: {type(e).__name__}: {e}"}
         return None
 
+    @_page_action
     async def _choose_custom_option(self, index: Any, option_text: str, *, draft_guard=None) -> Dict[str, Any]:
         """Keep the trigger, popup and click receipts on one CDP connection."""
         option_text = option_text.strip()
@@ -12703,6 +12780,7 @@ class BrowserSandboxService:
         except Exception as e:
             logger.debug(f"Site tip learning skipped: {e}")
 
+    @_page_action
     async def _navigate_history(self, delta: int) -> Dict[str, Any]:
         """Deterministic Back/Forward via CDP Page.getNavigationHistory + Page.navigateToHistoryEntry (E12/W22)."""
         try:
