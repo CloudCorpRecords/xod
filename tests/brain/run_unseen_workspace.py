@@ -275,6 +275,12 @@ async def run(model, seed):
             async def send(method,**kwargs):
                 return await sb._send_cdp(ws,method,kwargs)
             if followup:
+                late = "Late" in seed
+                changed = "Changed" in seed
+                if late:
+                    await send("Runtime.evaluate",expression=(
+                        ("document.querySelector('h2').textContent='Different shipment';" if changed else "")+
+                        "document.querySelector('output').textContent='Changes saved';true"))
                 from app.agent.researcher import AgenticResearcher
                 assert result["chat_owner"]==owner and result["write_turn"]==activity.chat_turn.get()
                 report=result
@@ -291,7 +297,11 @@ async def run(model, seed):
                     report=next(e["data"] for e in events if e["type"]=="tool_result")
                     print("follow-up",query,report["final_answer"],flush=True)
                     assert report["step_count"]==0 and report["write_report"] and len(calls)==initial
-                    assert report["write_issue"]==result["write_issue"] and len(attempts)==1
+                    assert len(attempts)==1
+                    if late and not changed:
+                        assert report["status"]=="completed" and report.get("late_saved"),report
+                        continue
+                    assert report["write_issue"]==result["write_issue"]
                     if silent:
                         assert "processing finished" in report["final_answer"]
             if remote:

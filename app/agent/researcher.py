@@ -2975,7 +2975,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
         report = None
         if not pending and browser_signin.write_followup(query):
             report = browser_signin.waiting_write()
-            if report and (report.get("write_issue") or report.get("draft_done")):
+            if report and (report.get("write_issue") or report.get("draft_done") or report.get("late_saved")):
                 return dict(goal=report["goal"], start_url="current", allow_submit=False,
                             account_return=report["token"], max_steps=0, resuming=True)
             if browser_signin.asks_prior_receipt(query):
@@ -3180,7 +3180,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                        "Which site or draft should I check?"}
                 return
             saved = browser_signin.waiting_write()
-            if (saved and (saved.get("write_issue") or saved.get("draft_done"))
+            if (saved and (saved.get("write_issue") or saved.get("draft_done") or saved.get("late_saved"))
                     and saved["token"] == account_return and saved["goal"] == goal):
                 if saved.get("draft_done"):
                     report = dict(status="completed", chat_owner=saved["chat_owner"],
@@ -3190,8 +3190,7 @@ You can click **Open in Finder** above to view the file directly in macOS Finder
                                       "" if saved["draft_receipt"] else " I have no verified receipt number."
                                   ) + " I did not repeat the action.")
                 else:
-                    report = browser_signin.write_report(None, saved["expires"], saved["write_issue"])
-                    report.pop("steps")
+                    report = await browser_signin.followup_report(saved)
                 yield {"type":"tool_result", "name":"browser_run_mission", "summary":"Prior submission status",
                        "data":dict(report, step_count=0), "id":"mission_1"}
                 yield {"type":"content", "content":report["final_answer"]}

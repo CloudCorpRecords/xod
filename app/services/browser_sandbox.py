@@ -8865,6 +8865,8 @@ class BrowserSandboxService:
                     if str(account_return).startswith("write_"):
                         report = browser_signin.waiting_write()
                         if report and report["token"] == account_return and report["goal"] == goal:
+                            if report.get("late_saved") or report.get("write_issue")=="processed":
+                                return dict(await browser_signin.followup_report(report), steps=[])
                             return browser_signin.write_report(report["confirmed_write"], report["expires"], report.get("write_issue"))
                         return dict(status="needs_input", steps=[], final_answer="I couldn't verify the earlier receipt. I did not repeat the action.")
                     diagnostic = {}
@@ -11755,6 +11757,10 @@ class BrowserSandboxService:
             write_before = (await self._lookup_status_text(text_before) if watch_lookup else
                             await self._write_status_text(text_before) if watch_write else None)
             write_owner = self.claim_owner
+            late_stamp = None
+            if plain_save and not account_target and mission_record["chat_owner"] and activity.chat_turn.get():
+                late_stamp = await browser_choice.form_stamp(
+                    self,self.active_port(),origin_tab,url_before,bind_document=True,record=True)
             panel = None
             lookup_query = None
             direct_form = None
@@ -12500,6 +12506,11 @@ class BrowserSandboxService:
                     if not account_target:
                         issue = "failed" if observed else ("processed" if job_finished else "uncertain")
                         mission_record.update(write_issue=issue, write_turn=activity.chat_turn.get())
+                        if (issue=="processed" and late_stamp and self.active_tab_id==origin_tab
+                                and self.claim_owner==write_owner and self.current_url==url_before):
+                            probe = browser_choice.LateSave(self,late_stamp)
+                            if await probe.sample(start=True):
+                                browser_signin.remember_late_save(mission_record["chat_owner"],activity.chat_turn.get(),probe)
                     if observed:
                         message = "The site reported that the save failed. I did not retry."
                     elif job_finished:

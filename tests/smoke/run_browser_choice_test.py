@@ -2410,6 +2410,27 @@ async def live():
                     await asyncio.sleep(.4)
                     assert not await watcher.check()
                     print("PASS document replacement invalidates save watcher")
+                    for case,change,expected in (
+                        ("confirmed","", "saved"),
+                        ("failed","out.innerText='Save failed'", "failed"),
+                        ("input","note.dispatchEvent(new Event('input',{bubbles:true}))",None),
+                        ("reused","labelNode.innerText='Other';labelNode.innerText='Original'",None),
+                        ("changed field","note.value='Other'",None),
+                        ("replacement","out.replaceWith(out.cloneNode(true))",None),
+                        ("conflict","document.body.insertAdjacentHTML('beforeend','<p role=alert>Sync failed</p>')",None),
+                        ("reload","location.reload()",None)):
+                        await sb.evaluate_js("""document.body.innerHTML='<h2 id=labelNode>Original</h2>'
+                            +'<input id=note value=Draft><output id=out>Processing</output>';true""")
+                        stamp=await bc.form_stamp(sb,sb.active_port(),sb.active_tab_id,sb.current_url,
+                                                  bind_document=True,record=True)
+                        probe=bc.LateSave(sb,stamp)
+                        assert await probe.sample(start=True),case
+                        await sb.evaluate_js("out.innerText='Changes saved';"+change+";true")
+                        if case=="reload":
+                            await asyncio.sleep(.5)
+                        actual=await probe.sample()
+                        assert actual==expected,(case,actual)
+                        print("PASS delayed result",case)
                 finally:
                     sb.release_tab_claim()
                 return

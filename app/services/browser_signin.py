@@ -563,6 +563,44 @@ def _receipt_source(rows, history, turn):
         reply, prompt = pair
 
 
+_late_saves = {}
+
+
+def remember_late_save(owner, turn, probe):
+    now = time.monotonic()
+    for key, (_, expiry, _) in list(_late_saves.items()):
+        if expiry <= now:
+            _late_saves.pop(key,None)
+    if len(_late_saves)>=32:
+        _late_saves.pop(next(iter(_late_saves)),None)
+    _late_saves[owner] = turn, now+900, probe
+
+
+async def followup_report(saved):
+    from app.services import browser_draft
+    owner = browser_draft.owner()
+    issue = saved.get("write_issue")
+    turn = saved.get("write_turn")
+    item = _late_saves.get(owner)
+    confirmed = saved.get("late_saved")
+    if issue=="processed" and turn and item and item[0]==turn and item[1]>time.monotonic():
+        state = await item[2].sample()
+        current = waiting_write()
+        if (current and current.get("token")==saved["token"] and _late_saves.get(owner)==item
+                and item[1]>time.monotonic()):
+            confirmed = state=="saved"
+            if state=="failed":
+                issue="failed"
+    if confirmed:
+        return dict(status="completed",chat_owner=owner,write_report=True,late_saved=True,
+                    write_expires=saved["expires"],final_answer="The original page confirmed the save. I did not submit it again.")
+    report=write_report(None,saved["expires"],issue)
+    report.pop("steps")
+    if issue=="processed":
+        report["write_turn"]=turn
+    return report
+
+
 def waiting_write():
     """Recover an interrupted save or a stored tool result. Never replay a write."""
     from app.services import activity, browser_draft, storage
@@ -599,6 +637,14 @@ def waiting_write():
         if data.get("chat_owner") != owner:
             return
         if data.get("status") == "completed":
+            if (data.get("late_saved") is True and data.get("write_report") is True and not last_draft
+                    and not data.get("write_issue") and write_followup(previous["content"])
+                    and "The original page confirmed the save." in reply["content"]):
+                expires=float(data["write_expires"])
+                if time.time()<expires<=time.time()+900:
+                    return dict(goal="Report the confirmed save.",token="write_"+reply["id"],
+                                late_saved=True,expires=expires)
+                return
             return _saved_draft(data, previous, reply, last_draft=last_draft)
         proof = data.get("confirmed_write")
         if data.get("status") != "needs_input" or (not data.get("write_issue") and not confirmation(request["content"])):
@@ -630,7 +676,8 @@ def waiting_write():
             # Route a read-only report, never the original task or browser target.
             return dict(goal="Report the unverified save." if uncertain else "Report the confirmed write.",
                         token="write_"+reply["id"],
-                        confirmed_write=proof, write_issue=issue, expires=expires)
+                        confirmed_write=proof, write_issue=issue, expires=expires,
+                        write_turn=data.get("write_turn") if issue=="processed" else None)
     except (KeyError, TypeError, ValueError, AttributeError):
         return
 

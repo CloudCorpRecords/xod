@@ -1979,6 +1979,88 @@ class WriteRequestWatch(_ClaimedPage):
         return self.QUEUED if self.jobs else "an unconfirmed network result"
 
 
+class LateSave:
+    """Read a delayed confirmation without claiming or activating any tab."""
+
+    def __init__(self, browser, stamp):
+        import secrets
+        import weakref
+        self.browser = weakref.ref(browser)
+        self.tab = browser.claimed_tab_id
+        self.owner = browser.claim_owner
+        self.port = browser.active_port()
+        self.stamp = stamp
+        self.key = "pending_" + secrets.token_hex(16)
+
+    async def sample(self, *, start=False):
+        import websockets
+        sb = self.browser()
+        def pinned():
+            return (sb and self.tab and sb.active_tab_id == self.tab and sb.active_port() == self.port
+                    and sb.claimed_tab_id in (None,self.tab) and sb.claim_owner in (None,self.owner)
+                    and not sb._mission_steers)
+        if not pinned() or not self.stamp:
+            return
+        try:
+            async with asyncio.timeout(2):
+                url = sb.current_url
+                async def unchanged():
+                    return (pinned() and sb.current_url == url and
+                            await form_stamp(sb,self.port,self.tab,url,bind_document=True,record=True)==self.stamp)
+                if not await unchanged():
+                    return
+                async with websockets.connect(f"ws://127.0.0.1:{self.port}/devtools/page/{self.tab}",
+                                              open_timeout=1,close_timeout=.2) as ws:
+                    frame = (await sb._send_cdp(ws,"Page.getFrameTree"))["frameTree"]["frame"]
+                    if frame.get("loaderId") != self.stamp[0]:
+                        return
+                    world = await sb._send_cdp(ws,"Page.createIsolatedWorld",{
+                        "frameId":frame["id"],"worldName":"xod-late-save"})
+                    expr = (self._START if start else "(key=>globalThis[key]?.())") + "(" + json.dumps(self.key) + ")"
+                    async def read():
+                        result = await sb._send_cdp(ws,"Runtime.evaluate",{
+                            "contextId":world["executionContextId"],"expression":expr,"returnByValue":True})
+                        return result["result"].get("value")
+                    first = await read()
+                    if start:
+                        return first is True and pinned()
+                    if first in ("saved","failed"):
+                        await asyncio.sleep(.25)
+                        if await unchanged() and await read()==first and pinned():
+                            return first
+        except Exception:
+            return
+
+    _START = r"""(key => {
+        const visible = () => Array.from(document.querySelectorAll('output,[role=status],[role=alert],[aria-live]'))
+            .filter(el => el.getClientRects().length && !el.closest('[hidden],[aria-hidden=true]') &&
+                el.checkVisibility({visibilityProperty:true,opacityProperty:true}) && el.innerText.trim());
+        const regions = visible();
+        if (regions.length !== 1) return false;
+        const status = regions[0];
+        const label = () => status.innerText.trim().toLowerCase().replace(/[.!]$/, '');
+        if (!/^(processing|saving|pending|queued)(?:\.{2}|…)?$/.test(label())) return false;
+        const abort = new AbortController();
+        const clear = () => { abort.abort(); observer.disconnect(); delete globalThis[key]; };
+        // Even a transient switch away and back breaks attribution.
+        const observer = new MutationObserver(changes => {
+            if (changes.some(change => !status.contains(change.target))) clear();
+        });
+        observer.observe(document.body,{childList:true,subtree:true,characterData:true,
+            attributes:true,attributeFilter:['aria-selected','aria-current','data-record-id','data-row-key']});
+        for (const type of ['pointerdown','keydown','input','change','submit','pagehide','popstate','hashchange'])
+            window.addEventListener(type,clear,{capture:true,signal:abort.signal});
+        setTimeout(clear,900000);
+        globalThis[key] = () => {
+            const current = visible();
+            if (current.length !== 1 || current[0] !== status) return;
+            if (/^(changes saved|saved|draft saved|saved successfully)$/.test(label())) return 'saved';
+            if (/^(save failed|failed to save|changes not saved)$/.test(label())) return 'failed';
+        };
+        return true;
+    })"""
+
+
 class SaveResultWatch(_ClaimedPage):
     """Catch receipt replacements while Chrome is still settling after the click."""
 
