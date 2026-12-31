@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.1.106
+
+- **Browser tasks keep their place.** Xod binds each task to the exact tab and record it started on, reuses the right already-open tab instead of opening duplicates, and recovers when a page changes underneath it mid-task.
+- **Verified results.** Saves and submissions are checked on the page afterwards, so Xod reports what actually landed, not just what it clicked.
+- **Screenshot privacy.** Anything you could type into — drafts, form fields, editors — is masked out of screenshots before any model sees them, on both vision paths.
+- **Windows apps in the background.** Xod can read and operate Windows app controls, canvas surfaces and on-screen text without taking over your screen.
+- **Live previews.** Browser work can be watched while it runs, so you can pause or take over at the right moment.
+
 ## 1.1.105
 
 - **Long-running research in chat.** Ask Xod to spend an hour researching a topic. It follows public links, saves progress, and shows supporting excerpts. It flags questions the sources could not answer.
