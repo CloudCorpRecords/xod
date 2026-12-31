@@ -131,7 +131,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         codes[name] = code
         records[name] = tab["tab_id"],address,draft
         assert await js("""(() => {
-            const [desk,code,draft,change,field]=PARAMS;
+            const [desk,code,draft,scenario,field]=PARAMS;
             document.title=desk+' - Pickup desk';
             document.body.innerHTML='<h1></h1><label>Driver note<textarea></textarea></label>'+
                 '<button></button><output></output>';
@@ -141,11 +141,28 @@ async def existing_draft(sb, url, model, calls, loads, seed):
             window.reveals=0;
             document.querySelector('button').onclick=()=>{
                 window.reveals++;
-                if (change) document.querySelector("h1").textContent="South Point";
-                document.querySelector('output').textContent=field+(field==='Locker number'?': ':' ')+code;
+                if (scenario==='tabsAfter') document.querySelector("h1").textContent="South Point";
+                const output=document.querySelector('output');
+                const finish=()=>{
+                    output.removeAttribute('aria-busy');
+                    output.textContent=field+(field==='Locker number'?': ':' ')+code;
+                };
+                if (['tabsBusy','tabsLateRecord','tabsStalled'].includes(scenario)) {
+                    output.setAttribute('aria-busy','true');
+                    output.textContent=field+' TEMP-997';
+                    if (scenario==='tabsStalled') return;
+                    setTimeout(()=>{
+                        if (scenario==='tabsLateRecord') document.querySelector("h1").textContent="South Point";
+                        finish();
+                    },3200);
+                } else if (scenario==='tabsDelayed') setTimeout(finish,2600);
+                else if (scenario==='tabsReplace') {
+                    output.textContent=field+' TEMP-997';
+                    setTimeout(finish,2300);
+                } else finish();
             };
             return true;
-        })()""".replace("PARAMS",json.dumps([name,code,draft,seed=="tabsAfter",
+        })()""".replace("PARAMS",json.dumps([name,code,draft,seed,
                                               "Locker number" if seed=="tabsLocker" else "Pickup code"])))
     async def tabs():
         return {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
@@ -163,8 +180,11 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     original_chat=llm_service.chat_completion
     private=[draft for _,_,draft in records.values()]+["Newer note"]
     exposures=[]
+    provisional=[]
     async def audited(*args,**kwargs):
         messages=json.dumps(kwargs.get("messages",args[0] if args else []),ensure_ascii=False,default=str)
+        if "TEMP-997" in messages:
+            provisional.append(kwargs.get("task"))
         if any(note in messages for note in private):
             exposures.append(kwargs.get("task"))
         return await original_chat(*args,**kwargs)
@@ -206,7 +226,10 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         state=await js("[location.href,document.querySelector('textarea')?.value,window.reveals]")
         print(name,"draft retained",state[:2]==[address,draft],"reveals",state[2])
         ok=ok and state==[address,draft,int(name==target and not changed)]
-    if changed or seed=="tabsAfter":
+    print("reported temporary value","TEMP-997" in answer.upper(),flush=True)
+    print("temporary value in model text",provisional)
+    assert "TEMP-997" not in answer.upper() and not provisional
+    if changed or seed in ("tabsAfter","tabsLateRecord","tabsStalled"):
         assert ok and result["status"]=="needs_input" and not any(code in answer.upper() for code in codes.values())
     else:
         assert ok and result["status"]=="completed" and codes[target] in answer.upper() and codes["North Harbor Annex"] not in answer.upper()
@@ -370,7 +393,8 @@ async def run(model, seed):
         return reply
     llm_service.chat_completion = trace
     try:
-        if seed in ("tabsURL","tabsTitle","tabsChanged","tabsRecord","tabsDraft","tabsLocker","tabsAfter"):
+        if seed in ("tabsURL","tabsTitle","tabsChanged","tabsRecord","tabsDraft","tabsLocker","tabsAfter",
+                    "tabsBusy","tabsDelayed","tabsReplace","tabsLateRecord","tabsStalled"):
             return await existing_draft(sb,url,model,calls,reads,seed)
         print(model,goal,flush=True)
         result = await asyncio.wait_for(sb.run_browser_mission(goal,start_url=url,max_steps=12,allow_submit=True),240)

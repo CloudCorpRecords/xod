@@ -368,6 +368,26 @@ async def previous_chrome_tab():
     for value in ("Locker number: K-309 or K-391","Previous locker number K-309","Locker number expired",
                   "Locker number K-309 pending","Locker number K-301"):
         assert not bc.revealed_answer("locker number", value, "Cedar K-301")
+    async def check_watch(interrupt):
+        watch = BrowserSandboxService(port=9224)
+        watch.active_tab_id = watch.claimed_tab_id = "code"
+        watch.claim_owner = "owner"
+        watch.current_url = address
+        watch._mission_steers = []
+        async def snapshot(*args, **kwargs):
+            if interrupt == "steer":
+                watch._mission_steers.append("stop")
+            elif interrupt == "owner":
+                watch.claim_owner = "other"
+            elif interrupt == "tab":
+                watch.active_tab_id = "other"
+            return ""
+        with patch.object(bc, "reveal_snapshot", side_effect=snapshot):
+            return await watch._stable_reveal("code",address,"owner","proof","Show ID","Cedar",
+                                              .05 if interrupt=="timeout" else 1)
+    for stop in ("tab","owner","steer","timeout"):
+        assert await check_watch(stop) == ("timeout" if stop=="timeout" else "changed","","")
+    print("PASS result wait stops on ownership, tab, steering and timeout")
     field = dict(tag="textarea", index=2, label="Driver note", value="private123", text="private123")
     for request in ("Find the delivery time", "What's the code? Leave my notes alone."):
         preview = _compact_element_map([field], request)

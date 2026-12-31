@@ -12909,33 +12909,28 @@ class BrowserSandboxService:
                 after_text = "" if write_effect else await self._page_text_snapshot()
                 effect = write_effect or _describe_effect(url_before, self.current_url, text_before, after_text)
                 if ok and reveal:
-                    if (origin_tab != self.active_tab_id or origin_tab != self.claimed_tab_id
-                            or self.current_url != url_before or self.claim_owner != write_owner
-                            or proof != await browser_choice.form_stamp(
-                                self, self.active_port(), origin_tab, url_before, bind_document=True, record=True)):
+                    remaining = min(8, wall_sec - (time.time() - start_time)) if wall_sec else 8
+                    state, value, after_text = await self._stable_reveal(
+                        origin_tab, url_before, write_owner, proof, label, reveal[0], remaining)
+                    if state == "changed":
                         return await stop_changed_form(existing_tab=True)
+                    if state != "ready":
+                        queued.clear()
+                        mission_record["notes"] = []
+                        return await finish("needs_input", "I clicked once, but couldn't verify a stable result. "
+                                            "Please check the original tab before trying again.")
+                    answer = browser_choice.revealed_answer(reveal[1], value, text_before)
+                    if answer:
+                        queued.clear()
+                        record("finish", True, "Verified the newly displayed field on the original record.")
+                        mission_record["direct_reveal"] = True
+                        return await finish("completed", answer)
+                    # Only give the planner the settled page, never the temporary value.
+                    effect = _describe_effect(url_before, self.current_url, text_before, after_text)
                 if ok and action in ("type", "click", "select", "choose", "check", "uncheck", "press_key"):
                     lookup_result = None
                     if (action == "click" and origin_tab == self.active_tab_id == self.claimed_tab_id
                             and url_before == self.current_url and not mission_record["steers"]):
-                        if reveal:
-                            heading, field = reveal
-                            value = await browser_choice.reveal_snapshot(self, label, heading, url_before)
-                            answer = browser_choice.revealed_answer(field, value, text_before)
-                            if answer and value in after_text:
-                                await asyncio.sleep(.35)
-                                stable = await browser_choice.reveal_snapshot(self, label, heading, url_before)
-                                current = await browser_choice.form_stamp(
-                                    self, self.active_port(), origin_tab, url_before, bind_document=True, record=True)
-                                if (stable != value or proof != current or write_owner != self.claim_owner
-                                        or self.active_tab_id != origin_tab or self.claimed_tab_id != origin_tab
-                                        or self.current_url != url_before):
-                                    return await stop_changed_form(existing_tab=True)
-                                if not self._mission_steers:
-                                    queued.clear()
-                                    record("finish", True, "Verified the newly displayed field twice on the original record.")
-                                    mission_record["direct_reveal"] = True
-                                    return await finish("completed", answer)
                         found_code = None
                         if watch_lookup and write_before:
                             if panel:
@@ -13335,6 +13330,39 @@ class BrowserSandboxService:
             return str((await self.evaluate_js(js)).get("result") or "")
         except Exception:
             return ""
+
+    async def _stable_reveal(self, tab, url, owner, stamp, label, heading, seconds):
+        """Wait out loading and transient output without asking the planner to click again."""
+        from app.services import browser_choice
+        port = self.active_port()
+        changed = ("changed", "", "")
+        def bound():
+            return (self.active_tab_id == tab == self.claimed_tab_id and self.current_url == url
+                    and self.claim_owner == owner and self.active_port() == port and not self._mission_steers)
+
+        previous, since = None, None
+        try:
+            async with asyncio.timeout(seconds):
+                while bound():
+                    value = await browser_choice.reveal_snapshot(self, label, heading, url, waiting=True)
+                    if value is None:
+                        return changed
+                    if value != previous:
+                        since, previous = time.monotonic(), value
+                    elif value and time.monotonic() - since >= 1.5:
+                        page = await self._page_text_snapshot()
+                        current = await browser_choice.form_stamp(self, port, tab, url, bind_document=True, record=True)
+                        if not bound() or current != stamp:
+                            return changed
+                        final = await browser_choice.reveal_snapshot(self, label, heading, url)
+                        if final != value or not bound():
+                            return changed
+                        if value in page:
+                            return "ready", value, page
+                    await asyncio.sleep(.2)
+                return changed
+        except TimeoutError:
+            return "timeout", "", ""
 
     async def _stable_lookup(self, tab, url, owner, stamp, goal, label, query, before, current, seconds):
         """Observe one click. Never repeat it or accept a changed result or document."""

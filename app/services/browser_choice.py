@@ -34,7 +34,7 @@ def reveal_request(goal, label, url):
     return match[1], field
 
 
-async def reveal_snapshot(sb, label, heading, url):
+async def reveal_snapshot(sb, label, heading, url, *, waiting=False):
     # Read only a single adjacent result. Never guess between rows or include input values.
     expression = r"""(() => {
         const visible = el => el.getClientRects().length &&
@@ -46,11 +46,12 @@ async def reveal_snapshot(sb, label, heading, url):
         const headings = all('h1');
         const outputs = all('output');
         if (buttons.length !== 1 || headings.length !== 1 || outputs.length > 1 ||
-            document.querySelector('[aria-busy=true],iframe') || all('[role=alert]').length) return null;
+            document.querySelector('iframe') || all('[role=alert]').length) return null;
         const next = buttons[0].nextElementSibling;
         if (!next || next.localName !== 'output' || (outputs.length && next !== outputs[0]) ||
             next.children.length || (!outputs.length && next.textContent.trim())) return null;
-        return [location.href,headings[0].innerText.trim(),next.innerText.trim().slice(0,160)];
+        const busy = !!document.querySelector('[aria-busy=true]');
+        return [location.href,headings[0].innerText.trim(),busy ? null : next.innerText.trim().slice(0,160)];
     })()"""
     try:
         result = await asyncio.wait_for(sb.evaluate_js(expression), 2)
@@ -61,6 +62,9 @@ async def reveal_snapshot(sb, label, heading, url):
         return None
     if heading and heading.casefold() != data[1].casefold():
         return None
+    # An in-flight result is never evidence, even if it already looks complete.
+    if data[2] is None and waiting:
+        return ""
     return data[2]
 
 
