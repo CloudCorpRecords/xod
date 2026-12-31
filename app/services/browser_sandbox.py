@@ -3154,6 +3154,7 @@ class BrowserSandboxService:
         self.reader_tabs: set = set()
         self._msg_id = 0
         self._lock = asyncio.Lock()
+        self._tab_lookup_lock = asyncio.Lock()
 
     def _invalidate_page_view(self):
         self._tab_epoch += 1
@@ -3416,6 +3417,14 @@ class BrowserSandboxService:
     async def find_or_open_site_tab(self, site_or_url: str, adopt_first: bool = True, *,
                                     lookup=False, open_if_missing=True, account=None, named_site=None, tab_pick=None) -> Dict[str, Any]:
         """Select a site without navigating an unrelated tab or guessing a profile."""
+        # Discovery and creation must be one decision per browser service.
+        # Navigation takes the page lock itself, so don't hold that lock here.
+        async with self._tab_lookup_lock:
+            return await self._find_or_open_site_tab(site_or_url, adopt_first, lookup=lookup,
+                open_if_missing=open_if_missing, account=account, named_site=named_site, tab_pick=tab_pick)
+
+    async def _find_or_open_site_tab(self, site_or_url, adopt_first, *, lookup, open_if_missing,
+                                     account, named_site, tab_pick):
         from app.services.browser_choice import (best_tabs, choose_chrome, destination, lookup_target,
                                                  account_tabs, account_matches, ACCOUNT_STOP, TITLE_PREFIXES, named_candidates)
         from app.services.surface_policy import check_browser_allowed
@@ -3502,6 +3511,8 @@ class BrowserSandboxService:
             listed = await self.manage_tabs("list")
             if not listed.get("success"):
                 return {"success": False, "error": listed.get("error") or "Could not list tabs."}
+            if self.claimed_tab_id:
+                return {"success": False, "opened": False, "error": "Another task claimed a tab during discovery."}
             if mailbox:
                 if tab_pick and tab_pick["text"] == SELECTED_TAB:
                     # Recheck account membership and visibility after adoption. A switch
@@ -3521,6 +3532,15 @@ class BrowserSandboxService:
                 hits = named_candidates(site_or_url, listed.get("tabs", []), self.reader_tabs, site=named_site)
             else:
                 _, hits = best_tabs(target, listed.get("tabs", []), self.reader_tabs, prefer_page=lookup)
+                if not hits and open_if_missing and not account:
+                    # Chrome can finish loading an existing tab during discovery.
+                    # Confirm a miss in the same browser before creating a page.
+                    scope = self._dialog_scope()
+                    fresh = await self._tab_inventory()
+                    if fresh is None or self._dialog_scope() != scope:
+                        return {"success": False, "opened": False, "retryable": False,
+                                "error": "The browser changed during tab discovery. No new tab was opened."}
+                    _, hits = best_tabs(target, fresh, self.reader_tabs, prefer_page=lookup)
             if account:
                 port = self.active_port()
                 hits = await account_tabs(self, port, hits, account)
@@ -10142,11 +10162,14 @@ class BrowserSandboxService:
                 return mode, port, tab, claim, owner, url, stamp
             return None
 
-        async def stop_changed_form():
+        async def stop_changed_form(*, existing_tab=False):
             queued.clear()
             mission_record["notes"] = []
             mission_record["form_changed"] = True
             record("finish", False, "The form changed or could not be verified before the next action.")
+            if existing_tab:
+                return await finish("needs_input", "The existing tab or draft changed while I was checking it. "
+                                    "Please review the current draft and confirm which tab to use.")
             return await finish("incomplete", "I couldn't confirm the form stayed unchanged. I stopped before the next action. Please review the draft.")
 
         look_next = False
@@ -11299,7 +11322,9 @@ class BrowserSandboxService:
             mission_record["now"] = ""
             dispatch_stamp = plan_stamp
             if dispatch_stamp is not None and dispatch_stamp != await chain_stamp(self.current_url):
-                return await stop_changed_form()
+                return await stop_changed_form(existing_tab=bool(reuse_proofs.get(observed_page))
+                                               and isinstance(plan, dict)
+                                               and plan.get("action") in ("open_tab", "navigate", "finish"))
             retry_stamp = None
             # The model flagged this step as needing real thought: rerun it in thinking mode.
             if not think and plan.get("think") is True:
@@ -13411,12 +13436,13 @@ class BrowserSandboxService:
             explicit = {s.rstrip(".,!?") for s in re.findall(r"https?://[^\s<>\"']+", goal)}
             shown = getattr(self, "_shown_tabs", ())
             for url in explicit:
-                hits = [tab for tab, address in shown if address == url]
-                if (len(hits) != 1 or hits[0] == selected[0]
+                hits = [(tab, address) for tab, address in shown if browser_choice.same_page(url, address)]
+                if (len(hits) != 1 or hits[0][0] == selected[0]
                         or surface_policy.check_browser_allowed(url, self.browser_mode)
-                        or hits[0] in await browser_signin.reserved_tabs(self)):
+                        or surface_policy.check_browser_allowed(hits[0][1], self.browser_mode)
+                        or hits[0][0] in await browser_signin.reserved_tabs(self)):
                     continue
-                candidates.append((hits[0], url))
+                candidates.append(hits[0])
         async def capture(tab, url):
             if (tab, url) != selected and not await browser_choice.same_browser_context(
                     self, port, dict(id=selected[0], url=selected[1]), dict(id=tab, url=url)):
@@ -13439,17 +13465,19 @@ class BrowserSandboxService:
         source = next((p for p in pages if p.get("id") == self.claimed_tab_id == self.active_tab_id), None)
         if not source or source.get("url") != self.current_url:
             return stop
-        if url == self.current_url:
+        if browser_choice.same_page(url, self.current_url):
             target = source
+            url = self.current_url
         else:
             # Background tasks may only use their assigned tab. Other user
             # tabs require explicit selection through the profile picker.
             if self.browser_mode != "sandbox" or background_chrome.get() is not None:
                 return stop
-            hits = [p for p in pages if p.get("url") == url]
+            hits = [p for p in pages if browser_choice.same_page(url, p.get("url"))]
             if len(hits) != 1:
                 return stop
             target = hits[0]
+            url = target["url"]
             if ((target["id"], url) not in getattr(self, "_shown_tabs", ())
                     or target["id"] in await browser_signin.reserved_tabs(self)
                     or not await browser_choice.same_browser_context(self, port, source, target)

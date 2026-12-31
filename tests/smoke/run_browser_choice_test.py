@@ -869,6 +869,15 @@ async def checks():
     target = bc.destination("https://github.com/a/b?test=1#ABC")
     assert not bc.score(target, "https://github.com/a/b?test=1#abc")
     assert bc.score(target, target[0]) == 2
+    for scheme,port in (("https",443),("http",80)):
+        link=bc.destination(f"{scheme}://work.test:{port}/caf\u00e9?report=1#\u6771\u4eac")
+        serialized=f"{scheme}://work.test/caf%C3%A9?report=1#%E6%9D%B1%E4%BA%AC"
+        assert bc.score(link,serialized)==2
+        for other in (serialized.replace("report=1","report=2"),serialized.split("#")[0],
+                      serialized.replace("/caf","/%2Fcaf"),serialized.replace(".test/",".test:8080/")):
+            assert not bc.score(link,other)
+    assert not bc.score(bc.destination("https://work.test/a%2Fb"),"https://work.test/a/b")
+    print("PASS default ports and Unicode match serialized URLs without folding paths, query or fragment")
     assert bc.goal_site("Go to github.com/a/b please") == "github.com/a/b"
     from app.services.browser_sandbox import _practice_expression
     prompt = "Solve the practice exercises"
@@ -1327,6 +1336,79 @@ async def live():
               patch("app.services.browser_sandbox.browser_sandbox_service", sb)):
             async def run(*steps):
                 return await tools._execute_tool("browser_run", {"steps": list(steps)})
+            if "--tab-open-race" in sys.argv:
+                seed=await sb.find_or_open_site_tab(url+"/keep",False)
+                assert seed["success"],seed
+                manage=sb.manage_tabs
+                async def matches(address):
+                    return [t["id"] for t in (await manage("list"))["tabs"]
+                            if t["type"]=="page" and t["url"]==address]
+                failures=[]
+                for case in ("stale","competing","concurrent","lookup"):
+                    address=url+"/draft?race="+case
+                    if case in ("stale","competing"):
+                        opened=await manage("new",url=address)
+                        assert opened["success"],opened
+                        await sb.evaluate_js("document.body.innerHTML='<textarea id=note></textarea>';note.value='Keep draft';true")
+                        if case=="competing":
+                            assert (await manage("new",url=address))["success"]
+                        assert (await manage("switch",target_id=seed["tab_id"]))["success"]
+                    original=await matches(address)
+                    reads=[]
+                    async def delay(action,**kwargs):
+                        result=await manage(action,**kwargs)
+                        if action=="list":
+                            reads.append(1)
+                            if len(reads)==1 and case in ("stale","competing"):
+                                result["tabs"]=[t for t in result["tabs"] if t["id"] not in original]
+                            if case=="concurrent":
+                                await asyncio.sleep(.15)
+                        return result
+                    async def locate():
+                        return await sb.find_tab(address,adopt_first=False,open_if_missing=case!="lookup")
+                    with patch.object(sb,"manage_tabs",delay):
+                        results=await asyncio.gather(locate(),locate()) if case=="concurrent" else [await locate()]
+                    remaining=await matches(address)
+                    if case=="concurrent":
+                        ok=len(remaining)==1 and all(r.get("tab_id")==remaining[0] and r["success"] for r in results)
+                    elif case=="stale":
+                        ok=(len(original)==1 and remaining==original and results[0].get("reused_existing_tab")
+                            and (await sb.evaluate_js("note.value"))["result"]=="Keep draft")
+                    else:
+                        ok=not results[0]["success"] and set(remaining)==set(original)
+                    print("PASS" if ok else "FAIL","tab open",case,len(original),len(remaining),[r.get("success") for r in results])
+                    if not ok:
+                        failures.append((case,results))
+                for case in ("lost","rebound"):
+                    inventory=sb._tab_inventory
+                    calls=[]
+                    async def unavailable():
+                        calls.append(1)
+                        items=await inventory()
+                        if len(calls)==2:
+                            if case=="lost":
+                                return None
+                            sb._invalidate_page_view()
+                        return items
+                    address=url+"/never?case="+case
+                    with patch.object(sb,"_tab_inventory",unavailable):
+                        blocked=await sb.find_tab(address,adopt_first=False,open_if_missing=True)
+                    assert len(calls)==2 and blocked.get("opened") is False and not await matches(address),(case,blocked)
+                    print("PASS tab open",case,"no creation")
+                # Chrome serializes non-ASCII paths, queries and fragments.
+                raw=url+"/caf\u00e9?city=\u6771\u4eac#r\u00e9sum\u00e9"
+                encoded=url+"/caf%C3%A9?city=%E6%9D%B1%E4%BA%AC#r%C3%A9sum%C3%A9"
+                assert (await manage("new",url=encoded))["success"]
+                before=await matches(encoded)
+                assert len(before)==1
+                selected=await sb.find_tab(raw,adopt_first=False,open_if_missing=True)
+                after=await matches(encoded)
+                ok=selected.get("reused_existing_tab") and selected.get("tab_id")==before[0] and after==before
+                print("PASS" if ok else "FAIL","tab open Unicode",len(before),len(after))
+                if not ok:
+                    failures.append(("Unicode",selected))
+                assert not failures,failures
+                return
             if "--cart-controls" in sys.argv:
                 from app.services import browser_catalog
                 await sb.find_or_open_site_tab(url + "/cart",False)
@@ -3703,18 +3785,20 @@ async def live():
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
                 races = ("replacement", "changed", "sibling", "sibling-edit", "final-edit", "switch-edit")
-                modes = races if "--reuse-race" in sys.argv else ("same","reload","other","missing","ambiguous","fresh","start")
+                modes = races if "--reuse-race" in sys.argv else ("same","reload","other","unicode","missing","ambiguous","fresh","start")
                 for mode in modes:
-                    dest = url + "/typing?draft=" + mode
+                    dest = url + "/typing?draft=" + ("caf%C3%A9" if mode=="unicode" else mode)
                     draft = await sb.find_or_open_site_tab(dest, False)
                     assert draft["success"],draft
                     assert await js("item.value='unsaved notes';window.draftMarker=true;true")
                     if mode=="ambiguous":
                         assert (await sb.manage_tabs("new",url=dest))["success"]
-                    if mode in ("other","ambiguous","sibling","sibling-edit","switch-edit"):
+                    if mode in ("other","unicode","ambiguous","sibling","sibling-edit","switch-edit"):
                         assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
                     source = sb.active_tab_id
                     requested = dest if mode!="missing" else dest+"-absent"
+                    if mode=="unicode":
+                        requested=url+"/typing?draft=caf\u00e9"
                     before = {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
                     seen = []
                     async def choose(**kwargs):

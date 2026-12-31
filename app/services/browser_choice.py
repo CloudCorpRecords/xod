@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 # Isolated per run, including tasks created by the browser stream.
 background = ContextVar("background_chrome", default=None)
@@ -567,7 +567,7 @@ def requested_application_page(goal, url):
     except (ValueError, TypeError):
         return False
     return (wanted.path in ("", "/") and not wanted.query and not wanted.fragment
-            and (wanted.scheme, wanted.hostname, wanted.port) == (page.scheme, page.hostname, page.port))
+            and (wanted.scheme, wanted.hostname) == (page.scheme, page.hostname) and _port_matches(wanted, page))
 
 
 def lookup_target(raw):
@@ -577,21 +577,44 @@ def lookup_target(raw):
     return url, site or (p.path in ("", "/") and not p.query and not p.fragment)
 
 
+def _browser_address(parts):
+    # Chrome serializes Unicode as UTF-8 escapes. Never decode existing
+    # escapes: an encoded separator must not become a path or query delimiter.
+    def escaped(value):
+        return value if value.isascii() else re.sub(r"[^\x00-\x7f]+", lambda m: quote(m[0]), value)
+    return escaped(parts.path or "/"), escaped(parts.query), escaped(parts.fragment)
+
+
+def _port_matches(wanted, page):
+    # Chrome removes an explicit default port on navigation. Keep a strict
+    # match for any port actually present in the reported tab metadata.
+    return wanted.port == page.port or (page.port is None and
+        (wanted.scheme, wanted.port) in (("https", 443), ("http", 80)))
+
+
 def score(target, candidate):
     url, site = target
     a = urlsplit(url)
     try:
         b = urlsplit(candidate or "")
-        if b.username is not None or a.scheme != b.scheme or a.port != b.port or "\\" in candidate:
+        if b.username is not None or a.scheme != b.scheme or not _port_matches(a, b) or "\\" in candidate:
             return 0
         if a.hostname != b.hostname:
             if not site or a.hostname.removeprefix("www.") != (b.hostname or "").removeprefix("www."):
                 return 0
-        if (a.path or "/", a.query, a.fragment) == (b.path or "/", b.query, b.fragment):
+        if _browser_address(a) == _browser_address(b):
             return 2
         return int(site)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, AttributeError):
         return 0
+
+
+def same_page(requested, address):
+    """Compare a requested deep link to Chrome's serialization, never a site alias."""
+    try:
+        return score((destination(requested)[0], False), address) == 2
+    except (ValueError, TypeError, AttributeError):
+        return False
 
 
 def best_tabs(target, tabs, excluded=(), *, prefer_page=False):
@@ -678,7 +701,7 @@ def reuse_requested(goal, action, url, current):
         return False
     if action == "open_tab":
         return True
-    return bool(url and (url == current or url in goal) and not re.search(r"\b(?:refresh|reload)\b", instruction, re.I))
+    return bool(url and (url == current or url in goal or same_page(url, current)) and not re.search(r"\b(?:refresh|reload)\b", instruction, re.I))
 
 
 TITLE_PREFIXES = ("title:", "title-words:")
