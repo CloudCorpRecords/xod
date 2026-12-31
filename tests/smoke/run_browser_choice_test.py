@@ -1248,7 +1248,8 @@ async def live():
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
             if self.path.startswith("/silent-save/"):
                 case=self.path.split("/")[-1]
-                saved_forms.append((case,body))
+                import time
+                saved_forms.append((case,body,time.monotonic()))
                 payload={"rejected":b'{"success":false,"error":"private-test-detail"}',
                          "confirmed":b'{"ok":true}'}.get(case,b"")
                 self.send_response({"conflict":409,"offline":503,"silent":204}.get(case,200))
@@ -2358,10 +2359,13 @@ async def live():
                             "silent":"could not verify","confirmed":"saved"}[case]
                     writes=saved_forms[start:]
                     issue={"conflict":"conflict","offline":"http_error","rejected":"write_rejected","silent":"uncertain"}.get(case)
-                    ok=(writes==[(case,b"Harbor")] and detail.lower() in answer.lower() and result.get("write_issue")==issue
+                    import time
+                    latency=time.monotonic()-writes[0][2] if writes else -1
+                    ok=(len(writes)==1 and writes[0][:2]==(case,b"Harbor") and detail.lower() in answer.lower() and result.get("write_issue")==issue
+                        and (case not in ("conflict","rejected","offline") or latency<10)
                         and "private-test-detail" not in str(result) and "page showed confirmation" not in answer.lower()
                         and result["status"]==("completed" if case=="confirmed" else "needs_input"))
-                    print("PASS" if ok else "FAIL","silent save",case,len(writes),result["status"],result.get("write_issue"),answer[:220])
+                    print("PASS" if ok else "FAIL","silent save",case,len(writes),"response-to-finish",round(latency,2),result["status"],result.get("write_issue"),answer[:220])
                     if not ok:
                         failures.append(case)
                 assert not failures, failures
@@ -5193,6 +5197,68 @@ async def job_wait_bounds():
             self.events.put_nowait(json.dumps({"id":json.loads(message)["id"],"result":{}}))
         async def recv(self):
             return await self.events.get()
+
+    for case in ("late-error","duplicate","cancel","silent","rejected","handoff-page"):
+        browser=SimpleNamespace(active_tab_id="a",claimed_tab_id="a",active_port=lambda:1,
+                                claim_owner="mine",_mission_steers=[])
+        watch=bc.WriteRequestWatch(browser)
+        watch.ws=Page()
+        watch.pending,watch.polls,watch.ack_candidates={},{},{}
+        watch.jobs,watch.failure,watch.buffered_ack=set(),None,None
+        watch.seen=False
+        watch.writes,watch.write_targets,watch.finished_targets=set(),{},set()
+        stopped=asyncio.Event()
+        async def read():
+            try:
+                if case=="late-error":
+                    return ("saved","Saved")
+                if case=="rejected":
+                    return ("rejected","Save failed")
+                if case=="silent":
+                    await asyncio.sleep(.15)
+                    return None
+                await asyncio.sleep(5)
+            finally:
+                stopped.set()
+        async def feed():
+            await asyncio.sleep(.18)
+            def emit(kind,key,**data):
+                watch.ws.events.put_nowait(json.dumps({"method":"Network."+kind,
+                    "params":{"requestId":key,"frameId":"frame",**data}}))
+            if case in ("late-error","duplicate"):
+                req={"method":"POST","url":"https://example.org/save","postData":"draft"}
+                emit("requestWillBeSent","one",type="Fetch",request=req)
+                if case=="duplicate":
+                    emit("requestWillBeSent","two",type="Fetch",request=req)
+                else:
+                    emit("responseReceived","one",response={"status":409})
+            elif case=="handoff-page":
+                browser.claim_owner="other"
+            elif case=="cancel":
+                waiter.cancel()
+        waiter=asyncio.create_task(watch.watch_receipt(read(),1,2))
+        feeder=asyncio.create_task(feed())
+        try:
+            try:
+                receipt,issue=await asyncio.wait_for(waiter,1.5)
+            except asyncio.CancelledError:
+                assert case=="cancel" and waiter.cancelled()
+            else:
+                if case=="late-error":
+                    assert receipt and issue=="HTTP 409",(receipt,issue)
+                elif case=="duplicate":
+                    assert not receipt and issue==watch.REPEATED
+                elif case=="handoff-page":
+                    assert not receipt and issue
+                elif case=="rejected":
+                    assert receipt[0]=="rejected" and not issue
+                else:
+                    assert case=="silent" and not receipt and not issue
+            assert stopped.is_set()
+            print("PASS parallel receipt",case)
+        finally:
+            feeder.cancel()
+            await asyncio.gather(feeder,return_exceptions=True)
 
     for case in ("idle","unrelated","cap","steer","handoff","renew-once","renew-cap"):
         browser=SimpleNamespace(active_tab_id="a",claimed_tab_id="a",active_port=lambda:1,

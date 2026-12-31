@@ -12644,22 +12644,16 @@ class BrowserSandboxService:
                 remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
                 observed = None
                 job_finished = False
+                failure = None
                 if self.claim_owner == write_owner and remaining > 0:
                     entered = tuple(value for value, _ in verified_edits.get(edit_page, {}).values())
-                    observed = await self._new_receipt(receipt_key[0], write_before, remaining,
-                                                       plain_save=plain_save, entered=entered)
-                failure = None
-                if observed and observed[0] != "rejected":
-                    remaining = min(12, wall_sec - (time.time() - start_time)) if wall_sec else 12
-                    job_budget = min(120, wall_sec - (time.time() - start_time)) if wall_sec else 120
-                    failure = await requests_watch.settle(remaining, job_timeout=job_budget)
-                elif not observed and self.claim_owner == write_owner and not self._mission_steers:
-                    # The page may show only "Processing" until its job completes.
-                    # Drain briefly unless a matching status response renews the wait.
                     budget = min(120, wall_sec - (time.time() - start_time)) if wall_sec else 120
-                    if budget > 0:
-                        issue = await requests_watch.settle(min(.75, budget), job_timeout=budget,
-                                                            progress_window=12)
+                    observed, issue = await requests_watch.watch_receipt(
+                        self._new_receipt(receipt_key[0], write_before, remaining,
+                                          plain_save=plain_save, entered=entered), remaining, budget)
+                    if observed and observed[0] != "rejected":
+                        failure = issue
+                    elif not observed and self.claim_owner == write_owner and not self._mission_steers:
                         # A silent UI must not swallow explicit transport or server errors.
                         # Keep an inconclusive read distinct from a known failed request.
                         if issue and issue not in ("an unconfirmed network result", "an unconfirmed response"):

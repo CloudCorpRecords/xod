@@ -1898,7 +1898,25 @@ class WriteRequestWatch(_ClaimedPage):
                 if 0 < size <= 16384:
                     return key, None
 
-    async def settle(self, timeout, *, job_timeout=None, progress_window=None):
+    async def watch_receipt(self, read, timeout, budget):
+        """Drain the write stream while the pinned page waits for a result."""
+        page = asyncio.create_task(read)
+        try:
+            issue = await self.settle(min(timeout + .75, budget), job_timeout=budget,
+                                      progress_window=12, page=page)
+            # A server failure vetoes even an optimistic page. Losing the
+            # observer alone should not suppress a site-reported rejection.
+            if not self.bound() or getattr(self.browser, "_mission_steers", None):
+                return None, issue or "an unconfirmed network result"
+            if page.done() or not issue or issue in ("an unconfirmed network result", "an unconfirmed response"):
+                return await page, issue
+            return None, issue
+        finally:
+            if not page.done():
+                page.cancel()
+            await asyncio.gather(page, return_exceptions=True)
+
+    async def settle(self, timeout, *, job_timeout=None, progress_window=None, page=None):
         # Drain events through a CDP reply, even when the first write ended
         # before the page painted. Never replay a failed or uncertain action.
         try:
@@ -1917,7 +1935,28 @@ class WriteRequestWatch(_ClaimedPage):
                 buffers = {}
                 probe_at = deadline - .75 if deadline - start > 1.5 else None
                 checked_retry = False
+                confirmed = False
                 while self.bound() and not getattr(self.browser, "_mission_steers", None):
+                    if page is not None and page.done():
+                        receipt = page.result()
+                        page = None
+                        if receipt and receipt[0] == "rejected":
+                            return self.failure
+                        # A barrier sent before the UI changed cannot cover
+                        # late requests. Drain again with the same pending body
+                        # reads and job bindings, using the original wall cap.
+                        now = loop.time()
+                        confirmed = bool(receipt)
+                        # Do not renew a silent job just because the UI timed
+                        # out. Preserve only time left from actual progress.
+                        window = 12 if confirmed else .75
+                        deadline = min(limit, max(now + window, deadline if self.progress else 0))
+                        timer.reschedule(deadline)
+                        probe_at = deadline - .75 if window > 1.5 else None
+                        self.sequence += 1
+                        barrier_id = self.sequence
+                        barrier = False
+                        await self.ws.send(json.dumps(dict(id=barrier_id, method="Page.getFrameTree")))
                     # Only a fresh in-progress reply from the exact job can
                     # renew the idle window. Ordinary page traffic cannot.
                     if progress != self.progress and deadline < limit and not self.failure:
@@ -1933,7 +1972,7 @@ class WriteRequestWatch(_ClaimedPage):
                             buffers[self.sequence] = (key, job, size)
                             await self.ws.send(json.dumps(dict(id=self.sequence, method="Network.streamResourceContent",
                                                                params={"requestId": key})))
-                    wake = loop.time() + .5
+                    wake = loop.time() + (.1 if page is not None else .5)
                     if probe_at is not None and (self.polls or self.ack_candidates):
                         wake = min(wake, probe_at)
                     try:
@@ -1960,10 +1999,10 @@ class WriteRequestWatch(_ClaimedPage):
                                                            params={"requestId": key})))
                     if self.failure == self.REPEATED:
                         return self.failure
-                    if barrier and (self.failure or (not self.pending and not self.jobs and not checks)):
+                    if barrier and (self.failure or (page is None and not self.pending and not self.jobs and not checks)):
                         # A page may retry even if the initial request failed or
                         # already showed a receipt. Drain through a second barrier.
-                        if self.seen and not checked_retry and deadline - loop.time() > .55:
+                        if (self.seen or confirmed) and not checked_retry and deadline - loop.time() > .55:
                             checked_retry = True
                             await asyncio.sleep(.4)
                             if not self.bound():
