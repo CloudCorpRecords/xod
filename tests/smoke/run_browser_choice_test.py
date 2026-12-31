@@ -1917,6 +1917,52 @@ async def live():
                     print("PASS" if ok else "FAIL","batch POST",event,change,posted,result.get("detail"))
                 assert not failures, failures
                 return
+            if "--direct-post" in sys.argv:
+                await sb.find_or_open_site_tab(url+"/work",False)
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                failures=[]
+                for mode,event in (("index","observe"),("enter","observe"),("index","pointerdown"),("selector","mousemove"),
+                                   ("selector","click"),("enter","keydown"),("space","click"),
+                                   ("implicit","submit"),("type","submit"),("index","submit"),
+                                   ("selector","stable"),("enter","stable"),("space","stable"),
+                                   ("implicit","stable"),("type","stable"),("index","stable")):
+                    await js("""document.body.innerHTML='<form id="edit" method="post" action="/save-record">'
+                        + '<input id=note name=note value=Draft></form>'
+                        + '<input type=checkbox id=extra name=extra form=edit>'
+                        + '<button id=store form=edit>Save</button>';
+                        window.swap=()=>extra.checked=true;store.focus();true""")
+                    if mode=="implicit":
+                        await js("store.remove();note.focus();true")
+                    if event=="mousemove":
+                        await js("store.style.marginLeft='150px';true")
+                    if event not in ("stable","observe"):
+                        await js(("document.getElementById('edit')" if event=="submit" else "store")+
+                                 ".addEventListener("+json.dumps(event)+",swap);true")
+                    await sb.observe()
+                    if event=="observe":
+                        await js("swap();true")
+                    start=len(saved_forms)
+                    if mode=="type":
+                        result=await sb.type_text("#note","Updated",clear_first=True,press_enter=True)
+                    elif mode=="index":
+                        result=await sb.interact_by_index(index=await js("store.getAttribute('data-xod-idx')"),action="click")
+                    elif mode=="selector":
+                        result=await sb.click("#store")
+                    else:
+                        result=await sb.press_key("Space" if mode=="space" else "Enter",
+                                                  observed=sb._scan_token() if event=="observe" else None)
+                    await asyncio.sleep(.3)
+                    if event=="mousemove":
+                        assert await js("extra.checked"),("hover fixture did not fire",result.get("error"))
+                    posted=saved_forms[start:]
+                    expected=[{"note":["Updated" if mode=="type" else "Draft"]}] if event=="stable" else []
+                    ok=posted==expected and bool(result.get("success"))==bool(expected)
+                    print("PASS" if ok else "FAIL","direct POST",mode,event,posted,result.get("error"))
+                    if not ok:
+                        failures.append((mode,event))
+                assert not failures,failures
+                return
             if "--save-post" in sys.argv:
                 await sb.find_or_open_site_tab(url+"/work",False)
                 async def js(expr):

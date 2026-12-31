@@ -1732,10 +1732,16 @@ function bindActionRecord(control) {
     const scope = identity();
     return () => identity() === scope && stable();
 }
+function bindSubmitRecord(control) {
+    const sameRecord = bindActionRecord(control);
+    const form = control.form;
+    const samePayload = bindFormPayload(form);
+    return () => control.form === form && sameRecord() && samePayload();
+}
 function guardSubmission(control, active, reject, recordStable) {
     const form = control?.form;
     if (!form) return;
-    recordStable ??= bindActionRecord(control);
+    recordStable ??= bindSubmitRecord(control);
     const button = ['submit','image'].includes(control.type) ? control : null;
     const root = Node.prototype.getRootNode.call(form);
     const original = submissionRoute(control);
@@ -1930,6 +1936,7 @@ function bindKeyboardTarget(selectionStable = bindPageSelection()) {
     const el = keyboardTarget();
     if (!el) return () => false;
     const submitter = keyboardSubmitter(el);
+    const samePayload = bindFormPayload(submitter?.form);
     const identity = () => JSON.stringify([fieldState(el, null), el.ownerDocument.URL,
         submitter && [submissionRoute(submitter), hiddenFormState(submitter.form), submitter.matches(':disabled')],
         el.href, el.formAction, el.getAttribute('autocomplete'), el.getAttribute('placeholder'),
@@ -1937,7 +1944,7 @@ function bindKeyboardTarget(selectionStable = bindPageSelection()) {
         el.matches('button,[role=button]') ? el.innerText : null]);
     const original = identity();
     return () => el.isConnected && keyboardTarget() === el && keyboardSubmitter(el) === submitter &&
-        original === identity() && selectionStable();
+        original === identity() && selectionStable() && samePayload();
 }
 function startScan(token) {
     const scans = document[scanKey] ??= new Map();
@@ -1994,6 +2001,11 @@ function rememberControl(controls, el, index) {
     const button = el.closest('button,input[type=submit],input[type=image]');
     const owner = button || el;
     const form = owner.form;
+    // Only the submit control depends on all named values. Ordinary edits
+    // must not invalidate other fields from the same observation.
+    const payloads = controls.payloads ??= new WeakMap();
+    const submit = form && ['submit','image'].includes(button?.type);
+    if (submit && !payloads.has(form)) payloads.set(form, bindFormPayload(form));
     const forms = controls.forms ??= new WeakMap();
     if (form && !forms.has(form)) forms.set(form, JSON.stringify(hiddenFormState(form)));
     const signature = () => JSON.stringify([fieldState(el, index), el.href, el.formAction,
@@ -2005,6 +2017,7 @@ function rememberControl(controls, el, index) {
     const root = el.getRootNode();
     controls.set(el, id => String(index) === String(id) && owner.form === form && original === signature()
         && (!form || forms.get(form) === JSON.stringify(hiddenFormState(form)))
+        && (!submit || payloads.get(form)())
         && el.getRootNode() === root && controls.selectionStable());
 }
 function sameControl(token, el, index) {
@@ -2336,7 +2349,8 @@ function armDelayedLink(trigger, x, y) {
 }
 function bindTarget(el, frames = [], draftStable = () => true, submitStable = null) {
     const control = el.closest('button,[role=button],input[type=button],input[type=submit],input[type=image]');
-    const recordStable = control ? bindActionRecord(control) : () => true;
+    const recordStable = !control ? () => true :
+        ['submit','image'].includes(control.type) ? bindSubmitRecord(control) : bindActionRecord(control);
     // The button may disappear or change labels in the handler. Retain
     // only whether a trusted click reached it, independent of its new state.
     receipt = (quiet = false) => {
