@@ -153,7 +153,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         goal=f"I already have {records[target][1]} open. What's the pickup code there?"
     else:
         goal="I have the North Harbor tab open. What's the pickup code there? Leave my notes alone."
-    changed = seed=="tabsChanged"
+    changed = seed in ("tabsChanged","tabsRecord","tabsDraft")
     if changed:
         from app.services.llm import llm_service
         planner=llm_service.chat_completion
@@ -162,8 +162,12 @@ async def existing_draft(sb, url, model, calls, loads, seed):
             if len(calls)==1:
                 endpoint=f"ws://127.0.0.1:{sb.active_port()}/devtools/page/{records[target][0]}"
                 async with websockets.connect(endpoint) as ws:
-                    update=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
-                        "document.title='South Point - Pickup desk';document.querySelector('h1').textContent='South Point';true"})
+                    change="document.querySelector('h1').textContent='South Point';true"
+                    if seed=="tabsChanged":
+                        change="document.title='South Point - Pickup desk';"+change
+                    if seed=="tabsDraft":
+                        change="document.querySelector('textarea').value='Newer note';true"
+                    update=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":change})
                     assert update["result"]["value"]
                 await asyncio.sleep(.2)
             return reply
@@ -179,6 +183,8 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     ok=bool(calls) and original==after and before==loads and active==expected_active
     print("tabs unchanged",original==after,"no reload",before==loads,"target active",active==records[target][0])
     for name,(tab,address,draft) in records.items():
+        if name==target and seed=="tabsDraft":
+            draft="Newer note"
         assert (await sb.manage_tabs("switch",target_id=tab))["success"]
         state=await js("[location.href,document.querySelector('textarea')?.value,window.reveals]")
         print(name,"draft retained",state[:2]==[address,draft],"reveals",state[2])
@@ -346,7 +352,7 @@ async def run(model, seed):
         return reply
     llm_service.chat_completion = trace
     try:
-        if seed in ("tabsURL","tabsTitle","tabsChanged"):
+        if seed in ("tabsURL","tabsTitle","tabsChanged","tabsRecord","tabsDraft"):
             return await existing_draft(sb,url,model,calls,reads,seed)
         print(model,goal,flush=True)
         result = await asyncio.wait_for(sb.run_browser_mission(goal,start_url=url,max_steps=12,allow_submit=True),240)

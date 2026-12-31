@@ -3793,7 +3793,8 @@ async def live():
                 failures = []
                 async def js(expr):
                     return (await sb.evaluate_js(expr))["result"]
-                races = ("replacement", "changed", "sibling", "sibling-edit", "final-edit", "switch-edit")
+                races = ("replacement", "changed", "sibling", "sibling-edit", "final-edit", "switch-edit",
+                         "before-record", "after-record")
                 modes = races if "--reuse-race" in sys.argv else ("same","reload","other","unicode","missing","ambiguous","fresh","start")
                 for mode in modes:
                     dest = url + "/typing?draft=" + ("caf%C3%A9" if mode=="unicode" else mode)
@@ -3802,7 +3803,9 @@ async def live():
                     assert await js("item.value='unsaved notes';window.draftMarker=true;true")
                     if mode=="ambiguous":
                         assert (await sb.manage_tabs("new",url=dest))["success"]
-                    if mode in ("other","unicode","ambiguous","sibling","sibling-edit","switch-edit"):
+                    if mode.endswith("-record"):
+                        await js("document.title='Cedar Office';document.body.insertAdjacentHTML('afterbegin','<h1>Record A</h1>');true")
+                    if mode.endswith("-record") or mode in ("other","unicode","ambiguous","sibling","sibling-edit","switch-edit"):
                         assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
                     source = sb.active_tab_id
                     requested = dest if mode!="missing" else dest+"-absent"
@@ -3812,7 +3815,7 @@ async def live():
                     seen = []
                     async def choose(**kwargs):
                         seen.append(sb.active_tab_id)
-                        if mode in races and mode!="switch-edit" and len(seen)==(2 if mode=="final-edit" else 1):
+                        if mode in races and mode not in ("switch-edit","after-record") and len(seen)==(2 if mode=="final-edit" else 1):
                             endpoint = f"ws://127.0.0.1:{port}/devtools/page/{draft['tab_id']}"
                             async with websockets.connect(endpoint) as ws:
                                 if mode in ("replacement","sibling"):
@@ -3827,16 +3830,25 @@ async def live():
                                         raise AssertionError("No new document")
                                 change = ("item.value='unsaved notes';window.draftMarker=true;true"
                                           if mode in ("replacement","sibling") else "item.value='my newer draft';true")
+                                if mode=="before-record":
+                                    change="document.querySelector('h1').textContent='Record B';true"
                                 assert (await sb._send_cdp(ws,"Runtime.evaluate",{"expression":change}))["result"]["value"]
+                        if mode.endswith("-record") and len(seen)==1:
+                            number=sb._shown_tabs.index((draft["tab_id"],dest))+1
+                            return {"content":json.dumps({"action":"switch_tab","tab":number})}
                         plan = ({"action":"navigate" if mode=="reload" else "open_tab","url":requested}
                                 if len(seen)==1 else {"action":"finish","answer":"Found the project draft."})
                         return {"content":json.dumps(plan)}
                     goal = ("Open a fresh tab for " if mode=="fresh" else "Use the existing tab for ") + requested
+                    if mode.endswith("-record"):
+                        goal="I have the Cedar Office tab open. Find my draft there."
                     token = bc.background.set("Use the assigned tab") if mode in ("same","missing","reload") else None
                     try:
                         manage = sb.manage_tabs
                         async def switching(action, *args, **kwargs):
                             response = await manage(action,*args,**kwargs)
+                            if mode=="after-record" and action=="switch" and response.get("success"):
+                                await js("document.querySelector('h1').textContent='Record B';true")
                             if mode=="switch-edit" and action=="switch" and response.get("success"):
                                 await js("item.value='my newer draft';true")
                             return response
@@ -3849,7 +3861,7 @@ async def live():
                     if mode=="fresh":
                         ok = len(after-before)==1 and sb.active_tab_id in after-before and result["status"]=="completed"
                     elif mode in races:
-                        expected = draft["tab_id"] if mode=="switch-edit" else source
+                        expected = draft["tab_id"] if mode in ("switch-edit","after-record") else source
                         ok = (after==before and sb.active_tab_id==expected and result["status"]=="needs_input"
                               and len(seen)==(2 if mode=="final-edit" else 1))
                     elif mode in ("missing","ambiguous"):

@@ -11496,7 +11496,7 @@ class BrowserSandboxService:
 
             if action == "finish" and reuse_proofs.get(observed_page):
                 current_proof = await browser_choice.form_stamp(
-                    self, self.active_port(), *observed_page, bind_document=True)
+                    self, self.active_port(), *observed_page, bind_document=True, record=True)
                 if current_proof != reuse_proofs[observed_page] or observed_page != (self.active_tab_id, self.current_url):
                     return await finish("needs_input", "The existing tab changed while I checked the result. "
                                         "Please review the current draft.")
@@ -12310,7 +12310,7 @@ class BrowserSandboxService:
                 elif action == "open_tab":
                     step_res = await self.manage_tabs("new", url=plan.get("url") or plan.get("target") or "about:blank")
                 elif action in ("switch_tab", "close_tab"):
-                    step_res = await self._mission_tab_action(action, plan.get("tab"))
+                    step_res = await self._mission_tab_action(action, plan.get("tab"), reuse_proofs)
                 elif action == "wait":
                     await asyncio.sleep(3)
                     step_res = {"success": True}
@@ -12592,7 +12592,7 @@ class BrowserSandboxService:
             if step_res.get("reused_existing_tab") and landed:
                 key = (step_res["target_id"], step_res["url"])
                 if (not reuse_proofs.get(key) or reuse_proofs[key] != await browser_choice.form_stamp(
-                        self, self.active_port(), *key, bind_document=True)):
+                        self, self.active_port(), *key, bind_document=True, record=True)):
                     landed, landing_detail = False, "The existing document or draft changed during selection."
             if step_res.get("reused_existing_tab") and not landed:
                 record(action, False, landing_detail, index)
@@ -13435,25 +13435,41 @@ class BrowserSandboxService:
         port = self.active_port()
         selected = self.active_tab_id, self.current_url
         candidates = [selected]
+        unavailable = {}
         if self.browser_mode == "sandbox" and background_chrome.get() is None:
             from app.services import browser_signin, surface_policy
             explicit = {s.rstrip(".,!?") for s in re.findall(r"https?://[^\s<>\"']+", goal)}
             shown = getattr(self, "_shown_tabs", ())
+            excluded = await browser_signin.reserved_tabs(self)
+            named = browser_choice.named_tab(goal, phrases=True)
+            if named and not explicit:
+                pages = [dict(id=tab, url=address, type="page", title=self._shown_titles.get(tab))
+                         for tab, address in shown if tab and address]
+                matches = browser_choice.named_candidates(named, pages, self.reader_tabs)
+                for page in matches:
+                    key = page["id"], page["url"]
+                    if key == selected:
+                        continue
+                    if (len(matches) > 6 or page["id"] in excluded
+                            or surface_policy.check_browser_allowed(page["url"], self.browser_mode)):
+                        unavailable[key] = None
+                    else:
+                        candidates.append(key)
             for url in explicit:
                 hits = [(tab, address) for tab, address in shown if browser_choice.same_page(url, address)]
                 if (len(hits) != 1 or hits[0][0] == selected[0]
                         or surface_policy.check_browser_allowed(url, self.browser_mode)
                         or surface_policy.check_browser_allowed(hits[0][1], self.browser_mode)
-                        or hits[0][0] in await browser_signin.reserved_tabs(self)):
+                        or hits[0][0] in excluded):
                     continue
                 candidates.append(hits[0])
         async def capture(tab, url):
             if (tab, url) != selected and not await browser_choice.same_browser_context(
                     self, port, dict(id=selected[0], url=selected[1]), dict(id=tab, url=url)):
                 return None
-            return await browser_choice.form_stamp(self, port, tab, url, bind_document=True)
+            return await browser_choice.form_stamp(self, port, tab, url, bind_document=True, record=True)
         proofs = await asyncio.gather(*(capture(*pair) for pair in candidates))
-        return dict(zip(candidates, proofs))
+        return {**unavailable, **dict(zip(candidates, proofs))}
 
     async def _mission_reuse_tab(self, url, pages, proofs):
         """Honor existing-tab requests without reloading a draft or guessing a profile."""
@@ -13489,7 +13505,7 @@ class BrowserSandboxService:
                 return stop
         key = (target["id"], url)
         proof = proofs.get(key)
-        if (not proof or proof != await browser_choice.form_stamp(self, port, *key, bind_document=True)
+        if (not proof or proof != await browser_choice.form_stamp(self, port, *key, bind_document=True, record=True)
                 or scope != self._dialog_scope()):
             return {**stop, "error": "The tab or its draft changed while I was planning, or I couldn't verify it. "
                                     "I stopped without reloading the page."}
@@ -13532,7 +13548,7 @@ class BrowserSandboxService:
         return ((tab, page.get("url")) in getattr(self, "_shown_tabs", ()) and
                 getattr(self, "_shown_titles", {}).get(tab) == (page.get("title") or ""))
 
-    async def _mission_tab_action(self, action: str, tab_num: Any) -> Dict[str, Any]:
+    async def _mission_tab_action(self, action: str, tab_num: Any, proofs=None) -> Dict[str, Any]:
         res = await self.manage_tabs("list")
         tabs = [t for t in res.get("tabs", []) if t.get("type") == "page"]
         if background_chrome.get() is not None:
@@ -13545,8 +13561,22 @@ class BrowserSandboxService:
         if not target or not self._same_shown_tab(target):
             return {"success": False, "retryable": False, "error":
                     "That tab changed or disappeared while I was planning. Please confirm which tab to use."}
+        key = tab_id, url
+        guarded = proofs and key in proofs
+        if guarded:
+            from app.services import browser_choice, browser_signin
+            scope = self._dialog_scope()
+            if (not proofs[key] or tab_id in await browser_signin.reserved_tabs(self)
+                    or proofs[key] != await browser_choice.form_stamp(
+                        self, self.active_port(), tab_id, url, bind_document=True, record=True)
+                    or scope != self._dialog_scope()):
+                return {"success": False, "retryable": False,
+                        "error": "The record or draft in that tab changed while I was planning. Please review the tab."}
         if action == "switch_tab":
-            return await self.manage_tabs("switch", target_id=target["id"])
+            result = await self.manage_tabs("switch", target_id=target["id"])
+            if guarded and result.get("success"):
+                result.update(reused_existing_tab=True, url=url)
+            return result
         if len(tabs) == 1:
             return {"success": False, "error": "can't close the only tab"}
         out = await self.manage_tabs("close", target_id=target["id"])
