@@ -1535,7 +1535,16 @@ def _canvas_transition(before, after):
     return None
 
 
-def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
+def _draft_requested(goal, label):
+    """Limit textarea previews in planner text. Local change checks still see the field."""
+    request = re.sub(r"\bleave\b[^.!?]{0,70}\balone\b", "", goal.casefold())
+    if re.search(r"\b(?:drafts?|notes?|comments?|textarea|text area|rewrite|proofread|translate)\b", request):
+        return True
+    name = " ".join(label.casefold().split())
+    return bool(len(name) >= 3 and name in " ".join(request.split()))
+
+
+def _compact_element_map(elements: List[Dict[str, Any]], goal: str = "") -> str:
     """The numbered elements, one short line each: what it is, what it says, its label if that says more, and
     its state. (No coordinates: the model picks by number.)"""
     lines = []
@@ -1545,6 +1554,9 @@ def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
         tag = f"{el.get('tag')}:{typ}" if typ and (typ not in ("submit", "button") or el.get("tag") == "input") else el.get("tag")
         text = el.get("text") or ""
         label = el.get("label") or ""
+        hidden_draft = (el.get("tag") or "").lower() == "textarea" and not _draft_requested(goal, label)
+        if hidden_draft:
+            text = "[filled]" if el.get("value") else ""
         bits = [f"[{el.get('index')}] {tag} \"{text}\""]
         if label and label.lower() not in text.lower() and len(label) < 80:
             bits.append(f"({label})")
@@ -1554,7 +1566,7 @@ def _compact_element_map(elements: List[Dict[str, Any]]) -> str:
             bits.append("[opens menu]")
         if el.get("role") in ("menuitem", "menuitemcheckbox", "menuitemradio"):
             bits.append("[menu item]")
-        if el.get("value") and not is_toggle:
+        if el.get("value") and not is_toggle and not hidden_draft:
             bits.append(f"val=\"{el['value']}\"")
         if is_toggle:
             bits.append("[x]" if el.get("is_checked") else "[ ]")
@@ -10459,7 +10471,7 @@ class BrowserSandboxService:
                                   'above/below indicate remaining content. Do not use an element index.\n'
                                   + json.dumps(obs_res["panels"], ensure_ascii=False) + "\n")
             keyboard_scan = self._scan_token()
-            element_text_map = _compact_element_map(elements)
+            element_text_map = _compact_element_map(elements, goal)
             md_res = await self._page_read(self.extract_clean_markdown, max_length=40000)
             page_md = _strip_link_targets(md_res.get("markdown", "") or "")
             if canvas_text := _canvas_labels(elements):

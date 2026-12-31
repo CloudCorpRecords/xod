@@ -358,7 +358,13 @@ async def previous_chrome_tab():
         sb.manage_tabs.assert_awaited_once_with("switch",target_id="origin")
     print("PASS sandbox tab continuity rejects changed profile, port, tab, browser and document without Chrome discovery")
     from app.services.browser_labels import record_value, record_lookup, other_record
-    from app.services.browser_sandbox import _unverified_record_link, _lookup_scroll
+    from app.services.browser_sandbox import _unverified_record_link, _lookup_scroll, _compact_element_map
+    field = dict(tag="textarea", index=2, label="Driver note", value="private123", text="private123")
+    for request in ("Find the delivery time", "What's the code? Leave my notes alone."):
+        preview = _compact_element_map([field], request)
+        assert "private123" not in preview and "Driver note" in preview and "[filled]" in preview
+    for request in ("Read the driver note", "What's in my draft?", "Proofread this"):
+        assert "private123" in _compact_element_map([field], request)
     sb.claimed_tab_id=sb.active_tab_id
     query="Visit https://example.org/projects and find the desk number for project A-337."
     lookup = record_lookup(query)

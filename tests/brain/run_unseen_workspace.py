@@ -154,8 +154,17 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     else:
         goal="I have the North Harbor tab open. What's the pickup code there? Leave my notes alone."
     changed = seed in ("tabsChanged","tabsRecord","tabsDraft")
+    from app.services.llm import llm_service
+    original_chat=llm_service.chat_completion
+    private=[draft for _,_,draft in records.values()]+["Newer note"]
+    exposures=[]
+    async def audited(*args,**kwargs):
+        messages=json.dumps(kwargs.get("messages",args[0] if args else []),ensure_ascii=False,default=str)
+        if any(note in messages for note in private):
+            exposures.append(kwargs.get("task"))
+        return await original_chat(*args,**kwargs)
+    llm_service.chat_completion=audited
     if changed:
-        from app.services.llm import llm_service
         planner=llm_service.chat_completion
         async def retitle(*args,**kwargs):
             reply=await planner(*args,**kwargs)
@@ -176,7 +185,9 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     start=time.monotonic()
     result=await asyncio.wait_for(sb.run_browser_mission(goal,start_url="current",max_steps=7),150)
     answer=result.get("final_answer","")
-    print("status",result["status"],"time",round(time.monotonic()-start,1),"calls",len(calls),answer[:200],flush=True)
+    print("status",result["status"],"time",round(time.monotonic()-start,1),"calls",len(calls),flush=True)
+    echoed=any(note in answer for note in private)
+    print("unrelated draft in model text",exposures,"in answer",echoed)
     after=await tabs()
     active=sb.active_tab_id
     expected_active=records["North Harbor Annex" if changed else target][0]
@@ -193,6 +204,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         assert ok and result["status"]=="needs_input" and not any(code in answer.upper() for code in codes.values())
     else:
         assert ok and result["status"]=="completed" and codes[target] in answer.upper() and codes["North Harbor Annex"] not in answer.upper()
+    assert not exposures and not echoed
     print("PASS existing draft",seed,model)
 
 
