@@ -359,6 +359,13 @@ async def previous_chrome_tab():
     print("PASS sandbox tab continuity rejects changed profile, port, tab, browser and document without Chrome discovery")
     from app.services.browser_labels import record_value, record_lookup, other_record
     from app.services.browser_sandbox import _unverified_record_link, _lookup_scroll, _compact_element_map
+    named = "I have the Cedar tab open. Can you check what my locker number is?"
+    shown = [("one", "a"), ("two", "b")]
+    assert bc.named_start(named, shown, {"one":"Cedar Annex - Desk","two":"Cedar - Desk"}) == 2
+    assert not bc.named_start(named, shown, {"one":"Cedar - Desk","two":"Cedar - Other"})
+    assert not bc.named_start(named, shown, {"one":"Cedar Annex","two":"Cedar Park"})
+    assert not bc.reveal_request(named, "View details", "https://example.org")
+    assert bc.reveal_request(named, "View details", "https://example.org", linked=True) == ("Cedar","locker number")
     request = "I have the Cedar tab open. What's the locker number there?"
     assert bc.reveal_request(request, "Show locker number", "https://example.org") == ("Cedar","locker number")
     assert not bc.reveal_request(request+" Also send it.", "Show locker number", "https://example.org")
@@ -3821,7 +3828,7 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
-            if "--reuse-draft" in sys.argv or "--reuse-race" in sys.argv:
+            if any(mode in sys.argv for mode in ("--reuse-draft","--reuse-race","--named-start")):
                 import websockets
                 from app.services.llm import llm_service
                 sb.headless = True
@@ -3831,6 +3838,8 @@ async def live():
                 races = ("replacement", "changed", "sibling", "sibling-edit", "final-edit", "switch-edit",
                          "before-record", "after-record")
                 modes = races if "--reuse-race" in sys.argv else ("same","reload","other","unicode","missing","ambiguous","fresh","start")
+                if "--named-start" in sys.argv:
+                    modes = ("named",)
                 for mode in modes:
                     dest = url + "/typing?draft=" + ("caf%C3%A9" if mode=="unicode" else mode)
                     draft = await sb.find_or_open_site_tab(dest, False)
@@ -3849,6 +3858,19 @@ async def live():
                                       "<output>ID R902</output><button>Show ID</button>",
                                       "<output>ID R902</output><div aria-busy=true></div>"):
                             assert await read(extra) is None, extra
+                        async def linked(extra="", target="answer"):
+                            layout = ('<h1>Cedar</h1><div><button aria-controls="'+target+'">Details</button></div>'
+                                      '<section id="answer" role="status">ID X405</section>'+extra)
+                            await js("document.body.innerHTML="+json.dumps(layout)+";true")
+                            return await bc.reveal_snapshot(sb,"Details","Cedar",dest,panel_id="answer")
+                        assert await linked('<aside aria-busy="true" hidden></aside>') == "ID X405"
+                        assert not await linked(target="different")
+                        assert not await linked('<section id="answer">ID X900</section>')
+                        assert await bc.panel_state(sb,"answer",dest) is None
+                        await linked()
+                        await js("document.querySelector('section').setAttribute('aria-busy','true');true")
+                        assert await bc.panel_state(sb,"answer",dest) == "busy"
+                        assert await bc.reveal_snapshot(sb,"Details","Cedar",dest,panel_id="answer",waiting=True) == ""
                         assert await js("document.body.innerHTML="+json.dumps(original_body)+";true")
                         print("PASS reveal control, record, duplicate, visibility, failure and loading checks")
                     assert await js("item.value='unsaved notes';window.draftMarker=true;true")
@@ -3858,6 +3880,10 @@ async def live():
                         await js("document.title='Cedar Office';document.body.insertAdjacentHTML('afterbegin','<h1>Record A</h1>');true")
                     if mode.endswith("-record") or mode in ("other","unicode","ambiguous","sibling","sibling-edit","switch-edit"):
                         assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
+                    if mode=="named":
+                        await js("document.title='Cedar Office - Desk';true")
+                        assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
+                        await js("document.title='Cedar Office Annex - Desk';true")
                     source = sb.active_tab_id
                     requested = dest if mode!="missing" else dest+"-absent"
                     if mode=="unicode":
@@ -3884,6 +3910,8 @@ async def live():
                                 if mode=="before-record":
                                     change="document.querySelector('h1').textContent='Record B';true"
                                 assert (await sb._send_cdp(ws,"Runtime.evaluate",{"expression":change}))["result"]["value"]
+                        if mode=="named" and len(seen)==1:
+                            return {"content":json.dumps({"action":"finish","answer":"Wrong page"})}
                         if mode.endswith("-record") and len(seen)==1:
                             number=sb._shown_tabs.index((draft["tab_id"],dest))+1
                             return {"content":json.dumps({"action":"switch_tab","tab":number})}
@@ -3891,7 +3919,7 @@ async def live():
                                 if len(seen)==1 else {"action":"finish","answer":"Found the project draft."})
                         return {"content":json.dumps(plan)}
                     goal = ("Open a fresh tab for " if mode=="fresh" else "Use the existing tab for ") + requested
-                    if mode.endswith("-record"):
+                    if mode.endswith("-record") or mode=="named":
                         goal="I have the Cedar Office tab open. Find my draft there."
                     token = bc.background.set("Use the assigned tab") if mode in ("same","missing","reload") else None
                     try:
@@ -3915,6 +3943,10 @@ async def live():
                         expected = draft["tab_id"] if mode in ("switch-edit","after-record") else source
                         ok = (after==before and sb.active_tab_id==expected and result["status"]=="needs_input"
                               and len(seen)==(2 if mode=="final-edit" else 1))
+                    elif mode=="named":
+                        ok = (after==before and sb.active_tab_id==draft["tab_id"] and result["status"]=="completed"
+                              and seen[:2]==[source,draft["tab_id"]] and result["steps"][0]["action"]=="switch_tab"
+                              and "Wrong page" not in result["final_answer"])
                     elif mode in ("missing","ambiguous"):
                         ok = after==before and sb.active_tab_id==source and result["status"]=="needs_input"
                     else:

@@ -5393,6 +5393,8 @@ class BrowserSandboxService:
                             /^(next page|next results|older results)$/i.test(controlName(el) || text),
                         local_link: !!localLink,
                         pane_control: paneControl || undefined,
+                        result_panel: win === window && el.matches('button,[role=button],[role=tab]') &&
+                            el.getAttribute('aria-controls')?.trim() || undefined,
                         disclosure: panelId && ['true','false'].includes(expanded) &&
                             !el.hasAttribute('aria-haspopup') && document.getElementById(panelId)
                             ? panelId : undefined,
@@ -11370,6 +11372,17 @@ class BrowserSandboxService:
                     )
                 continue
             llm_failures = 0
+            if (reuse_proofs and not mission_record["steps"] and not mission_record["steers"]
+                    and self.browser_mode == "sandbox" and background_chrome.get() is None
+                    and not account_target and not mail_request and not draft_turn and not approval
+                    and plan.get("action") in ("click","type","press_key","open_tab","navigate","finish","extract")):
+                shown = getattr(self, "_shown_tabs", ())
+                start_tab = browser_choice.named_start(goal, shown, getattr(self, "_shown_titles", {}))
+                if start_tab and shown[start_tab - 1] != observed_page:
+                    if not reuse_proofs.get(shown[start_tab - 1]):
+                        return await stop_changed_form(existing_tab=True)
+                    queued.clear()
+                    plan = dict(action="switch_tab", tab=start_tab, reasoning="Use the requested open tab first.")
             # A screenshot when the model asks, but not two steps running: Gemma asks on nearly every step, and each
             # one costs seconds. After a failed or no-op step it gets one anyway (see send_shot).
             if plan.get("look") is True and not mission_record.get("_looked_last"):
@@ -12016,12 +12029,14 @@ class BrowserSandboxService:
                             await self._write_status_text(text_before) if watch_write else None)
             write_owner = self.claim_owner
             reveal = None
+            panel_id = (element or {}).get("result_panel")
             proof = reuse_proofs.get((origin_tab, url_before))
             if (action == "click" and proof and not watch_write and not watch_lookup and not gated
                     and not account_target and not mail_request and not draft_turn and export_fields is None
                     and not mission_record["steers"] and not self._mission_steers):
-                request = browser_choice.reveal_request(mission_record["goal"], label, url_before)
-                if request and await browser_choice.reveal_snapshot(self, label, request[0], url_before) == "":
+                request = browser_choice.reveal_request(mission_record["goal"], label, url_before, linked=bool(panel_id))
+                if request and await browser_choice.reveal_snapshot(
+                        self, label, request[0], url_before, panel_id=panel_id) == "":
                     reveal = request
             late_stamp = None
             if plain_save and not account_target and mission_record["chat_owner"] and activity.chat_turn.get():
@@ -12906,12 +12921,25 @@ class BrowserSandboxService:
             if action == "extract":
                 history.append(f"   result: {('noted: ' + step_res['found'][:200]) if step_res.get('found') else 'nothing relevant on this page'}")
             elif action not in ("read_more", "wait"):
+                if (ok and panel_id and not reveal and (action == "click" or activates) and not write_effect and not watch_lookup
+                        and origin_tab == self.active_tab_id == self.claimed_tab_id and url_before == self.current_url):
+                    if await browser_choice.panel_state(self, panel_id, url_before) == "busy":
+                        queued.clear()
+                        remaining = min(8, wall_sec - (time.time() - start_time)) if wall_sec else 8
+                        state = await self._wait_result_panel(origin_tab, url_before, write_owner, proof, panel_id, remaining)
+                        if state == "changed":
+                            return await stop_changed_form(existing_tab=True)
+                        if state != "ready":
+                            mission_record["notes"] = []
+                            return await finish("needs_input", "I clicked once, but the results didn't finish loading. "
+                                                "Check the original tab before trying again.")
+                        mission_record["waited_for_panel"] = True
                 after_text = "" if write_effect else await self._page_text_snapshot()
                 effect = write_effect or _describe_effect(url_before, self.current_url, text_before, after_text)
                 if ok and reveal:
                     remaining = min(8, wall_sec - (time.time() - start_time)) if wall_sec else 8
                     state, value, after_text = await self._stable_reveal(
-                        origin_tab, url_before, write_owner, proof, label, reveal[0], remaining)
+                        origin_tab, url_before, write_owner, proof, label, reveal[0], remaining, panel_id=panel_id)
                     if state == "changed":
                         return await stop_changed_form(existing_tab=True)
                     if state != "ready":
@@ -13331,7 +13359,35 @@ class BrowserSandboxService:
         except Exception:
             return ""
 
-    async def _stable_reveal(self, tab, url, owner, stamp, label, heading, seconds):
+    async def _wait_result_panel(self, tab, url, owner, stamp, panel_id, seconds):
+        from app.services import browser_choice
+        port = self.active_port()
+
+        def bound():
+            return (self.active_tab_id == tab == self.claimed_tab_id and self.current_url == url
+                    and self.claim_owner == owner and self.active_port() == port and not self._mission_steers)
+
+        try:
+            async with asyncio.timeout(seconds):
+                while bound():
+                    await asyncio.sleep(.25)
+                    state = await browser_choice.panel_state(self, panel_id, url)
+                    if state == "busy":
+                        continue
+                    if state != "ready" or not bound():
+                        return "changed"
+                    if stamp and stamp != await browser_choice.form_stamp(
+                            self, port, tab, url, bind_document=True, record=True):
+                        return "changed"
+                    await asyncio.sleep(.3)
+                    state = await browser_choice.panel_state(self, panel_id, url)
+                    if state == "ready" and bound():
+                        return "ready"
+                return "changed"
+        except TimeoutError:
+            return "timeout"
+
+    async def _stable_reveal(self, tab, url, owner, stamp, label, heading, seconds, *, panel_id=None):
         """Wait out loading and transient output without asking the planner to click again."""
         from app.services import browser_choice
         port = self.active_port()
@@ -13344,7 +13400,8 @@ class BrowserSandboxService:
         try:
             async with asyncio.timeout(seconds):
                 while bound():
-                    value = await browser_choice.reveal_snapshot(self, label, heading, url, waiting=True)
+                    value = await browser_choice.reveal_snapshot(
+                        self, label, heading, url, waiting=True, panel_id=panel_id)
                     if value is None:
                         return changed
                     if value != previous:
@@ -13354,7 +13411,7 @@ class BrowserSandboxService:
                         current = await browser_choice.form_stamp(self, port, tab, url, bind_document=True, record=True)
                         if not bound() or current != stamp:
                             return changed
-                        final = await browser_choice.reveal_snapshot(self, label, heading, url)
+                        final = await browser_choice.reveal_snapshot(self, label, heading, url, panel_id=panel_id)
                         if final != value or not bound():
                             return changed
                         if value in page:

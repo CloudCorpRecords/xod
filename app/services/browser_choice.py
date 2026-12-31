@@ -18,24 +18,56 @@ ACCOUNT_STOP = "I couldn't verify the requested signed-in account on this tab. C
 SIGNED_IN_TAB = object()
 
 
-def reveal_request(goal, label, url):
-    """Only a single question whose field is also named by the reveal control."""
+def named_start(goal, shown, titles):
+    """Resolve an explicitly open tab by its entire leading title component."""
+    match = re.match(r"^I (?:already )?have (?:the )?([\w -]{2,80}) tab open[.,] ", goal, re.I)
+    if not match or len(re.findall(r"\btabs?\b", goal, re.I)) != 1:
+        return None
+    target = match[1].strip().casefold()
+    hits = [n for n, (tab, url) in enumerate(shown, 1) if tab and url and
+            re.split(r"\s+[-–—|·]\s+", (titles.get(tab) or "").strip(), 1)[0].casefold() == target]
+    return hits[0] if len(hits) == 1 else None
+
+
+async def panel_state(sb, panel_id, url):
+    """Only inspect the panel linked to the activated control, ignoring unrelated spinners."""
+    expression = r"""(() => {
+        const [id,expected] = """ + json.dumps([panel_id, url]) + r""";
+        if (location.href !== expected) return null;
+        const nodes = document.querySelectorAll('#'+CSS.escape(id));
+        if (nodes.length !== 1) return null;
+        const panel = nodes[0];
+        if (panel.closest('[hidden],[aria-hidden=true],[inert]')) return null;
+        if (panel.closest('[aria-busy=true i]') || panel.querySelector('[aria-busy=true i]')) return 'busy';
+        if (panel.matches('[role=alert]') || panel.querySelector('[role=alert]')) return 'alert';
+        return 'ready';
+    })()"""
+    try:
+        return (await sb.evaluate_js(expression)).get("result")
+    except Exception:
+        return None
+
+
+def reveal_request(goal, label, url, *, linked=False):
+    """A single requested field tied to a label or a control's live region."""
     match = re.fullmatch(
         r"\s*(?:I (?:already )?have (?:(?:the )?([\w -]{1,80}) tab|(https?://\S+)) open[.,] +)?"
-        r"what(?:['’]s| is) (?:the |my )?([\w-]+(?: [\w-]+){0,4}?)(?: there)?\?"
+        r"(?:(?:can|could|would) you (?:check|tell me|find out) )?"
+        r"(?:what(?:['’]s| is) (?:the |my )?([\w-]+(?: [\w-]+){0,4}?)(?: there)?"
+        r"|what (?:the |my )?([\w-]+(?: [\w-]+){0,4}?) is)\?"
         r"(?: Leave my notes alone\.?)?\s*", goal, re.I)
     if not match or not (match[1] or match[2]):
         return None
     if match[2] and not same_page(match[2], url):
         return None
-    field = match[3]
-    if not re.fullmatch(r"(?:show|reveal|view) (?:the |my )?" + re.escape(field), label or "", re.I):
+    field = match[3] or match[4]
+    if not linked and not re.fullmatch(r"(?:show|reveal|view) (?:the |my )?" + re.escape(field), label or "", re.I):
         return None
     return match[1], field
 
 
-async def reveal_snapshot(sb, label, heading, url, *, waiting=False):
-    # Read only a single adjacent result. Never guess between rows or include input values.
+async def reveal_snapshot(sb, label, heading, url, *, waiting=False, panel_id=None):
+    # Read a single adjacent output or the control's explicit live region.
     expression = r"""(() => {
         const visible = el => el.getClientRects().length &&
             el.checkVisibility({visibilityProperty:true,opacityProperty:true}) &&
@@ -47,6 +79,18 @@ async def reveal_snapshot(sb, label, heading, url, *, waiting=False):
         const outputs = all('output');
         if (buttons.length !== 1 || headings.length !== 1 || outputs.length > 1 ||
             document.querySelector('iframe') || all('[role=alert]').length) return null;
+        const id = """ + json.dumps(panel_id) + r""";
+        if (id) {
+            const panels = document.querySelectorAll('#'+CSS.escape(id));
+            if (buttons[0].getAttribute('aria-controls')?.trim() !== id || panels.length !== 1) return null;
+            const panel = panels[0];
+            if (!panel.matches('[aria-live=polite],[aria-live=assertive],[role=status],output') ||
+                !visible(panel) || panel.querySelector('input,textarea,button,[contenteditable],select')) return null;
+            const busy = panel.closest('[aria-busy=true i]') || panel.querySelector('[aria-busy=true i]');
+            const text = panel.innerText.trim();
+            if (text.length > 160) return null;
+            return [location.href,headings[0].innerText.trim(),busy ? null : text];
+        }
         const next = buttons[0].nextElementSibling;
         if (!next || next.localName !== 'output' || (outputs.length && next !== outputs[0]) ||
             next.children.length || (!outputs.length && next.textContent.trim())) return null;
