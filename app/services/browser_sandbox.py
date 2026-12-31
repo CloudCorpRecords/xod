@@ -4938,8 +4938,35 @@ class BrowserSandboxService:
         except TimeoutError:
             return {}
 
+    async def _planner_frame(self, ws, params):
+        from app.services import browser_preview
+        binding = self._page_binding()
+        address = self.current_url
+        expression = "(() => {" + _JS_DEEP_QUERY_HELPERS + browser_preview.LAYOUT + "})()"
+
+        async def layout():
+            response = await self._send_cdp(ws, "Runtime.evaluate", {
+                "expression": expression, "returnByValue": True}, timeout=2)
+            return response.get("result", {}).get("value")
+
+        try:
+            before = await layout()
+            if not before or before.get("url") != address:
+                return {}
+            frame = await self._capture_frame(ws, params)
+            if not frame.get("data") or before != await layout():
+                return {}
+            data = await asyncio.to_thread(browser_preview.mask, frame["data"], before,
+                                           params["format"], params["quality"])
+            if data and binding == self._page_binding() and address == self.current_url:
+                return {"data": data}
+        except Exception as exc:
+            logger.debug("Withheld unavailable vision preview (%s)", type(exc).__name__)
+        return {}
+
     @_page_action
-    async def take_screenshot(self, format: str = "jpeg", quality: int = 80, overlay_som: bool = False) -> Dict[str, Any]:
+    async def take_screenshot(self, format: str = "jpeg", quality: int = 80, overlay_som: bool = False,
+                              *, planner: bool = False) -> Dict[str, Any]:
         """
         Captures a screenshot of the current page viewport, optionally with Set-of-Marks (SoM)
         numeric badge overlays for visual LLM element grounding.
@@ -5029,7 +5056,8 @@ class BrowserSandboxService:
                         self._bind_scan(scan_token)
 
                 try:
-                    ss_res = await self._capture_frame(ws, {"format": format, "quality": quality})
+                    capture = self._planner_frame if planner else self._capture_frame
+                    ss_res = await capture(ws, {"format": format, "quality": quality})
                 finally:
                     if overlay_som:
                         await self._send_cdp(ws, "Runtime.evaluate", {
@@ -5489,18 +5517,19 @@ class BrowserSandboxService:
 
     async def _mission_preview(self, *, hidden, wanted):
         """Refresh the live view without waiting for an unused hidden-tab frame."""
+        self.latest_screenshot_uri = None
         if background_chrome.get() is None:
             # A DOM overlay can generate a new scan and invalidate the canvas
             # indexes we just gave the planner. Keep the same visual observation.
             overlay = self._scan_token() not in self._canvas_scans
-            return await self.take_screenshot(format="jpeg", quality=55, overlay_som=overlay)
+            return await self.take_screenshot(format="jpeg", quality=55, overlay_som=overlay, planner=True)
         # Clear any previous tab's picture even if the capture times out.
         self.latest_screenshot_uri = None
         if hidden and not wanted:
             return {}
         try:
             return await asyncio.wait_for(self.take_screenshot(
-                format="jpeg", quality=55, overlay_som=False), timeout=3)
+                format="jpeg", quality=55, overlay_som=False, planner=True), timeout=3)
         except (TimeoutError, ConnectionError):
             return {}
 

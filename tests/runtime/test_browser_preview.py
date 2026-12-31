@@ -120,21 +120,21 @@ class Preview(unittest.IsolatedAsyncioTestCase):
         self.sb._bind_scan("visual")
         self.sb._canvas_scans["visual"] = (float("inf"), (), {})
         await self.sb._mission_preview(hidden=False, wanted=True)
-        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, overlay_som=False)
+        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, planner=True, overlay_som=False)
 
     async def test_hidden_visual_request_is_honored_without_overlay(self):
         result = await self.sb._mission_preview(hidden=True, wanted=True)
         self.assertEqual(result["screenshot_uri"], "fresh")
-        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, overlay_som=False)
+        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, planner=True, overlay_som=False)
 
     async def test_visible_live_view_still_refreshes(self):
         await self.sb._mission_preview(hidden=False, wanted=False)
-        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, overlay_som=False)
+        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, planner=True, overlay_som=False)
 
     async def test_foreground_sandbox_keeps_numbered_controls(self):
         bs.background_chrome.set(None)
         await self.sb._mission_preview(hidden=True, wanted=False)
-        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, overlay_som=True)
+        self.sb.take_screenshot.assert_awaited_once_with(format="jpeg", quality=55, planner=True, overlay_som=True)
 
     async def test_timeout_clears_old_frame(self):
         self.sb.take_screenshot.side_effect = TimeoutError

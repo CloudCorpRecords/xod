@@ -3828,6 +3828,64 @@ async def live():
                     sb.release_tab_claim()
                     bc.background.reset(token)
                 return
+            if "--vision-privacy" in sys.argv:
+                import base64, io
+                from PIL import Image
+                from app.services import browser_sandbox as bs, vision
+                from app.services.llm import llm_service
+                sb.headless = True
+                async def render(html):
+                    result = await sb.evaluate_js("document.body.innerHTML="+json.dumps(html)+";true")
+                    assert result.get("result")
+                def colors(uri):
+                    with Image.open(io.BytesIO(base64.b64decode(uri.split(",",1)[1]))) as pic:
+                        rgb = pic.convert("RGB").resize((160,100))
+                        pixels = tuple(rgb.getpixel((x,y)) for x in range(rgb.width) for y in range(rgb.height))
+                        return tuple(sum(c[i]>180 and max(c[(i+1)%3],c[(i+2)%3])<80
+                                         for c in pixels) for i in range(3))
+                main = await sb.find_or_open_site_tab(url+"/work", False)
+                assert main["success"]
+                await render("""<h1>Harbor</h1><div style="background:lime;width:260px;height:80px">Public</div>
+                    <label>Private note<textarea style="width:270px;height:90px;background:red">Synthetic draft</textarea></label>""")
+                await sb.evaluate_js("document.title='Harbor - desk';true")
+                assert (await sb.manage_tabs("new",url=url+"/typing"))["success"]
+                await render('<div style="background:blue;width:320px;height:200px">Other account</div>')
+                await sb.evaluate_js("document.title='Harbor Annex - desk';true")
+                failures=[]
+                for helper in (False,True):
+                    frames=[]
+                    async def describe(uri,*args,**kwargs):
+                        frames.append(colors(uri))
+                        return "Public"
+                    async def planner(*args,**kwargs):
+                        for message in kwargs.get("messages",[]):
+                            blocks=message.get("content")
+                            if isinstance(blocks,list):
+                                frames.extend(colors(part["image_url"]["url"]) for part in blocks if part.get("type")=="image_url")
+                        return {"content":json.dumps({"action":"finish","answer":"Public"})}
+                    with (patch.object(bs,"MISSION_USE_VISION",True), patch.object(bs,"MISSION_VISION","always"),
+                          patch.object(bs,"_NO_VISION",set()),patch.object(vision,"main_sees",return_value=not helper),
+                          patch.object(vision,"model",return_value="test"),patch.object(vision,"describe",describe),
+                          patch.object(llm_service,"chat_completion",planner)):
+                        result=await sb.run_browser_mission("I have the Harbor tab open. What color is the public box?",
+                                                            start_url="current",max_steps=4)
+                    ok=(sb.active_tab_id==main["tab_id"] and frames and
+                        all(red==blue==0 and green>15 for red,green,blue in frames))
+                    print("PASS" if ok else "FAIL","vision helper",helper,"red green blue",frames,result["status"],flush=True)
+                    if not ok:
+                        failures.append(helper)
+                assert not failures,failures
+                capture = sb._capture_frame
+                async def moving(ws, params):
+                    frame = await capture(ws,params)
+                    await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
+                        "document.querySelector('textarea').style.transform='translateX(90px)';true"})
+                    return frame
+                with patch.object(sb,"_capture_frame",moving):
+                    result=await sb._mission_preview(hidden=False,wanted=True)
+                    assert not result.get("screenshot_uri") and sb.latest_screenshot_uri is None
+                print("PASS withheld frame when draft moved during capture")
+                return
             if any(mode in sys.argv for mode in ("--reuse-draft","--reuse-race","--named-start")):
                 import websockets
                 from app.services.llm import llm_service
