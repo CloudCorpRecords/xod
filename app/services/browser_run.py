@@ -18,12 +18,12 @@ A run is a list of step dicts:
   {"action": "type", "selector": "#q", "text": "hello", "press_enter": true}
   {"action": "fill", "fields": [{"selector": "#name", "value": "Ada"}]}
   {"action": "scroll", "direction": "down", "amount": 600}   or {"to_selector": "#footer"}
-  {"action": "press_key", "key": "Enter"}
+  {"action": "press_key", "key": "Enter"}  # or Shift+Tab, Ctrl+A in a text field
   {"action": "wait", "target": "#results"}        or {"seconds": 2}
   {"action": "extract", "name": "headline"}       page text stored under this name in the run record
   {"action": "assert", "expect": {...}}          verification only, no action
 
-expect keys: url_contains, title_contains, text_contains, selector (must exist),
+expect keys: url_contains, title_contains, text_contains, selector (must be visible for hover, otherwise must exist),
 value_equals {"selector": ..., "value": ...}. A step without an explicit expect
 gets the default landing check for its action (a typed field is read back, a tab
 switch must show the resolved tab active, a navigation must land on its URL).
@@ -63,7 +63,9 @@ def _ok(res: Any) -> bool:
 async def page_state(sb) -> Dict[str, Any]:
     """Live state, read fresh: tab list, which tab is active, where it sits."""
     tabs_res = await sb.manage_tabs("list")
-    tabs = tabs_res.get("tabs", []) if isinstance(tabs_res, dict) else []
+    if not _ok(tabs_res) or not isinstance(tabs_res.get("tabs"), list):
+        raise StepFailed("Could not read the live browser tabs.")
+    tabs = tabs_res["tabs"]
     active_id = tabs_res.get("active_tab_id") if isinstance(tabs_res, dict) else None
     active = next((t for t in tabs if t.get("id") == active_id), None)
     return {
@@ -76,17 +78,14 @@ async def page_state(sb) -> Dict[str, Any]:
     }
 
 
-async def _field_value(sb, selector: str) -> Optional[str]:
-    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS
+async def _field_matches(sb, selector: str, expected) -> bool:
+    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS, _JS_FIELD_VALUE
     res = await sb.evaluate_js(
-        f"(() => {{ {_JS_DEEP_QUERY_HELPERS} "
-        f"const hit = __xodQuerySelector({json.dumps(selector)}); "
-        f"const el = hit && hit.el; "
-        f"return el ? (el.value !== undefined ? el.value : (el.isContentEditable ? el.innerText : el.textContent)) : null; }})()"
+        f"(() => {{ {_JS_DEEP_QUERY_HELPERS} {_JS_FIELD_VALUE} "
+        f"const el = __xodQuerySelector({json.dumps(selector)})?.el; "
+        f"return !!el && (inputValue(el) ?? el.textContent) === expectedInput(el, {json.dumps(expected)}); }})()"
     )
-    if isinstance(res, dict) and res.get("success"):
-        return res.get("result")
-    return None
+    return isinstance(res, dict) and bool(res.get("success")) and res.get("result") is True
 
 
 async def page_text(sb) -> str:
@@ -101,15 +100,27 @@ async def page_text(sb) -> str:
     return ""
 
 
-async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bool, str):
-    """Verify an expect dict against live state. Returns (landed, detail)."""
+def _expect_error(expect) -> str:
     if not isinstance(expect, dict) or not expect:
-        return False, "a check needs an expectation"
+        return "a check needs an expectation"
     allowed = {"url_contains", "title_contains", "text_contains", "selector", "value_equals"}
     if set(expect) - allowed:
-        return False, "unsupported expectation"
+        return "unsupported expectation"
     if any(not isinstance(v, str) or not v.strip() for k, v in expect.items() if k != "value_equals"):
-        return False, "empty expectation"
+        return "empty expectation"
+    if "value_equals" in expect:
+        ve = expect["value_equals"]
+        if (not isinstance(ve, dict) or not isinstance(ve.get("selector"), str)
+                or not ve["selector"].strip() or not isinstance(ve.get("value"), str)):
+            return "invalid field expectation"
+    return ""
+
+
+async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any], *, visible=False) -> (bool, str):
+    """Verify an expect dict against live state. Returns (landed, detail)."""
+    error = _expect_error(expect)
+    if error:
+        return False, error
     if "url_contains" in expect and expect["url_contains"] not in (state.get("url") or ""):
         return False, f"url {state.get('url')!r} does not contain {expect['url_contains']!r}"
     if "title_contains" in expect and expect["title_contains"] not in (state.get("title") or ""):
@@ -120,15 +131,19 @@ async def check_expect(sb, expect: Dict[str, Any], state: Dict[str, Any]) -> (bo
             return False, f"page text does not contain {expect['text_contains']!r}"
     if "selector" in expect:
         from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS
-        present = await sb.evaluate_js(
-            f"(() => {{ {_JS_DEEP_QUERY_HELPERS} return !!__xodQuerySelector({json.dumps(expect['selector'])}); }})()")
+        selector = json.dumps(expect["selector"])
+        # Hover menus are often already in the DOM, collapsed until opened.
+        query = f"!!__xodQuerySelector({selector})"
+        if visible:
+            from app.services.browser_sandbox import _visible_selector_js
+            query = _visible_selector_js(expect["selector"])
+        present = await sb.evaluate_js(f"(() => {{ {_JS_DEEP_QUERY_HELPERS} return {query}; }})()")
         if not (isinstance(present, dict) and present.get("result") is True):
-            return False, f"selector {expect['selector']!r} not present"
+            return False, f"selector {expect['selector']!r} not {'visible' if visible else 'present'}"
     if "value_equals" in expect:
         ve = expect["value_equals"] or {}
-        val = await _field_value(sb, ve.get("selector", ""))
-        if val != ve.get("value"):
-            return False, f"field {ve.get('selector')!r} holds {val!r}, want {ve.get('value')!r}"
+        if not await _field_matches(sb, ve["selector"], ve["value"]):
+            return False, f"field {ve['selector']!r} did not match the expected value"
     return True, "expectation met"
 
 
@@ -157,30 +172,32 @@ async def _default_check(sb, step: Dict[str, Any], before: Dict[str, Any],
         return True, "landed on the target URL"
     if action == "assert":
         return False, "assert requires a nonempty expectation"
-    if action == "open_tab":
-        if state["tab_count"] <= before["tab_count"]:
-            return False, "tab count did not grow"
-        return True, "new tab open and active"
-    if action == "switch_tab":
-        want = result.get("resolved_tab_id")
-        if want and state.get("active_tab_id") != want:
-            return False, f"active tab is {state.get('active_tab_id')}, want {want}"
+    if action in ("open_tab", "switch_tab", "close_tab"):
+        pages = {t["id"] for t in state["tabs"] if t.get("type") == "page" and t.get("id")}
+        want = step.get("_resolved")
+        if action == "close_tab":
+            if not want or not pages or want in pages:
+                return False, "Could not verify that the selected tab closed."
+            return True, "target tab closed"
+        if action == "open_tab":
+            if not want or any(t.get("id") == want for t in before["tabs"]):
+                return False, "No new tab identifier was confirmed."
+        if want not in pages or state.get("active_tab_id") != want:
+            return False, "The requested tab is not active."
         return True, "target tab active"
-    if action == "close_tab":
-        if state["tab_count"] >= before["tab_count"]:
-            return False, "tab count did not shrink"
-        return True, "tab closed"
     if action == "type":
-        val = await _field_value(sb, step.get("selector", ""))
-        if val != step.get("text"):
-            return False, f"field holds {val!r}, typed {step.get('text')!r}"
+        if not await _field_matches(sb, step.get("selector", ""), step.get("text")):
+            return False, "field did not retain the typed text"
         return True, "field value read back"
     if action == "fill":
+        if step.get("submit_index") is not None:
+            return False, "Submit dispatched without a verified receipt."
+        if (result.get("filled_summary") or {}).get("verified"):
+            return True, "all field values verified together"
         for f in step.get("fields", []):
             if f.get("selector") and "value" in f:
-                val = await _field_value(sb, f["selector"])
-                if val != f["value"]:
-                    return False, f"field {f['selector']!r} holds {val!r}, want {f['value']!r}"
+                if not await _field_matches(sb, f["selector"], f["value"]):
+                    return False, f"field {f['selector']!r} did not retain its value"
         return True, "all field values read back"
     if action == "extract":
         # An extract taken while the page is still loading captures an empty
@@ -195,21 +212,26 @@ async def _default_check(sb, step: Dict[str, Any], before: Dict[str, Any],
 
 async def _resolve_tab(sb, spec: Any, state: Dict[str, Any]) -> Optional[str]:
     tabs = [t for t in state.get("tabs", []) if t.get("type") == "page"]
-    if isinstance(spec, dict):
-        if spec.get("id"):
-            return spec["id"]
-        if spec.get("index") is not None:
-            i = int(spec["index"])
-            return tabs[i].get("id") if 0 <= i < len(tabs) else None
-        if spec.get("url_contains"):
-            hit = next((t for t in tabs if spec["url_contains"] in (t.get("url") or "")), None)
-            return hit.get("id") if hit else None
-        if spec.get("title_contains"):
-            hit = next((t for t in tabs if spec["title_contains"] in (t.get("title") or "")), None)
-            return hit.get("id") if hit else None
-    if isinstance(spec, int):
-        return tabs[spec].get("id") if 0 <= spec < len(tabs) else None
-    return None
+    if type(spec) is int:
+        spec = {"index": spec}
+    if not isinstance(spec, dict):
+        return None
+    if spec.get("index") is not None:
+        raw = str(spec["index"])
+        if not raw.isascii() or not raw.isdecimal() or len(raw) > 6 or int(raw) >= len(tabs):
+            return None
+        tabs = [tabs[int(raw)]]
+    elif not any(spec.get(k) for k in ("id", "title_contains", "url_contains")):
+        return None
+    if spec.get("id"):
+        tabs = [t for t in tabs if t.get("id") == spec["id"]]
+    for key in ("title", "url"):
+        needle = spec.get(key + "_contains")
+        if needle:
+            if not isinstance(needle, str) or not needle.strip():
+                return None
+            tabs = [t for t in tabs if needle in (t.get(key) or "")]
+    return tabs[0].get("id") if len(tabs) == 1 else None
 
 
 async def _do_action(sb, step: Dict[str, Any], state: Dict[str, Any],
@@ -219,7 +241,9 @@ async def _do_action(sb, step: Dict[str, Any], state: Dict[str, Any],
     if action == "navigate":
         return await sb.navigate(step["url"])
     if action == "open_tab":
-        return await sb.manage_tabs("new", url=step.get("url", "about:blank"))
+        result = await sb.manage_tabs("new", url=step.get("url", "about:blank"))
+        step["_resolved"] = (result.get("tab") or {}).get("id")
+        return result
     if action == "switch_tab":
         tab_id = await _resolve_tab(sb, step.get("tab"), state)
         if not tab_id:
@@ -236,20 +260,10 @@ async def _do_action(sb, step: Dict[str, Any], state: Dict[str, Any],
         if strategy == "alternate":
             target = (step.get("target") or "").strip()
             if target.startswith(("#", ".", "[")):
-                # Same element, different dispatch: the indexed path grounds by selector and
-                # fires the element's own click, which reaches buttons a coordinate click
-                # cannot (covered by an overlay, off-viewport, hit-test blocked).
                 return await sb.interact_by_index(selector=target, action="click")
-            observed = await sb.observe()
-            elements = []
-            if isinstance(observed, dict):
-                elements = observed.get("elements") or observed.get("indexed_elements") or []
-            low = target.lower()
-            hit = next((e for e in elements
-                        if low and low in str(e.get("text") or e.get("label") or "").lower()), None)
-            if hit is None:
-                raise StepFailed(f"indexed map has no element matching {step.get('target')!r}")
-            return await sb.interact_by_index(index=hit.get("index"), action="click")
+            # Resolve the whole page, including frames and shadow roots. A
+            # truncated numbered list can hide a second equally good match.
+            return await sb.interact_by_index(text_target=target, action="click")
         return await sb.click(step["target"])
     if action == "type":
         if strategy == "alternate":
@@ -260,13 +274,18 @@ async def _do_action(sb, step: Dict[str, Any], state: Dict[str, Any],
         return await sb.type_text(step["selector"], step["text"],
                                   press_enter=bool(step.get("press_enter")), clear_first=True)
     if action == "fill":
-        return await sb.fill_form(step.get("fields", []), submit_index=step.get("submit_index"))
+        kwargs = {"receipt": step["expect"]} if step.get("submit_index") is not None else {}
+        return await sb.fill_form(step.get("fields", []), submit_index=step.get("submit_index"), **kwargs)
     if action == "scroll":
         return await sb.scroll(direction=step.get("direction", "down"),
                                amount=int(step.get("amount", 500)),
                                to_selector=step.get("to_selector"))
     if action == "press_key":
-        return await sb.press_key(step["key"])
+        from app.services.browser_sandbox import _planned_key
+        key = _planned_key(step)
+        if not key:
+            return {"success": False, "retryable": False, "error": "Provide one key string, e.g. Ctrl+A."}
+        return await sb.press_key(key)
     if action == "wait":
         if step.get("target"):
             return await sb.wait_for_selector(step["target"],
@@ -320,8 +339,12 @@ async def _verify(sb, step: Dict[str, Any], before: Dict[str, Any],
     except Exception as e:
         return False, f"state read failed: {type(e).__name__}: {e}", dict(before)
     try:
+        if step["action"] in ("open_tab", "switch_tab", "close_tab"):
+            ok, detail = await _default_check(sb, step, before, state, {})
+            if not ok or not step.get("expect"):
+                return ok, detail, state
         if step.get("expect"):
-            ok, detail = await check_expect(sb, step["expect"], state)
+            ok, detail = await check_expect(sb, step["expect"], state, visible=step["action"] == "hover")
         else:
             ok, detail = await _default_check(sb, step, before, state, result)
     except Exception as e:
@@ -334,8 +357,12 @@ async def _recheck(sb, step: Dict[str, Any], before: Dict[str, Any],
     """The settle rung's bare re-check, with the same exception contract as
     _verify: a timed-out read is a miss, not a crash."""
     try:
+        if step["action"] in ("open_tab", "switch_tab", "close_tab"):
+            ok, detail = await _default_check(sb, step, before, state, {})
+            if not ok or not step.get("expect"):
+                return ok, detail
         if step.get("expect"):
-            return await check_expect(sb, step["expect"], state)
+            return await check_expect(sb, step["expect"], state, visible=step["action"] == "hover")
         # A readable tab alone cannot prove a failed primitive succeeded.
         if step["action"] == "wait" and step.get("target"):
             return await check_expect(sb, {"selector": step["target"]}, state)
@@ -346,8 +373,45 @@ async def _recheck(sb, step: Dict[str, Any], before: Dict[str, Any],
         return False, f"verification error: {type(e).__name__}: {e}"
 
 
+def _receipt_expression(expect):
+    from app.services.browser_sandbox import _JS_DEEP_QUERY_HELPERS, _JS_FIELD_VALUE, _JS_FORM_RECEIPT
+    return ("(() => {" + _JS_DEEP_QUERY_HELPERS + _JS_FIELD_VALUE + _JS_FORM_RECEIPT
+            + "return __xodReceipt(" + json.dumps(expect) + ");})()")
+
+
+async def _wait_form_receipt(sb, expect, initial, wrong_tab, attempts, *, strategy="primary"):
+    """Only observe after dispatch. A failed read never authorizes another click."""
+    expression = _receipt_expression(expect)
+    state = initial
+    try:
+        async with asyncio.timeout(12):
+            for delay in (0, .25, .5, 1, 1.5, 2, 2, 2):
+                if delay:
+                    await asyncio.sleep(delay)
+                attempt = {"strategy": "receipt-read" if delay else strategy, "verified": False}
+                attempts.append(attempt)
+                try:
+                    state = await page_state(sb)
+                    if wrong_tab(state):
+                        return False, "Lost the original tab before reading the receipt.", state
+                    reply = await sb.evaluate_js(expression)
+                    state = await page_state(sb)
+                    if wrong_tab(state):
+                        return False, "Tab changed while reading the receipt.", state
+                    if _ok(reply) and reply.get("result") is True:
+                        attempt["verified"] = True
+                        return True, "Verified a new receipt in the original tab.", state
+                    if not _ok(reply) or reply.get("result") is not False:
+                        attempt["error"] = "Receipt unavailable"
+                except Exception as exc:
+                    attempt["error"] = type(exc).__name__
+    except TimeoutError:
+        attempts.append({"strategy": "receipt-read", "error": "Timed out"})
+    return False, "No new confirmation observed. Check the site before retrying.", state
+
+
 async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
-                    max_recoveries: int) -> Dict[str, Any]:
+                    max_recoveries: int, expected_tab=None) -> Dict[str, Any]:
     rec: Dict[str, Any] = {"action": step.get("action"), "attempts": []}
     try:
         before = await page_state(sb)
@@ -362,12 +426,42 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         return rec
     rec["url_before"] = before.get("url")
 
-    one_shot_click = step["action"] == "click" and (
+    # Freeze positional and partial matches before another tab can reorder the list.
+    step = dict(step)
+    step.pop("_resolved", None)
+    if step["action"] in ("switch_tab", "close_tab"):
+        selected = await _resolve_tab(sb, step.get("tab"), before)
+        if not selected or (step["action"] == "close_tab" and before["tab_count"] < 2):
+            rec.update(status="failed", detail="No unique matching tab or cannot close the only tab.")
+            return rec
+        step.update(tab={"id": selected}, _resolved=selected)
+        observed_url = next(t.get("url") for t in before["tabs"] if t.get("id") == selected)
+
+    click = step["action"] == "click"
+    one_shot_click = click and (
         step.get("once") or any(word in str(step.get("target", "")).lower()
                                 for word in ("submit", "send", "pay", "purchase", "place order", "delete", "save"))
     )
 
+    submission = step["action"] == "fill" and step.get("submit_index") is not None
+    if step["action"] == "fill":
+        # Never recover a failed preflight by matching the page without dispatch.
+        rec["retryable"] = False
+    original_owner = getattr(sb, "claim_owner", None)
+
     def wrong_tab(state):
+        if (submission or click) and (not before.get("active_tab_id")
+                           or state.get("active_tab_id") != before["active_tab_id"]
+                           or getattr(sb, "claim_owner", None) != original_owner
+                           or state.get("claimed_tab_id") != before.get("claimed_tab_id")
+                           or not any(t.get("type") == "page" and t.get("id") == before["active_tab_id"]
+                                      for t in state["tabs"])):
+            return True
+        if step["action"] in ("switch_tab", "close_tab", "open_tab"):
+            return False
+        if expected_tab:
+            return (state.get("active_tab_id") != expected_tab or state.get("claimed_tab_id") != expected_tab
+                    or not any(t.get("id") == expected_tab for t in state.get("tabs", [])))
         return one_shot_click and before.get("active_tab_id") != state.get("active_tab_id")
 
     async def attempt(strategy: str) -> (bool, str, Dict[str, Any]):
@@ -378,27 +472,79 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
                                     "error": f"state read failed: {type(e).__name__}: {e}"})
             return False, f"state read failed: {type(e).__name__}: {e}", before
         try:
+            if expected_tab and (state.get("claimed_tab_id") != expected_tab or
+                                 not any(t.get("id") == expected_tab and t.get("type") == "page"
+                                         for t in state["tabs"])):
+                rec["retryable"] = False
+                raise StepFailed("The working tab was closed or released before dispatch.")
             if wrong_tab(state):
-                raise StepFailed("Tab changed before one-shot action")
+                rec["retryable"] = False
+                raise StepFailed("Tab changed before the action.")
+            if step["action"] in ("switch_tab", "close_tab") and not any(
+                    t.get("id") == selected and t.get("url") == observed_url for t in state["tabs"]):
+                rec["retryable"] = False
+                raise StepFailed("The selected tab changed before dispatch.")
+            if submission:
+                expect = step.get("expect")
+                if not expect:
+                    raise StepFailed("Specify a receipt to verify after submitting the form.")
+                error = _expect_error(expect)
+                if error:
+                    raise StepFailed(error)
+            if click and "expect" in step:
+                # Require a transition on this page. A pre-existing receipt cannot
+                # distinguish a new action from one the user already completed.
+                rec["retryable"] = False
+                error = _expect_error(step["expect"])
+                if error:
+                    raise StepFailed(error)
+                prior = await sb.evaluate_js(_receipt_expression(step["expect"]))
+                current = await page_state(sb)
+                if wrong_tab(current) or current.get("url") != before.get("url"):
+                    raise StepFailed("The click target changed during verification.")
+                if not _ok(prior) or type(prior.get("result")) is not bool:
+                    raise StepFailed("Could not check the page before clicking.")
+                if prior["result"]:
+                    raise StepFailed("Confirmation already visible. No click sent.")
+                rec.pop("retryable", None)
             result = await _do_action(sb, step, state, extracts, strategy)
         except StepFailed as e:
             rec["attempts"].append({"strategy": strategy, "error": str(e)})
             return False, str(e), state
-        except Exception as e:  # a primitive raising is a miss, not a run crash
+        except Exception as e:
+            if click:
+                rec["retryable"] = False
             rec["attempts"].append({"strategy": strategy, "error": f"{type(e).__name__}: {e}"})
             return False, str(e), state
+        if click and (_ok(result) or (isinstance(result, dict) and result.get("outcome") == "UNKNOWN")):
+            # Any selector can trigger a write. Once dispatched, every recovery
+            # attempt must be an observation, including for generic IDs.
+            rec["retryable"] = False
+            if step.get("expect"):
+                return await _wait_form_receipt(sb, step["expect"], state, wrong_tab,
+                                                rec["attempts"], strategy=strategy)
         if not _ok(result):
+            if click and (strategy != "primary" or not isinstance(result, dict) or result.get("outcome") != "NOT_SENT"):
+                # Only a confirmed pre-dispatch miss can try an alternate locator.
+                rec["retryable"] = False
+            if isinstance(result, dict) and (result.get("outcome") == "UNKNOWN" or result.get("retryable") is False):
+                rec["retryable"] = False
             rec["attempts"].append({"strategy": strategy, "result": str(result)[:300]})
             return False, f"action reported failure: {str(result)[:200]}", state
+        if submission:
+            if not (result.get("filled_summary") or {}).get("submitted"):
+                return False, "No submission dispatch confirmed.", state
+            return await _wait_form_receipt(sb, step["expect"], state, wrong_tab, rec["attempts"])
         ok, detail, after = await _verify(sb, step, before, result)
         if wrong_tab(after):
-            ok, detail = False, "Cannot verify a one-shot click on a different tab"
+            rec["retryable"] = False
+            ok, detail = False, "Cannot verify an action on a different tab."
         rec["attempts"].append({"strategy": strategy, "verified": ok, "detail": detail})
         return ok, detail, after
 
     ok, detail, after = await attempt("primary")
     rungs = 0
-    while not ok and rungs < max_recoveries:
+    while not ok and rungs < max_recoveries and rec.get("retryable", True):
         rungs += 1
         # Rung 1: settle and re-verify only. The action may have landed late.
         await asyncio.sleep(0.8)
@@ -412,7 +558,11 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         else:
             if wrong_tab(state_now):
                 break
-            ok2, detail2 = await _recheck(sb, step, before, state_now)
+            # A definite miss cannot claim credit for an unrelated page change.
+            if click:
+                ok2 = False
+            else:
+                ok2, detail2 = await _recheck(sb, step, before, state_now)
         if ok2:
             rec["attempts"].append({"strategy": "settle-recheck", "verified": True, "detail": detail2})
             ok, detail, after = True, f"landed late ({detail2})", state_now
@@ -420,26 +570,8 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
         # A dispatch may have committed even if its receipt was lost. An
         # uncertain submission must not be repeated just to obtain evidence.
         if (step.get("submit_index") is not None or step.get("press_enter")
-                or step["action"] in ("press_key", "upload", "dialog", "close_tab")
+                or step["action"] in ("press_key", "upload", "dialog", "close_tab", "open_tab", "switch_tab")
                 or one_shot_click or (step["action"] == "click" and "error" in rec["attempts"][0])):
-            # An authentication redirect or a slow receipt can outlive the
-            # initial settle delay. Only observe the originally claimed tab.
-            if (one_shot_click and before.get("active_tab_id") and step.get("expect")
-                    and rec["attempts"][0].get("verified") is False):
-                try:
-                    async with asyncio.timeout(9):
-                        for delay in (0.5, 1, 1.5, 2, 2):
-                            await asyncio.sleep(delay)
-                            observed = await page_state(sb)
-                            if observed.get("active_tab_id") != before.get("active_tab_id"):
-                                break
-                            landed, why = await _recheck(sb, step, before, observed)
-                            if landed:
-                                rec["attempts"].append({"strategy": "receipt-read", "verified": True, "detail": why})
-                                ok, detail, after = True, "verified delayed receipt", observed
-                                break
-                except Exception as exc:
-                    rec["attempts"].append({"strategy": "receipt-read", "error": type(exc).__name__})
             if not ok:
                 detail = "Could not verify delivery. Stopped before repeating the action. " + detail
             break
@@ -501,7 +633,7 @@ async def _run_step(sb, step: Dict[str, Any], extracts: Dict[str, Any],
 
 async def run_browser_steps(sb, steps: List[Dict[str, Any]], owner: str = "browser-run",
                             stop_on_failure: bool = True, max_recoveries: int = 2,
-                            claim: bool = True, longform_session: Optional[str] = None) -> Dict[str, Any]:
+                            claim: bool = True, longform_session: Optional[str] = None, *, selected_tab=None) -> Dict[str, Any]:
     """Runs a scripted long-form browser run with per-step verification and recovery.
     Serializes with missions through the sandbox mission lock and holds the tab claim
     for the whole run. When longform_session is provided, every landed extract is
@@ -509,10 +641,10 @@ async def run_browser_steps(sb, steps: List[Dict[str, Any]], owner: str = "brows
     if getattr(sb, "_mission_lock", None) is None:
         sb._mission_lock = asyncio.Lock()
     async with sb._mission_lock:
-        return await _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session)
+        return await _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session, selected_tab)
 
 
-async def _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session=None):
+async def _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries, claim, longform_session=None, selected_tab=None):
     started = time.time()
     record: Dict[str, Any] = {
         "run_id": f"run_{int(started * 1000)}",
@@ -534,34 +666,53 @@ async def _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries,
                 await sb.ensure_browser_running()
             except Exception:
                 pass
-            claim_res = await sb.claim_tab(owner=owner)
+            if getattr(sb, "claimed_tab_id", None):
+                record.update(status="failed", final_answer="The browser is reserved by another task.")
+                return record
+            if selected_tab and sb.active_tab_id != selected_tab:
+                record.update(status="failed", final_answer="Tab changed while waiting. Inspect the intended tab again.")
+                return record
+            claim_res = await sb.claim_tab(tab_id=selected_tab, owner=owner) if selected_tab else await sb.claim_tab(owner=owner)
             record["claim"] = claim_res
             if not _ok(claim_res):
                 record["status"] = "failed"
                 record["final_answer"] = f"could not claim a tab: {claim_res}"
                 return record
+        expected = getattr(sb, "claimed_tab_id", None)
         for i, step in enumerate(steps):
             if not isinstance(step, dict) or step.get("action") not in ACTIONS:
-                record["steps"].append({"action": (step or {}).get("action"),
+                record["steps"].append({"action": step.get("action") if isinstance(step, dict) else None,
                                         "status": "failed", "detail": "unknown action"})
                 if stop_on_failure:
                     break
                 continue
             reclaimed = False
-            if claim and getattr(sb, "claimed_tab_id", None) is None:
-                # A browser restart or the close of the claimed tab took the claim;
-                # re-pin to the tab the run is actually on and say so in the record.
-                try:
-                    re = await sb.claim_tab(owner=owner)
-                    reclaimed = bool(_ok(re))
-                except Exception:
-                    reclaimed = False
-            rec = await _run_step(sb, step, record["extracts"], max_recoveries)
+            if claim:
+                held = getattr(sb, "claimed_tab_id", None)
+                # After deliberately closing our own tab, allow only an explicit next destination.
+                explicit = expected is None and step["action"] in ("switch_tab", "open_tab")
+                if not held and expected:
+                    try:
+                        restored = await sb.claim_tab(tab_id=expected, owner=owner)
+                        reclaimed = _ok(restored) and sb.claimed_tab_id == expected
+                    except Exception:
+                        reclaimed = False
+                if (held and (held != expected or getattr(sb, "claim_owner", owner) != owner)
+                        or not held and not reclaimed and not explicit):
+                    record["steps"].append(dict(step_num=i+1, action=step["action"], status="failed",
+                                                attempts=[], detail="Working tab unavailable. Select a tab to continue."))
+                    break
+            rec = await _run_step(sb, step, record["extracts"], max_recoveries, expected if claim else None)
+            if claim and rec["status"] != "failed":
+                if step["action"] in ("switch_tab", "open_tab"):
+                    expected = rec["active_tab_id"]
+                elif step["action"] == "close_tab" and not sb.claimed_tab_id:
+                    expected = None
             rec["step_num"] = i + 1
             if reclaimed:
                 rec["reclaimed"] = True
             record["steps"].append(rec)
-            if rec["status"] == "failed" and stop_on_failure:
+            if rec["status"] == "failed" and (stop_on_failure or rec.get("retryable") is False):
                 break
         landed = sum(1 for s in record["steps"] if s["status"] in ("landed", "recovered"))
         record["steps_landed"] = landed
@@ -578,7 +729,7 @@ async def _run_steps_unlocked(sb, steps, owner, stop_on_failure, max_recoveries,
         return record
     finally:
         record["extracts"].pop("__longform_session__", None)
-        if claim and claim_res is not None:
+        if claim and _ok(claim_res) and getattr(sb, "claim_owner", owner) == owner:
             try:
                 sb.release_tab_claim()
             except Exception:

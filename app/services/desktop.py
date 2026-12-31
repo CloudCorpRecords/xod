@@ -25,8 +25,10 @@ Safety (all here, so the chat's tools and desktop_task follow the same rules):
 Mac and Windows: elsewhere every call says so.
 """
 import asyncio
+from contextvars import ContextVar
 import base64
 import io
+import itertools
 import json
 import logging
 import math
@@ -35,9 +37,10 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import ctypes
 
@@ -80,10 +83,15 @@ INTERACTIVE = {"AXButton", "AXTextField", "AXTextArea", "AXCheckBox", "AXRadioBu
                "AXComboBox", "AXSlider", "AXLink", "AXMenuItem", "AXMenuBarItem", "AXTab", "AXTabButton", "AXDisclosureTriangle",
                "AXIncrementor", "AXColorWell", "AXSearchField", "AXCell", "AXRow", "AXSegmentedControl", "AXSwitch", "AXToggle"}
 # Windows UI Automation control types (UIA_*ControlTypeId) in the shape elements() returns on a Mac.
-WIN_CONTROL_ROLES = {50000: "Button", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit", 50008: "ListItem",
-                     50011: "MenuItem", 50013: "RadioButton", 50014: "ScrollBar", 50015: "Slider", 50017: "TabItem",
-                     50018: "TextField", 50019: "ToolBar", 50024: "TreeItem", 50025: "Custom", 50026: "Group",
-                     50031: "SplitButton", 50032: "Tab", 50036: "Thumb", 50037: "DataItem", 50038: "HeaderItem"}
+# https://learn.microsoft.com/windows/win32/winauto/uiauto-controltype-ids
+WIN_TAB_ITEM = 50019
+WIN_CONTROL_ROLES = {
+    50000: "Button", 50002: "CheckBox", 50003: "ComboBox", 50004: "Edit", 50005: "Hyperlink",
+    50007: "ListItem", 50011: "MenuItem", 50013: "RadioButton", 50014: "ScrollBar",
+    50015: "Slider", 50016: "Spinner", 50018: "Tab", WIN_TAB_ITEM: "TabItem",
+    50021: "ToolBar", 50024: "TreeItem", 50025: "Custom", 50026: "Group", 50027: "Thumb",
+    50029: "DataItem", 50031: "SplitButton", 50035: "HeaderItem",
+}
 WIN_TEXT_TYPES = {50020, 50030}          # UIA Text / Document: their words are read as screen text, like AXStaticText
 WIN_TERMINAL_EXES = {"windowsterminal.exe", "wt.exe", "powershell.exe", "pwsh.exe", "cmd.exe"}
 WIN_RISKY_KEYS = {"alt+f4", "ctrl+shift+escape", "ctrl+shift+esc", "win+l", "windows+l", "ctrl+alt+delete", "ctrl+alt+del"}
@@ -151,6 +159,12 @@ def _win_api() -> Dict[str, Any]:
     user32.GetLastInputInfo.restype, user32.GetLastInputInfo.argtypes = B, [V]
     user32.GetGUIThreadInfo.restype, user32.GetGUIThreadInfo.argtypes = B, [D, V]
     user32.GetWindowLongW.restype, user32.GetWindowLongW.argtypes = ctypes.c_long, [V, ctypes.c_int]
+    user32.GetClassNameW.restype, user32.GetClassNameW.argtypes = ctypes.c_int, [V, _wt.LPWSTR, ctypes.c_int]
+    user32.IsWindowEnabled.restype, user32.IsWindowEnabled.argtypes = B, [V]
+    user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+    user32.SendMessageTimeoutW.argtypes = [V, U, ctypes.c_size_t, ctypes.c_ssize_t, U, U, ctypes.POINTER(ctypes.c_size_t)]
+    user32.CountClipboardFormats.restype, user32.CountClipboardFormats.argtypes = ctypes.c_int, []
+    user32.GetClipboardSequenceNumber.restype, user32.GetClipboardSequenceNumber.argtypes = D, []
     user32.OpenClipboard.restype, user32.OpenClipboard.argtypes = B, [V]
     user32.CloseClipboard.restype, user32.CloseClipboard.argtypes = B, []
     user32.EmptyClipboard.restype, user32.EmptyClipboard.argtypes = B, []
@@ -279,7 +293,7 @@ def _win_app_of_pid(pid: int) -> Optional[Dict[str, Any]]:
             "bundle": exe, "pid": int(pid), "path": path}
 
 
-def _win_windows_raw() -> List[Dict[str, Any]]:
+def _win_windows_raw(*, full_titles=False) -> List[Dict[str, Any]]:
     w = _win_api()
     user32 = w["user32"]
     RECT = w["RECT"]
@@ -302,8 +316,8 @@ def _win_windows_raw() -> List[Dict[str, Any]]:
         n = user32.GetWindowTextLengthW(hwnd)
         if n <= 0:
             return True
-        buf = ctypes.create_unicode_buffer(n + 1)
-        user32.GetWindowTextW(hwnd, buf, n + 1)
+        buf = ctypes.create_unicode_buffer(min(n, 4096) + 1)
+        user32.GetWindowTextW(hwnd, buf, len(buf))
         rect = RECT()
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return True
@@ -312,12 +326,13 @@ def _win_windows_raw() -> List[Dict[str, Any]]:
         pid = _wt.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         app = _win_app_of_pid(int(pid.value)) or {"name": "", "bundle": ""}
-        out.append({"app": app["name"], "title": buf.value[:120], "x": int(rect.left), "y": int(rect.top),
+        out.append({"app": app["name"], "title": buf.value if full_titles else buf.value[:120], "x": int(rect.left), "y": int(rect.top),
                     "w": int(rect.right - rect.left), "h": int(rect.bottom - rect.top),
                     "_hwnd": int(hwnd), "_pid": int(pid.value), "_bundle": app.get("bundle", "")})
         return True
 
-    user32.EnumWindows(cb, 0)
+    if not user32.EnumWindows(cb, 0) and full_titles:
+        raise DesktopError("Windows could not finish listing windows. Refresh before acting.")
     return out
 
 
@@ -330,6 +345,11 @@ def _win_hwnd_for_pid(pid: int) -> int:
 
 def _win_hwnd_for_app(app: Optional[Dict[str, Any]] = None) -> int:
     app = app or front_app()
+    if app.get("hwnd"):
+        hwnd = int(app["hwnd"])
+        pid = _wt.DWORD(0)
+        _win_api()["user32"].GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return hwnd if pid.value and pid.value == app.get("pid") else 0
     fg = _win_api()["user32"].GetForegroundWindow()
     if fg:
         pid = _wt.DWORD(0)
@@ -378,14 +398,16 @@ def _win_clipboard_get() -> Optional[str]:
     w = _win_api()
     user32, kernel32 = w["user32"], w["kernel32"]
     if not _win_clipboard_open(user32):
-        return None
+        raise DesktopError("Stopped: another app is using the clipboard.")
     try:
         h = user32.GetClipboardData(13)                              # CF_UNICODETEXT
         if not h:
+            if user32.CountClipboardFormats():
+                raise DesktopError("Stopped: the clipboard contains non-text data I cannot restore.")
             return None
         ptr = kernel32.GlobalLock(h)
         if not ptr:
-            return None
+            raise DesktopError("Stopped: the current clipboard text could not be saved.")
         try:
             return ctypes.wstring_at(ptr)
         finally:
@@ -394,14 +416,15 @@ def _win_clipboard_get() -> Optional[str]:
         user32.CloseClipboard()
 
 
-def _win_clipboard_set(text: str) -> None:
+def _win_clipboard_set(text: str, expected: int) -> int:
     w = _win_api()
     user32, kernel32 = w["user32"], w["kernel32"]
     if not _win_clipboard_open(user32):
         raise DesktopError("Xod couldn't use the clipboard: another app is holding it.")
     h = None
     try:
-        user32.EmptyClipboard()
+        if user32.GetClipboardSequenceNumber() != expected:
+            raise DesktopError("Stopped: the clipboard changed while preparing to paste.")
         data = (str(text) + "\0").encode("utf-16-le")
         h = kernel32.GlobalAlloc(0x0002, len(data))                  # GMEM_MOVEABLE
         if not h:
@@ -413,22 +436,29 @@ def _win_clipboard_set(text: str) -> None:
             ctypes.memmove(ptr, data, len(data))
         finally:
             kernel32.GlobalUnlock(h)
-        if not user32.SetClipboardData(13, h):
+        if not user32.EmptyClipboard() or not user32.SetClipboardData(13, h):
             raise DesktopError("Xod couldn't use the clipboard.")
         h = None                                                     # Windows owns it now
+        return user32.GetClipboardSequenceNumber()
     finally:
         if h:
             kernel32.GlobalFree(h)
         user32.CloseClipboard()
 
 
-def _win_clipboard_clear() -> None:
+def _win_clipboard_clear(expected: int) -> Optional[int]:
     user32 = _win_api()["user32"]
     if _win_clipboard_open(user32):
         try:
-            user32.EmptyClipboard()
+            if user32.GetClipboardSequenceNumber() != expected:
+                return None
+            if not user32.EmptyClipboard():
+                raise DesktopError("Stopped: Windows could not clear the temporary clipboard text.")
+            return user32.GetClipboardSequenceNumber()
         finally:
             user32.CloseClipboard()
+    else:
+        raise DesktopError("Stopped: Windows could not clear the temporary clipboard text.")
 
 
 def _win_guid(text: str):
@@ -487,6 +517,19 @@ def _win_uia_prop(el, prop_id: int):
             return ctypes.cast(ctypes.byref(var, 8), ctypes.POINTER(ctypes.c_uint)).contents.value
         if vt == 11:
             return ctypes.cast(ctypes.byref(var, 8), ctypes.POINTER(ctypes.c_short)).contents.value != 0
+        if vt == 0x2003 and data and prop_id == 30000:  # RuntimeId, SAFEARRAY of LONG
+            lo, hi = ctypes.c_long(), ctypes.c_long()
+            array = ctypes.c_void_p(data)
+            if (oleaut.SafeArrayGetDim(array) != 1 or oleaut.SafeArrayGetLBound(array,1,ctypes.byref(lo))
+                    or oleaut.SafeArrayGetUBound(array,1,ctypes.byref(hi))):
+                return None
+            count = hi.value - lo.value + 1
+            ptr = ctypes.c_void_p()
+            if 1 <= count <= 64 and oleaut.SafeArrayAccessData(array,ctypes.byref(ptr)) == 0:
+                try:
+                    return tuple((ctypes.c_long * count).from_address(ptr.value)) if ptr.value else None
+                finally:
+                    oleaut.SafeArrayUnaccessData(array)
         if vt == 0x2005 and data:                                    # SAFEARRAY of doubles: x, y, width, height
             ptr = ctypes.c_void_p()
             if oleaut.SafeArrayAccessData(data, ctypes.byref(ptr)) == 0 and ptr.value:
@@ -505,7 +548,7 @@ def _win_uia_prop(el, prop_id: int):
             pass
 
 
-def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0) -> Tuple[List[Dict[str, Any]], List[str]]:
+def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, tabs_hwnd: int = 0, tab_action=None, document_check=None, target_id=None, on_target=None, text_probe=None) -> Tuple[List[Dict[str, Any]], List[str]]:
     # The front window's controls from UI Automation, in the same shape elements() returns on a Mac.
     # Any failure degrades to no controls: the screenshot and window list still work.
     found: List[Dict[str, Any]] = []
@@ -525,28 +568,50 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             return found, texts
         owned.append(root)
         walker = ctypes.c_void_p()
-        hr = _win_vcall(uia, 14, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], [ctypes.byref(walker)])
-        if hr != 0 or not walker:                                    # ControlViewWalker (index verified live)
+        # RawViewWalker includes overflow tabs omitted from ControlViewWalker.
+        walker_slot = 16 if tabs_hwnd else 14
+        hr = _win_vcall(uia, walker_slot, ctypes.c_long, [ctypes.POINTER(ctypes.c_void_p)], [ctypes.byref(walker)])
+        if hr != 0 or not walker:
             return found, texts
         deadline = time.time() + budget
         stack = [(root, 0)]
+        tab_nodes = []
+        pending_control = None
         seen = 0
+        truncated = False
         while stack and seen < 4000 and time.time() < deadline:
             el, depth = stack.pop()
             seen += 1
-            if el != root and _win_uia_prop(el, 30022) is True:      # IsOffscreen
+            if not tabs_hwnd and el != root and _win_uia_prop(el, 30022) is True:  # IsOffscreen
                 continue
-            rect = _win_uia_prop(el, 30001)                          # BoundingRectangle
             ctype = _win_uia_prop(el, 30003)                         # ControlType
-            if tabs_hwnd and ctype == 50030:  # Do not search page content for browser tabs.
+            if tabs_hwnd and ctype == 50030:
+                # Inspect only the outer document, never its contents or child frames.
+                if (document_check and _win_uia_prop(el,30011) == "RootWebArea"
+                        and _win_uia_prop(el,30022) is False):
+                    document_check(_win_uia_prop(el,30045))
                 continue
-            name = _win_uia_prop(el, 30005) or ""
+            # Overflow tabs can be offscreen or have no rectangle. In discovery
+            # mode expose only their labels, never a target for mouse input.
+            if tabs_hwnd and ctype == WIN_TAB_ITEM:
+                label = re.sub(r"\s+", " ", str(_win_uia_prop(el, 30005) or "").strip())
+                if label and len(found) < MAX_ELEMENTS:
+                    size = _win_uia_prop(el, 30153)  # UIA_SizeOfSetPropertyId
+                    tab_nodes.append(el)
+                    found.append({"role": "TabItem", "label": label[:512],
+                                  "identity": _win_uia_prop(el,30000),
+                                  "selected": _win_uia_prop(el,30079),
+                                  "set_size": size if type(size) is int and size > 0 else 0})
+                continue
+            rect = None if tabs_hwnd else _win_uia_prop(el, 30001)
+            name = "" if tabs_hwnd else _win_uia_prop(el, 30005) or ""
             name = re.sub(r"\s+", " ", str(name).strip())[:80]
             frame = None
             if isinstance(rect, list) and len(rect) == 4 and rect[2] > 1 and rect[3] > 1:
                 frame = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
-            if frame is not None and (not tabs_hwnd or ctype == 50017):
-                if ctype in WIN_TEXT_TYPES:
+            if frame is not None:
+                protected = _win_uia_prop(el, 30019) is True
+                if ctype in WIN_TEXT_TYPES and not protected:
                     value = _win_uia_prop(el, 30045)                 # Value pattern value
                     text = name or (str(value).strip()[:300] if ctype == 50030 and value else "")
                     if text and len(texts) < 80:
@@ -554,29 +619,62 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
                 role = WIN_CONTROL_ROLES.get(int(ctype or 0))
                 if role and len(found) < MAX_ELEMENTS:
                     label = name
-                    if not label:
+                    if not label and not protected:
                         value = _win_uia_prop(el, 30045)
                         if isinstance(value, str) and len(value) <= 80:
                             label = re.sub(r"\s+", " ", value.strip())
                     if not label:
                         label = str(_win_uia_prop(el, 30013) or "")[:80]     # HelpText
                     found.append({"n": len(found) + 1, "role": role, "label": label,
-                                  "password": _win_uia_prop(el, 30019) is True, "frame": frame, "_el": None,
+                                  "password": protected, "frame": frame, "_el": None,
+                                  "_runtime_id": _win_uia_prop(el, 30000),
                                   "enabled": _win_uia_prop(el, 30010) is not False})
+                    if role == "CheckBox" and not protected:
+                        state = _win_uia_prop(el, 30086)  # UIA_ToggleToggleStatePropertyId
+                        if type(state) is int and state in (0, 1):
+                            found[-1]["checked"] = bool(state)
+                    if target_id and found[-1]["_runtime_id"] == target_id:
+                        if on_target and "observed_title" in app:
+                            # Keep the COM reference alive until later siblings have been checked.
+                            pending_control = (found[-1], el)
+                        else:
+                            if on_target:
+                                on_target(found[-1], el)
+                            break
+            if depth >= 30:
+                truncated = True
             if depth < 30 and len(found) < MAX_ELEMENTS:
                 child = ctypes.c_void_p()
-                _win_vcall(walker, 4, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                hr = _win_vcall(walker, 4, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
                            [el, ctypes.byref(child)])
+                truncated |= hr != 0
                 kids = []
                 while child:
                     kids.append(child)
                     owned.append(child)
                     nxt = ctypes.c_void_p()
-                    _win_vcall(walker, 6, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                    hr = _win_vcall(walker, 6, ctypes.c_long, [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
                                [child, ctypes.byref(nxt)])
+                    truncated |= hr != 0
                     child = nxt
                 for kid in reversed(kids):
                     stack.append((kid, depth + 1))
+        complete = not truncated and not stack and len(found) < MAX_ELEMENTS
+        if pending_control:
+            row, node = pending_control
+            if not complete or not _unique_window_control(found, row):
+                raise DesktopError("Stopped: I couldn't confirm a unique control in this window. Nothing was pressed.")
+            on_target(row, node)
+        if text_probe is not None and complete and len(texts) < 80:
+            text_probe["complete"] = True
+        if tabs_hwnd and found and (stack or len(found) >= MAX_ELEMENTS):
+            found[-1]["incomplete"] = True
+        if tabs_hwnd and tab_action:
+            tab_action(found,tab_nodes)
+    except DesktopError:
+        if tab_action or on_target:
+            raise
+        return [], []
     except Exception:
         return [], []
     finally:
@@ -590,6 +688,251 @@ def _win_elements(app: Optional[Dict[str, Any]] = None, budget: float = 2.0, *, 
             except Exception:
                 pass
     return found, texts
+
+
+def _win_tab_digest(label):
+    import hashlib
+    # Chrome appends live memory statistics to otherwise unchanged titles.
+    label = re.sub(r" - Memory usage - [0-9.,]+ [KMG]B$", "", label)
+    return hashlib.sha256(label.encode()).digest()
+
+
+def _win_tab_snapshot(rows):
+    """Local identity for a complete, unambiguous strip. Never put it in the planner prompt."""
+    if (not rows or any(not r.get("identity") or r.get("incomplete") or r.get("set_size",0)>len(rows)
+                        or type(r.get("selected")) is not bool for r in rows)
+            or sum(r["selected"] for r in rows)!=1
+            or len({r["identity"] for r in rows})!=len(rows)):
+        return None
+    return tuple((r["identity"],_win_tab_digest(r["label"]),r["selected"]) for r in rows)
+
+
+def _win_select_tab(binding, cancelled=None, *, targets=()):
+    """Select an observed browser tab via UIA. No coordinates, keystrokes or new tabs."""
+    _ready()
+    if not WIN or not binding:
+        raise DesktopError("Stopped: no unique existing browser tab was identified.")
+    app, index, snapshot = binding
+    _same_front(app)
+    held = _gate(app)
+    if held:
+        return held
+    verified = False
+
+    def select(rows,nodes):
+        nonlocal verified
+        if not snapshot or _win_tab_snapshot(rows)!=snapshot:
+            raise DesktopError("Stopped: the browser tabs changed. Check the intended tab again.")
+        node = nodes[index]
+        pattern = ctypes.c_void_p()
+        iid = _win_guid("{a8efa66a-0fda-421a-9194-38021f3578ea}")
+        try:
+            # IUIAutomationElement.GetCurrentPatternAs, SelectionItemPattern
+            hr = _win_vcall(node,14,ctypes.c_long,[ctypes.c_int,ctypes.c_void_p,ctypes.POINTER(ctypes.c_void_p)],
+                            [10010,ctypes.byref(iid),ctypes.byref(pattern)])
+            if hr or not pattern:
+                return
+            def matches_target():
+                label = re.sub(r"\s+", " ", str(_win_uia_prop(node,30005) or "").strip())
+                return (_win_uia_prop(node,30000)==snapshot[index][0]
+                        and _win_tab_digest(label[:512])==snapshot[index][1])
+
+            prior = next(i for i,row in enumerate(snapshot) if row[2])
+            if (not matches_target() or _win_uia_prop(node,30010) is not True
+                    or _win_uia_prop(node,30079) is not snapshot[index][2]
+                    or _win_uia_prop(nodes[prior],30079) is not True):
+                return
+            _check_takeover()
+            _same_front(app)
+            if cancelled is not None and cancelled.is_set():
+                return
+            if not snapshot[index][2] and _win_vcall(pattern,3,ctypes.c_long,[],[]):
+                return
+            for _ in range(12):
+                _same_front(app)
+                if _win_uia_prop(node,30079) is True and matches_target():
+                    verified = True
+                    return
+                time.sleep(.05)
+        finally:
+            _win_release(pattern)
+
+    _win_elements(tabs_hwnd=app["hwnd"],budget=1.6,tab_action=select)
+    if not verified:
+        raise DesktopError("Stopped: I couldn't verify the selected browser tab. Check it before continuing.")
+    # A page can put any service name in its title. Verify the selected
+    # document from a fresh UIA tree before another planning turn sees it.
+    from app.services.browser_choice import score
+    matches = []
+    def check_address(url):
+        matches.append(isinstance(url,str) and any(score(target,url) for target in targets))
+
+    rows,_ = _win_elements(tabs_hwnd=app["hwnd"],budget=1.6,document_check=check_address)
+    _same_front(app)
+    current = _win_tab_snapshot(rows)
+    if (matches != [True] or not current or len(current)!=len(snapshot)
+            or current[index] != (*snapshot[index][:2],True)):
+        raise DesktopError("Stopped: I couldn't verify the selected tab's address. Check the browser before continuing.")
+    return _did("Selected existing browser tab and verified its address",app)
+
+
+def _win_focus_handle(app: Dict[str, Any]) -> int:
+    """Identify the native control receiving input within the original window."""
+    hwnd = app.get("hwnd")
+    if not hwnd:
+        return 0
+    w = _win_api()
+    api = w["user32"]
+    pid = _wt.DWORD()
+    tid = api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    info = w["GUITHREADINFO"]()
+    info.cbSize = ctypes.sizeof(info)
+    # A background UI thread can retain its last focused child. Thread zero
+    # queries the foreground input queue, even if the previous owner is alive.
+    if (not tid or pid.value != app.get("pid")
+            or not api.GetGUIThreadInfo(0, ctypes.byref(info))
+            or info.hwndActive != hwnd or api.GetForegroundWindow() != hwnd
+            # Windows can still report a minimized foreground window and
+            # its last focused child. Neither is proof of an input surface.
+            or api.IsIconic(hwnd) or not api.IsWindowVisible(hwnd) or not api.IsWindowEnabled(hwnd)):
+        raise DesktopError("Stopped: Windows could not confirm the input window.")
+    focus = int(info.hwndFocus or 0)
+    if focus and api.GetAncestor(focus, 2) != hwnd:  # GA_ROOT
+        raise DesktopError("Stopped: keyboard focus moved outside the intended window.")
+    return focus
+
+
+def _win_edit_message(hwnd, message, wparam=0, lparam=0):
+    result = ctypes.c_size_t()
+    # Bound the wait even when the application stops pumping messages.
+    if not _win_api()["user32"].SendMessageTimeoutW(
+            hwnd, message, wparam, lparam, 0x23, 600, ctypes.byref(result)):
+        raise DesktopError("Stopped: the text field did not respond. Check it before retrying.")
+    return result.value
+
+
+_WIN_EDIT_CLASSES = {"edit", "richedit20w", "richedit50w"}
+
+
+def _win_edit_style(app):
+    hwnd = app.get("focus")
+    if not hwnd:
+        return None
+    api = _win_api()["user32"]
+    kind = ctypes.create_unicode_buffer(64)
+    if not api.GetClassNameW(hwnd, kind, len(kind)) or kind.value.lower() not in _WIN_EDIT_CLASSES:
+        return None
+    _same_front(app)
+    pid = _wt.DWORD()
+    api.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value != app["pid"] or api.GetAncestor(hwnd, 2) != app["hwnd"]:
+        raise DesktopError("Stopped: the edit field belongs to another window.")
+    style = api.GetWindowLongW(hwnd, -16)
+    if style & 0x820 or not api.IsWindowEnabled(hwnd) or _win_edit_message(hwnd, 0xD2):
+        raise DesktopError("Stopped: the field is protected, read-only or disabled.")
+    return kind.value.lower(), style
+
+
+def _require_win_edit(app, style):
+    # A field can become masked or read-only without losing focus.
+    if style is None or _win_edit_style(app) != style:
+        raise DesktopError("Stopped: the text field changed during input.")
+
+
+def _win_edit_read(app, style):
+    hwnd = app["focus"]
+    _require_win_edit(app, style)
+    length = _win_edit_message(hwnd, 0xE)  # WM_GETTEXTLENGTH, in UTF-16 units
+    if length > 65534:
+        raise DesktopError("Stopped: this edit is too large to verify safely.")
+    buf = ctypes.create_unicode_buffer(length + 1)
+    _require_win_edit(app, style)
+    copied = _win_edit_message(hwnd, 0xD, len(buf), ctypes.addressof(buf))
+    if copied != length:
+        raise DesktopError("Stopped: the text field changed while reading it.")
+    text = buf.value
+    if style[0] != "edit":
+        # EM_GETSEL uses a single CR for each Rich Edit paragraph. WM_GETTEXT
+        # expands it to CRLF. Keep verification and selection in the same units.
+        text = text.replace("\r\n", "\r")
+        if "\ufffc" in text:
+            raise DesktopError("Stopped: this document contains embedded objects.")
+    return text.encode("utf-16-le")
+
+
+def _edit_stamp(data, selection):
+    # Process-local comparison only. Keep the field contents out of task state.
+    return hash(data), len(data), selection
+
+
+def _win_edit_snapshot(app, observing=False):
+    if app.get("bundle") in TERMINAL_APPS:
+        return None
+    style = _win_edit_style(app)
+    if style is None:
+        return None
+    if observing and (check_app(app) or _focused_is_password()):
+        raise DesktopError("Stopped: cannot inspect this field.")
+    return _edit_stamp(_win_edit_read(app, style), _win_edit_message(app["focus"], 0xB0))
+
+
+def _check_edit_snapshot(target, current):
+    if "edit_stamp" in target and target["edit_stamp"] != current:
+        raise DesktopError("Stopped: the field or selection changed before input.")
+
+
+def _win_edit_insert(app: Dict[str, Any], text: str) -> Optional[Callable[[], None]]:
+    """Replace a selection in a verified Windows text control without replaying the edit."""
+    hwnd = app.get("focus")
+    style = _win_edit_style(app)
+    if style is None:
+        _check_edit_snapshot(app, None)
+        return None
+    kind, flags = style
+    if ("\0" in text or (kind != "edit" and "\ufffc" in text)
+            or (not flags & 4 and ("\r" in text or "\n" in text))):
+        raise DesktopError("Stopped: the field cannot accept that text.")
+    newline = "\r\n" if kind == "edit" else "\r"
+    replacement = re.sub(r"\r\n?|\n", newline, text) if flags & 4 else text
+
+    before = _win_edit_read(app, style)
+    selection = _win_edit_message(hwnd, 0xB0)  # EM_GETSEL
+    _check_edit_snapshot(app, _edit_stamp(before, selection))
+    start, end = selection & 65535, (selection >> 16) & 65535
+    if not 0 <= start <= end <= len(before) // 2:
+        raise DesktopError("Stopped: Windows could not confirm the text selection.")
+    # EM_GETSEL and EM_GETLIMITTEXT count UTF-16 units. Reject a selection
+    # that would leave half a surrogate pair in the receiving control.
+    for offset in (start, end):
+        if 0 < offset < len(before) // 2 and 0xDC <= before[offset * 2 + 1] <= 0xDF:
+            raise DesktopError("Stopped: the selection splits a Unicode character.")
+    encoded = replacement.encode("utf-16-le")
+    expected = before[:start * 2] + encoded + before[end * 2:]
+    read_size = len(expected) // 2
+    if kind != "edit":
+        read_size += expected.decode("utf-16-le").count("\r")
+    if read_size > 65534:
+        raise DesktopError("Stopped: this edit is too large to verify safely.")
+    limit = _win_edit_message(hwnd, 0xD5)  # EM_GETLIMITTEXT
+    if len(expected) // 2 > limit:
+        raise DesktopError(f"Stopped before typing: the field limit is {limit} UTF-16 units.")
+    if before != _win_edit_read(app, style) or selection != _win_edit_message(hwnd, 0xB0):
+        raise DesktopError("Stopped: the field or selection changed before typing.")
+    _check_takeover()
+    _require_win_edit(app, style)
+    value = ctypes.create_unicode_buffer(replacement)
+    _win_edit_message(hwnd, 0xC2, 1, ctypes.addressof(value))  # EM_REPLACESEL, undoable
+    def verify():
+        if _win_edit_read(app, style) != expected:
+            raise DesktopError("Stopped: the field did not retain the expected text. Check it before retrying.")
+
+        if _win_edit_message(hwnd, 0xB0) != caret:
+            raise DesktopError("Stopped: the selection changed after typing.")
+
+    pos = start + len(encoded) // 2
+    caret = pos | (pos << 16)
+    verify()
+    return verify
 
 
 def _win_focused_is_password() -> bool:
@@ -745,18 +1088,21 @@ def permissions() -> Dict[str, Any]:
     except Exception:
         _gui_access = _gui_screen = _gui_mic = None
 
-    if _gui_screen is True and _gui_access is True:
-        screen = True
-        access = True
-    else:
+    # A fresh GUI denial is authoritative. Child probes may fill only
+    # unknown readings, including when the two verdicts have different ages.
+    screen, access = _gui_screen, _gui_access
+    if screen is None:
         import Quartz
+        screen = bool(Quartz.CGPreflightScreenCaptureAccess())
+    if access is None:
         import ApplicationServices as AS
-        screen = bool(_gui_screen) or bool(Quartz.CGPreflightScreenCaptureAccess())
-        access = bool(_gui_access) or bool(AS.AXIsProcessTrusted())
-        if not (screen and access):
-            fs, fa = _fresh_check()
-            screen = screen or fs
-            access = access or fa
+        access = bool(AS.AXIsProcessTrusted())
+    if (_gui_screen is None and not screen) or (_gui_access is None and not access):
+        fs, fa = _fresh_check()
+        if _gui_screen is None:
+            screen = screen or bool(fs)
+        if _gui_access is None:
+            access = access or bool(fa)
     # Whether capture can actually run right now: the GUI capture bridge is
     # up (AGE-98). Capture moved into the GUI process, so this, not the child
     # readings, is the operational answer for screenshots.
@@ -991,7 +1337,8 @@ def front_app() -> Dict[str, Any]:
             return {"name": "", "bundle": "", "pid": 0}
         pid = _wt.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        return _win_app_of_pid(int(pid.value)) or {"name": "", "bundle": "", "pid": int(pid.value)}
+        app = _win_app_of_pid(int(pid.value)) or {"name": "", "bundle": "", "pid": int(pid.value)}
+        return {**app, "hwnd": int(hwnd)}
     try:
         import ApplicationServices as AS
         err, el = AS.AXUIElementCopyAttributeValue(AS.AXUIElementCreateSystemWide(), "AXFocusedApplication", None)
@@ -1219,18 +1566,147 @@ def element_lines(els: List[Dict[str, Any]], scale: float) -> str:
     return "\n".join(rows)
 
 
+_edit_observer = ContextVar("desktop_edit_observer", default=None)
+
+
+# Background button numbers are disjoint from screenshot indices. Do not
+# retain window text, screenshots or live COM objects between tool calls.
+_window_views = {}
+_window_numbers = itertools.count(1001)
+_window_lock = threading.Lock()
+
+
+def _window_owner():
+    from app.services.activity import origin
+    return origin.get()
+
+
+def _window_candidates(windows, title, app_name=None, natural=False):
+    # A complete document name before an app suffix is meaningful. Substrings
+    # (e.g. "Budget" inside "Budget 2025") are not enough to identify a target.
+    key = title.casefold()
+    named_app = natural and key in {name.casefold() for name in _WIN_APP_NAMES.values()}
+    matches = []
+    for window in windows:
+        app = window["app"].casefold()
+        if named_app and app != key:
+            continue  # A document can be titled after an unrelated app.
+        if app_name and app_name.casefold() not in (app, window["_bundle"].casefold()):
+            continue
+        full = window["title"].casefold()
+        if full == key or (natural and key in (app, re.split(r"\s+[-–—|]\s+", full, 1)[0])):
+            matches.append(window)
+    return matches
+
+
+def _lookup_window(title, app_name, natural=False):
+    matches = _window_candidates(_win_windows_raw(full_titles=True), title, app_name, natural)
+    if len(matches) != 1:
+        raise DesktopError("Expected one window with that title. Check the window list and specify the app.")
+    item = matches[0]
+    app = _win_app_of_pid(item["_pid"])
+    if not app or not app.get("bundle") or app["bundle"] != item["_bundle"]:
+        raise DesktopError("Stopped: the window's application changed.")
+    return dict(app, hwnd=item["_hwnd"], observed_title=item["title"],
+                window_query=(title, app_name, natural))
+
+
+def _window_still_matches(app):
+    api = _win_api()["user32"]
+    hwnd = _win_hwnd_for_app(app)
+    if not hwnd or not api.IsWindowVisible(hwnd) or api.IsIconic(hwnd) or not api.IsWindowEnabled(hwnd):
+        return False
+    length = api.GetWindowTextLengthW(hwnd)
+    if not 0 < length <= 4096:
+        return False
+    title = ctypes.create_unicode_buffer(length + 2)
+    return bool(api.GetWindowTextW(hwnd, title, len(title)) and title.value == app["observed_title"])
+
+
+async def look_window(title, app_name=None, *, natural=False):
+    """Inspect one Windows UIA tree without focusing it or capturing the user's desktop."""
+    _ready()
+    if not WIN or not isinstance(title, str) or not title.strip() or (app_name is not None and not isinstance(app_name, str)):
+        raise DesktopError("Supply the exact title of a Windows window.")
+    owner = _window_owner()
+    with _window_lock:
+        _window_views.pop(owner, None)
+    app = await asyncio.to_thread(_lookup_window, title, app_name, natural)
+    held = _gate(app)
+    if held:
+        return held
+    if not _window_still_matches(app):
+        raise DesktopError("The window changed, is minimized or cannot be inspected.")
+    probe = {}
+    rows, texts = await asyncio.to_thread(_win_elements, app, text_probe=probe)
+    if not _window_still_matches(app):
+        raise DesktopError("The window changed while reading its controls.")
+    buttons = [dict(e, n=next(_window_numbers), _window=(app["pid"],app["hwnd"]))
+               for e in rows if (e["role"] == "Button" or (e["role"] == "CheckBox" and "checked" in e))
+               and e.get("_runtime_id") and
+               e.get("label") and not e.get("password") and e.get("enabled")]
+    now = time.monotonic()
+    with _window_lock:
+        for key in list(_window_views):
+            if _window_views[key]["expires"] <= now:
+                del _window_views[key]
+        if len(_window_views) >= 16:
+            del _window_views[next(iter(_window_views))]
+        _window_views[owner] = dict(app=app, elements=buttons, expires=now+90)
+    return {"success": True, "app": app["name"], "window_title": app["observed_title"], "complete": bool(probe.get("complete")),
+            "controls": [{"element": e["n"], "label": e["label"],
+                          **({"role":"CheckBox","checked":e["checked"]} if "checked" in e else {})} for e in buttons],
+            "text": " | ".join(texts)[:700], "background": True,
+            "note": "Use desktop_click with background=true and one element number. For a checkbox set checked to the desired boolean. Refresh after acting."}
+
+
+def _background_view(number):
+    with _window_lock:
+        view = _window_views.get(_window_owner())
+        if view and time.monotonic() < view["expires"]:
+            for button in view["elements"]:
+                if button["n"] == number:
+                    return view, button
+    raise DesktopError("Stopped: refresh the named window in this chat before using this button.")
+
+
+async def task_look():
+    # Keep the comparison private to this planning step, outside the API response.
+    observation = {}
+    token = _edit_observer.set(observation)
+    try:
+        return await look(), observation
+    finally:
+        _edit_observer.reset(token)
+
+
 async def look(marks: bool = True) -> Dict[str, Any]:
     """What's on the screen: a screenshot (numbered controls drawn on it), the front app, its controls, windows."""
     _ready(need_screen=True, need_input=False)
     app = front_app()
+    if WIN:
+        app["focus"] = _win_focus_handle(app)
+        observer = _edit_observer.get()
+        if observer is not None:
+            try:
+                observer["edit_stamp"] = await asyncio.to_thread(_win_edit_snapshot, app, True)
+            except DesktopError:
+                # Still allow navigation, but don't act on an unverifiable selection.
+                observer["edit_stamp"] = False
     img, scale = await asyncio.to_thread(_screenshot)
     els, texts = [], []
     if permissions()["accessibility"]:
         els, texts = await asyncio.to_thread(elements, app)
+    if WIN:
+        _same_front(app)
+        if observer is not None:
+            observer["pointer_view"] = {"elements": els, "scale": scale, "app": dict(app)}
     if marks and els:
         img = _draw_marks(img, els, scale)
-    _state.update(elements=els, scale=scale, shot=_uri(img, 45), shot_at=time.time(), app=app)
-    return {"success": True, "app": app["name"], "bundle": app["bundle"], "screenshot_uri": _uri(img),
+    from app.services.activity import origin
+    _state.update(elements=els, scale=scale, shot=_uri(img, 45), shot_at=time.time(),
+                  app=dict(app), pointer_owner=origin.get())
+    return {"success": True, "app": app["name"], "bundle": app["bundle"], "pid": app.get("pid"), "hwnd": app.get("hwnd"), "focus": app.get("focus"), "screenshot_uri": _uri(img),
             "size": [img.width, img.height], "elements": element_lines(els, scale), "count": len(els),
             "text": " | ".join(texts)[:3000], "windows": windows(), "terminal": app["bundle"] in TERMINAL_APPS}
 
@@ -1471,7 +1947,8 @@ def chrome_draft_text(query: str = "", text: str = "", window: Optional[int] = N
 def _cursor() -> Tuple[float, float]:
     if WIN:
         pt = _wt.POINT()
-        _win_api()["user32"].GetCursorPos(ctypes.byref(pt))
+        if not _win_api()["user32"].GetCursorPos(ctypes.byref(pt)):
+            raise DesktopError("Stopped: Windows could not verify the pointer position.")
         return (float(pt.x), float(pt.y))
     import Quartz
     p = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
@@ -1479,6 +1956,8 @@ def _cursor() -> Tuple[float, float]:
 
 
 def _check_takeover() -> None:
+    if WIN:
+        _check_motion()
     left = _state["left_at"]
     if left and time.time() - _state["left_time"] < TAKEOVER_WINDOW:
         x, y = _cursor()
@@ -1493,9 +1972,21 @@ def _mark_left() -> None:
     _state["left_at"], _state["left_time"] = _cursor(), time.time()
 
 
+def _pointer_view():
+    # Another chat may refresh the public screenshot while this step is planning.
+    if WIN:
+        pinned = (_input_window.get() or {}).get("pointer_view")
+        if pinned is not None:
+            return pinned
+        from app.services.activity import origin
+        if _state.get("pointer_owner") not in (None, origin.get()):
+            raise DesktopError("Stopped: the latest desktop observation belongs to another task. Look again.")
+    return _state
+
+
 def _to_points(x: float, y: float) -> Tuple[float, float]:
     d = _display()
-    s = _state.get("scale") or 1.0
+    s = _pointer_view().get("scale") or 1.0
     return (d["x"] + float(x) * s, d["y"] + float(y) * s)
 
 
@@ -1505,7 +1996,11 @@ def _target(element: Any = None, x: Any = None, y: Any = None) -> Tuple[float, f
             n = int(element)
         except (TypeError, ValueError):
             raise DesktopError(f"Element {element} isn't a number from the last look.")
-        e = next((e for e in _state["elements"] if e["n"] == n), None)
+        view = _pointer_view()
+        e = next((e for e in view["elements"] if e["n"] == n), None)
+        if WIN and e:
+            observed = view.get("app") or {}
+            e = dict(e, _window=(observed.get("pid"), observed.get("hwnd")))
         if not e:
             raise DesktopError(f"There's no element {n} on the last look: look again.")
         fx, fy, fw, fh = e["frame"]
@@ -1526,9 +2021,14 @@ def _post(ev: Any) -> None:
 def _post_mouse(kind: str, pt: Tuple[float, float], button: str = "left", clicks: int = 1) -> None:
     if WIN:
         user32 = _win_api()["user32"]
-        user32.SetCursorPos(int(round(pt[0])), int(round(pt[1])))
         if kind in ("move", "drag"):
-            return          # a drag's button is already down from the "down" call before it
+            if not user32.SetCursorPos(round(pt[0]), round(pt[1])):
+                raise DesktopError("Stopped: Windows could not move the pointer.")
+            return
+        # The glide already positioned the cursor. Never move it back on
+        # release, especially if a user took over or a drag was interrupted.
+        if kind == "down":
+            _check_motion(pt, exact=True)
         flags = {("down", "left"): 0x0002, ("up", "left"): 0x0004,
                  ("down", "right"): 0x0008, ("up", "right"): 0x0010}[(kind, button)]
         user32.mouse_event(flags, 0, 0, 0, 0)
@@ -1559,13 +2059,60 @@ def _post_scroll(dy: float, dx: float) -> None:
     _post(ev)
 
 
+_input_lock = threading.Lock()
+_input_cancelled = ContextVar("input_cancelled", default=None)
+
+
+async def _run_input(go):
+    """Do not let a cancelled task leave a Windows input thread sending input."""
+    if not WIN:
+        return await asyncio.to_thread(go)
+    cancelled = threading.Event()
+
+    def run():
+        if not _input_lock.acquire(blocking=False):
+            raise DesktopError("Stopped: another operation is using the pointer or keyboard.")
+        token = _input_cancelled.set(cancelled)
+        try:
+            _check_motion()
+            return go()
+        finally:
+            _input_cancelled.reset(token)
+            _input_lock.release()
+
+    worker = asyncio.create_task(asyncio.to_thread(run))
+    try:
+        return await asyncio.shield(worker)
+    except asyncio.CancelledError:
+        cancelled.set()
+        # Finish releasing keys/buttons and restoring the clipboard before returning.
+        await asyncio.gather(worker, return_exceptions=True)
+        raise
+
+
+def _check_motion(expected=None, *, exact=False):
+    if not WIN:
+        return
+    cancelled = _input_cancelled.get()
+    if _state.get("stop") or (cancelled and cancelled.is_set()):
+        raise DesktopError("Stopped: you pressed Stop.")
+    if expected is None:
+        return
+    x, y = _cursor()
+    if math.hypot(x - round(expected[0]), y - round(expected[1])) > (0 if exact else TAKEOVER_PT):
+        _state["left_at"] = None
+        raise DesktopError("You moved the mouse, so Xod stopped: you've taken over. Say continue when you want it to carry on.")
+
+
 @pooled
 def _glide(to: Tuple[float, float], steps: int = 12) -> None:
     """Moves the pointer there in a short visible glide, so you can see what Xod is doing."""
     x0, y0 = _cursor()
     for i in range(1, steps + 1):
-        _post_mouse("move", (x0 + (to[0] - x0) * i / steps, y0 + (to[1] - y0) * i / steps))
+        step = (x0 + (to[0] - x0) * i / steps, y0 + (to[1] - y0) * i / steps)
+        _post_mouse("move", step)
         time.sleep(0.012)
+        _check_motion(step, exact=i == steps)
 
 
 @pooled
@@ -1573,15 +2120,15 @@ def _app_at(pt: Tuple[float, float]) -> Dict[str, Any]:
     """The app whose window is under that point (what a click there would use)."""
     if WIN:
         user32 = _win_api()["user32"]
-        hwnd = user32.WindowFromPoint(_wt.POINT(int(pt[0]), int(pt[1])))
+        hwnd = user32.WindowFromPoint(_wt.POINT(round(pt[0]), round(pt[1])))
         if hwnd:
             root = user32.GetAncestor(hwnd, 2) or hwnd          # GA_ROOT
             pid = _wt.DWORD(0)
             user32.GetWindowThreadProcessId(root, ctypes.byref(pid))
             a = _win_app_of_pid(int(pid.value))
             if a:
-                return a
-        return front_app()
+                return {**a, "hwnd": int(root), "control": int(hwnd)}
+        raise DesktopError("Stopped: Windows couldn't identify the window under the pointer.")
     import ApplicationServices as AS
     try:
         err, el = AS.AXUIElementCopyElementAtPosition(AS.AXUIElementCreateSystemWide(), pt[0], pt[1], None)
@@ -1627,12 +2174,177 @@ def _ax_press_el(el: Any) -> bool:
         return False
 
 
+def _unique_window_control(rows, target):
+    return sum(r["role"] == target["role"] and r["label"].casefold() == target["label"].casefold()
+               and r.get("enabled") and not r.get("password") for r in rows) == 1
+
+
+def _win_invoke_button(app, element, expect=None, *, checked=None):
+    """Invoke one observed UIA button on its original COM thread. Never retry with a mouse."""
+    runtime = element.get("_runtime_id")
+    toggle = checked is not None
+    if toggle and (type(checked) is not bool or type(element.get("checked")) is not bool or expect is not None):
+        raise DesktopError("A checkbox needs a known state and a boolean target.")
+    if not runtime or element.get("role") != ("CheckBox" if toggle else "Button") or not element.get("label") or element.get("password"):
+        raise DesktopError("Background input needs a named Windows button from the latest look.")
+    _check_numbered_window(app, element)
+    api = _win_api()["user32"]
+    foreground = api.GetForegroundWindow()
+    attempted = False
+    accepted = False
+
+    if "observed_title" in app and not _window_still_matches(app):
+        raise DesktopError("Stopped: the observed window changed. Refresh its controls.")
+
+    def confirmation_count():
+        probe = {}
+        _, texts = _win_elements(app, budget=.8, text_probe=probe)
+        if "observed_title" in app and not _window_still_matches(app):
+            return None
+        return texts.count(expect) if probe.get("complete") else None
+
+    if expect and confirmation_count() != 0:
+        raise DesktopError("Stopped: the expected confirmation already exists or the window couldn't be checked.")
+
+    def read_state(node):
+        value = _win_uia_prop(node, 30086)
+        return bool(value) if type(value) is int and value in (0, 1) else None
+
+    def invoke(row, node):
+        nonlocal attempted, accepted
+        if any(row.get(k) != element.get(k) for k in ("role","label","frame","enabled","password")):
+            return
+        pattern = ctypes.c_void_p()
+        iid = _win_guid("{94cf8058-9b8d-4ab9-8bfd-4cd0a33c8c70}" if toggle else
+                        "{fb377fbe-8ea6-46d5-9c73-6499642d3059}")
+        try:
+            hr = _win_vcall(node, 14, ctypes.c_long,
+                [ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)],
+                [10015 if toggle else 10000, ctypes.byref(iid), ctypes.byref(pattern)])
+            if hr or not pattern:
+                return
+            if app.get("window_query"):
+                fresh = _lookup_window(*app["window_query"])
+                if any(fresh[k] != app[k] for k in ("pid", "hwnd", "observed_title", "bundle")):
+                    raise DesktopError("Stopped: the requested window changed before the press.")
+            if (_win_uia_prop(node, 30000) != runtime or _win_uia_prop(node, 30002) != app["pid"]
+                    or _win_uia_prop(node, 30003) != (50002 if toggle else 50000) or _win_uia_prop(node, 30010) is not True
+                    or _win_uia_prop(node, 30019) is not False or _win_uia_prop(node, 30022) is not False
+                    or " ".join(str(_win_uia_prop(node, 30005) or "").split()) != row["label"]
+                    or ("observed_title" in app and not _window_still_matches(app))
+                    or _win_hwnd_for_app(app) != app["hwnd"] or not api.IsWindowEnabled(app["hwnd"])
+                    or not api.IsWindowVisible(app["hwnd"]) or api.IsIconic(app["hwnd"])):
+                return
+            if toggle:
+                if read_state(node) is not element["checked"]:
+                    raise DesktopError("The checkbox changed since the last look. Nothing was pressed.")
+                if checked is element["checked"]:
+                    accepted = True
+                    return
+            _check_motion()
+            attempted = True
+            accepted = _win_vcall(pattern, 3, ctypes.c_long, [], []) == 0
+        finally:
+            _win_release(pattern)
+
+    _win_elements(app, target_id=runtime, on_target=invoke)
+    if toggle:
+        if not accepted:
+            return {"success": False, "outcome_verified": False, "retryable": False,
+                    "error": "Windows couldn't confirm the checkbox request. Inspect it before retrying."}
+        consecutive = 0
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            _check_motion()
+            probe = {}
+            rows, _ = _win_elements(app, budget=.8, text_probe=probe)
+            if not probe.get("complete") or not _unique_window_control(rows, element):
+                break
+            current = next((r for r in rows if r.get("_runtime_id") == runtime), None)
+            if (not current or not _window_still_matches(app) or
+                    any(current.get(k) != element.get(k) for k in ("role","label","frame","enabled","password"))):
+                break
+            consecutive = consecutive + 1 if current.get("checked") is checked else 0
+            if consecutive == 2:
+                return _did(f'Verified [{element["n"]}] {element["label"]}', app, {
+                    "method": "uia_toggle", "front_changed": foreground != api.GetForegroundWindow(),
+                    "changed": attempted, "checked": checked, "outcome_verified": True, "retryable": False})
+            time.sleep(.12)
+        return {"success": False, "outcome_verified": False, "retryable": False,
+                "error": "I couldn't verify the checkbox state. Inspect it before trying again."}
+    if not attempted:
+        raise DesktopError("Stopped: the Windows button changed or doesn't support background invocation.")
+    if not accepted:
+        raise DesktopError("Stopped: Windows didn't confirm the button request. Check the result before retrying.")
+    confirmed = False
+    if expect:
+        deadline = time.monotonic() + 3
+        consecutive = 0
+        while time.monotonic() < deadline:
+            _check_motion()
+            consecutive = consecutive + 1 if confirmation_count() == 1 else 0
+            if consecutive >= 2:
+                confirmed = True
+                break
+            time.sleep(.12)
+    receipt = _did(f'Invoked [{element["n"]}] {element["label"]}', app, {
+        "method": "uia_invoke", "front_changed": foreground != api.GetForegroundWindow(),
+        "outcome_verified": confirmed, "retryable": False})
+    if expect and not confirmed:
+        receipt.update(success=False, error="Windows accepted the press but the confirmation wasn't verified. "
+                       "Check the app before repeating.")
+    elif not expect:
+        receipt["note"] = "Windows accepted the request. Verify the app result before repeating."
+    return receipt
+
+
 async def click(element: Any = None, x: Any = None, y: Any = None, button: str = "left", clicks: int = 1,
-                prefer_ax: bool = False) -> Dict[str, Any]:
+                prefer_ax: bool = False, *, background: bool = False, expect=None, checked=None) -> Dict[str, Any]:
     _ready()
+    if checked is not None and (type(checked) is not bool or not background or expect is not None):
+        raise DesktopError("Use checked=true or false only with a background checkbox, without expect.")
+    if expect is not None:
+        if not background or not isinstance(expect,str) or not 1 <= len(expect.strip()) <= 70:
+            raise DesktopError("Use a short expected confirmation with a background button.")
+        expect = " ".join(expect.split())
+    if background:
+        if not WIN or element in (None, "") or button != "left" or clicks != 1 or x is not None or y is not None:
+            raise DesktopError("Background clicks require a single numbered Windows button.")
+        _check_motion()
+        if not str(element).isascii() or not str(element).isdigit() or len(str(element)) > 12:
+            raise DesktopError("Use a numbered button from desktop_look.")
+        number = int(element)
+        named = number > MAX_ELEMENTS
+        if named:
+            view, entry = _background_view(number)
+        else:
+            view = _pointer_view()
+            _, _, entry = _target(number)
+        if (checked is not None) != (entry.get("role") == "CheckBox") or (checked is not None and not named):
+            raise DesktopError("A named-window checkbox requires an explicit checked state.")
+        observed = view["elements"]
+        pid, hwnd = entry["_window"]
+        app = _win_app_of_pid(pid) if pid and hwnd else None
+        if not app or not app.get("bundle") or app["bundle"] != view["app"].get("bundle"):
+            raise DesktopError("Stopped: the observed Windows application changed.")
+        app = view["app"] if named else dict(app, hwnd=hwnd)
+        held = _gate(app)
+        if held:
+            return held
+        def invoke():
+            current = _background_view(number)[0] if named else _pointer_view()
+            if current["elements"] is not observed or any(e.get("_invoked") for e in observed):
+                raise DesktopError("Stopped: look again before requesting another background button press.")
+            # Consume this observation under the input lock, even on an uncertain COM result.
+            next(e for e in observed if e["n"] == entry["n"])["_invoked"] = True
+            if checked is not None:
+                return _win_invoke_button(app, entry, checked=checked)
+            return _win_invoke_button(app, entry, expect)
+        return await _run_input(invoke)
     _check_takeover()
     px, py, e = _target(element, x, y)
     app = _app_at((px, py))
+    _check_numbered_window(app, e)
     held = _gate(app)
     if held:
         return held
@@ -1645,11 +2357,14 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
         def go():
             _glide((px, py))
             for i in range(1, max(1, min(int(clicks), 3)) + 1):
+                _check_numbered_control(app, e)
+                _check_pointer_target(app, (px, py))
+                _check_motion((px, py), exact=True)
                 _post_mouse("down", (px, py), button, i)
                 _post_mouse("up", (px, py), button, i)
                 time.sleep(0.04)
             _mark_left()
-        await asyncio.to_thread(go)
+        await _run_input(go)
     front_after = front_app().get("name") or ""
     what = f"{'double-' if clicks == 2 else 'right-' if button == 'right' else ''}clicked " + (f"[{e['n']}] {e['role']} \"{e['label']}\"" if e else f"at ({x},{y})")
     return _did(what, app, {"method": "ax_press" if used_ax else "mouse",
@@ -1660,21 +2375,35 @@ async def click(element: Any = None, x: Any = None, y: Any = None, button: str =
 async def drag(from_element: Any = None, to_element: Any = None, x1: Any = None, y1: Any = None, x2: Any = None, y2: Any = None) -> Dict[str, Any]:
     _ready()
     _check_takeover()
-    ax, ay, _ = _target(from_element, x1, y1)
-    bx, by, _ = _target(to_element, x2, y2)
+    ax, ay, source = _target(from_element, x1, y1)
+    bx, by, dest = _target(to_element, x2, y2)
     app = _app_at((ax, ay))
+    _check_numbered_window(app, source)
+    _check_numbered_window(app, dest)
     held = _gate(app)
     if held:
         return held
     def go():
         _glide((ax, ay))
-        _post_mouse("down", (ax, ay))
-        for i in range(1, 21):
-            _post_mouse("drag", (ax + (bx - ax) * i / 20, ay + (by - ay) * i / 20))
-            time.sleep(0.015)
-        _post_mouse("up", (bx, by))
+        _check_numbered_control(app, source)
+        _check_numbered_control(app, dest)
+        if WIN and dest:
+            _check_numbered_window(_app_at((bx, by)), dest)
+        _check_pointer_target(app, (ax, ay))
+        _check_motion((ax, ay), exact=True)
+        step = (ax, ay)
+        _post_mouse("down", step)
+        try:
+            for i in range(1, 21):
+                _check_motion(step)
+                step = (ax + (bx - ax) * i / 20, ay + (by - ay) * i / 20)
+                _post_mouse("drag", step)
+                time.sleep(0.015)
+            _check_motion(step, exact=True)
+        finally:
+            _post_mouse("up", step)
         _mark_left()
-    await asyncio.to_thread(go)
+    await _run_input(go)
     return _did("dragged", app)
 
 
@@ -1682,10 +2411,12 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
     _ready()
     _check_takeover()
     if element not in (None, "") or (x is not None and y is not None):
-        px, py, _ = _target(element, x, y)
+        px, py, target = _target(element, x, y)
     else:
+        target = None
         px, py = _cursor()
     app = _app_at((px, py))
+    _check_numbered_window(app, target)
     held = _gate(app)
     if held:
         return held
@@ -1694,9 +2425,12 @@ async def scroll(direction: str = "down", amount: int = 5, element: Any = None, 
     dx = {"left": n, "right": -n}.get(direction, 0)
     def go():
         _glide((px, py), 6)
+        _check_numbered_control(app, target)
+        _check_pointer_target(app, (px, py))
+        _check_motion((px, py), exact=True)
         _post_scroll(dy, dx)
         _mark_left()
-    await asyncio.to_thread(go)
+    await _run_input(go)
     return _did(f"scrolled {direction}", app)
 
 
@@ -1773,17 +2507,60 @@ async def _wait_for_quiet() -> None:
         await asyncio.sleep(0.5)
 
 
+# asyncio.to_thread propagates the observation to the actual input thread.
+_input_window = ContextVar("desktop_input_window", default=None)
+
+
+def _check_numbered_window(app, element):
+    if not WIN or not element:
+        return
+    if not app.get("pid") or element["_window"] != (app["pid"], app.get("hwnd")):
+        raise DesktopError("Stopped: this numbered control belongs to another window. Look again.")
+    if not element.get("enabled"):
+        raise DesktopError("Stopped: this numbered control is disabled.")
+
+
+def _check_numbered_control(app, element):
+    if not WIN or not element:
+        return
+    _check_numbered_window(app, element)
+    runtime = element.get("_runtime_id")
+    current, _ = _win_elements(app, **({"target_id": runtime} if runtime else {}))
+    keys = ("_runtime_id", "frame", "role", "label", "password", "enabled")
+    if sum(all(row.get(k) == element.get(k) for k in keys) for row in current) != 1:
+        raise DesktopError("Stopped: the numbered control changed or disappeared. Look again.")
+
+
+def _check_pointer_target(app, point):
+    if WIN:
+        if _input_window.get():
+            _same_front(_input_window.get())
+        now = _app_at(point)
+        if not app.get("pid") or (now.get("pid"), now.get("hwnd")) != (app.get("pid"), app.get("hwnd")):
+            raise DesktopError("Stopped: the window under the pointer changed.")
+        if app.get("control") != now.get("control"):
+            raise DesktopError("Stopped: the control under the pointer changed.")
+
+
 def _same_front(app: Dict[str, Any]) -> None:
     """Typing goes only into the app it was meant for: if another one came to the front, stop before a key leaves Xod."""
+    focus = app.get("focus")
+    app = _input_window.get() or app
     now = front_app()
     if now.get("pid") != app.get("pid"):
-        raise DesktopError(f"{now.get('name') or 'Another app'} came to the front, so Xod stopped typing "
-                           f"(it was typing into {app.get('name') or 'another app'}). Nothing went into {now.get('name') or 'it'}.")
+        raise DesktopError(f"Stopped: {now.get('name') or 'Another app'} came to the front. Check focus before continuing.")
+    if WIN and (not app.get("pid") or now.get("hwnd") != app.get("hwnd")):
+        raise DesktopError("Stopped: the foreground window changed or could not be identified.")
+    pinned_focus = app.get("focus", focus)
+    if WIN and pinned_focus is not None and ((focus is not None and focus != pinned_focus)
+                                               or _win_focus_handle(app) != pinned_focus):
+        raise DesktopError("Stopped: the focused control changed. Check the field before continuing.")
 
 
 async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict[str, Any]:
     _ready()
     _check_takeover()
+    expected = front_app() if WIN else None
     text = str(text or "")
     if element not in (None, ""):
         px, py, e = _target(element)
@@ -1793,28 +2570,79 @@ async def type_text(text: str, element: Any = None, enter: bool = False) -> Dict
         if not r.get("success"):
             return r
         await asyncio.sleep(0.2)
-    app = front_app()
+    if expected is not None:
+        _same_front(expected)
+    app = expected or front_app()
     held = _gate(app)
     if held:
         return held
+    if WIN:
+        app = {**app, "focus": _win_focus_handle(app)}
+        if app.get("hwnd") and not app["focus"]:
+            raise DesktopError("Stopped: no focused control could be confirmed.")
+        if element not in (None, "") and app["focus"]:
+            # A validation handler can redirect the click into a sibling field.
+            api = _win_api()["user32"]
+            kind = ctypes.create_unicode_buffer(64)
+            if api.GetClassNameW(app["focus"], kind, len(kind)) and kind.value.lower() in _WIN_EDIT_CLASSES:
+                if api.WindowFromPoint(_wt.POINT(round(px), round(py))) != app["focus"]:
+                    raise DesktopError("Stopped: the selected field did not receive focus.")
     if await asyncio.to_thread(_focused_is_password):
         return {"success": False, "refused": True, "error": "The cursor is in a password field: Xod doesn't type passwords. Type it yourself."}
     if app["bundle"] in TERMINAL_APPS:
         no = _command_check(text)
         if no:
             return no
+    if WIN and app["bundle"] not in TERMINAL_APPS:
+        stamp = await asyncio.to_thread(_win_edit_snapshot, app)
+        _check_edit_snapshot(_input_window.get() or {}, stamp)
+        app["edit_stamp"] = stamp
     await _wait_for_quiet()
-    how = "directly"
-    if not text or not await asyncio.to_thread(_ax_insert, text):
-        how = "by paste"
-        await asyncio.to_thread(_type_now, text, False, app)
-    if enter:
-        await asyncio.sleep(0.8)          # apart from the text, or full-screen terminal agents take it as part of a paste
-        await asyncio.to_thread(_same_front, app)
-        await asyncio.to_thread(_press, ["return"])
-        _mark_left()
+    if WIN:
+        _same_front(app)
+
+        def send_text():
+            verify = _win_edit_insert(app, text) if text and app["bundle"] not in TERMINAL_APPS else None
+            if verify is None:
+                _type_now(text, enter, app)
+            elif enter:
+                _wait_for_return()
+                _return_to_target(app, verify)
+            return verify is not None
+        verified = await _run_input(send_text)
+    else:
+        verified = bool(text) and await asyncio.to_thread(_ax_insert, text)
+        if not verified:
+            await asyncio.to_thread(_type_now, text, False, app)
+        if enter:
+            await asyncio.sleep(0.8)
+            await asyncio.to_thread(_return_to_target, app)
+    how = "directly" if verified else "by paste"
     shown = text if len(text) <= 60 else text[:57] + "…"
-    return _did(f"typed \"{shown}\" {how}" + (" and pressed Return" if enter else ""), app)
+    return _did(f"typed \"{shown}\" {how}" + (" and pressed Return" if enter else ""), app,
+                {"verified": "read-back" if verified else "dispatch"})
+
+
+def _wait_for_return():
+    cancel = _input_cancelled.get()
+    if cancel is None:
+        time.sleep(0.8)
+    elif cancel.wait(0.8):
+        raise DesktopError("Stopped before pressing Enter.")
+
+
+def _return_to_target(app, verify=None, clipboard=None):
+    if verify:
+        verify()
+    elif WIN and "edit_stamp" in app:
+        _check_edit_snapshot(app, _win_edit_snapshot(app))
+    _check_takeover()
+    _same_front(app)
+    if WIN:
+        _press(["return"], target=app, clipboard=clipboard)
+    else:
+        _press(["return"])
+    _mark_left()
 
 
 @pooled
@@ -1823,30 +2651,56 @@ def _type_now(text: str, enter: bool, app: Optional[Dict[str, Any]] = None) -> N
     synthetic key events for each letter are dropped by some (Notes did) and arrive as a "paste" in others anyway.
     Return is pressed on its own afterwards, so full-screen terminal agents (Muse, Claude Code) submit instead of
     adding a new line."""
-    if text:
-        saved = _clipboard_get()
-        _clipboard_set(text)
-        time.sleep(0.05)
-        try:
-            if app:
-                _same_front(app)
-        except DesktopError:
-            if saved is not None:
-                _clipboard_set(saved)
-            elif WIN:
-                _win_clipboard_clear()
-            raise
-        _press(["ctrl", "v"] if WIN else ["cmd", "v"])
-        time.sleep(0.35)
-        if saved is not None:
-            _clipboard_set(saved)
-        elif WIN:
-            _win_clipboard_clear()
-    if enter:
-        time.sleep(0.8)          # apart from the paste, or full-screen terminal agents take it as part of it
+    restored = None
+    if text and WIN:
+        if "\0" in text:
+            raise DesktopError("Stopped: the clipboard cannot represent an embedded null character.")
+        api = _win_api()["user32"]
+        before = api.GetClipboardSequenceNumber()
+        saved = _win_clipboard_get()
         if app:
             _same_front(app)
-        _press(["return"])
+        mine = _win_clipboard_set(text, before)
+        try:
+            time.sleep(0.05)
+            if app:
+                _same_front(app)
+            _check_takeover()
+            if api.GetClipboardSequenceNumber() != mine:
+                raise DesktopError("Stopped: the clipboard changed before paste.")
+            _press(["ctrl", "v"], target=app, clipboard=mine)
+            time.sleep(0.35)
+            if enter and api.GetClipboardSequenceNumber() != mine:
+                raise DesktopError("Stopped: clipboard changed after paste. Check the text before pressing Enter.")
+        finally:
+            # Do not overwrite a new copy made while the application was pasting.
+            if api.GetClipboardSequenceNumber() == mine:
+                if saved is None:
+                    restored = _win_clipboard_clear(mine)
+                else:
+                    restored = _win_clipboard_set(saved, mine)
+        if enter and restored is None:
+            raise DesktopError("Stopped: clipboard changed after paste. Check the text before pressing Enter.")
+        _check_takeover()
+        _mark_left()
+    elif text:
+        saved = _clipboard_get()
+        _clipboard_set(text)
+        try:
+            time.sleep(0.05)
+            if app:
+                _same_front(app)
+            _press(["cmd", "v"])
+            time.sleep(0.35)
+        finally:
+            if saved is not None:
+                _clipboard_set(saved)
+    if enter:
+        _wait_for_return()
+        if app:
+            _return_to_target(app, clipboard=restored)
+        else:
+            _press(["return"])
     _mark_left()
 
 
@@ -1867,7 +2721,7 @@ def _clipboard_get() -> Optional[str]:
 @pooled
 def _clipboard_set(text: str) -> None:
     if WIN:
-        _win_clipboard_set(text)
+        _win_clipboard_set(text, _win_api()["user32"].GetClipboardSequenceNumber())
         return
     from AppKit import NSPasteboard, NSPasteboardTypeString
     pb = NSPasteboard.generalPasteboard()
@@ -1907,7 +2761,7 @@ RISKY_KEYS = {"cmd+q", "cmd+option+escape", "cmd+shift+q", "cmd+option+shift+q",
 
 
 @pooled
-def _press(keys: List[str]) -> None:
+def _press(keys: List[str], *, target=None, clipboard=None) -> None:
     if WIN:
         kb = _win_api()["user32"].keybd_event
         mods = [WIN_MODS[k] for k in keys[:-1] if k in WIN_MODS]
@@ -1915,18 +2769,23 @@ def _press(keys: List[str]) -> None:
         vk = WIN_KEYCODES.get(key_str.lower()) if key_str else None
         if vk is None and key_str not in WIN_MODS:
             raise DesktopError(f"Xod doesn't know the key {key_str or '(none)'}.")
-        for m in mods:
-            kb(m, 0, 0, 0)
-        if vk is None:                       # a modifier on its own
-            kb(WIN_MODS[key_str], 0, 0, 0)
+        codes = [*mods, vk if vk is not None else WIN_MODS[key_str]]
+        if len(codes) != len(keys) or len(set(codes)) != len(codes):
+            raise DesktopError("Stopped: unknown or repeated shortcut modifier.")
+        held = []
+        try:
+            for code in codes:
+                if target:
+                    _same_front(target)
+                _check_takeover()
+                if clipboard is not None and _win_api()["user32"].GetClipboardSequenceNumber() != clipboard:
+                    raise DesktopError("Stopped: clipboard changed before keyboard input.")
+                kb(code, 0, 0, 0)
+                held.append(code)
             time.sleep(0.05)
-            kb(WIN_MODS[key_str], 0, 0x0002, 0)
-        else:
-            kb(vk, 0, 0, 0)
-            time.sleep(0.05)
-            kb(vk, 0, 0x0002, 0)                     # KEYEVENTF_KEYUP
-        for m in reversed(mods):
-            kb(m, 0, 0x0002, 0)
+        finally:
+            for code in reversed(held):
+                kb(code, 0, 0x0002, 0)
         return
     import Quartz
     mods = [k for k in keys if k in MODS]
@@ -1949,7 +2808,10 @@ async def key(keys: str, asked: str = "") -> Dict[str, Any]:
     """A key or shortcut: "return", "cmd+t", "ctrl+c"."""
     _ready()
     _check_takeover()
-    parts = [k.strip().lower() for k in re.split(r"\s*\+\s*", str(keys or "")) if k.strip()]
+    parts = [k.strip().lower() for k in re.split(r"\s*\+\s*", str(keys or ""))]
+    if WIN and not all(parts):
+        raise DesktopError("Stopped: incomplete keyboard shortcut.")
+    parts = [k for k in parts if k]
     combo = "+".join(parts)
     app = front_app()
     held = _gate(app)
@@ -1957,7 +2819,23 @@ async def key(keys: str, asked: str = "") -> Dict[str, Any]:
         return held
     if combo in (WIN_RISKY_KEYS if WIN else RISKY_KEYS) and not re.search(r"\b(quit|close|force|log ?out|empty|delete|lock|sign ?out|task ?manager)\b", asked or "", re.I):
         return {"success": False, "refused": True, "error": f"{combo} quits or deletes things; Xod presses it only when you ask for that."}
-    await asyncio.to_thread(lambda: (_press(parts), _mark_left()))
+
+    def send_key():
+        if WIN:
+            _same_front(app)
+            target = _input_window.get() or {}
+            if "edit_stamp" in target:
+                current = _win_edit_snapshot({**app, "focus": target["focus"]}, True)
+                _check_edit_snapshot(target, current)
+                _same_front(app)
+        _check_takeover()
+        if WIN:
+            _press(parts, target=app)
+        else:
+            _press(parts)
+        _mark_left()
+
+    await _run_input(send_key)
     return _did(f"pressed {combo}", app)
 
 
@@ -2265,18 +3143,29 @@ async def terminal_send(text: str, app: str = "", window: Any = None, tab: Any =
     text = str(text or "")
     a, w, t = _pick(app, window, tab, sending=True)
     if WIN:
-        bundle = next((x.get("bundle") or "" for x in terminals()["terminals"] if x["window"] == w and x["tab"] == t), "")
-        held = _gate({"name": a, "bundle": bundle})
+        target = next((x for x in terminals()["terminals"] if x["window"] == w and x["tab"] == t
+                       and x["app"] == a), None)
+        if not target:
+            raise DesktopError("Stopped: the selected terminal window closed.")
+        expected = {"name": a, "bundle": target["bundle"], "pid": target["pid"], "hwnd": w}
+        held = _gate(expected)
         if held:
             return held
         no = _command_check(text)
         if no:
             return no
-        if not await asyncio.to_thread(_bring_forward, a, bundle):
-            raise DesktopError(f"{a} didn't come to the front, so Xod didn't type anything.")
-        await asyncio.sleep(0.3)
-        await asyncio.to_thread(_type_now, text, enter)
-        return _did(f"sent \"{text[:60]}\" to {a} window {w} tab {t}", {"name": a})
+        if not target["front"] and not await asyncio.to_thread(_win_focus_window, w):
+            raise DesktopError("Stopped: the selected terminal did not come to the front.")
+        _same_front(expected)
+        expected["focus"] = _win_focus_handle(expected)
+        if not expected["focus"]:
+            raise DesktopError("Stopped: the selected terminal did not receive keyboard focus.")
+        if await asyncio.to_thread(_focused_is_password):
+            raise DesktopError("Stopped: the terminal is focused on a password field.")
+        await _wait_for_quiet()
+        _same_front(expected)
+        await _run_input(lambda: _type_now(text, enter, expected))
+        return _did(f"sent \"{text[:60]}\" to {a} window {w} tab {t}", expected)
     bundle = "com.apple.Terminal" if a == "Terminal" else "com.googlecode.iterm2"
     held = _gate({"name": a, "bundle": bundle})
     if held:

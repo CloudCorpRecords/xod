@@ -922,6 +922,7 @@ function setFireworksModel(modelId) {
   const mInput = document.getElementById("inputLlmModel");
   if (mInput) {
     mInput.value = modelId;
+    updateLlmModelPriceLine();
     showToast(`Selected Fireworks model: ${modelId.split('/').pop()}`);
   }
 }
@@ -1076,6 +1077,12 @@ async function updateLlmModelPriceLine() {
   }
   const row = lookupModelPrice(table, provider, modelId);
   line.classList.remove("hidden");
+  if (provider === "fireworks") {
+    const rate = row ? formatUsd(row.input) + " in / $" + row.cached + " cached / " +
+      formatUsd(row.output) + " out per 1M tokens" : "Price unknown";
+    line.textContent = rate + " · Uncensored status unverified · " + (table.provider_dates?.fireworks || table.as_of);
+    return;
+  }
   line.textContent = row
     ? `Reference price: ${formatUsd(row.input)} in / ${formatUsd(row.output)} out per 1M tokens (table dated ${table.as_of})`
     : `No reference price for this model (table dated ${table.as_of})`;
@@ -3829,6 +3836,7 @@ function initBrowserInteractiveCard(card, initialUri) {
   const rippleContainer = card.querySelector(".click-ripple-container");
   const directInput = card.querySelector(".direct-input");
   const sendBtn = card.querySelector(".btn-send-direct");
+  const enterBtn = card.querySelector(".btn-enter-direct");
   const dismissBtn = card.querySelector(".btn-dismiss-popups");
   const tabPills = card.querySelector(".tab-pills");
   const newTabBtn = card.querySelector(".btn-new-tab");
@@ -3839,6 +3847,7 @@ function initBrowserInteractiveCard(card, initialUri) {
   if (takeoverBtn && hud) {
     takeoverBtn.addEventListener("click", () => {
       isTakeover = !isTakeover;
+      refreshPreview();
       if (isTakeover) {
         hud.classList.remove("hidden");
         takeoverBtn.className = "btn-takeover px-2 py-0.5 rounded-md text-[10px] font-semibold bg-emerald-500 text-black border border-emerald-400 shadow-md shadow-emerald-500/20 transition-all flex items-center gap-1";
@@ -3852,27 +3861,76 @@ function initBrowserInteractiveCard(card, initialUri) {
     });
   }
 
+  let preview = null;
+  let previewVersion = 0;
+  let clicking = false;
+  let refreshing = false;
+  async function refreshCardImage() {
+    if (isTakeover) return refreshPreview();
+    const result = await fetch("/api/browser/screenshot", { method: "POST" });
+    const data = await result.json();
+    if (!isTakeover && data.screenshot_uri) img.src = data.screenshot_uri;
+  }
+
+  async function refreshPreview(forTyping = false) {
+    const version = ++previewVersion;
+    preview = null;
+    if ((!isTakeover && !forTyping) || !img) { refreshing = false; return; }
+    refreshing = true;
+    if (coordsReadout) coordsReadout.textContent = "Updating…";
+    try {
+      const response = await fetch("/api/browser/takeover-preview", { method: "POST" });
+      const frame = await response.json();
+      if (version !== previewVersion || (!isTakeover && !forTyping)) return;
+      if (!response.ok || !frame.success || !frame.preview_token || !frame.screenshot_uri ||
+          !(frame.width > 0 && frame.height > 0)) throw new Error("Preview unavailable");
+      img.src = frame.screenshot_uri;
+      if (!img.complete) await new Promise((resolve, reject) => {
+        const events = new AbortController();
+        const done = callback => () => { events.abort(); callback(); };
+        img.addEventListener("load", done(resolve), { signal: events.signal });
+        img.addEventListener("error", done(reject), { signal: events.signal });
+      });
+      if (!img.naturalWidth) throw new Error("Preview failed to load");
+      if (version !== previewVersion || (!isTakeover && !forTyping) || img.src !== frame.screenshot_uri) return;
+      preview = frame;
+      if (coordsReadout) coordsReadout.textContent = "Ready";
+    } catch {
+      if (version !== previewVersion || (!isTakeover && !forTyping)) return;
+      if (coordsReadout) coordsReadout.textContent = "Click to refresh";
+      showToast("Preview unavailable. Refresh the preview and check the field.");
+    } finally {
+      if (version === previewVersion) refreshing = false;
+    }
+  }
+
+  // object-fit: contain centers the screenshot within the image box. Ignore
+  // the unused bands and convert only the painted portion to viewport CSS pixels.
+  const previewPoint = e => browserPreviewPoint(img, preview, e);
+
   if (hud && coordsReadout && img) {
     hud.addEventListener("mousemove", (e) => {
-      const rect = img.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        const x = Math.max(0, Math.min(1280, Math.round((e.clientX - rect.left) * (1280 / rect.width))));
-        const y = Math.max(0, Math.min(800, Math.round((e.clientY - rect.top) * (800 / rect.height))));
-        coordsReadout.textContent = `X: ${x}, Y: ${y}`;
-      }
+      const p = previewPoint(e);
+      if (preview) coordsReadout.textContent = p ? `X: ${p.x}, Y: ${p.y}` : "Outside page";
     });
 
     hud.addEventListener("click", async (e) => {
-      const rect = img.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return;
-      const x = Math.max(0, Math.min(1280, Math.round((e.clientX - rect.left) * (1280 / rect.width))));
-      const y = Math.max(0, Math.min(800, Math.round((e.clientY - rect.top) * (800 / rect.height))));
-
+      if (!isTakeover || clicking || typing || refreshing) return;
+      if (!preview || img.src !== preview.screenshot_uri) {
+        await refreshPreview();
+        return;
+      }
+      const point = previewPoint(e);
+      if (!point) return;
+      const { x, y, dx, dy } = point;
+      const token = preview.preview_token;
+      clicking = true;
+      preview = null;
       if (rippleContainer) {
         const ripple = document.createElement("span");
         ripple.className = "absolute size-6 rounded-full bg-emerald-400/60 border border-emerald-300 animate-ping pointer-events-none -translate-x-1/2 -translate-y-1/2";
-        ripple.style.left = `${e.clientX - rect.left}px`;
-        ripple.style.top = `${e.clientY - rect.top}px`;
+        ripple.style.left = `${dx}px`;
+        ripple.style.top = `${dy}px`;
         rippleContainer.appendChild(ripple);
         setTimeout(() => ripple.remove(), 600);
       }
@@ -3882,53 +3940,90 @@ function initBrowserInteractiveCard(card, initialUri) {
         const res = await fetch("/api/browser/click-coords", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ x, y })
+          body: JSON.stringify({ x, y, preview_token: token })
         });
         const data = await res.json();
-        if (data.screenshot_uri) {
-          img.src = data.screenshot_uri;
-        }
-      } catch (err) {
-        console.error("Coordinate click failed:", err);
+        if (!res.ok || !data.success) showToast(data.error || "Check the refreshed page before clicking again.");
+        else await new Promise(resolve => setTimeout(resolve, 300));
+      } catch {
+        showToast("Click could not be confirmed. Check the page before trying again.");
       } finally {
+        await refreshPreview();
+        clicking = false;
         img.style.opacity = "1";
       }
     });
   }
 
-  async function submitDirectText() {
-    if (!directInput || !directInput.value) return;
+  let typing = false;
+  let draftToken = null;
+  directInput?.addEventListener("focus", () => {
+    if (!isTakeover && !typing && !clicking) refreshPreview(true);
+  });
+  directInput?.addEventListener("input", () => {
+    if (!directInput.value) draftToken = null;
+    else if (!draftToken) draftToken = preview?.preview_token;
+  });
+  async function submitDirectText(pressEnter) {
+    if (typing || clicking || refreshing || !directInput?.value) return;
+    if (!preview || img.src !== preview.screenshot_uri || !img.complete) {
+      await refreshPreview(true);
+      draftToken = preview?.preview_token;
+      if (preview) showToast("Preview updated. Check the field and choose Type again.");
+      return;
+    }
+    if (draftToken && draftToken !== preview.preview_token) {
+      draftToken = preview.preview_token;
+      showToast("The preview changed. Check the field before typing.");
+      return;
+    }
     const text = directInput.value;
-    directInput.value = "";
+    const token = preview.preview_token;
+    preview = null;
+    typing = true;
+    directInput.readOnly = true;
     if (sendBtn) sendBtn.disabled = true;
-
+    if (enterBtn) enterBtn.disabled = true;
     try {
       img.style.opacity = "0.7";
       const res = await fetch("/api/browser/type-direct", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, press_enter: true })
+        body: JSON.stringify({ text, press_enter: pressEnter, preview_token: token })
       });
       const data = await res.json();
-      if (data.screenshot_uri) {
-        img.src = data.screenshot_uri;
+      if (!res.ok || !data.success) {
+        showToast(data.error || "Typing could not be confirmed. Check the page before trying again.");
+        if (data.outcome === "NOT_SENT") {
+          await refreshPreview(true);
+          draftToken = preview?.preview_token;
+        }
+        return;
       }
-    } catch (err) {
-      console.error("Direct type failed:", err);
+      if (directInput.value === text) directInput.value = "";
+      draftToken = null;
+      if (isTakeover && data.screenshot_uri) await refreshPreview();
+      else if (data.screenshot_uri) img.src = data.screenshot_uri;
+      else showToast(pressEnter ? "Text entered and Enter pressed." : "Text entered.");
+    } catch {
+      showToast("Typing could not be confirmed. Check the page before trying again.");
     } finally {
       img.style.opacity = "1";
+      directInput.readOnly = false;
       if (sendBtn) sendBtn.disabled = false;
+      if (enterBtn) enterBtn.disabled = false;
+      typing = false;
     }
   }
 
-  if (directInput) {
-    directInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") submitDirectText();
-    });
-  }
-  if (sendBtn) {
-    sendBtn.addEventListener("click", submitDirectText);
-  }
+  directInput?.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (!e.repeat) submitDirectText(false);
+  });
+  sendBtn?.addEventListener("click", () => submitDirectText(false));
+  enterBtn?.addEventListener("click", () => submitDirectText(true));
 
   if (dismissBtn) {
     dismissBtn.addEventListener("click", async () => {
@@ -3936,11 +4031,7 @@ function initBrowserInteractiveCard(card, initialUri) {
       try {
         img.style.opacity = "0.7";
         await fetch("/api/browser/dismiss-overlays", { method: "POST" });
-        const ssRes = await fetch("/api/browser/screenshot", { method: "POST" });
-        const ssData = await ssRes.json();
-        if (ssData.screenshot_uri) {
-          img.src = ssData.screenshot_uri;
-        }
+        await refreshCardImage();
       } catch (err) {
         console.error("Dismiss popups failed:", err);
       } finally {
@@ -4049,11 +4140,7 @@ function initBrowserInteractiveCard(card, initialUri) {
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ action: "switch", target_id: targetId })
             });
-            const ssRes = await fetch("/api/browser/screenshot", { method: "POST" });
-            const ssData = await ssRes.json();
-            if (ssData.screenshot_uri) {
-              img.src = ssData.screenshot_uri;
-            }
+            await refreshCardImage();
             await loadBrowserTabs();
           } catch (err) {
             console.error("Switch tab failed:", err);
@@ -4076,11 +4163,7 @@ function initBrowserInteractiveCard(card, initialUri) {
           body: JSON.stringify({ action: "new", url: "https://news.ycombinator.com" })
         });
         await loadBrowserTabs();
-        const ssRes = await fetch("/api/browser/screenshot", { method: "POST" });
-        const ssData = await ssRes.json();
-        if (ssData.screenshot_uri) {
-          img.src = ssData.screenshot_uri;
-        }
+        await refreshCardImage();
       } catch (err) {
         console.error("New tab error:", err);
       }
@@ -4093,6 +4176,66 @@ function initBrowserInteractiveCard(card, initialUri) {
 
   loadBrowserTabs();
   if (window.lucide) lucide.createIcons();
+}
+
+function browserPreviewPoint(img, preview, e) {
+  if (!preview || img.src !== preview.screenshot_uri || !img.complete || !img.naturalWidth || !img.naturalHeight) return;
+  const rect = img.getBoundingClientRect();
+  const scale = Math.min(rect.width / img.naturalWidth, rect.height / img.naturalHeight);
+  const width = img.naturalWidth * scale, height = img.naturalHeight * scale;
+  const dx = e.clientX - rect.left, dy = e.clientY - rect.top;
+  const u = (dx - (rect.width - width) / 2) / width;
+  const v = (dy - (rect.height - height) / 2) / height;
+  if (!(u >= 0 && u < 1 && v >= 0 && v < 1)) return;
+  return { x: Math.floor(u * preview.width), y: Math.floor(v * preview.height), dx, dy };
+}
+
+function bindCockpitPreview(img, frame) {
+  const view = { frame: frame?.preview_token ? frame : null, busy: false };
+  img.__cockpitView = view;
+  img.title = view.frame ? "Click the live preview to interact" : "Click to load an interactive preview";
+  img.onclick = async e => {
+    if (view.busy || img.__cockpitView !== view) return;
+    const point = browserPreviewPoint(img, view.frame, e);
+    if (view.frame && !point) return;
+    view.busy = true;
+    img.style.opacity = "0.7";
+    try {
+      if (point) {
+        const { x, y } = point;
+        const token = view.frame.preview_token;
+        view.frame = null;
+        const response = await fetch("/api/browser/click-coords", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ x, y, preview_token: token })
+        });
+        const result = await response.json();
+        if (img.__cockpitView !== view) return;
+        if (!response.ok || !result.success) showToast(result.error || "The page changed. Check the new preview.");
+        else await new Promise(resolve => setTimeout(resolve, 300));
+      }
+      if (img.__cockpitView !== view) return;
+      const response = await fetch("/api/browser/takeover-preview", { method: "POST" });
+      const next = await response.json();
+      if (img.__cockpitView !== view) return;
+      if (!response.ok || !next.success || !next.preview_token || !next.screenshot_uri ||
+          !(next.width > 0 && next.height > 0)) throw new Error("Preview unavailable");
+      img.src = next.screenshot_uri;
+      await img.decode();
+      if (img.__cockpitView !== view || img.src !== next.screenshot_uri) return;
+      view.frame = next;
+      img.title = "Click the live preview to interact";
+      if (!point) showToast("Live preview ready. Click the control you want.");
+    } catch {
+      if (img.__cockpitView === view) {
+        img.title = "Click to refresh the preview";
+        showToast("Check the browser before trying again. The preview could not be confirmed.");
+      }
+    } finally {
+      if (img.__cockpitView === view) img.style.opacity = "1";
+      view.busy = false;
+    }
+  };
 }
 
 function createAssistantMessageContainer() {
@@ -4988,14 +5131,16 @@ function createAssistantMessageContainer() {
             </div>
 
             <!-- Direct Human-in-the-Loop Take-Over Bar -->
-            <div class="takeover-bar p-2 bg-surface-900 border-t border-surface-750 flex items-center gap-1.5 text-xs font-mono">
-              <div class="flex-1 flex items-center gap-1.5 bg-surface-850 border border-surface-700/80 rounded-lg px-2.5 py-1 focus-within:border-emerald-500">
+            <div class="takeover-bar flex-wrap p-2 bg-surface-900 border-t border-surface-750 flex items-center gap-1.5 text-xs font-mono">
+              <div class="min-w-0 flex-1 flex items-center gap-1.5 bg-surface-850 border border-surface-700/80 rounded-lg px-2.5 py-1 focus-within:border-emerald-500">
                 <i data-lucide="keyboard" class="size-3.5 text-emerald-400 shrink-0"></i>
-                <input type="text" placeholder="Type text / CAPTCHA directly into focused field..." class="direct-input w-full bg-transparent text-[11px] text-white placeholder:text-zinc-500 focus:outline-none" />
+                <input type="text" placeholder="Type in the focused field" autocomplete="off" spellcheck="false" aria-label="Text for the focused browser field" class="direct-input min-w-0 w-full bg-transparent text-[11px] text-white placeholder:text-zinc-500 focus:outline-none" />
               </div>
               <button type="button" class="btn-send-direct px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold shrink-0 flex items-center gap-1 transition-colors">
-                <span>Send</span>
-                <i data-lucide="corner-down-left" class="size-3"></i>
+                <span>Type</span>
+              </button>
+              <button type="button" class="btn-enter-direct px-2 py-1 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[11px] shrink-0 font-semibold" title="Type the text and press Enter on the page">
+                Type + Enter
               </button>
               <button type="button" class="btn-dismiss-popups px-2 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[10px] shrink-0 font-medium transition-colors" title="Auto-dismiss cookie banners & popups">
                 <span>Clear Popups</span>
@@ -10600,33 +10745,12 @@ function renderCockpitBrowserState(state) {
     img.src = state.screenshot_uri;
     img.classList.remove("hidden");
     img.classList.add("cursor-crosshair");
-    img.title = "Click directly on page to dispatch click to browser sandbox";
+    img.style.opacity = "1";
     empty.classList.add("hidden");
-
-    if (!img.__click_coords_bound) {
-      img.__click_coords_bound = true;
-      img.addEventListener("click", async (e) => {
-        const rect = img.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return;
-        const x = Math.max(0, Math.min(1280, Math.round((e.clientX - rect.left) * (1280 / rect.width))));
-        const y = Math.max(0, Math.min(800, Math.round((e.clientY - rect.top) * (800 / rect.height))));
-        try {
-          img.style.opacity = "0.7";
-          const res = await fetch("/api/browser/click-coords", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ x, y })
-          });
-          const d = await res.json();
-          if (d.screenshot_uri) img.src = d.screenshot_uri;
-        } catch (err) {
-          console.error("Cockpit click-coords failed:", err);
-        } finally {
-          img.style.opacity = "1";
-        }
-      });
-    }
+    bindCockpitPreview(img, state);
   } else if (img && empty && (!state.screenshot_uri || !state.current_url || state.current_url === "about:blank")) {
+    img.__cockpitView = null;
+    img.onclick = null;
     img.classList.add("hidden");
     empty.classList.remove("hidden");
   }
@@ -10866,16 +10990,12 @@ async function cockpitCaptureSnapshot() {
   if (btn) btn.innerHTML = `<i data-lucide="loader-2" class="size-3.5 text-indigo-400 animate-spin"></i> <span>Capturing...</span>`;
 
   try {
-    const res = await fetch("/api/browser/screenshot", { method: "POST" });
+    const res = await fetch("/api/browser/takeover-preview", { method: "POST" });
     const data = await res.json();
-    if (res.ok && data.screenshot_uri) {
-      renderCockpitBrowserState({
-        current_url: data.url,
-        current_title: data.title,
-        screenshot_uri: data.screenshot_uri
-      });
-      showToast("Fresh snapshot captured");
-    }
+    if (res.ok && data.success && data.preview_token && data.screenshot_uri) {
+      renderCockpitBrowserState({ ...data, current_url: data.url, current_title: data.title });
+      showToast("Interactive preview ready");
+    } else showToast(data.error || "Preview unavailable");
   } catch (err) {
     console.error("Screenshot error:", err);
   } finally {

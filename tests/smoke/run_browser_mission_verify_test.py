@@ -35,9 +35,11 @@ os.environ.update({"XOD_DATA_DIR": str(TMP / "data"), "XOD_NO_UPDATE_CHECK": "1"
                    "XOD_TEST_KEYRING_FILE": str(TMP / "keys.json"), "XOD_SECRETS_SERVICE": "Xod test keys",
                    "XOD_MISSION_VISION": "never"})
 (TMP / "data").mkdir(parents=True)
-sys.path.insert(0, str(ROOT))
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", str(ROOT))).resolve()
+sys.path[:0] = [str(backend), str(ROOT)]
 
 from app import paths
+assert Path(paths.__file__).resolve().parent == backend / "app", paths.__file__
 paths.DEV_ENV_PATH = TMP / "absent.env"
 
 results = []
@@ -113,7 +115,7 @@ def make_service(script, page, llm_delay=0.0):
         return {"success": True, "action": action}
     sb.manage_tabs = manage_tabs
 
-    async def observe(max_results=70):
+    async def observe(max_results=70, **kwargs):
         sb.indexed_elements = [dict(e) for e in ELEMENTS]
         return {"success": True, "elements": sb.indexed_elements}
     sb.observe = observe
@@ -189,11 +191,12 @@ def make_service(script, page, llm_delay=0.0):
         return {"success": True}
     sb.scroll = scroll
 
-    async def press_key(key):
+    async def press_key(key, **kwargs):
+        log.setdefault("keys", []).append(key)
         return {"success": True}
     sb.press_key = press_key
 
-    async def unstuck():
+    async def unstuck(*, capture=True):
         return None
     sb.unstuck = unstuck
 
@@ -307,12 +310,200 @@ async def scenario_e():
           any("re-pinned" in h for h in rec.get("log", [])), str(rec.get("log", []))[-200:])
 
 
+async def scenario_lost_tab():
+    for mode in ("vanished", "cleared", "busy"):
+        sb, log = make_service([plan("type", index=1, text="hello"),
+                                plan("type", index=1, text="secret")], FakePage())
+        old = sb.interact_by_index
+        async def replace(**kw):
+            result = await old(**kw)
+            sb.active_tab_id = "other"
+            if mode == "cleared":
+                sb.claimed_tab_id = None
+            return result
+        sb.interact_by_index = replace
+        original_claim = sb.claim_tab
+        async def claim(tab_id=None, owner="run"):
+            if mode == "busy" or sb.active_tab_id == "other":
+                if mode == "cleared":
+                    assert tab_id=="tab1"
+                return {"success":False,"error":"missing"}
+            return await original_claim(tab_id, owner)
+        sb.claim_tab = claim
+        original_tabs = sb.manage_tabs
+        async def tabs(*args, **kw):
+            if sb.active_tab_id == "other":
+                return {"success":True,"tabs":[{"id":"other","type":"page","url":"http://t.local/form"}]}
+            return await original_tabs(*args, **kw)
+        sb.manage_tabs = tabs
+        rec = await sb.run_browser_mission("Search for hello then secret.", start_url="http://t.local/form")
+        check("No input into another tab after " + mode, rec["status"]=="needs_input"
+              and len(log["interacts"]) == (0 if mode=="busy" else 1), str(rec["status"]))
+
+async def scenario_public_form():
+    from app.services.browser_sandbox import _public_form_excerpt, _contact_requirements
+    example = "indicates a required field\nFirst Name*\nEmail*\nPhone\nYou must complete a second form.*"
+    answer = _contact_requirements("What contact details are needed?",example)
+    check("Only required contacts and the prerequisite", "Email" in answer and "Phone" not in answer and "second form" in answer)
+    check("Unknown field requires review", not _contact_requirements("What contact information?",example+"\nEligibility*"))
+    from unittest.mock import AsyncMock
+    text="Role description\nApply for this job\nFirst Name*\nEmail*\n"
+    goal="What does the application form ask for? Only read it."
+    check("Public form instructions visible", "Email" in _public_form_excerpt(goal,"Listing",text))
+    check("Verification wall stays blocked",not _public_form_excerpt(goal,"Verify you are human",text))
+    check("Submission intent stays blocked",not _public_form_excerpt("Just check and submit my application form","Listing",text))
+    for step in (plan("click",index=4),plan("finish",answer="I couldn't access the page.")):
+        sb, log = make_service([step],FakePage())
+        sb.detect_captcha=AsyncMock(return_value={"has_captcha":True,"type":"verification"})
+        sb._page_text_snapshot=AsyncMock(return_value=text)
+        result=await sb.run_browser_mission(goal,start_url="http://t.local/form")
+        check("No interaction or false success at a protected form",result["status"]=="incomplete" and not log["interacts"],str(result["status"]))
+
+
+async def scenario_ordered_result():
+    from app.services.browser_sandbox import (
+        _arrival_hint, _list_arrival, _requested_position, _source_page, _direct_pane_choice, _pane_lookup
+    )
+    question = "Open the third report on page 2 and leave it open. What is the code?"
+    rows = [dict(index=10+i, tag="button", text=name, pane_control=True, disclosure="details",
+                 list_position=[i, 3], list_page=2, is_in_viewport=True)
+            for i, name in enumerate(("North", "East", "West"), 1)]
+    def resolve(items, request=question):
+        return _direct_pane_choice(request, (3,2), items, "")
+    check("A single complete group resolves by row", (resolve(rows) or {}).get("index")==13)
+    check("Incomplete group falls back", not resolve(rows[1:]))
+    check("Multiple groups fall back", not resolve(rows + rows))
+    check("Conditional requests fall back", not resolve(rows, question+" Only if approved."))
+    check("A compound request keeps its planner", not _pane_lookup(question+" Then download the attachment."))
+    for key, value in (("disclosure","other"), ("expanded",True), ("is_disabled",True),
+                       ("text","East"), ("text","Delete"), ("list_page",3), ("is_in_viewport",False)):
+        check("No direct expansion for "+key+"="+str(value), not resolve(rows[:2]+[dict(rows[2], **{key:value})]))
+    check("Ordered request requires a keep-open instruction",
+          _requested_position("Find the 3rd report on page 2") is None)
+    check("Recognize numeric positions", _requested_position("Find the 3rd report on page 2 and leave it open") == (3, 2))
+    check("Reject ambiguous or impossible page indicators",
+          _source_page("Page 2 of 3\nPage 3 of 4") is None and _source_page("Page 7 of 5") is None)
+    listing = "https://docs.example.org/list/2"
+    desired = "https://docs.example.org/details/42"
+    wrong = "https://docs.example.org/details/43"
+    selected = dict(local_link=True, href=desired, list_position=[3, 8])
+    check("A redirect cannot borrow the position", _list_arrival(selected, listing, wrong) is None)
+    step = dict(url=desired, list_position=(3,8), source_page=2)
+    check("Extraction preserves row evidence",
+          "item 3 of 8" in _arrival_hint([step, dict(url=desired, action="extract")], desired))
+    check("Do not carry position through a different click",
+          not _arrival_hint([step, dict(url=desired, action="click")], desired))
+    goal = "Open the third report on the second page and keep it open."
+    done = plan("finish", answer="The report is open.")
+    for restore in (False, True, "reconsider"):
+        actions = [plan("click", index=71 if restore else 0), plan("click", index=2),
+                   plan("navigate", url=wrong), done]
+        if restore == "reconsider":
+            actions[2] = plan("navigate", url=listing)
+        elif restore:
+            actions.append(plan("navigate", url=desired))
+        sb, _ = make_service(actions + [done], FakePage())
+        sb.active_tab_id = "tab1"
+        presses = []
+        async def observe(**kwargs):
+            sb.indexed_elements = [dict(index=2, text="Report", tag="a", local_link=True,
+                                        href=desired, list_position=[3, 8], is_in_viewport=True)]
+            return {"elements": sb.indexed_elements}
+        async def read(**kwargs):
+            return {"markdown": "Reports\n- Page 2 of 5" if sb.current_url == listing else "Annual report"}
+        async def click(index=None, **kwargs):
+            presses.append(index)
+            sb.current_url = desired
+            return {"success": True}
+        sb.observe, sb.extract_clean_markdown, sb.interact_by_index = observe, read, click
+        rec = await sb.run_browser_mission(goal, start_url=listing, max_steps=9)
+        check("Invalid control does not trigger an input", presses == [2], presses)
+        if restore == "reconsider":
+            check("Reconsider a round trip before leaving the requested page",
+                  rec["status"] == "completed" and sb.current_url == desired and not rec.get("return_item_retry"))
+            continue
+        check("Require the selected report open, restore=" + str(restore),
+              rec["status"] == ("completed" if restore else "incomplete") and rec.get("return_item_retry"),
+              str((rec["status"], [s["action"] for s in rec["steps"]])))
+
+
+async def scenario_search_result():
+    url = "https://docs.example.org/search.html?q=harbor"
+    detail = "https://docs.example.org/library/harbor.html"
+    goal = "Search for harbor, open its module page and tell me the version."
+    early = plan("finish", answer="The module page says version 4.")
+    sb, _ = make_service([early, plan("navigate",url=detail),early], FakePage())
+    rec = await sb.run_browser_mission(goal,start_url=url,max_steps=6)
+    check("Search snippet cannot replace opening the requested page",
+          sb.current_url==detail and rec["status"]=="completed")
+    sb, _ = make_service([early]*4, FakePage())
+    rec = await sb.run_browser_mission(goal,start_url=url,max_steps=6)
+    check("Repeated snippet-only claims stop without a false completion",rec["status"]=="needs_input")
+    sb, _ = make_service([early], FakePage())
+    rec = await sb.run_browser_mission("Search for harbor and summarize the results.",start_url=url)
+    check("A results-only request may end on search",rec["status"]=="completed")
+    sb, _ = make_service([plan("finish",answer="No matching results were found.")], FakePage())
+    async def empty_results(**kwargs):
+        return {"markdown":"Search results. No matching results."}
+    sb.extract_clean_markdown = empty_results
+    rec = await sb.run_browser_mission(goal,start_url=url,max_steps=3)
+    check("A verified empty search may end without an opened result",rec["status"]=="completed")
+
+
 async def main():
+    from app.services.browser_sandbox import _unsupported_session_identity as unsupported
+    check("Logout alone cannot prove the account name",
+          unsupported("You're logged in as tomsmith.", "Secure Area. Logout"))
+    check("Do not conflate the recipient with the signed-in identity",
+          unsupported("Signed in as **sam@example.net**", "Signed in as riley@example.net. To sam@example.net"))
+    check("A matching account label is supported",
+          not unsupported("You're logged in as sam@example.net.", "Signed in as sam@example.net"))
+    for followup, expected in ((plan("finish",answer="The heading is Form."),"completed"),
+                               (plan("click",index=4),"needs_input")):
+        sb, log = make_service([plan("finish",answer="You're logged in as tomsmith."),followup],FakePage())
+        result = await sb.run_browser_mission("Read the heading in the tab where I'm logged in.",
+                                              start_url="http://t.local/form",max_steps=5)
+        check("Identity correction is read-only and ends "+expected,
+              result["status"]==expected and not log["interacts"] and "tomsmith" not in result["final_answer"],
+              result["final_answer"])
+    sb, log = make_service([plan("click",index=4),plan("click",index=4)],FakePage())
+    sb.active_tab_id = "tab1"
+    press = sb.interact_by_index
+    async def blocked_popup(*args, **kwargs):
+        return dict(await press(*args, **kwargs), popup_expected=True)
+    sb.interact_by_index = blocked_popup
+    result = await sb.run_browser_mission("Open More details in the linked tab.",
+                                          start_url="http://t.local/form", max_steps=4)
+    check("Blocked popup stops without replaying the launcher",
+          result["status"]=="needs_input" and "delayed popup" in result["final_answer"]
+          and len(log["interacts"])==1, result["final_answer"])
+    for request, expected in (({"key":"Tab"},["Tab"]),({"text":"ArrowDown"},["ArrowDown"]),
+                              ({"key":"Ctrl+A"},["Ctrl+A"]),({"text":"Shift+Tab"},["Shift+Tab"]),
+                              ({"key":"Ctrl+A","text":"Enter"},[]),
+                              ({"key":"Backspace","modifiers":["Control"]},[]),
+                              ({"text":"Enter","key":"Tab"},[]),({},[])):
+        sb, log = make_service([plan("press_key",**request),plan("finish",answer="Checked focus.")],FakePage())
+        result = await sb.run_browser_mission("Use the requested key and check the current focus.",
+                                              start_url="http://t.local/form",max_steps=3)
+        check("Keyboard plan "+repr(request), log.get("keys",[])==expected
+              and (bool(expected) or result["status"]=="needs_input"),str(log.get("keys")))
+    from unittest.mock import patch
+    for key in ("Enter", "Space"):
+        with patch.dict(ELEMENTS[-1], text="Send", focused=True), patch(
+                "app.services.sentinel.permissionless_mode",return_value=False):
+            sb, log = make_service([plan("press_key",key=key)], FakePage())
+            result = await sb.run_browser_mission("Prepare the message as a draft.",
+                                                  start_url="http://t.local/form",max_steps=3)
+            check("Focused Send button "+key, not log.get("keys") and result["status"]!="completed",result["status"])
+    await scenario_ordered_result()
+    await scenario_search_result()
+    await scenario_public_form()
     await scenario_a()
     await scenario_b()
     await scenario_c()
     await scenario_d()
     await scenario_e()
+    await scenario_lost_tab()
     failed = [r for r in results if not r[1]]
     print(f"\n{len(results) - len(failed)}/{len(results)} checks passed")
     return 1 if failed else 0

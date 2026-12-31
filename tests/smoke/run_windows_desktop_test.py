@@ -28,7 +28,8 @@ os.environ.setdefault("XOD_SPEECH", "off")
 os.environ.update({"XOD_DATA_DIR": str(TMP / "data"), "PYTHON_KEYRING_BACKEND": "tests.support.filekeyring.FileKeyring",
                    "XOD_TEST_KEYRING_FILE": str(TMP / "keys.json"), "XOD_NO_UPDATE_CHECK": "1"})
 (TMP / "data").mkdir(parents=True)
-sys.path.insert(0, str(ROOT))
+backend = Path(os.environ.get("XOD_BENCH_BACKEND", str(ROOT))).resolve()
+sys.path[:0] = [str(backend), str(ROOT)]
 
 results = []
 
@@ -103,7 +104,16 @@ class FakeWindows:
         d._user_active = lambda: False
         d._clipboard_get = lambda: self.clipboard
         d._clipboard_set = lambda t: setattr(self, "clipboard", t)
-        d._win_clipboard_clear = lambda: setattr(self, "clipboard", "")
+        self.sequence = 7
+        self.api.GetClipboardSequenceNumber = lambda: self.sequence
+        def copy(text, expected):
+            assert self.sequence == expected
+            self.clipboard = text
+            self.sequence += 1
+            return self.sequence
+        d._win_clipboard_get = lambda: self.clipboard
+        d._win_clipboard_set = copy
+        d._win_clipboard_clear = lambda expected: copy("", expected)
         d._win_launch_app = lambda name: (self.launched.append(name),
                                           setattr(self, "front", {"name": name, "bundle": d._WIN_APP_EXES.get(name.lower(), ""), "pid": 43}),
                                           (True, ""))[2]
@@ -122,9 +132,19 @@ class FakeWindows:
 
 async def main() -> None:
     from app.services import desktop, packs
+    assert Path(desktop.__file__).resolve().parents[2] == backend
+    print("Backend", desktop.__file__, flush=True)
     from app.services.desktop import DesktopError
     from app.agent import tools
 
+    definitions = {t["function"]["name"]:t["function"] for t in tools.TOOL_DEFINITIONS}
+    check("desktop tools describe Windows", all("Windows" in definitions[k]["description"]
+          for k in ("desktop_task","desktop_look","desktop_click","desktop_open_app","terminal_list","terminal_send")))
+    check("Windows background controls available to the model",
+          {"windows_only","window_title","window_app"} <= definitions["desktop_look"]["parameters"]["properties"].keys()
+          and {"background","expect"} <= definitions["desktop_click"]["parameters"]["properties"].keys())
+    check("Windows schemas omit Mac-only options", "prefer_ax" not in definitions["desktop_click"]["parameters"]["properties"]
+          and "app" not in definitions["terminal_send"]["parameters"]["properties"])
     print("W1 off until its add-on is on; the setup card speaks Windows")
     check("off by default", not desktop.enabled())
     check("supported on Windows", desktop.SUPPORTED and desktop.WIN and not desktop.MAC)
@@ -132,6 +152,16 @@ async def main() -> None:
     check("setup card doesn't say Mac-only", "Mac for now" not in str(card.get("error") or ""), str(card)[:200])
     packs.set_enabled("desktop-control", True)
     check("on: _screen_on follows SUPPORTED", tools._screen_on())
+
+    note = {"app":"Notepad", "title":"Budget 2025 – Notepad", "_bundle":"notepad.exe"}
+    web = {"app":"Google Chrome", "title":"Notepad - Google Chrome", "_bundle":"chrome.exe"}
+    check("named app ignores a document named after it",
+          desktop._window_candidates([web,note],"Notepad",natural=True)==[note]
+          and not desktop._window_candidates([web],"Notepad",natural=True))
+    check("natural window lookup requires a full segment or app",
+          desktop._window_candidates([note],"budget 2025",natural=True)==[note]
+          and not desktop._window_candidates([note],"Budget",natural=True)
+          and not desktop._window_candidates([note],"Budget 2025"))
 
     fake = FakeWindows(desktop)
     desktop._screenshot = fake.screenshot
@@ -177,6 +207,69 @@ async def main() -> None:
     lines = desktop.element_lines(desktop._state["elements"], desktop._state["scale"])
     check("element centres are in screenshot pixels", "[1] Button \"Save\" at (313,80)" in lines, lines)
 
+    from unittest.mock import patch
+    original_front = fake.front
+    try:
+        first = dict(original_front, hwnd=441)
+        second = dict(original_front, hwnd=442)
+        fake.front = first
+        with patch.object(desktop, "_win_focus_handle", return_value=0):
+            _, observation = await desktop.task_look()
+            from app.services.activity import origin
+            outsider = origin.set("chat:another")
+            try:
+                for args in ((1,None,None),(None,100,100)):
+                    try:
+                        desktop._target(*args)
+                    except desktop.DesktopError:
+                        refused = True
+                    else:
+                        refused = False
+                    check("another chat cannot reuse a screenshot "+str(args[0]), refused)
+            finally:
+                origin.reset(outsider)
+            for scenario in ("sibling window", "relabel", "replaced", "disabled", "overlap"):
+                fake.front = first
+                await desktop.look()
+                api.events.clear()
+                desktop._state.update(stop=False, left_at=None)
+                def later(app=None,budget=2.0):
+                    rows, text = fake.elements()
+                    if scenario=="relabel":
+                        rows[0]["label"]="Delete"
+                    if scenario=="replaced":
+                        rows[0]["_runtime_id"]=(77,99)
+                    if scenario=="disabled":
+                        rows[0]["enabled"]=False
+                    if scenario=="overlap":
+                        rows[0]["frame"]=(-1200.0,100.0,100.0,40.0)
+                    return rows,text
+                with patch.object(desktop, "_win_elements", later):
+                    if scenario=="sibling window":
+                        fake.front = second
+                    if scenario=="overlap":
+                        await desktop.look()
+                token = desktop._input_window.set({**first, **observation}) if scenario=="overlap" else None
+                try:
+                    with patch.object(desktop, "_win_elements", fake.elements if scenario=="overlap" else later):
+                        try:
+                            await desktop.click(element=1)
+                        except desktop.DesktopError:
+                            pass
+                    hits = [e for e in api.events if e[0]=="mouse_event" and e[1]==2]
+                    if scenario=="overlap":
+                        check("concurrent look keeps original button coordinates", len(hits)==1 and
+                              ("cursor",-1450,120) in api.events, str(api.events[-4:]))
+                    else:
+                        check("stale numbered control blocked "+scenario, not hits, str(hits))
+                finally:
+                    if token is not None:
+                        desktop._input_window.reset(token)
+    finally:
+        fake.front = original_front
+        desktop._state.update(stop=False, left_at=None)
+        await desktop.look()
+
     print("W5 click, drag, scroll at the Win32 boundary")
     api.events.clear()
     r = await desktop.click(element=1)
@@ -187,6 +280,77 @@ async def main() -> None:
     r = await desktop.drag(x1=0, y1=0, x2=10, y2=10)
     me = [e[1] for e in api.events if e[0] == "mouse_event"]
     check("drag is a down, moves, and an up", me[0] == 0x0002 and me[-1] == 0x0004, str(me))
+    from unittest.mock import patch
+    original = desktop._post_mouse
+    for scenario in ("replacement", "takeover", "stop", "drag_error", "move_error", "drag_takeover", "control", "normal_double"):
+        api.events.clear()
+        desktop._state.update(stop=False, left_at=None)
+        target = dict(fake.front, hwnd=41, control=50)
+        current = dict(target)
+        def post(kind, pt, *args):
+            if scenario=="drag_error" and kind=="drag":
+                raise desktop.DesktopError("injected drag error")
+            original(kind,pt,*args)
+            if scenario=="replacement" and kind=="up":
+                current["hwnd"]=42
+            if scenario=="control" and kind=="up":
+                current["control"]=51
+            if (scenario=="takeover" and kind=="move") or (scenario=="drag_takeover" and kind=="drag"):
+                api.cursor=(555.0,666.0)
+            if scenario=="stop" and kind=="drag":
+                desktop._state["stop"]=True
+        stopped = False
+        with (patch.object(desktop,"_post_mouse",post),
+              patch.object(desktop,"_app_at",lambda pt:dict(current)),
+              patch.object(api,"SetCursorPos", (lambda x,y:False) if scenario=="move_error" else api.SetCursorPos)):
+            try:
+                if scenario in ("drag_error","drag_takeover","stop"):
+                    await desktop.drag(x1=0,y1=0,x2=100,y2=100)
+                else:
+                    await desktop.click(x=30,y=40,clicks=2)
+            except desktop.DesktopError:
+                stopped = True
+            finally:
+                desktop._state.update(stop=False,left_at=None)
+        flags = [e[1] for e in api.events if e[0]=="mouse_event"]
+        expected = [] if scenario in ("takeover","move_error") else [2,4]* (2 if scenario=="normal_double" else 1)
+        ok = flags==expected and stopped==(scenario!="normal_double")
+        if scenario in ("takeover","drag_takeover"):
+            ok = ok and api.cursor==(555.0,666.0)
+        if scenario=="stop":
+            ok = ok and api.cursor!=(-1770.0,150.0)
+        check("pointer "+scenario,ok,str((flags,stopped,api.cursor)))
+    # Pause in a real worker thread with a fake button held. Cancellation must
+    # release that button before the coroutine returns, without finishing the drag.
+    import threading
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    def paused(kind, pt, *args):
+        original(kind,pt,*args)
+        if kind=="drag" and not release.is_set():
+            loop.call_soon_threadsafe(started.set)
+            release.wait(3)
+    api.events.clear()
+    with patch.object(desktop,"_post_mouse",paused):
+        drag = asyncio.create_task(desktop.drag(x1=0,y1=0,x2=100,y2=100))
+        try:
+            await asyncio.wait_for(started.wait(),2)
+            try:
+                await desktop.click(x=50,y=50)
+            except desktop.DesktopError as err:
+                check("concurrent pointer input rejected", "another operation" in str(err))
+            else:
+                check("concurrent pointer input rejected",False)
+            drag.cancel()
+            await asyncio.sleep(0)
+        finally:
+            release.set()
+            await asyncio.gather(drag,return_exceptions=True)
+        flags = [e[1] for e in api.events if e[0]=="mouse_event"]
+        check("cancelled worker releases before returning",drag.cancelled() and flags==[2,4]
+              and api.cursor!=(-1770.0,150.0),str((flags,api.cursor)))
+    desktop._state.update(stop=False,left_at=None)
     api.events.clear()
     r = await desktop.scroll(direction="down", amount=5)
     me = [e for e in api.events if e[0] == "mouse_event"]
@@ -199,6 +363,113 @@ async def main() -> None:
     check("typed by paste", r["success"] and "by paste" in r["did"], str(r))
     check("paste is ctrl+v: VK_CONTROL and VK_V go down and up", ("keybd", 0x11, 0) in kb and ("keybd", 0x56, 0) in kb and ("keybd", 0x56, 2) in kb, str(kb))
     check("your clipboard is put back", fake.clipboard == "your own clipboard", fake.clipboard)
+    real_press = desktop._press
+    def user_copy(keys, **kwargs):
+        real_press(keys, **kwargs)
+        desktop._win_clipboard_set("new copy", fake.sequence)
+    desktop._press = user_copy
+    await desktop.type_text("second paste")
+    check("a new copy during paste survives", fake.clipboard == "new copy")
+    def failed_press(keys, **kwargs):
+        raise DesktopError("synthetic input error")
+    desktop._press = failed_press
+    try:
+        await desktop.type_text("failed paste")
+    except DesktopError:
+        check("original text restored on key failure", fake.clipboard == "new copy")
+    else:
+        check("original text restored on key failure", False)
+    desktop._press = real_press
+    real_set = desktop._win_clipboard_set
+    real_key = api.keybd_event
+    for mode in ("copy", "late_copy", "focus", "stop", "error", "malformed", "normal"):
+        api.events.clear()
+        saved_front = fake.front
+        fake.clipboard = "original"
+        def dispatch(vk, scan, flags, extra):
+            if mode=="error" and vk==0x56 and not flags:
+                raise DesktopError("injected key failure")
+            real_key(vk, scan, flags, extra)
+            if vk==0x11 and not flags:
+                if mode=="focus":
+                    fake.front = dict(saved_front,pid=99)
+                if mode=="stop":
+                    desktop._state["stop"]=True
+            if vk==0x56 and flags and mode=="copy":
+                real_set("user copy",fake.sequence)
+        def restore(text, expected):
+            seq = real_set(text, expected)
+            if mode=="late_copy" and text=="original":
+                real_set("user copy",seq)
+            return seq
+        stopped = False
+        try:
+            with patch.object(api,"keybd_event",dispatch),patch.object(desktop,"_win_clipboard_set",restore):
+                if mode=="malformed":
+                    await desktop.key("unsupported+v")
+                else:
+                    await desktop.type_text("example",enter=True)
+        except DesktopError:
+            stopped = True
+        finally:
+            fake.front = saved_front
+            desktop._state.update(stop=False,left_at=None)
+        keys = [(e[1],e[2]) for e in api.events if e[0]=="keybd"]
+        expected = [(17,0),(86,0),(86,2),(17,2)]
+        if mode=="normal":
+            expected += [(13,0),(13,2)]
+        elif mode in ("focus","stop","error"):
+            expected = [(17,0),(17,2)]
+        elif mode=="malformed":
+            expected = []
+        check("keyboard "+mode, stopped==(mode!="normal") and keys==expected and
+              fake.clipboard==("user copy" if mode in ("copy","late_copy") else "original"),
+              str((stopped,keys,fake.clipboard)))
+    for shortcut in ("ctrl++v", "ctrl+control+v", "ctrl+"):
+        api.events.clear()
+        try:
+            await desktop.key(shortcut)
+        except DesktopError:
+            check("no partial shortcut "+shortcut,not any(e[0]=="keybd" for e in api.events))
+        else:
+            check("no partial shortcut "+shortcut,False)
+    pending = asyncio.Event()
+    wait_for_return = desktop._wait_for_return
+    def notify_pending():
+        loop.call_soon_threadsafe(pending.set)
+        wait_for_return()
+    api.events.clear()
+    with patch.object(desktop,"_wait_for_return", notify_pending):
+        typing = asyncio.create_task(desktop.type_text("draft",enter=True))
+        try:
+            await asyncio.wait_for(pending.wait(), 3)
+            try:
+                await desktop.key("tab")
+            except DesktopError as err:
+                check("other shortcut blocked while Enter pending", "another operation" in str(err))
+            else:
+                check("other shortcut blocked while Enter pending",False)
+        finally:
+            typing.cancel()
+            await asyncio.gather(typing,return_exceptions=True)
+    keys = [(e[1],e[2]) for e in api.events if e[0]=="keybd"]
+    check("cancelling after paste skips Enter and restores clipboard",typing.cancelled()
+          and keys==[(17,0),(86,0),(86,2),(17,2)] and fake.clipboard=="original",str(keys))
+
+    def changed_before_paste(text, expected):
+        seq = real_set(text, expected)
+        real_set("copied before paste", seq)
+        return seq
+    desktop._win_clipboard_set = changed_before_paste
+    api.events.clear()
+    try:
+        await desktop.type_text("private", enter=True)
+    except DesktopError:
+        check("clipboard race prevents paste and Enter",
+              not any(e[0] == "keybd" for e in api.events) and fake.clipboard == "copied before paste")
+    else:
+        check("clipboard race prevents paste and Enter", False)
+    desktop._win_clipboard_set = real_set
     fake.password_focus = True
     r = await desktop.type_text("hunter2")
     check("a password field is refused", r.get("refused") is True, str(r))
@@ -242,9 +513,25 @@ async def main() -> None:
         check("reading exact text says not supported yet", "desktop_look" in str(e), str(e))
     sent = []
     desktop._type_now = lambda text, enter, app=None: sent.append((text, enter))
-    desktop._bring_forward = lambda name, bundle, seconds=6.0: True
+    desktop._win_focus_handle = lambda app: 42
+    focused = []
+    def focus(hwnd):
+        focused.append(hwnd)
+        fake.front = dict(name="Windows Terminal", bundle="windowsterminal.exe", pid=77, hwnd=hwnd)
+        return True
+    desktop._win_focus_window = focus
+    wins.append(dict(wins[0], _hwnd=559))
     r = await desktop.terminal_send("echo hello", window=555)
     check("send types into the named window", r["success"] and sent == [("echo hello", True)], str(r) + str(sent))
+
+    check("send focused the exact HWND among two terminals", focused == [555], str(focused))
+    desktop._win_focus_window = lambda hwnd: focus(559)
+    try:
+        await desktop.terminal_send("echo wrong", window=555)
+    except DesktopError as exc:
+        check("wrong terminal window prevents sending", "window changed" in str(exc) and len(sent)==1)
+    else:
+        check("wrong terminal window prevents sending", False)
 
     print("W10 UIA failure degrades to no controls, never a crash")
     desktop._win_elements = real_win_elements
