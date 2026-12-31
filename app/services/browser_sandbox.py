@@ -12660,7 +12660,9 @@ class BrowserSandboxService:
                     if budget > 0:
                         issue = await requests_watch.settle(min(.75, budget), job_timeout=budget,
                                                             progress_window=12)
-                        if issue in (requests_watch.QUEUED, requests_watch.REPEATED, "a failed background job"):
+                        # A silent UI must not swallow explicit transport or server errors.
+                        # Keep an inconclusive read distinct from a known failed request.
+                        if issue and issue not in ("an unconfirmed network result", "an unconfirmed response"):
                             failure = issue
                         elif not issue and requests_watch.accepted_jobs and requests_watch.bound():
                             job_finished = True
@@ -12701,11 +12703,23 @@ class BrowserSandboxService:
                         return await finish("needs_input", message)
                 if not account_target and failure:
                     issue = {requests_watch.REPEATED: "duplicate", requests_watch.QUEUED: "queued",
-                             "a failed network request": "disconnect", "a failed background job": "failed"}.get(failure)
+                             "a failed network request": "disconnect", "a failed background job": "failed",
+                             "a server-reported write failure": "write_rejected",
+                             "HTTP 409": "conflict", "HTTP 412": "conflict",
+                             "HTTP 401": "access_error", "HTTP 403": "access_error"}.get(failure)
+                    if not issue and failure.startswith("HTTP "):
+                        issue = "http_error"
                     mission_record.update(write_issue=issue or "uncertain", write_turn=activity.chat_turn.get())
                 if failure:
                     message = (f"The page showed confirmation, but I saw {failure} during the action. "
-                               "I couldn't verify the result and didn't retry. Check the site before trying again.")
+                               if observed else f"I saw {failure} during the attempt. ")
+                    message += "I couldn't verify the result and didn't retry. "
+                    if failure in ("HTTP 409", "HTTP 412"):
+                        message += "Compare the current record with your draft before trying again."
+                    elif failure in ("HTTP 401", "HTTP 403"):
+                        message += "Check your sign-in, permissions and the saved record before trying again."
+                    else:
+                        message += "Check the site before trying again."
                     if failure == "a failed background job":
                         message = "The site reported that the background job failed. I didn't submit it again."
                     elif failure == requests_watch.REPEATED:

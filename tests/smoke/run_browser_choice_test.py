@@ -1246,6 +1246,18 @@ async def live():
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            if self.path.startswith("/silent-save/"):
+                case=self.path.split("/")[-1]
+                saved_forms.append((case,body))
+                payload={"rejected":b'{"success":false,"error":"private-test-detail"}',
+                         "confirmed":b'{"ok":true}'}.get(case,b"")
+                self.send_response({"conflict":409,"offline":503,"silent":204}.get(case,200))
+                self.send_header("Content-Type","application/json")
+                self.send_header("Content-Length",str(len(payload)))
+                self.end_headers()
+                if payload:
+                    self.wfile.write(payload)
+                return
             if self.path == "/save-record":
                 from urllib.parse import parse_qs
                 saved_forms.append(parse_qs(body.decode(),keep_blank_values=True))
@@ -2319,6 +2331,40 @@ async def live():
                     sb.release_tab_claim()
                     sibling.shutdown()
                     sibling.server_close()
+                return
+            if "--silent-failure" in sys.argv or "--silent-control" in sys.argv:
+                from app.services.llm import llm_service
+                await sb.find_or_open_site_tab(url+"/draft",False)
+                failures=[]
+                cases=("conflict","rejected","offline") if "--silent-failure" in sys.argv else ("silent","confirmed")
+                for case in cases:
+                    await sb.evaluate_js("""document.body.innerHTML='<h2>Draft</h2><button>Save draft</button><output></output>';
+                        document.querySelector('button').onclick=async()=>{
+                            const r=await fetch('/silent-save/"""+case+"""',{method:'POST',body:'Harbor'});
+                            if (r.status===200 && (await r.json()).ok===true)
+                                document.querySelector('output').textContent='Draft saved';
+                        };true""")
+                    plans=iter(("save","finish"))
+                    async def choose(**kwargs):
+                        if next(plans,"finish")=="finish":
+                            return {"content":json.dumps({"action":"finish","answer":"Draft saved."})}
+                        idx=next(e["index"] for e in sb.indexed_elements if e["tag"]=="button")
+                        return {"content":json.dumps({"action":"click","index":idx})}
+                    start=len(saved_forms)
+                    with patch.object(llm_service,"chat_completion",choose):
+                        result=await sb.run_browser_mission("Save my draft.",start_url="current",max_steps=3)
+                    answer=result.get("final_answer","")
+                    detail={"conflict":"HTTP 409","rejected":"server-reported write failure","offline":"HTTP 503",
+                            "silent":"could not verify","confirmed":"saved"}[case]
+                    writes=saved_forms[start:]
+                    issue={"conflict":"conflict","offline":"http_error","rejected":"write_rejected","silent":"uncertain"}.get(case)
+                    ok=(writes==[(case,b"Harbor")] and detail.lower() in answer.lower() and result.get("write_issue")==issue
+                        and "private-test-detail" not in str(result) and "page showed confirmation" not in answer.lower()
+                        and result["status"]==("completed" if case=="confirmed" else "needs_input"))
+                    print("PASS" if ok else "FAIL","silent save",case,len(writes),result["status"],result.get("write_issue"),answer[:220])
+                    if not ok:
+                        failures.append(case)
+                assert not failures, failures
                 return
             if "--choice-post" in sys.argv:
                 from app.services.llm import llm_service

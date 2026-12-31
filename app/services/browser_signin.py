@@ -474,6 +474,10 @@ def _interrupted_write(db, rows, owner, turn):
 WRITE_WARNINGS = {
     "duplicate": "The page sent matching requests more than once. Check for a duplicate before retrying.",
     "disconnect": "The connection failed. Check for a saved result or duplicate before retrying.",
+    "write_rejected": "The server reported a write failure. Check the saved record before retrying.",
+    "conflict": "The server reported a conflict or unmet condition. Compare the current record with your draft before retrying.",
+    "access_error": "The server reported an access error. Check your sign-in, permissions and the saved record before retrying.",
+    "http_error": "A request returned an HTTP error. Check the saved record before retrying.",
     "queued": "The server accepted the request, but completion is still unverified. Check the job status first.",
     "failed": "The site reported that the operation failed. Check the saved result before retrying.",
     "processed": "The server reported that processing finished, but the page didn't confirm the result. Check the saved record before trying again.",
