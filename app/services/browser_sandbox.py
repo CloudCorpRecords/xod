@@ -1700,6 +1700,32 @@ function hiddenFormState(form) {
     return Array.from(fields).filter(el => el.localName === 'input' && el.type === 'hidden' &&
         el.name && !el.matches(':disabled')).map(el => [el.name, el.value]);
 }
+// Snapshot named native controls without constructing FormData (which can
+// trigger page handlers). Compare in-page only, including external controls,
+// duplicate keys, file identities and multi-select values in submission order.
+function bindFormPayload(form) {
+    if (!form) return () => true;
+    const read = () => {
+        const values = [];
+        for (const el of Reflect.get(HTMLFormElement.prototype, 'elements', form)) {
+            if (!el.name || !el.matches('input,select,textarea') || el.matches(':disabled') ||
+                ['submit','image','reset','button'].includes(el.type)) continue;
+            values.push(el.name, el.type, el.getAttribute('dirname'));
+            if (el.type === 'file') values.push(el.files.length, ...el.files);
+            else if (el.localName === 'select') {
+                const selected = Array.from(el.selectedOptions).filter(o => !o.matches(':disabled'));
+                values.push(selected.length, ...selected.map(o => o.value));
+            } else if (['radio','checkbox'].includes(el.type)) values.push(el.checked, el.value);
+            else values.push(el.value);
+        }
+        return values;
+    };
+    const before = read();
+    return () => {
+        const now = read();
+        return now.length === before.length && now.every((value,i) => value === before[i]);
+    };
+}
 function bindActionRecord(control) {
     const stable = bindPageSelection();
     const identity = () => JSON.stringify([recordScope(control),hiddenFormState(control.form)]);
@@ -2308,7 +2334,7 @@ function armDelayedLink(trigger, x, y) {
     schedule.call(window,restore,1000);
     return restore;
 }
-function bindTarget(el, frames = [], draftStable = () => true) {
+function bindTarget(el, frames = [], draftStable = () => true, submitStable = null) {
     const control = el.closest('button,[role=button],input[type=button],input[type=submit],input[type=image]');
     const recordStable = control ? bindActionRecord(control) : () => true;
     // The button may disappear or change labels in the handler. Retain
@@ -2325,7 +2351,7 @@ function bindTarget(el, frames = [], draftStable = () => true) {
         ];
         const route = destination(), bound = identity();
         const stopSubmit = action && ['submit','image'].includes(action.type)
-            ? guardSubmission(action, () => !!press, () => { blocked = true; }, recordStable) : null;
+            ? guardSubmission(action, () => !!press, () => { blocked = true; }, submitStable || recordStable) : null;
         const redirected = () => destination().some((v,i) => v !== route[i]);
         const matches = event => event.isTrusted && event.button === 0 &&
             event.composedPath().includes(el);
@@ -6024,6 +6050,7 @@ class BrowserSandboxService:
 
                 const unmatched = [];
                 const checks = [];
+                let payloadStable = () => true;
                 const usable = el => el && el.isConnected && !el.matches(':disabled,[aria-disabled=true]')
                     && el.checkVisibility({visibilityProperty: true, opacityProperty: true});
                 const ready = () => {
@@ -6031,7 +6058,9 @@ class BrowserSandboxService:
                         record.verified = usable(el) && findFieldElement(f) === el && read()
                             && (!el.willValidate || el.validity.valid);
                     }
-                    return recordsStable() && fields.length > 0 && checks.length === fields.length && filled.every(r => r.verified);
+                    return payloadStable() && recordsStable() && fields.length > 0 && checks.length === fields.length &&
+                        planned.every(c => c.el.name === c.name && c.el.type === c.type &&
+                            (c.el.form || c.el.closest('form')) === c.form) && filled.every(r => r.verified);
                 };
                 const findSubmit = () => {
                     const q = String(submitTarget).trim();
@@ -6082,7 +6111,7 @@ class BrowserSandboxService:
                         unmatched.push(keyOf(f));
                         continue;
                     }
-                    planned.push({f, el, form:el.form || el.closest('form'), original:fieldState(el, f.index)});
+                    planned.push({f, el, name:el.name, type:el.type, form:el.form || el.closest('form'), original:fieldState(el, f.index)});
                 }
                 if (unmatched.length || !buttonMatches() || (originalButton &&
                     planned.some(c => c.form !== (originalButton.form || originalButton.closest('form')))))
@@ -6195,6 +6224,7 @@ class BrowserSandboxService:
                 let verified = ready();
                 if (submitTarget != null && verified) {
                     const button = originalButton;
+                    payloadStable = bindFormPayload(button?.form);
                     if (button && button.matches('button,input[type=submit],input[type=button],[role=button],a.btn,a.button')) {
                         for (let i = 0; i < 6 && !usable(button); i++) await new Promise(r => setTimeout(r, 100));
                         submitDisabled = !usable(button);
@@ -6209,9 +6239,13 @@ class BrowserSandboxService:
                                 && !(form && form.matches(':invalid'))) {
                                 if (params.receipt && __xodReceipt(params.receipt))
                                     return {verified, submitted:false, reason:'Receipt appeared before submit', filled};
+                                // A click or submit handler can change the payload after preflight.
+                                // Recheck the actual form, including externally associated controls.
+                                const sameRecord = bindActionRecord(button);
+                                const submitStable = () => button.form === form && sameRecord() && ready();
                                 if (params.background && browsingTarget(button)?.toLowerCase() === '_blank' &&
                                     (button.matches('a[href]') || ['submit','image'].includes(button.type))) {
-                                    bindTarget(button);
+                                    bindTarget(button, [], ready, submitStable);
                                     const bound = check;
                                     check = (...args) => ready() && buttonMatches() && usable(button) &&
                                         !(form && form.matches(':invalid')) &&
@@ -6220,7 +6254,16 @@ class BrowserSandboxService:
                                     return {verified, filled_count:filled.length, filled, unmatched, submitted:false,
                                         point:[Math.round(rect.left+rect.width/2),Math.round(rect.top+rect.height/2)]};
                                 }
-                                button.click();
+                                let blocked = false;
+                                const stop = button.form && ['submit','image'].includes(button.type)
+                                    ? guardSubmission(button, () => true, () => { blocked = true; }, submitStable)
+                                    : null;
+                                try {
+                                    button.click();
+                                } finally {
+                                    stop?.();
+                                }
+                                if (blocked) return {...stopped('The form changed during submission. Check the record before retrying.'), uncertain:true};
                                 submitted = true;
                             }
                         }
@@ -6273,6 +6316,7 @@ class BrowserSandboxService:
                 # calls here can lose the dispatch acknowledgement during navigation.
                 if receipt:
                     return {"success": bool(val.get("submitted")), "retryable": False,
+                            **({"outcome": "UNKNOWN"} if val.get("uncertain") else {}),
                             "detail": val.get("reason") or ("Dispatched" if val.get("submitted")
                                       else "Could not confirm form dispatch."),
                             "filled_summary": val, "submit_verified": False}
@@ -6296,7 +6340,7 @@ class BrowserSandboxService:
                 return {
                     "success": ok,
                     "retryable": False,
-                    "outcome": ("UNKNOWN" if dispatched or not val else "FILLED" if ok else "INCOMPLETE"),
+                    "outcome": ("UNKNOWN" if dispatched or not val or val.get("uncertain") else "FILLED" if ok else "INCOMPLETE"),
                     "detail": ("Submit clicked once. Check the receipt before continuing." if dispatched
                                else "All fields verified." if ok else val.get("reason") or "Could not verify every field or submit target."),
                     "filled_summary": val,

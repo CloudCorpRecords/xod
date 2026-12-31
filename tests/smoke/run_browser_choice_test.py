@@ -1886,6 +1886,37 @@ async def live():
                     "Portland","97205","last",["city","postal","note"],1]
                 print("PASS unchanged form fills three fields and submits exactly once")
                 return
+            if "--batch-post" in sys.argv:
+                await sb.find_or_open_site_tab(url+"/work",False)
+                async def js(expr):
+                    return (await sb.evaluate_js(expr))["result"]
+                failures=[]
+                for event,change in (("click","record.value='B'"),("click","note.value='Wrong'"),
+                                     ("submit","record.value='B'"),("submit","note.value='Wrong'"),
+                                     ("submit","note.name='other'"),("click","note.name='other'"),
+                                     ("submit","const copy=note.cloneNode(); copy.id='duplicate'; copy.setAttribute('form','edit'); document.body.append(copy)"),
+                                     ("click","extra.checked=true"), ("focus","extra.checked=true"),
+                                     ("submit","pick.options[1].selected=true"),
+                                     ("stable","")):
+                    await js("""document.body.innerHTML='<form id="edit" method="post" action="/save-record">'
+                        + '<input id="note" name="note" value="Draft"><input type=checkbox name=extra id=extra>'
+                        + '<select multiple id=pick name=pick><option>One</option><option>Two</option></select></form>'
+                        + '<input id="record" type=hidden name="order" form="edit" value="A">'
+                        + '<button id="store" form="edit">Save</button>';true""")
+                    if change:
+                        await js(("store.form" if event=="submit" else "store")+
+                                 ".addEventListener("+json.dumps(event)+",()=>{"+change+"});true")
+                    start=len(saved_forms)
+                    result=await sb.fill_form([{"selector":"#note","value":"Updated"}],"#store")
+                    await asyncio.sleep(.3)
+                    posted=saved_forms[start:]
+                    expected=[{"order":["A"],"note":["Updated"]}] if event=="stable" else []
+                    ok=posted==expected and result["success"]==(event=="stable") and result.get("retryable") is False
+                    if not ok:
+                        failures.append((event,change))
+                    print("PASS" if ok else "FAIL","batch POST",event,change,posted,result.get("detail"))
+                assert not failures, failures
+                return
             if "--save-post" in sys.argv:
                 await sb.find_or_open_site_tab(url+"/work",False)
                 async def js(expr):
