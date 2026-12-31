@@ -359,6 +359,15 @@ async def previous_chrome_tab():
     print("PASS sandbox tab continuity rejects changed profile, port, tab, browser and document without Chrome discovery")
     from app.services.browser_labels import record_value, record_lookup, other_record
     from app.services.browser_sandbox import _unverified_record_link, _lookup_scroll, _compact_element_map
+    request = "I have the Cedar tab open. What's the locker number there?"
+    assert bc.reveal_request(request, "Show locker number", "https://example.org") == ("Cedar","locker number")
+    assert not bc.reveal_request(request+" Also send it.", "Show locker number", "https://example.org")
+    assert not bc.reveal_request(request, "Show previous locker number", "https://example.org")
+    assert not bc.reveal_request("I have https://example.org/a open. What's the ID?", "Reveal ID", "https://example.org/b")
+    assert bc.revealed_answer("locker number", "Locker number: K-309", "Cedar") == "Locker number: K-309"
+    for value in ("Locker number: K-309 or K-391","Previous locker number K-309","Locker number expired",
+                  "Locker number K-309 pending","Locker number K-301"):
+        assert not bc.revealed_answer("locker number", value, "Cedar K-301")
     field = dict(tag="textarea", index=2, label="Driver note", value="private123", text="private123")
     for request in ("Find the delivery time", "What's the code? Leave my notes alone."):
         preview = _compact_element_map([field], request)
@@ -3806,6 +3815,22 @@ async def live():
                     dest = url + "/typing?draft=" + ("caf%C3%A9" if mode=="unicode" else mode)
                     draft = await sb.find_or_open_site_tab(dest, False)
                     assert draft["success"],draft
+                    if mode=="same":
+                        original_body = await js("document.body.innerHTML")
+                        async def read(content, heading="Cedar"):
+                            await js("document.body.innerHTML="+json.dumps(
+                                "<h1>Cedar</h1><button>Show ID</button>"+content)+";true")
+                            return await bc.reveal_snapshot(sb, "Show ID", heading, dest)
+                        assert await read("<output></output>") == ""
+                        assert await read("<output>ID R902</output>") == "ID R902"
+                        assert await read("<output>ID R902</output>", "Cedar Annex") is None
+                        for extra in ("<output>ID R902</output><output>ID R901</output>",
+                                      "<output hidden>ID R902</output>", "<output>ID R902</output><div role=alert>Error</div>",
+                                      "<output>ID R902</output><button>Show ID</button>",
+                                      "<output>ID R902</output><div aria-busy=true></div>"):
+                            assert await read(extra) is None, extra
+                        assert await js("document.body.innerHTML="+json.dumps(original_body)+";true")
+                        print("PASS reveal control, record, duplicate, visibility, failure and loading checks")
                     assert await js("item.value='unsaved notes';window.draftMarker=true;true")
                     if mode=="ambiguous":
                         assert (await sb.manage_tabs("new",url=dest))["success"]

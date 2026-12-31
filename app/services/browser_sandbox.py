@@ -9694,6 +9694,7 @@ class BrowserSandboxService:
             if status != "completed":
                 return mission_record
             if (compact_local or export_fields is not None or mission_record.get("verified_pane_field")
+                    or mission_record.get("direct_reveal")
                     or re.search(r"\b(?:draft|inbox|email|gmail|mail)\b", goal, re.I)
                     or any(s.get("action") in ("type", "log_in", "create_password", "upload", "upload_resume")
                            for s in mission_record["steps"])):
@@ -12014,6 +12015,14 @@ class BrowserSandboxService:
             write_before = (await self._lookup_status_text(text_before) if watch_lookup else
                             await self._write_status_text(text_before) if watch_write else None)
             write_owner = self.claim_owner
+            reveal = None
+            proof = reuse_proofs.get((origin_tab, url_before))
+            if (action == "click" and proof and not watch_write and not watch_lookup and not gated
+                    and not account_target and not mail_request and not draft_turn and export_fields is None
+                    and not mission_record["steers"] and not self._mission_steers):
+                request = browser_choice.reveal_request(mission_record["goal"], label, url_before)
+                if request and await browser_choice.reveal_snapshot(self, label, request[0], url_before) == "":
+                    reveal = request
             late_stamp = None
             if plain_save and not account_target and mission_record["chat_owner"] and activity.chat_turn.get():
                 late_stamp = await browser_choice.form_stamp(
@@ -12899,10 +12908,34 @@ class BrowserSandboxService:
             elif action not in ("read_more", "wait"):
                 after_text = "" if write_effect else await self._page_text_snapshot()
                 effect = write_effect or _describe_effect(url_before, self.current_url, text_before, after_text)
+                if ok and reveal:
+                    if (origin_tab != self.active_tab_id or origin_tab != self.claimed_tab_id
+                            or self.current_url != url_before or self.claim_owner != write_owner
+                            or proof != await browser_choice.form_stamp(
+                                self, self.active_port(), origin_tab, url_before, bind_document=True, record=True)):
+                        return await stop_changed_form(existing_tab=True)
                 if ok and action in ("type", "click", "select", "choose", "check", "uncheck", "press_key"):
                     lookup_result = None
                     if (action == "click" and origin_tab == self.active_tab_id == self.claimed_tab_id
                             and url_before == self.current_url and not mission_record["steers"]):
+                        if reveal:
+                            heading, field = reveal
+                            value = await browser_choice.reveal_snapshot(self, label, heading, url_before)
+                            answer = browser_choice.revealed_answer(field, value, text_before)
+                            if answer and value in after_text:
+                                await asyncio.sleep(.35)
+                                stable = await browser_choice.reveal_snapshot(self, label, heading, url_before)
+                                current = await browser_choice.form_stamp(
+                                    self, self.active_port(), origin_tab, url_before, bind_document=True, record=True)
+                                if (stable != value or proof != current or write_owner != self.claim_owner
+                                        or self.active_tab_id != origin_tab or self.claimed_tab_id != origin_tab
+                                        or self.current_url != url_before):
+                                    return await stop_changed_form(existing_tab=True)
+                                if not self._mission_steers:
+                                    queued.clear()
+                                    record("finish", True, "Verified the newly displayed field twice on the original record.")
+                                    mission_record["direct_reveal"] = True
+                                    return await finish("completed", answer)
                         found_code = None
                         if watch_lookup and write_before:
                             if panel:

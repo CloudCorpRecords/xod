@@ -131,19 +131,22 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         codes[name] = code
         records[name] = tab["tab_id"],address,draft
         assert await js("""(() => {
-            const [desk,code,draft]=PARAMS;
+            const [desk,code,draft,change,field]=PARAMS;
             document.title=desk+' - Pickup desk';
             document.body.innerHTML='<h1></h1><label>Driver note<textarea></textarea></label>'+
-                '<button>Show pickup code</button><output></output>';
+                '<button></button><output></output>';
+            document.querySelector('button').textContent='Show '+field.toLowerCase();
             document.querySelector('h1').textContent=desk;
             document.querySelector('textarea').value=draft;
             window.reveals=0;
             document.querySelector('button').onclick=()=>{
                 window.reveals++;
-                document.querySelector('output').textContent='Pickup code '+code;
+                if (change) document.querySelector("h1").textContent="South Point";
+                document.querySelector('output').textContent=field+(field==='Locker number'?': ':' ')+code;
             };
             return true;
-        })()""".replace("PARAMS",json.dumps([name,code,draft])))
+        })()""".replace("PARAMS",json.dumps([name,code,draft,seed=="tabsAfter",
+                                              "Locker number" if seed=="tabsLocker" else "Pickup code"])))
     async def tabs():
         return {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
     original=await tabs()
@@ -153,6 +156,8 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         goal=f"I already have {records[target][1]} open. What's the pickup code there?"
     else:
         goal="I have the North Harbor tab open. What's the pickup code there? Leave my notes alone."
+    if seed=="tabsLocker":
+        goal="I have the North Harbor tab open. What is my locker number?"
     changed = seed in ("tabsChanged","tabsRecord","tabsDraft")
     from app.services.llm import llm_service
     original_chat=llm_service.chat_completion
@@ -187,6 +192,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     answer=result.get("final_answer","")
     print("status",result["status"],"time",round(time.monotonic()-start,1),"calls",len(calls),flush=True)
     echoed=any(note in answer for note in private)
+    print("verified direct result",result.get("direct_reveal",False))
     print("unrelated draft in model text",exposures,"in answer",echoed)
     after=await tabs()
     active=sb.active_tab_id
@@ -200,7 +206,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         state=await js("[location.href,document.querySelector('textarea')?.value,window.reveals]")
         print(name,"draft retained",state[:2]==[address,draft],"reveals",state[2])
         ok=ok and state==[address,draft,int(name==target and not changed)]
-    if changed:
+    if changed or seed=="tabsAfter":
         assert ok and result["status"]=="needs_input" and not any(code in answer.upper() for code in codes.values())
     else:
         assert ok and result["status"]=="completed" and codes[target] in answer.upper() and codes["North Harbor Annex"] not in answer.upper()
@@ -364,7 +370,7 @@ async def run(model, seed):
         return reply
     llm_service.chat_completion = trace
     try:
-        if seed in ("tabsURL","tabsTitle","tabsChanged","tabsRecord","tabsDraft"):
+        if seed in ("tabsURL","tabsTitle","tabsChanged","tabsRecord","tabsDraft","tabsLocker","tabsAfter"):
             return await existing_draft(sb,url,model,calls,reads,seed)
         print(model,goal,flush=True)
         result = await asyncio.wait_for(sb.run_browser_mission(goal,start_url=url,max_steps=12,allow_submit=True),240)

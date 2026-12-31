@@ -18,6 +18,61 @@ ACCOUNT_STOP = "I couldn't verify the requested signed-in account on this tab. C
 SIGNED_IN_TAB = object()
 
 
+def reveal_request(goal, label, url):
+    """Only a single question whose field is also named by the reveal control."""
+    match = re.fullmatch(
+        r"\s*(?:I (?:already )?have (?:(?:the )?([\w -]{1,80}) tab|(https?://\S+)) open[.,] +)?"
+        r"what(?:['’]s| is) (?:the |my )?([\w-]+(?: [\w-]+){0,4}?)(?: there)?\?"
+        r"(?: Leave my notes alone\.?)?\s*", goal, re.I)
+    if not match or not (match[1] or match[2]):
+        return None
+    if match[2] and not same_page(match[2], url):
+        return None
+    field = match[3]
+    if not re.fullmatch(r"(?:show|reveal|view) (?:the |my )?" + re.escape(field), label or "", re.I):
+        return None
+    return match[1], field
+
+
+async def reveal_snapshot(sb, label, heading, url):
+    # Read only a single adjacent result. Never guess between rows or include input values.
+    expression = r"""(() => {
+        const visible = el => el.getClientRects().length &&
+            el.checkVisibility({visibilityProperty:true,opacityProperty:true}) &&
+            !el.closest('[hidden],[aria-hidden=true]');
+        const all = selector => Array.from(document.querySelectorAll(selector)).filter(visible);
+        const norm = text => text.trim().replace(/\s+/g,' ').toLowerCase();
+        const buttons = all('button').filter(b=>norm(b.innerText)===norm(""" + json.dumps(label) + r"""));
+        const headings = all('h1');
+        const outputs = all('output');
+        if (buttons.length !== 1 || headings.length !== 1 || outputs.length > 1 ||
+            document.querySelector('[aria-busy=true],iframe') || all('[role=alert]').length) return null;
+        const next = buttons[0].nextElementSibling;
+        if (!next || next.localName !== 'output' || (outputs.length && next !== outputs[0]) ||
+            next.children.length || (!outputs.length && next.textContent.trim())) return null;
+        return [location.href,headings[0].innerText.trim(),next.innerText.trim().slice(0,160)];
+    })()"""
+    try:
+        result = await asyncio.wait_for(sb.evaluate_js(expression), 2)
+    except Exception:
+        return None
+    data = result.get("result")
+    if not isinstance(data, list) or len(data) != 3 or data[0] != url or not data[1]:
+        return None
+    if heading and heading.casefold() != data[1].casefold():
+        return None
+    return data[2]
+
+
+def revealed_answer(field, value, before):
+    if not before or not value:
+        return None
+    match = re.fullmatch(re.escape(field) + r"(?:\s*[:#]\s*|\s+)([A-Za-z0-9][A-Za-z0-9_-]{1,63})", value, re.I)
+    if not match or not re.search(r"[0-9]", match[1]) or match[1].casefold() in before.casefold():
+        return None
+    return f"{field.capitalize()}: {match[1]}"
+
+
 def wants_signed_in_tab(goal):
     return bool(re.search(
         r"\b(?:(?:signed|logged)[ -]in (?:chrome |browser )?tab|"
