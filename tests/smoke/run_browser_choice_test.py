@@ -992,6 +992,15 @@ async def checks():
     race.manage_tabs.return_value = {"tabs": [other, source], "active_tab_id": "src", "success": True}
     assert (await race._mission_step_landing("switch_tab", {"tab": 1}, None, switched, "", 2))[0]
     assert not (await race._mission_step_landing("close_tab", {"tab": 1}, None, switched, "", 3))[0]
+    retitled=dict(source,title="Changed record")
+    race.manage_tabs.return_value = {"tabs":[retitled,good],"active_tab_id":"src","success":True}
+    assert not (await race._mission_step_landing("switch_tab",{"tab":1},None,switched,"",2))[0]
+    for action in ("close_tab","switch_tab"):
+        race.manage_tabs.reset_mock()
+        stale=await race._mission_tab_action(action,1)
+        assert not stale["success"] and stale["retryable"] is False
+        race.manage_tabs.assert_awaited_once_with("list")
+    print("PASS a retitled tab fails before switch or close and after selection")
     race.manage_tabs.return_value = {"tabs": [source, dict(good, url="https://changed.example.org")]}
     for number in (0, -1, 2, 3, 1.2, None):
         assert not (await race._mission_tab_action("close_tab", number))["success"]

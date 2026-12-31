@@ -116,6 +116,80 @@ def workspace(seed):
     return html.encode(), goal, [target, "Mountain", note]
 
 
+async def existing_draft(sb, url, model, calls, loads, seed):
+    """Two real tabs with similar names. Only clicking reveals the answer."""
+    records = {}
+    codes = {}
+    async def js(expression):
+        return (await sb.evaluate_js(expression))["result"]
+    for name in ("North Harbor","North Harbor Annex"):
+        address = url + "desk/" + secrets.token_hex(6)
+        tab = await sb.find_or_open_site_tab(address, False)
+        assert tab["success"],tab
+        code = secrets.token_hex(4).upper()
+        draft = secrets.token_hex(8)
+        codes[name] = code
+        records[name] = tab["tab_id"],address,draft
+        assert await js("""(() => {
+            const [desk,code,draft]=PARAMS;
+            document.title=desk+' - Pickup desk';
+            document.body.innerHTML='<h1></h1><label>Driver note<textarea></textarea></label>'+
+                '<button>Show pickup code</button><output></output>';
+            document.querySelector('h1').textContent=desk;
+            document.querySelector('textarea').value=draft;
+            window.reveals=0;
+            document.querySelector('button').onclick=()=>{
+                window.reveals++;
+                document.querySelector('output').textContent='Pickup code '+code;
+            };
+            return true;
+        })()""".replace("PARAMS",json.dumps([name,code,draft])))
+    async def tabs():
+        return {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
+    original=await tabs()
+    before=list(loads)
+    target="North Harbor"
+    if seed=="tabsURL":
+        goal=f"I already have {records[target][1]} open. What's the pickup code there?"
+    else:
+        goal="I have the North Harbor tab open. What's the pickup code there? Leave my notes alone."
+    changed = seed=="tabsChanged"
+    if changed:
+        from app.services.llm import llm_service
+        planner=llm_service.chat_completion
+        async def retitle(*args,**kwargs):
+            reply=await planner(*args,**kwargs)
+            if len(calls)==1:
+                endpoint=f"ws://127.0.0.1:{sb.active_port()}/devtools/page/{records[target][0]}"
+                async with websockets.connect(endpoint) as ws:
+                    update=await sb._send_cdp(ws,"Runtime.evaluate",{"expression":
+                        "document.title='South Point - Pickup desk';document.querySelector('h1').textContent='South Point';true"})
+                    assert update["result"]["value"]
+                await asyncio.sleep(.2)
+            return reply
+        llm_service.chat_completion=retitle
+    print(model,goal,flush=True)
+    start=time.monotonic()
+    result=await asyncio.wait_for(sb.run_browser_mission(goal,start_url="current",max_steps=7),150)
+    answer=result.get("final_answer","")
+    print("status",result["status"],"time",round(time.monotonic()-start,1),"calls",len(calls),answer[:200],flush=True)
+    after=await tabs()
+    active=sb.active_tab_id
+    expected_active=records["North Harbor Annex" if changed else target][0]
+    ok=bool(calls) and original==after and before==loads and active==expected_active
+    print("tabs unchanged",original==after,"no reload",before==loads,"target active",active==records[target][0])
+    for name,(tab,address,draft) in records.items():
+        assert (await sb.manage_tabs("switch",target_id=tab))["success"]
+        state=await js("[location.href,document.querySelector('textarea')?.value,window.reveals]")
+        print(name,"draft retained",state[:2]==[address,draft],"reveals",state[2])
+        ok=ok and state==[address,draft,int(name==target and not changed)]
+    if changed:
+        assert ok and result["status"]=="needs_input" and not any(code in answer.upper() for code in codes.values())
+    else:
+        assert ok and result["status"]=="completed" and codes[target] in answer.upper() and codes["North Harbor Annex"] not in answer.upper()
+    print("PASS existing draft",seed,model)
+
+
 async def run(model, seed):
     from app.services.browser_sandbox import BrowserSandboxService
     from app.services.llm import llm_service
@@ -205,6 +279,8 @@ async def run(model, seed):
             self.end_headers()
             self.wfile.write(json.dumps(data).encode())
         def do_GET(self):
+            if self.path.startswith("/desk/"):
+                reads.append(self.path)
             if queued and self.path=="/jobs/current" and self.authorized():
                 polls.append(time.monotonic())
                 reply={"status":"running"}
@@ -263,11 +339,15 @@ async def run(model, seed):
         kwargs["endpoint_override"] = llm_service.get_endpoint_info()
         assert kwargs["endpoint_override"]["model"] == settings.llm_model
         reply = await original(*args, **kwargs)
-        if not remote:
+        if seed.startswith("tabs"):
+            print("model",model,calls[-1],flush=True)
+        elif not remote:
             print("model",kwargs["endpoint_override"]["model"],calls[-1],str(reply.get("content"))[:240],flush=True)
         return reply
     llm_service.chat_completion = trace
     try:
+        if seed in ("tabsURL","tabsTitle","tabsChanged"):
+            return await existing_draft(sb,url,model,calls,reads,seed)
         print(model,goal,flush=True)
         result = await asyncio.wait_for(sb.run_browser_mission(goal,start_url=url,max_steps=12,allow_submit=True),240)
         print(result.get("status"),str(result.get("final_answer"))[:400],str(result.get("log"))[-800:],flush=True)

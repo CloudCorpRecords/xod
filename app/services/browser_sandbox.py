@@ -12585,6 +12585,10 @@ class BrowserSandboxService:
                     return await finish("incomplete", f"I couldn't confirm new results for {noun} {key}. "
                                         "I stopped before pressing Next again.")
                 landed, landing_detail, landing_kind = True, "Verified new record identifiers twice.", "read-back"
+            if action == "switch_tab" and step_res.get("success") and not landed:
+                record(action, False, landing_detail, index)
+                return await finish("needs_input", "The selected tab changed during the switch. "
+                                    "I stopped before acting on it. Please confirm which tab to use.")
             if step_res.get("reused_existing_tab") and landed:
                 key = (step_res["target_id"], step_res["url"])
                 if (not reuse_proofs.get(key) or reuse_proofs[key] != await browser_choice.form_stamp(
@@ -13478,7 +13482,7 @@ class BrowserSandboxService:
                 return stop
             target = hits[0]
             url = target["url"]
-            if ((target["id"], url) not in getattr(self, "_shown_tabs", ())
+            if (not self._same_shown_tab(target)
                     or target["id"] in await browser_signin.reserved_tabs(self)
                     or not await browser_choice.same_browser_context(self, port, source, target)
                     or scope != self._dialog_scope()):
@@ -13496,12 +13500,14 @@ class BrowserSandboxService:
         if (not current.get("success") or self.active_port() != port
                 or self.claim_owner != owner or self.active_tab_id != target["id"]
                 or self.claimed_tab_id != target["id"] or self.current_url != url
-                or target["id"] not in matches or (target is not source and len(matches) != 1)):
+                or target["id"] not in matches or (target is not source and (len(matches) != 1 or not any(
+                    t.get("id") == target["id"] and self._same_shown_tab(t) for t in current.get("tabs", []))))):
             return stop
         return {"success": True, "reused_existing_tab": True, "target_id": target["id"], "url": url}
 
     async def _tabs_block(self) -> str:
         self._shown_tabs = []
+        self._shown_titles = {}
         if background_chrome.get() is not None:
             # Only the explicit click/popup tracker may follow new tabs. Never
             # send the user's unrelated tab titles or URLs to the model.
@@ -13514,9 +13520,17 @@ class BrowserSandboxService:
         if len(tabs) <= 1:
             return ""
         self._shown_tabs = [(t.get("id"), t.get("url")) for t in tabs]
+        # A single-page app can switch records without changing its URL.
+        # Keep the full title local even when the model sees a shortened label.
+        self._shown_titles = {t["id"]: t.get("title") or "" for t in tabs if t.get("id")}
         lines = [f"  [{i}] {'(current) ' if t.get('id') == self.active_tab_id else ''}{(t.get('title') or '')[:60]} - {(t.get('url') or '')[:80]}"
                  for i, t in enumerate(tabs, 1)]
         return "OPEN TABS:\n" + "\n".join(lines) + "\n"
+
+    def _same_shown_tab(self, page):
+        tab = page.get("id")
+        return ((tab, page.get("url")) in getattr(self, "_shown_tabs", ()) and
+                getattr(self, "_shown_titles", {}).get(tab) == (page.get("title") or ""))
 
     async def _mission_tab_action(self, action: str, tab_num: Any) -> Dict[str, Any]:
         res = await self.manage_tabs("list")
@@ -13528,8 +13542,9 @@ class BrowserSandboxService:
             return {"success": False, "error": f"no tab number {tab_num}"}
         tab_id, url = shown[int(tab_num) - 1]
         target = next((t for t in tabs if tab_id and t.get("id") == tab_id and t.get("url") == url), None)
-        if not target:
-            return {"success": False, "error": "That tab changed or disappeared. Inspect the current tabs again."}
+        if not target or not self._same_shown_tab(target):
+            return {"success": False, "retryable": False, "error":
+                    "That tab changed or disappeared while I was planning. Please confirm which tab to use."}
         if action == "switch_tab":
             return await self.manage_tabs("switch", target_id=target["id"])
         if len(tabs) == 1:
@@ -13615,8 +13630,9 @@ class BrowserSandboxService:
                 tabs = [t for t in tabs_res.get("tabs", []) if t.get("type") == "page"]
                 if step_res.get("target_id"):
                     target = step_res["target_id"]
-                    ok = tabs_res.get("active_tab_id") == target and any(t.get("id") == target for t in tabs)
-                    return ok, "target tab is active" if ok else "target tab is not active", "read-back"
+                    ok = tabs_res.get("active_tab_id") == target and any(
+                        t.get("id") == target and self._same_shown_tab(t) for t in tabs)
+                    return ok, "target tab is active" if ok else "target tab changed or is not active", "read-back"
                 pos = next((i + 1 for i, t in enumerate(tabs) if t.get("id") == tabs_res.get("active_tab_id")), None)
                 try:
                     want_pos = int(plan.get("tab"))
