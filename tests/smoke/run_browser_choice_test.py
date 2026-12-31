@@ -2320,6 +2320,84 @@ async def live():
                     sibling.shutdown()
                     sibling.server_close()
                 return
+            if "--choice-post" in sys.argv:
+                from app.services.llm import llm_service
+                await sb.find_or_open_site_tab(url+"/draft",False)
+                failures=[]
+                with patch.object(sb,"browser_mode","user_chrome"):
+                    for case in ("option","value","check","stable"):
+                        change={"option":"route.selectedIndex=0","value":"route.selectedOptions[0].value='east'",
+                                "check":"rush.checked=false","stable":""}[case]
+                        await sb.evaluate_js("""document.body.innerHTML='<form method="post" action="/save-record">'
+                            +'<label>Route<select id=route name=route><option value=east>East</option><option value=west>West</option></select></label>'
+                            +'<label>Rush<input type=checkbox id=rush name=rush></label>'
+                            +'<label>Project<input id=project name=project></label><button>Save draft</button></form>';
+                            project.oninput=()=>{"""+change+"};true")
+                        calls=[]
+                        async def choose(**kwargs):
+                            calls.append(1)
+                            if len(calls)>1:
+                                return {"content":json.dumps({"action":"finish","answer":"Check the draft."})}
+                            ids={("route" if e["tag"]=="select" else "save" if e["tag"]=="button" else
+                                  "rush" if e.get("type")=="checkbox" else "project"):e["index"]
+                                 for e in sb.indexed_elements if e.get("tag") in ("button","select","input")}
+                            return {"content":json.dumps({"action":"select","index":ids["route"],"text":"West",
+                                  "then":[{"action":"check","index":ids["rush"]},
+                                          {"action":"type","index":ids["project"],"text":"Harbor"},
+                                          {"action":"click","index":ids["save"]}]})}
+                        start=len(saved_forms)
+                        with patch.object(llm_service,"chat_completion",choose):
+                            result=await sb.run_browser_mission("Choose West for Route, check Rush, set Project to Harbor and save the draft.",
+                                start_url="current",max_steps=6,allow_submit=True)
+                        await asyncio.sleep(.3)
+                        posted=saved_forms[start:]
+                        state=(await sb.evaluate_js("[project.value,route.value,rush.checked]"))["result"]
+                        ok=state==["Harbor","east" if case in ("option","value") else "west",case!="check"] and posted==(
+                            [{"project":["Harbor"],"route":["west"],"rush":["on"]}] if case=="stable" else [])
+                        print("PASS" if ok else "FAIL","choice POST",case,state,posted,result.get("status"),result.get("chained_steps"),str(result.get("final_answer"))[:100])
+                        if not ok:
+                            failures.append(case)
+                assert not failures, failures
+                return
+            if "--chain-post" in sys.argv:
+                from app.services.llm import llm_service
+                await sb.find_or_open_site_tab(url+"/draft",False)
+                failures=[]
+                mode="sandbox" if "--sandbox-chain" in sys.argv else "user_chrome"
+                with patch.object(sb,"browser_mode",mode):
+                    for case in ("middle","spacing","stable"):
+                        text="Project " + "a"*115 + " one  two " + "b"*80
+                        change={"middle":"notes.value=notes.value.replace('one','six')",
+                                "spacing":"notes.value=notes.value.replace('  ',' ')",
+                                "stable":""}[case]
+                        await sb.evaluate_js("""document.body.innerHTML='<form method="post" action="/save-record">'
+                            +'<label>Notes<textarea name=notes id=notes></textarea></label>'
+                            +'<label>Project<input id=project name=project></label><button>Save draft</button></form>';
+                            project.oninput=()=>{"""+change+"};true")
+                        calls=[]
+                        async def choose(**kwargs):
+                            calls.append(1)
+                            if len(calls)>1:
+                                return {"content":json.dumps({"action":"finish","answer":"Check the draft."})}
+                            ids={e["tag"]:e["index"] for e in sb.indexed_elements}
+                            return {"content":json.dumps({"action":"type","index":ids["textarea"],"text":text,
+                                  "then":[{"action":"type","index":ids["input"],"text":"Harbor"},
+                                          {"action":"click","index":ids["button"]}]})}
+                        start=len(saved_forms)
+                        with patch.object(llm_service,"chat_completion",choose):
+                            result=await sb.run_browser_mission(f'Set Notes to "{text}", set the project to Harbor and save the draft.',
+                                start_url="current",max_steps=4,allow_submit=True)
+                        await asyncio.sleep(.3)
+                        posted=saved_forms[start:]
+                        state=(await sb.evaluate_js("[project.value,notes.value]"))["result"]
+                        ok=state[0]=="Harbor" and (state[1]==text)==(case=="stable") and posted==(
+                            [{"project":["Harbor"],"notes":[text]}] if case=="stable" else [])
+                        print("PASS" if ok else "FAIL","chain POST",mode,case,"writes",len(posted),"steps",
+                              result.get("chained_steps"),"status",result.get("status"),"calls",len(calls))
+                        if not ok:
+                            failures.append((case,state[0],len(state[1]),str(result.get("final_answer"))[:120]))
+                assert not failures, failures
+                return
             framed = "--frame-chain" in sys.argv
             if framed or "--chain-watch" in sys.argv:
                 import websockets

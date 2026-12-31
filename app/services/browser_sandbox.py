@@ -2192,6 +2192,7 @@ if (multiLabels && (!exactDraft || multiLabels.length<2 || multiLabels.join(', '
     el.selectedOptions.length || !multiLabels.every(label=>hits.filter(o=>o.label===label).length===1))) return invalid;
 if (hits.length!==(multiLabels?.length ?? 1) ||
     hits.some(o=>o.matches(':disabled') || o.closest('[hidden],[aria-disabled=true]'))) return invalid;
+if (trackChoice) choice = nativeChoice(el, hits);
 const indices=hits.map(o=>o.index), root=el.getRootNode(), url=location.href;
 const identity=node=>[node.id,node.name,node.getAttribute('data-test'),node.getAttribute('data-testid'),
     node.getAttribute('aria-label')];
@@ -2224,6 +2225,17 @@ if (!recordStable()) return afterEdit;
 
 
 _JS_FIELD_VALUE = r"""
+// Store both display and transport values. A site can change either when
+// another field triggers a refresh, even if the same option stays selected.
+function nativeChoice(el, options=el.selectedOptions, checked=el.checked) {
+    if (!el.isConnected || el.matches(':disabled,[aria-disabled=true]')) return null;
+    const identity = [el.type, el.name, el.id, el.form?.action ?? null];
+    if (el.localName === 'select')
+        return [...identity, Array.from(options, o => [o.label, o.text, o.value, o.matches(':disabled')])];
+    if (el.matches('input[type=checkbox],input[type=radio]'))
+        return [...identity, el.value, checked, el.indeterminate];
+    return null;
+}
 function expectedInput(el, text) {
     return typeof text === 'string' && (el.isContentEditable || el.tagName === 'TEXTAREA')
         ? text.replace(/\r\n?/g, '\n') : text;
@@ -5682,6 +5694,7 @@ class BrowserSandboxService:
         mail_state: Optional[Dict[str, Any]] = None,
         draft_guard: Optional[Dict[str, Any]] = None,
         hover_expect: Optional[str] = None,
+        choice_state: Optional[dict] = None,
     ) -> Dict[str, Any]:
         """
         Executes deterministic action directly by element numeric index (Set-of-Marks grounding),
@@ -5806,7 +5819,10 @@ class BrowserSandboxService:
 
                 // A submenu may have collapsed or been covered after observation.
                 // Never substitute a synthetic click on an unreachable target.
-                let needsMouseClick = false;
+                const trackChoice = {json.dumps(choice_state is not None)};
+                let needsMouseClick = false, choice = null;
+                if (trackChoice && (act === 'check' || act === 'uncheck'))
+                    choice = nativeChoice(el, undefined, act === 'check');
                 if (act === 'click' || act === 'check' || act === 'uncheck') {{
                     needsMouseClick = act === 'click' || (!!el.checked !== (act === 'check'));
                     if (needsMouseClick && (!rect.width || !rect.height)) return stale;
@@ -5856,7 +5872,7 @@ class BrowserSandboxService:
                         ? (el.value ? '[password entered]' : '[password field]')
                         : (el.innerText || el.textContent || el.value || '').trim().slice(0, 50),
                     action: act,
-                    needs_mouse_click: needsMouseClick,
+                    choice, needs_mouse_click: needsMouseClick,
                     x: directPoint?.x ?? Math.round(rect.left + rect.width / 2),
                     y: directPoint?.y ?? Math.round(rect.top + rect.height / 2)
                 }};
@@ -5890,6 +5906,10 @@ class BrowserSandboxService:
                             "error": "I couldn't verify the same record. " + detail}
                 if val.get("draftChanged"):
                     return {"success": False, "retryable": False, "draft_changed": True}
+                # Keep the exact option payload out of history, screenshots and planner output.
+                choice = val.pop("choice", None)
+                if choice_state is not None and choice:
+                    choice_state["expected"] = choice
                 if val.get("stale"):
                     return {"success": False, "retryable": False,
                             "error": "The control changed after I read the page. I stopped before acting on it."}
@@ -10095,6 +10115,7 @@ class BrowserSandboxService:
         # Keep verified text local to this mission. The planner only sees
         # abbreviated previews, which can hide a changed middle or whitespace.
         verified_edits = {}
+        verified_choices = {}
         edit_conflicts = {}
         repair_pending = None
         frame_watch = None
@@ -10261,6 +10282,7 @@ class BrowserSandboxService:
                 mission_record["status"] = "running"
                 for st_msg in drained:
                     verified_edits.clear()
+                    verified_choices.clear()
                     edit_conflicts.clear()
                     repair_pending = None
                     mission_record["steers"].append(st_msg)
@@ -11723,6 +11745,9 @@ class BrowserSandboxService:
                 continue
             if action not in ("read_more", "scroll", "extract", "wait"):
                 followup_change = None  # another edit can change inputs without changing the page text
+            if (plain_save or wait_receipt or gated) and verified_choices.get(edit_page):
+                if not await self._choices_intact(elements, verified_choices[edit_page]):
+                    return await stop_changed_form()
             if (plain_save or wait_receipt or gated) and verified_edits.get(edit_page):
                 mismatch = await self._changed_edit(elements, verified_edits[edit_page])
                 if mismatch:
@@ -12089,6 +12114,7 @@ class BrowserSandboxService:
                 return await stop_changed_form()
             if from_queue:
                 mission_record["chained_steps"] = mission_record.get("chained_steps", 0) + 1
+            choice_state = {}
             step_res: Dict[str, Any] = {"success": False, "error": f"Unknown action '{action}'"}
             # Native _blank controls may omit openerId. Keep the full request
             # URL local to this dispatch, independent of the truncated preview.
@@ -12195,11 +12221,12 @@ class BrowserSandboxService:
                     step_res = await self._choose_custom_option(index, plan["text"], draft_guard=draft_guard)
                 elif action == "select":
                     step_res = await self.interact_by_index(index=index, action="select", text=str(plan.get("text", "")),
+                        choice_state=choice_state,
                         **({"draft_guard": draft_guard} if linked_edit else {}))
                 elif action == "choose":
                     step_res = await self._choose_custom_option(index, str(plan.get("text", "")))
                 elif action in ("check", "uncheck", "hover"):
-                    step_res = await self.interact_by_index(index=index, action=action)
+                    step_res = await self.interact_by_index(index=index, action=action, choice_state=choice_state)
                 elif action in ("drag", "drag_and_drop"):
                     src_sel = plan.get("source") or (f'[data-xod-idx="{index}"]' if index is not None else "")
                     dst_idx = plan.get("target_index")
@@ -12572,6 +12599,9 @@ class BrowserSandboxService:
                 ok = landed
             else:
                 ok = bool(step_res.get("success"))
+            if (ok and element and choice_state and not self._mission_steers
+                    and edit_page == (self.active_tab_id, self.current_url)):
+                verified_choices.setdefault(edit_page, {})[_element_sig(element)] = choice_state["expected"]
             if (ok and action == "type" and element and element.get("tag") in ("input", "textarea")
                     and element.get("label") and not _is_password_field(element)
                     and not plan.get("press_enter") and not _looks_like_search_box(element)
@@ -12752,6 +12782,7 @@ class BrowserSandboxService:
             if ok and (plain_save or wait_receipt or gated):
                 edited_record = None
                 verified_edits.pop(edit_page, None)
+                verified_choices.pop(edit_page, None)
                 edit_conflicts.pop(edit_page, None)
             if plain_save:
                 mission_record["steps"][-1]["save_verified"] = True
@@ -13086,6 +13117,27 @@ class BrowserSandboxService:
             f"I used all {max_steps} steps without finishing. I stopped on **{_page_name(self.current_title, self.current_url)}**. "
             "Check the page before repeating any previous actions. Ask me to continue and I'll pick up from here."
         )
+
+    async def _choices_intact(self, elements, choices):
+        """Verify all prior native choices in a single read before a write."""
+        checks = []
+        for sig, expected in choices.items():
+            field = _match_element(elements, sig, None)
+            if not field or field.get("index") is None:
+                return False
+            checks.append((field["index"], expected))
+        try:
+            result = await self.evaluate_js(f"""(() => {{
+                {_JS_DEEP_QUERY_HELPERS}
+                {_JS_FIELD_VALUE}
+                return {json.dumps(checks)}.every(([index, expected]) => {{
+                    const el = __xodIndex(index)?.el;
+                    return !!el && JSON.stringify(nativeChoice(el)) === JSON.stringify(expected);
+                }});
+            }})()""")
+            return result.get("result") is True
+        except Exception:
+            return False
 
     async def _changed_edit(self, elements, edits):
         """Check complete values locally, never include them in a mismatch report."""
