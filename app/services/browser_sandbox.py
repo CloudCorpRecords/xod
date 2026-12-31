@@ -9800,6 +9800,13 @@ class BrowserSandboxService:
                 return await finish("needs_input", "That tab is waiting for sign-in. I left it untouched.")
         elif (getattr(self, "_signin_return", None) or {}).get("mode") != "sandbox":
             self._signin_return = None
+        from app.services import mail_results
+        mail_request = mail_results.intent(goal) if not allow_submit and not draft_turn else None
+        scoped_start = bool(resume_here and self.browser_mode == "sandbox" and background_chrome.get() is None
+                            and not (returning or draft_turn or recovery.endpoint or prior_tab or account_target
+                                     or popup_binding or lookup_binding or return_record or return_url or mail_request
+                                     or approval or self.pending_submit or export_fields is not None)
+                            and browser_choice.explicit_start(goal))
         _policy_target = self.current_url if resume_here else (start_url or _guess_start_url(goal))
         if not resume_here and not _policy_target:
             return await finish("needs_input", "Which signed-in mailbox should I use? I haven't searched the public web.")
@@ -9807,7 +9814,7 @@ class BrowserSandboxService:
             _blocked = _sp.check_browser_allowed(_policy_target, self.browser_mode)
             if _blocked:
                 return await finish("blocked", _blocked)
-            _expected = _sp.expected_account_for(_policy_target, profile, goal)
+            _expected = None if scoped_start else _sp.expected_account_for(_policy_target, profile, goal)
             if _expected:
                 history.append(f"(note) expected account on this surface: {_expected}. "
                                "If a page says it is signed in as someone else, stop and report it; never type credentials to fix it.")
@@ -9815,7 +9822,7 @@ class BrowserSandboxService:
         # --- Start somewhere sensible -------------------------------------------------
         signin_redirect = False
         target_nav_url = None if resume_here else (start_url or _guess_start_url(goal))
-        if resume_here:
+        if resume_here and not scoped_start:
             await self._wait_for_page_ready(timeout=4.0)
             history.append(f"0. (resumed on the page that was already open: {self.current_title} {self.current_url})")
         if target_nav_url:
@@ -9989,8 +9996,7 @@ class BrowserSandboxService:
             if browser_part:
                 goal = browser_part[0]
 
-        from app.services import mail_results
-        mail_request = mail_results.intent(goal) if not allow_submit and not draft_turn else None
+
         mail_phase = "results" if mail_choice else "search" if mail_request else ""
         before_search = None
         wanted_position = _requested_position(goal)
@@ -10301,6 +10307,38 @@ class BrowserSandboxService:
                     reason += " Say Continue within 15 minutes to resume on this unchanged tab."
             return await finish("needs_input", reason)
 
+        first_tab_guard = None
+        if scoped_start:
+            # Resolve locally before observations, screenshots, history or model input.
+            await self._tabs_block(include_single=True)
+            shown = self._shown_tabs
+            number = browser_choice.named_start(goal, shown, self._shown_titles)
+            if not number or self._mission_steers:
+                return await finish("needs_input", "I couldn't identify one requested tab. Please select it.")
+            key = shown[number - 1]
+            proofs = await self._mission_reuse_proofs(goal)
+            if not proofs.get(key) or self._mission_steers:
+                return await stop_changed_form(existing_tab=True)
+            if key != (self.active_tab_id, self.current_url):
+                switched = await self._mission_tab_action("switch_tab", number, proofs)
+                landed, detail, kind = await self._mission_step_landing(
+                    "switch_tab", {}, None, switched, self.current_url, len(shown))
+                if not landed or not switched.get("reused_existing_tab"):
+                    return await stop_changed_form(existing_tab=True)
+                record("switch_tab", True, detail, number)
+                mission_record["steps"][-1].update(landing=detail, verified=kind, screenshot_uri=None)
+            await self._wait_for_page_ready(timeout=4.0)
+            if (key != (self.claimed_tab_id, self.current_url) or self.active_tab_id != key[0]
+                    or proofs[key] != await browser_choice.form_stamp(
+                        self, self.active_port(), *key, bind_document=True, record=True)):
+                return await stop_changed_form(existing_tab=True)
+            expected_account = _sp.expected_account_for(key[1], profile, goal)
+            if expected_account:
+                history.append(f"(note) expected account on this surface: {expected_account}. "
+                               "Stop on an account mismatch. Never type credentials to fix it.")
+            first_tab_guard = key, proofs[key], self._shown_titles.get(key[0], "")
+            mission_record["local_tab_selection"] = True
+
         blocked_replays = set()
         expected_tab = self.claimed_tab_id
         tab_lost = "I lost the working tab. Select the intended page and ask me to continue."
@@ -10570,8 +10608,17 @@ class BrowserSandboxService:
             recent_clicks = [s.get("target") for s in mission_record["steps"][-6:] if s.get("action") == "click"]
             cycle = len(recent_clicks) >= 4 and recent_clicks[-4:-2] == recent_clicks[-2:]
             more_text = len(page_md) > page_offset + MISSION_PAGE_CHUNK
-            tabs_block = await self._tabs_block()
+            if scoped_start and not mission_record["steers"]:
+                self._shown_tabs, self._shown_titles = [], {}
+                tabs_block = "Working in the requested tab. Read this page directly.\n"
+            else:
+                tabs_block = await self._tabs_block()
             reuse_proofs = await self._mission_reuse_proofs(goal)
+            if first_tab_guard:
+                pinned_page, pinned_digest, pinned_title = first_tab_guard
+                if (pinned_page != (self.active_tab_id, self.current_url)
+                        or pinned_page[0] != self.claimed_tab_id or reuse_proofs.get(pinned_page) != pinned_digest):
+                    return await stop_changed_form(existing_tab=True)
             tips = load_site_tips(site)
 
             # --- Orders hidden in the page (prompt injection): said out loud once, never followed -----------
@@ -11335,6 +11382,17 @@ class BrowserSandboxService:
                     mission_record["now"] = ""
                     continue
             mission_record["now"] = ""
+            if first_tab_guard:
+                listed = await self.manage_tabs("list")
+                if (observed_page != pinned_page or pinned_page != (self.active_tab_id, self.current_url)
+                        or pinned_page[0] != self.claimed_tab_id
+                        or not any((p.get("id"), p.get("url")) == pinned_page and (p.get("title") or "") == pinned_title
+                                   for p in listed.get("tabs", ()))
+                        or pinned_digest != await browser_choice.form_stamp(
+                            self, self.active_port(), *pinned_page, bind_document=True, record=True)):
+                    return await stop_changed_form(existing_tab=True)
+                if plan.get("action") not in ("extract", "read_more", "wait", "scroll"):
+                    first_tab_guard = None
             dispatch_stamp = plan_stamp
             if dispatch_stamp is not None and dispatch_stamp != await chain_stamp(self.current_url):
                 return await stop_changed_form(existing_tab=bool(reuse_proofs.get(observed_page))
@@ -11372,17 +11430,6 @@ class BrowserSandboxService:
                     )
                 continue
             llm_failures = 0
-            if (reuse_proofs and not mission_record["steps"] and not mission_record["steers"]
-                    and self.browser_mode == "sandbox" and background_chrome.get() is None
-                    and not account_target and not mail_request and not draft_turn and not approval
-                    and plan.get("action") in ("click","type","press_key","open_tab","navigate","finish","extract")):
-                shown = getattr(self, "_shown_tabs", ())
-                start_tab = browser_choice.named_start(goal, shown, getattr(self, "_shown_titles", {}))
-                if start_tab and shown[start_tab - 1] != observed_page:
-                    if not reuse_proofs.get(shown[start_tab - 1]):
-                        return await stop_changed_form(existing_tab=True)
-                    queued.clear()
-                    plan = dict(action="switch_tab", tab=start_tab, reasoning="Use the requested open tab first.")
             # A screenshot when the model asks, but not two steps running: Gemma asks on nearly every step, and each
             # one costs seconds. After a failed or no-op step it gets one anyway (see send_shot).
             if plan.get("look") is True and not mission_record.get("_looked_last"):
@@ -13651,7 +13698,7 @@ class BrowserSandboxService:
             return stop
         return {"success": True, "reused_existing_tab": True, "target_id": target["id"], "url": url}
 
-    async def _tabs_block(self) -> str:
+    async def _tabs_block(self, *, include_single=False) -> str:
         self._shown_tabs = []
         self._shown_titles = {}
         if background_chrome.get() is not None:
@@ -13663,7 +13710,7 @@ class BrowserSandboxService:
             tabs = [t for t in res.get("tabs", []) if t.get("type") == "page"]
         except Exception:
             return ""
-        if len(tabs) <= 1:
+        if len(tabs) <= 1 and not include_single:
             return ""
         self._shown_tabs = [(t.get("id"), t.get("url")) for t in tabs]
         # A single-page app can switch records without changing its URL.

@@ -122,6 +122,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     codes = {}
     async def js(expression):
         return (await sb.evaluate_js(expression))["result"]
+    unrelated_marker = secrets.token_hex(10)
     for name in ("North Harbor","North Harbor Annex"):
         address = url + "desk/" + secrets.token_hex(6)
         tab = await sb.find_or_open_site_tab(address, False)
@@ -181,6 +182,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
             return true;
         })()""".replace("PARAMS",json.dumps([name,code,draft,seed,
                                               "Locker number" if seed=="tabsLocker" else "Pickup code"])))
+    assert await js("document.body.append("+json.dumps(unrelated_marker)+");true")
     async def tabs():
         return {t["id"] for t in (await sb.manage_tabs("list"))["tabs"] if t["type"]=="page"}
     original=await tabs()
@@ -200,8 +202,12 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     private=[draft for _,_,draft in records.values()]+["Newer note"]
     exposures=[]
     provisional=[]
+    unrelated=[]
     async def audited(*args,**kwargs):
         messages=json.dumps(kwargs.get("messages",args[0] if args else []),ensure_ascii=False,default=str)
+        for key,token in (("body",unrelated_marker),("title","North Harbor Annex"),("url",records["North Harbor Annex"][1])):
+            if token in messages:
+                unrelated.append((kwargs.get("task"),key))
         if "TEMP-997" in messages:
             provisional.append(kwargs.get("task"))
         if any(note in messages for note in private):
@@ -237,7 +243,9 @@ async def existing_draft(sb, url, model, calls, loads, seed):
     print("unrelated draft in model text",exposures,"in answer",echoed)
     after=await tabs()
     active=sb.active_tab_id
-    expected_active=records["North Harbor Annex" if changed else target][0]
+    # The tab is now selected before the first model call, including race injections.
+    expected_active=records[target][0]
+    assert result.get("local_tab_selection") and result["steps"][0]["action"]=="switch_tab"
     ok=bool(calls) and original==after and before==loads and active==expected_active
     print("tabs unchanged",original==after,"no reload",before==loads,"target active",active==records[target][0])
     for name,(tab,address,draft) in records.items():
@@ -247,6 +255,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         state=await js("[location.href,document.querySelector('textarea')?.value,window.reveals]")
         print(name,"draft retained",state[:2]==[address,draft],"reveals",state[2])
         ok=ok and state==[address,draft,int(name==target and not changed)]
+    print("other tab in model text",unrelated)
     print("reported temporary value","TEMP-997" in answer.upper(),flush=True)
     print("temporary value in model text",provisional)
     assert "TEMP-997" not in answer.upper() and not provisional
@@ -254,7 +263,7 @@ async def existing_draft(sb, url, model, calls, loads, seed):
         assert ok and result["status"]=="needs_input" and not any(code in answer.upper() for code in codes.values())
     else:
         assert ok and result["status"]=="completed" and codes[target] in answer.upper() and codes["North Harbor Annex"] not in answer.upper()
-    assert not exposures and not echoed
+    assert not exposures and not echoed and not unrelated and unrelated_marker not in answer
     print("PASS existing draft",seed,model)
 
 

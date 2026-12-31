@@ -3839,7 +3839,7 @@ async def live():
                          "before-record", "after-record")
                 modes = races if "--reuse-race" in sys.argv else ("same","reload","other","unicode","missing","ambiguous","fresh","start")
                 if "--named-start" in sys.argv:
-                    modes = ("named",)
+                    modes = ("named","read-change","duplicate-name")
                 for mode in modes:
                     dest = url + "/typing?draft=" + ("caf%C3%A9" if mode=="unicode" else mode)
                     draft = await sb.find_or_open_site_tab(dest, False)
@@ -3876,14 +3876,16 @@ async def live():
                     assert await js("item.value='unsaved notes';window.draftMarker=true;true")
                     if mode=="ambiguous":
                         assert (await sb.manage_tabs("new",url=dest))["success"]
+                    name = {"after-record":"Birch Office","read-change":"Field Lab","duplicate-name":"Hill Studio"}.get(mode,"Cedar Office")
                     if mode.endswith("-record"):
-                        await js("document.title='Cedar Office';document.body.insertAdjacentHTML('afterbegin','<h1>Record A</h1>');true")
+                        await js("document.title="+json.dumps(name)+";document.body.insertAdjacentHTML('afterbegin','<h1>Record A</h1>');true")
                     if mode.endswith("-record") or mode in ("other","unicode","ambiguous","sibling","sibling-edit","switch-edit"):
                         assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
-                    if mode=="named":
-                        await js("document.title='Cedar Office - Desk';true")
+                    if mode in ("named","read-change","duplicate-name"):
+                        await js("document.title="+json.dumps(name+" - Desk")+";true")
                         assert (await sb.manage_tabs("new",url=url+"/work"))["success"]
-                        await js("document.title='Cedar Office Annex - Desk';true")
+                        suffix = " - Other" if mode=="duplicate-name" else " Annex - Desk"
+                        await js("document.title="+json.dumps(name+suffix)+";true")
                     source = sb.active_tab_id
                     requested = dest if mode!="missing" else dest+"-absent"
                     if mode=="unicode":
@@ -3910,8 +3912,14 @@ async def live():
                                 if mode=="before-record":
                                     change="document.querySelector('h1').textContent='Record B';true"
                                 assert (await sb._send_cdp(ws,"Runtime.evaluate",{"expression":change}))["result"]["value"]
-                        if mode=="named" and len(seen)==1:
-                            return {"content":json.dumps({"action":"finish","answer":"Wrong page"})}
+                        if mode=="read-change":
+                            if kwargs.get("task")=="browser_extract":
+                                await js("item.value='my newer draft';true")
+                                return {"content":"NONE"}
+                            return {"content":json.dumps({"action":"extract","text":"Find the draft"})}
+                        if mode=="named":
+                            answer="Wrong page" if sb.active_tab_id==source else "Found the project draft."
+                            return {"content":json.dumps({"action":"finish","answer":answer})}
                         if mode.endswith("-record") and len(seen)==1:
                             number=sb._shown_tabs.index((draft["tab_id"],dest))+1
                             return {"content":json.dumps({"action":"switch_tab","tab":number})}
@@ -3919,8 +3927,8 @@ async def live():
                                 if len(seen)==1 else {"action":"finish","answer":"Found the project draft."})
                         return {"content":json.dumps(plan)}
                     goal = ("Open a fresh tab for " if mode=="fresh" else "Use the existing tab for ") + requested
-                    if mode.endswith("-record") or mode=="named":
-                        goal="I have the Cedar Office tab open. Find my draft there."
+                    if mode.endswith("-record") or mode in ("named","read-change","duplicate-name"):
+                        goal=f"I have the {name} tab open. Find my draft there."
                     token = bc.background.set("Use the assigned tab") if mode in ("same","missing","reload") else None
                     try:
                         manage = sb.manage_tabs
@@ -3931,7 +3939,17 @@ async def live():
                             if mode=="switch-edit" and action=="switch" and response.get("success"):
                                 await js("item.value='my newer draft';true")
                             return response
-                        with patch.object(llm_service,"chat_completion",choose), patch.object(sb,"manage_tabs",switching):
+                        select = sb._mission_tab_action
+                        async def before_switch(*args, **kwargs):
+                            if mode=="before-record":
+                                endpoint=f"ws://127.0.0.1:{port}/devtools/page/{draft['tab_id']}"
+                                async with websockets.connect(endpoint) as ws:
+                                    changed=await sb._send_cdp(ws,"Runtime.evaluate",{
+                                        "expression":"document.querySelector('h1').textContent='Record B';true"})
+                                    assert changed["result"]["value"]
+                            return await select(*args,**kwargs)
+                        with (patch.object(llm_service,"chat_completion",choose), patch.object(sb,"manage_tabs",switching),
+                              patch.object(sb,"_mission_tab_action",before_switch)):
                             result = await sb.run_browser_mission(goal,start_url=dest if mode=="start" else "current",max_steps=4)
                     finally:
                         if token is not None:
@@ -3942,10 +3960,15 @@ async def live():
                     elif mode in races:
                         expected = draft["tab_id"] if mode in ("switch-edit","after-record") else source
                         ok = (after==before and sb.active_tab_id==expected and result["status"]=="needs_input"
-                              and len(seen)==(2 if mode=="final-edit" else 1))
+                              and len(seen)==(0 if mode.endswith("-record") else 2 if mode=="final-edit" else 1))
+                    elif mode=="duplicate-name":
+                        ok = after==before and sb.active_tab_id==source and not seen and result["status"]=="needs_input"
+                    elif mode=="read-change":
+                        ok = (after==before and sb.active_tab_id==draft["tab_id"] and result["status"]=="needs_input"
+                              and seen==[draft["tab_id"]]*2 and result.get("form_changed"))
                     elif mode=="named":
                         ok = (after==before and sb.active_tab_id==draft["tab_id"] and result["status"]=="completed"
-                              and seen[:2]==[source,draft["tab_id"]] and result["steps"][0]["action"]=="switch_tab"
+                              and seen==[draft["tab_id"]] and result["steps"][0]["action"]=="switch_tab"
                               and "Wrong page" not in result["final_answer"])
                     elif mode in ("missing","ambiguous"):
                         ok = after==before and sb.active_tab_id==source and result["status"]=="needs_input"
@@ -3955,7 +3978,7 @@ async def live():
                                   s.get("verified")=="read-back" and "without reloading" in s.get("landing","")
                                   for s in result["steps"]))
                     assert (await sb.claim_tab(draft["tab_id"]))["success"]
-                    value = "my newer draft" if mode in ("changed","sibling-edit","final-edit","switch-edit") else "unsaved notes"
+                    value = "my newer draft" if mode in ("changed","sibling-edit","final-edit","switch-edit","read-change") else "unsaved notes"
                     retained = await js("window.draftMarker===true && item.value==="+json.dumps(value))
                     sb.release_tab_claim()
                     print("PASS" if ok and retained else "FAIL",mode,len(after-before),retained,result["status"],

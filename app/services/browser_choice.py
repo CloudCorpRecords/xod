@@ -18,14 +18,26 @@ ACCOUNT_STOP = "I couldn't verify the requested signed-in account on this tab. C
 SIGNED_IN_TAB = object()
 
 
+def explicit_start(goal):
+    """A single open tab named at the start of a request, without other tab instructions."""
+    match = re.match(r"^I (?:already )?have (?:(?:the )?([\w -]{2,80}) tab|(https?://\S+)) open[.,] +", goal, re.I)
+    if not match or re.search(r"\btabs?\b|https?://", goal[match.end():], re.I):
+        return None
+    return match[1], match[2]
+
+
 def named_start(goal, shown, titles):
     """Resolve an explicitly open tab by its entire leading title component."""
-    match = re.match(r"^I (?:already )?have (?:the )?([\w -]{2,80}) tab open[.,] ", goal, re.I)
-    if not match or len(re.findall(r"\btabs?\b", goal, re.I)) != 1:
+    requested = explicit_start(goal)
+    if not requested:
         return None
-    target = match[1].strip().casefold()
-    hits = [n for n, (tab, url) in enumerate(shown, 1) if tab and url and
-            re.split(r"\s+[-–—|·]\s+", (titles.get(tab) or "").strip(), 1)[0].casefold() == target]
+    title, address = requested
+    if address:
+        hits = [n for n, (tab, url) in enumerate(shown, 1) if tab and url and same_page(address, url)]
+    else:
+        target = title.strip().casefold()
+        hits = [n for n, (tab, url) in enumerate(shown, 1) if tab and url and
+                re.split(r"\s+[-–—|·]\s+", (titles.get(tab) or "").strip(), 1)[0].casefold() == target]
     return hits[0] if len(hits) == 1 else None
 
 
